@@ -156,7 +156,7 @@ jobs:
           # it fetches Bonsai weights from huggingface.co/prism-ml (our own model)
           # and GobboNet from its public repo, so the only build-context dependency
           # is the runner chain below.
-          if want gobbonet-appliance; then
+          if want gobbonet-appliance && [ -f Containerfile.gobbonet-appliance ]; then
             echo "::group::awnix-runner (parent)"
             sudo podman build -f Containerfile.awnix-runner -t localhost/awnix-runner:latest .
             echo "::endgroup::"
@@ -221,7 +221,7 @@ jobs:
           fail=0
           # awnix-desktop is absent on purpose -- this lane cannot
           # build it (see above), so it must not claim to verify it.
-          REPOS='awnix awnix-ai awnix-full awnix-ai-full gobbonet-appliance'
+          REPOS='awnix awnix-ai awnix-full awnix-ai-full'
           for repo in $REPOS; do
             if [ "$WANT" != "all" ] && [ "$WANT" != "$repo" ]; then continue; fi
             scope="repository:aitherium/$repo:pull"

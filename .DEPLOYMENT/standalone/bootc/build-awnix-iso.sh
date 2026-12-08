@@ -271,6 +271,7 @@ START=$(date +%s)
 podman run --rm --privileged \
   --network=host \
   --security-opt label=type:unconfined_t \
+  --security-opt apparmor=unconfined \
   -v /var/lib/containers/storage:/var/lib/containers/storage \
   -v "$OUT":/output \
   "${CFG_MOUNT[@]}" \
