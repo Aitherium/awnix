@@ -49,7 +49,11 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Pin ubuntu-24.04 (podman 4.9.3): GitHub flipped ubuntu-latest to ubuntu-26.04
+    # (podman 5.7.0) in Nov 2026, where osbuild/bwrap inside bootc-image-builder
+    # fails with EPERM on fchownat() and `mount: /run/osbuild/tree/dev: permission denied`
+    # (runs 44655501123..48010028488). Matches awnix-arm64.yml (ubuntu-24.04-arm).
+    runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
@@ -72,6 +76,8 @@ jobs:
           set -euo pipefail
           sudo podman --version
           python3 --version
+          # Allow osbuild/bwrap unprivileged userns if the host kernel enforces AppArmor userns restrictions.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
           FREE_GB=$(df -Pk /var/tmp | awk 'NR==2 {print int($4/1024/1024)}')
           echo "free on /var/tmp: ${FREE_GB}GB"
           [ "$FREE_GB" -ge 30 ] || { echo "::error::${FREE_GB}GB free; the ISO step needs headroom"; exit 1; }
