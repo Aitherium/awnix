@@ -6,7 +6,7 @@
 # base (Ollama, Cockpit, a 272-port firewall, an `aither` service account) —
 # awnix is the opposite by design: "No services. No agent. No account."
 # (AitherOS/config/ecosystem.yaml, awnix entry). Capabilities go in the base
-# (the 30 aw* tools below); the AGENT layers on top separately (three
+# (the 32 aw* tools below); the AGENT layers on top separately (three
 # lines in a Dockerfile — see the agent-runner layer this base is built for).
 # Putting the agent in the base instead would mean swapping agents loses
 # every guarantee the base provides.
@@ -91,7 +91,7 @@ RUN dnf install -y --setopt=install_weak_deps=False \
     && dnf clean all
 
 # CentOS Stream 9's DEFAULT `python3` is 3.9.25 (kept old on purpose — it's
-# the system python dnf/yum depend on, never touch it). All 30 aw* tools
+# the system python dnf/yum depend on, never touch it). All 32 aw* tools
 # declare `requires-python >= 3.10` (measured live 2026-08-20: pip on 3.9
 # reports "Could not find a version that satisfies the requirement awgit
 # (from versions: none)" even though the PyPI index answers fine — every
@@ -251,8 +251,8 @@ RUN python3.11 -m pip install --no-cache-dir \
 #
 # `git` is installed above, so a git+https target resolves without another layer.
 RUN python3.11 -m pip install --no-cache-dir \
-        "git+https://github.com/Aitherium/awrecover.git@4010faccffc9bbf3fb3320db666b29addf2f30f4" \
-        "git+https://github.com/Aitherium/awseal.git@3e1736af5640e75e376a78457e60daeede8bff86"
+        "git+https://github.com/Aitherium/awrecover.git@v1.0.0" \
+        "git+https://github.com/Aitherium/awseal.git@v1.0.0"
 
 # awpermit, added 2026-10-27: the PERMISSIONS brick, and the one an agentic Linux
 # is least defensible without -- an Ed25519 permit with a scope and a spend cap that
@@ -296,7 +296,7 @@ RUN python3.11 -m pip install --no-cache-dir \
 RUN python3.11 -m pip install --no-cache-dir \
         "git+https://github.com/Aitherium/awvoice.git@e1930853d4387731d69c42508e4872b9cabaf5d8" \
         "git+https://github.com/Aitherium/awvision.git@87a4ab1d524b367a0949e53d45a0c3858da90998" \
-        "git+https://github.com/Aitherium/awscreen.git@80af5acb160644c6dd08f145a48a077988c99086" \
+        "git+https://github.com/Aitherium/awscreen.git@v1.2.1" \
         "git+https://github.com/Aitherium/awrise.git@9638f0c2120bcf21c38e4d2e463574a7d6beed8e" \
         "git+https://github.com/Aitherium/awwall.git@f0eb998fcc754ef5d2afb1e59d5a9d21b84c994b" \
         "git+https://github.com/Aitherium/awbrain.git@c4aaf918ff6a6befedc84fe296f0b78f6fca5921"
@@ -364,14 +364,16 @@ RUN python3.11 -m pip install --no-cache-dir \
 
 RUN python3.11 -m pip install --no-cache-dir \
         "git+https://github.com/Aitherium/awnet.git@c34fbcbf74f2718fbe124227c073ef224e268f99" \
-        "git+https://github.com/Aitherium/awtunnel.git@be66e2576a58b4c9fda42e612a3c3fc6785521d9"
+        "git+https://github.com/Aitherium/awtunnel.git@v1.0.0" \
+        "git+https://github.com/Aitherium/awpack.git@v1.0.0" \
+        "git+https://github.com/Aitherium/awrepl.git@v1.0.0"
 
 # Pinned, same as awnix-full: the BUSL-1.1 text this image ships
-# (licenses/LICENSE.BUSL-1.1.awsh) is the one the 1.19.0 package carries, and an
+# (licenses/LICENSE.BUSL-1.1.awsh) is the one the @aitherium/awsh package carries, and an
 # unpinned install could ship a later release under a text nobody compared (D-2742).
 # `rm -f` the bins first so a re-run cannot die on npm EEXIST; assert all three resolve.
 RUN rm -f /usr/local/bin/aither /usr/local/bin/aither-shell /usr/local/bin/awsh \
-    && npm install -g @aitherium/awsh@1.19.0 \
+    && npm install -g @aitherium/awsh@2.0.1 \
     && command -v aither && command -v aither-shell && command -v awsh
 
 # ── proof: every brick the base installs actually IMPORTS, and awdk can see them ────
@@ -387,7 +389,7 @@ RUN rm -f /usr/local/bin/aither /usr/local/bin/aither-shell /usr/local/bin/awsh 
 RUN for m in awask awrtifact awkno awfind awfocus awmine awtoll awflow awdecide \
         awstorage awdit awgit awgraph awrelay awm awshare awrecover awseal awpermit \
         awvoice awvision awscreen awrise awwall awbrain adk awbrowse awnode awnet \
-        awtunnel; do python3.11 -c "import $m" || exit 1; done
+        awtunnel awpack awrepl; do python3.11 -c "import $m" || exit 1; done
 
 # And prove the RUNTIME can read the composed-harness index and enumerate the parts --
 # the thing that turns "30 distributions are importable" into "awdk can FIND them".
@@ -844,6 +846,6 @@ RUN sed -i 's/\r$//' /tmp/notices/gen-image-notices.sh \
     && rm -rf /tmp/notices
 
 LABEL com.aitheros.layer="awnix-base" \
-      com.aitheros.description="awnix — immutable Linux + the 30 aw* tools, no services/agent/account" \
+      com.aitheros.description="awnix — immutable Linux + the 32 aw* tools, no services/agent/account" \
       org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1" \
       com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, each licensed by Aitherium, LLC with the Additional Use Grant that you may not use the Licensed Work for a Commercial Hosted Service. The Apache-2.0 text and both BUSL-1.1 texts ship in /usr/share/licenses/awnix/."

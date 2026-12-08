@@ -179,7 +179,7 @@ LAYERS: tuple[Layer, ...] = (
         # systemd never runs boots straight to a login prompt having asked nothing,
         # which looks identical to a first boot that went fine.
         verify_cmd=("python3.11 -c \"import awgit, awgraph, awrelay, awm, awshare, "
-                     "awrecover, awseal\" "
+                     "awrecover, awseal, awpack, awrepl\" "
                      # The image must SAY it is awnix. It shipped an ISO announcing
                      # itself as CentOS Stream 9 -- honest about lineage, useless as
                      # identity, and invisible to every other check here.
@@ -249,7 +249,7 @@ LAYERS: tuple[Layer, ...] = (
         # it actually found so the two cannot drift into a lie.
         verify_cmd=(
             "python3.11 -c \"import awgit, awgraph, awrelay, awm, awshare, awrecover, "
-            "awseal, adk, awprism, awreason, awrecurse, awrepl, awbac, "
+            "awseal, awpack, adk, awprism, awreason, awrecurse, awrepl, awbac, "
             "awbrowse, awdit, awfind, awiam, awkno, awmail, awnboard, awnest, awnet, "
             "awpredict, awresearch, awrun, awtunnel; "
             "print('modules ok')\" "
