@@ -1,0 +1,9 @@
+[Unit]
+Description=AitherOS Sovereign Node NIC/Headscale/Mesh Self-Heal Probe
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/awnix/aither-spark-selfheal
+OOMScoreAdjust=-900
+MemorySwapMax=0

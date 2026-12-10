@@ -1,0 +1,23 @@
+#!/bin/sh
+# 96-aither-nic-stability -- NetworkManager dispatcher preventing Realtek r8169 EEE
+# link flaps and MediaTek mt792x Wi-Fi power-save DMA wedges on DGX Spark / awnix hosts.
+# Installed at /usr/lib/NetworkManager/dispatcher.d/96-aither-nic-stability (0755).
+set -u
+
+IFACE="${1:-}"
+ACTION="${2:-}"
+
+case "$IFACE" in
+    ""|lo|tailscale*|aithernet*|wg*|docker*|podman*|cni*|virbr*|veth*) exit 0 ;;
+esac
+
+case "$ACTION" in
+    up|dhcp4-change|dhcp6-change)
+        if [ -d "/sys/class/net/${IFACE}/wireless" ]; then
+            command -v iw >/dev/null 2>&1 && iw dev "$IFACE" set power_save off 2>/dev/null || true
+        else
+            command -v ethtool >/dev/null 2>&1 && ethtool --set-eee "$IFACE" eee off 2>/dev/null || true
+        fi
+        ;;
+esac
+exit 0

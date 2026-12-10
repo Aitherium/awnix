@@ -104,9 +104,9 @@ probe_tls_hairpin() {
 }
 
 reconcile() {
-    _ip="${LAN_HAIRPIN_IP:-$(read_kv "$CONF" LAN_HAIRPIN_IP)}"
-    [ -n "$_ip" ] || _ip="$(read_kv "$CONF" HAIRPIN_IP)"
-    if [ -z "$_ip" ] || ! valid_ip "$_ip"; then
+    _ips="${LAN_HAIRPIN_IP:-$(read_kv "$CONF" LAN_HAIRPIN_IP)}"
+    [ -n "$_ips" ] || _ips="$(read_kv "$CONF" HAIRPIN_IP)"
+    if [ -z "$_ips" ]; then
         update_hosts "$HOSTS" ""
         return 0
     fi
@@ -124,8 +124,22 @@ reconcile() {
         update_hosts "$HOSTS" ""
         return 1
     fi
-    if probe_tls_hairpin "$_host" "$_port" "$_ip" "$_url"; then
-        update_hosts "$HOSTS" "${_ip} ${_host} ${TAG}"
+    # Support comma-separated failover list (e.g. wired 192.168.1.112,Wi-Fi 192.168.1.125):
+    # probes strictly in priority order and pins the first CA-verified LAN endpoint.
+    _pinned=""
+    _old_ifs="$IFS"
+    IFS=','
+    for _cand in $_ips; do
+        IFS="$_old_ifs"
+        valid_ip "$_cand" || continue
+        if probe_tls_hairpin "$_host" "$_port" "$_cand" "$_url"; then
+            _pinned="$_cand"
+            break
+        fi
+    done
+    IFS="$_old_ifs"
+    if [ -n "$_pinned" ]; then
+        update_hosts "$HOSTS" "${_pinned} ${_host} ${TAG}"
     else
         update_hosts "$HOSTS" ""
     fi
@@ -192,6 +206,22 @@ STUB
     touch "$CURL_PASS"
     reconcile
     _chk "$(grep -c "$TAG" "$HOSTS")" "0" "invalid IPv4 octet rejected"
+
+    # 5. Comma-separated failover pins first reachable IP (wired primary -> Wi-Fi fallback)
+    printf 'LAN_HAIRPIN_IP=198.51.100.11,198.51.100.22\n' > "$CONF"
+    cat > "$CURL_BIN" <<'STUB2'
+#!/bin/sh
+for a in "$@"; do
+    case "$a" in
+        -k|--insecure) exit 99 ;;
+        *:198.51.100.22) exit 0 ;;
+    esac
+done
+exit 28
+STUB2
+    chmod 0755 "$CURL_BIN"
+    reconcile
+    _chk "$(grep "$TAG" "$HOSTS")" "198.51.100.22 hs.aitherium.com # aither-hs-lan" "comma failover falls back to reachable secondary IP"
 
     [ "$_fail" -eq 0 ] && { echo "SELF-TEST PASS"; exit 0; } || { echo "SELF-TEST FAILED"; exit 1; }
 }

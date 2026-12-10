@@ -1,0 +1,9 @@
+[Unit]
+Description=AitherOS AI Inference & Training Memory Ceiling (Zero Swap Thrash)
+
+[Slice]
+# Portable across 121 GiB DGX Spark (~97G/103G) and 32-64 GiB laptops/workstations:
+# guarantees >= 15% physical RAM stays un-swapped for OS, SSH, Headscale, and Tailscale.
+MemoryHigh=80%
+MemoryMax=85%
+MemorySwapMax=0

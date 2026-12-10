@@ -858,17 +858,46 @@ COPY awnix-enroll.service awnix-reconcile.service awnix-reconcile.timer /usr/lib
 COPY aither-beacon-refresh.service aither-beacon-refresh.timer /usr/lib/systemd/system/
 COPY awnix-enroll.tmpfiles.conf /usr/lib/tmpfiles.d/awnix-enroll.conf
 COPY 95-aither-hs-lan /usr/lib/NetworkManager/dispatcher.d/95-aither-hs-lan
+COPY 96-aither-nic-stability /usr/lib/NetworkManager/dispatcher.d/96-aither-nic-stability
+COPY 99-aither-gb10-stability.conf /usr/lib/sysctl.d/99-aither-gb10-stability.conf
+COPY 10-aither-oom-protect.conf /usr/lib/systemd/system/sshd.service.d/10-aither-oom-protect.conf
+COPY 10-aither-oom-protect.conf /usr/lib/systemd/system/NetworkManager.service.d/10-aither-oom-protect.conf
+COPY 10-aither-oom-protect.conf /usr/lib/systemd/system/tailscaled.service.d/10-aither-oom-protect.conf
+COPY 10-aither-oom-protect.conf /usr/lib/systemd/system/aither-headscale.service.d/10-aither-oom-protect.conf
+COPY 10-aither-oom-protect.conf /usr/lib/systemd/system/aither-headscale-caddy.service.d/10-aither-oom-protect.conf
+COPY aither-spark-selfheal.sh /usr/libexec/awnix/aither-spark-selfheal
+COPY aither-spark-selfheal.service aither-spark-selfheal.timer /usr/lib/systemd/system/
+COPY aither-ai.slice /usr/lib/systemd/user/aither-ai.slice
+COPY 20-ai-slice.conf /usr/lib/systemd/user/awnix-awzeal-35b.service.d/20-ai-slice.conf
+COPY 20-ai-slice.conf /usr/lib/systemd/user/awnix-aitherapex-284b.service.d/20-ai-slice.conf
+COPY 20-ai-slice.conf /usr/lib/systemd/user/awnix-quant-552b-lb2.service.d/20-ai-slice.conf
 RUN set -eu; \
+    mkdir -p /usr/lib/NetworkManager/conf.d; \
+    printf '[connection]\nwifi.powersave = 2\n' > /usr/lib/NetworkManager/conf.d/99-aither-wifi-no-powersave.conf; \
     sed -i 's/\r$//' /usr/libexec/awnix/awnix-enroll \
+        /usr/libexec/awnix/aither-spark-selfheal \
         /usr/lib/systemd/system/awnix-enroll.service \
         /usr/lib/systemd/system/awnix-reconcile.service \
         /usr/lib/systemd/system/awnix-reconcile.timer \
         /usr/lib/systemd/system/aither-beacon-refresh.service \
         /usr/lib/systemd/system/aither-beacon-refresh.timer \
+        /usr/lib/systemd/system/aither-spark-selfheal.service \
+        /usr/lib/systemd/system/aither-spark-selfheal.timer \
+        /usr/lib/systemd/user/aither-ai.slice \
+        /usr/lib/systemd/user/awnix-awzeal-35b.service.d/20-ai-slice.conf \
+        /usr/lib/systemd/user/awnix-aitherapex-284b.service.d/20-ai-slice.conf \
+        /usr/lib/systemd/user/awnix-quant-552b-lb2.service.d/20-ai-slice.conf \
         /usr/lib/tmpfiles.d/awnix-enroll.conf \
-        /usr/lib/NetworkManager/dispatcher.d/95-aither-hs-lan; \
+        /usr/lib/NetworkManager/dispatcher.d/95-aither-hs-lan \
+        /usr/lib/NetworkManager/dispatcher.d/96-aither-nic-stability \
+        /usr/lib/sysctl.d/99-aither-gb10-stability.conf; \
     chmod 0755 /usr/libexec/awnix/awnix-enroll \
-        /usr/lib/NetworkManager/dispatcher.d/95-aither-hs-lan; \
+        /usr/libexec/awnix/aither-spark-selfheal \
+        /usr/lib/NetworkManager/dispatcher.d/95-aither-hs-lan \
+        /usr/lib/NetworkManager/dispatcher.d/96-aither-nic-stability; \
+    sh -n /usr/libexec/awnix/aither-spark-selfheal; \
+    sh -n /usr/lib/NetworkManager/dispatcher.d/96-aither-nic-stability; \
+    systemctl enable aither-spark-selfheal.timer; \
     head -1 /usr/libexec/awnix/awnix-enroll | grep -qx '#!/usr/bin/python3.11' \
         || { echo "FATAL: awnix-enroll does not start with #!/usr/bin/python3.11" >&2; exit 1; }; \
     /usr/libexec/awnix/awnix-enroll --self-test >/dev/null; \
