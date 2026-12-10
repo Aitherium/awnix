@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Fusion Center
+GenericName=Aither Router Presets & Tiers
+Comment=Configure Aither Router presets, model tiers & spend policies
+Exec=/home/wzns/.local/bin/awnix-open-app https://app.aitherium.com/settings/fusion
+Icon=preferences-system
+Terminal=false
+Categories=System;Settings;
+Keywords=fusion;router;models;presets;spend;aither;

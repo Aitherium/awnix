@@ -1,0 +1,13 @@
+[Unit]
+Description=AitherOS Native Touchpad & Super-Layer Gesture Engine (awnix-gestures)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/awnix-gestures
+Restart=always
+RestartSec=2
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

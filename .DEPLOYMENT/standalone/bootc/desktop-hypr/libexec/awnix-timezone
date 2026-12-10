@@ -1,0 +1,97 @@
+#!/usr/bin/python3.11
+"""Get, list, or set system timezone safely via timedatectl."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ZONEINFO_DIR = Path("/usr/share/zoneinfo")
+STATE_DIR = Path("/var/lib/awnix")
+DONE_FILE = STATE_DIR / "tz-auto.done"
+FALLBACK_FILE = STATE_DIR / "tz-auto.fallback"
+TZ_RE = re.compile(r"^[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+){0,2}$")
+
+
+def is_valid_tz(tz: str) -> bool:
+    s = (tz or "").strip()
+    if not s or ".." in s or not TZ_RE.match(s):
+        return False
+    try:
+        p = (ZONEINFO_DIR / s).resolve()
+        p.relative_to(ZONEINFO_DIR.resolve())
+        return p.is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def get_tz() -> str:
+    r = subprocess.run(
+        ["timedatectl", "show", "-p", "Timezone", "--value"],
+        capture_output=True, text=True, timeout=5, check=False,
+    )
+    if r.returncode == 0 and r.stdout.strip():
+        return r.stdout.strip()
+    try:
+        t = os.readlink("/etc/localtime")
+        if "/usr/share/zoneinfo/" in t:
+            return t.split("/usr/share/zoneinfo/", 1)[1]
+    except OSError:
+        pass
+    return "UTC"
+
+
+def list_tz() -> list[str]:
+    r = subprocess.run(
+        ["timedatectl", "list-timezones"],
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    if r.returncode == 0:
+        return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+    return []
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = argv if argv is not None else sys.argv[1:]
+    if not args or args[0] == "get":
+        print(json.dumps({"timezone": get_tz()}))
+        return 0
+    if args[0] == "list":
+        print(json.dumps({"timezones": list_tz()}))
+        return 0
+    if args[0] == "set" and len(args) == 2:
+        tz = args[1].strip()
+        if not is_valid_tz(tz):
+            print(json.dumps({"ok": False, "error": f"invalid timezone: {tz}"}), file=sys.stderr)
+            return 2
+        r = subprocess.run(
+            ["timedatectl", "set-timezone", tz],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if r.returncode != 0:
+            print(json.dumps({"ok": False, "error": r.stderr.strip() or "timedatectl failed"}), file=sys.stderr)
+            return 1
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            DONE_FILE.write_text(tz + "\n", encoding="utf-8")
+            FALLBACK_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+        print(json.dumps({"ok": True, "timezone": tz}))
+        return 0
+    if args[0] == "--list-verbs":
+        for v in ("get", "list", "set", "--self-test"):
+            print(v)
+        return 0
+    if args[0] == "--self-test":
+        assert not is_valid_tz("../UTC")
+        return 0
+    print("usage: awnix-timezone [get|list|set <tz>|--self-test]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

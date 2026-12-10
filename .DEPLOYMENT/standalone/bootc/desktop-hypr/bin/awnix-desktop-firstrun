@@ -22,7 +22,13 @@ done_flag="$state/desktop-firstrun.done"
 case "${1:-}" in
     --if-new)
         [ -e "$done_flag" ] && exit 0
-        exec foot --app-id=awnix-float --title="Welcome to awnix" -e "$0" --force ;;
+        if [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] && command -v awnix-browser >/dev/null 2>&1; then
+            mkdir -p "$state"
+            touch "$done_flag"
+            awnix-browser "https://aitherium.com/os/" >/dev/null 2>&1 &
+            exit 0
+        fi
+        exit 0 ;;
     --force) ;;
     *) echo "usage: awnix-desktop-firstrun --if-new|--force" >&2; exit 2 ;;
 esac
@@ -48,9 +54,12 @@ offer_signin() {
 }
 echo "Welcome to awnix."
 echo
-echo "  Super+/   every key and action, searchable"
-echo "  Super+A   ask the agent (awsh); it answers from a model on THIS machine"
-echo "  Super+T   change the theme          Super+,   Settings"
+echo "  Alt+Space   command palette -- every key, action & top-bar control"
+echo "  Alt+V       talk to the agent (local voice STT/TTS -- hands-free OS control)"
+echo "  Win/Cmd+A   ask the agent (awsh); it answers from a model on THIS machine"
+echo "  Win/Cmd+F8  switch model posture      Win/Cmd+F9  Roles & Features"
+echo "  Win/Cmd+T   change the theme          Win/Cmd+,   Settings"
+echo "  Win/Cmd+Shift+E   log out / switch user   Win/Cmd+Shift+C   console ('gui' to return)"
 echo
 echo "First, pick the local model. It is sized to this machine; nothing leaves it."
 echo
@@ -99,6 +108,23 @@ mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/awnix"
 printf '%s\n' "$pick" > "${XDG_CONFIG_HOME:-$HOME/.config}/awnix/model"
 touch "$done_flag"
 echo "Downloaded: $dest/$file (linked as current.gguf)."
+case "$pick" in
+    *27b*)
+        if mmplan=$("$sel" --vision-plan 2>/dev/null); then
+            mmfile=$(printf '%s' "$mmplan" | python3.11 -c 'import json,sys; print(json.load(sys.stdin).get("file",""))' 2>/dev/null || true)
+            mmurl=$(printf '%s' "$mmplan" | python3.11 -c 'import json,sys; u=json.load(sys.stdin).get("urls") or []; print(u[0] if u else "")' 2>/dev/null || true)
+            mmfb=$(printf '%s' "$mmplan" | python3.11 -c 'import json,sys; u=json.load(sys.stdin).get("fallback_urls") or []; print(u[0] if u else "")' 2>/dev/null || true)
+            if [ -n "$mmfile" ] && [ -n "$mmurl" ]; then
+                echo "Fetching multimodal vision projector ($mmfile) ..."
+                if curl -fL --retry 3 -C - -o "$dest/$mmfile" "$mmurl" || { [ -n "$mmfb" ] && curl -fL --retry 3 -C - -o "$dest/$mmfile" "$mmfb"; }; then
+                    ln -sfn "$dest/$mmfile" "$dest/current-mmproj.gguf"
+                    echo "Vision projector ready: $dest/current-mmproj.gguf"
+                else
+                    echo "warning: failed to download vision projector ($mmfile); text chat still works."
+                fi
+            fi
+        fi ;;
+esac
 port="${AWNIX_MODEL_PORT:-8199}"
 echo "Starting the local model server (awnix-model.service, 127.0.0.1:$port) ..."
 systemctl --user daemon-reload >/dev/null 2>&1 || true
@@ -121,6 +147,56 @@ elif systemctl --user is-active --quiet awnix-model.service; then
 else
     echo "The model is downloaded but its server did not come up, so awsh has no model yet."
     echo "See why:  journalctl --user -u awnix-model.service -n 30"
+fi
+# Offer the ~139 MB default local voice pack (Whisper base.en STT + Aither ONNX TTS)
+# so Win/Cmd+V works hands-free on this machine with zero cloud dependency.
+if vplan=$("$sel" --voice-plan 2>/dev/null); then
+    vmb=$(printf '%s' "$vplan" | python3.11 -c 'import json,sys; print(json.load(sys.stdin).get("total_mb",0))' 2>/dev/null || echo 139)
+    echo
+    echo "Default local voice pack (Whisper base.en STT + Aither TTS, ~${vmb} MB, 100% offline)."
+    printf 'Download local voice STT/TTS pack now? [Y/n] '
+    read -r vans
+    case "$vans" in
+        n|N|no|NO) echo "Skipped voice pack. Re-run anytime with Win/Cmd+F3." ;;
+        *)
+            vdir="${AITHER_VOICE_DIR:-$HOME/.local/share/awnix/voice}"
+            mkdir -p "$vdir"
+            printf '%s' "$vplan" | python3.11 -c '
+import json, sys
+d = json.load(sys.stdin)
+for role in ("stt", "tts"):
+    for f in (d.get("companions") or {}).get(role, {}).get("files", []):
+        print(f["file"], f["url"])
+' | while read -r vfile vurl; do
+                echo "fetching voice asset $vfile ..."
+                curl -fL --retry 3 -C - -o "$vdir/$vfile" "$vurl" || echo "warning: failed to fetch $vfile"
+            done
+            echo "Voice pack ready ($vdir). Press Alt+V to talk to Aither." ;;
+    esac
+fi
+if cplan=$("$sel" --companions-plan 2>/dev/null); then
+    smb=$(printf '%s' "$cplan" | python3.11 -c 'import json,sys; print((json.load(sys.stdin).get("image") or {}).get("size_mb",0))' 2>/dev/null || echo 0)
+    if [ "${smb:-0}" -gt 0 ]; then
+        echo
+        echo "Optional local image generator: Sana Sprint 0.6B (~${smb} MB, 1-step 1024px on :8202)."
+        printf 'Fetch Sana Sprint image weights now? [y/N] '
+        read -r sans
+        case "$sans" in
+            y|Y|yes|YES)
+                idir="$HOME/.local/share/awnix/sana"
+                mkdir -p "$idir"
+                printf '%s' "$cplan" | python3.11 -c '
+import json, sys
+for f in ((json.load(sys.stdin).get("image") or {}).get("files") or []):
+    print(f["file"], f["url"])
+' | while read -r sfile surl; do
+                    echo "fetching Sana asset $sfile ..."
+                    curl -fL --retry 3 -C - -o "$idir/$sfile" "$surl" || echo "warning: failed to fetch $sfile"
+                done
+                echo "Sana weights saved ($idir). Say 'draw ...' with Alt+V or run adk image." ;;
+            *) echo "Skipped Sana image weights. Fetch later with Win/Cmd+F3." ;;
+        esac
+    fi
 fi
 offer_signin
 printf 'Press Enter to close '

@@ -1,0 +1,4074 @@
+#!/usr/bin/env python3
+"""awnix-shell-mode — Complete Switchable AitherOS Encasing OS Shell for Hyprland (awnix).
+
+Encases your REAL native Linux desktop windows inside the AitherOS Living Desktop frame:
+  1. Left Aither Rail (Gtk4LayerShell):
+       - Pinnable (reserves Hyprland edge) OR Auto-Hide Tray (collapses to 8px edge strip,
+         pops out smoothly on hover, auto-hides on mouse leave!)
+       - Draggable inner resize handle (drag 180-360px live; drag inward <120px to minimize!)
+       - Header controls: 📌 Pin/Auto-Hide toggle | — Minimize | ⇄ Standard Desktop
+       - Aither Live Portrait Card + Radial Hub + Collapsed Nav + Bottom 2x2 Live Tiles
+  2. Right Real `awconnect` Rail + Interactive Edge Handle (Gtk4LayerShell):
+       - Runs the REAL Chromium `awconnect` extension UI (`sidepanel.html`)
+       - Paired with a sleek Obsidian interactive edge handle:
+           * Drag horizontally to resize awconnect live (280-560px) or drag right to minimize!
+           * Click 📌 to toggle Pinned (reserves Hyprland edge) vs Auto-Hide (slides out on edge hover!)
+           * Click — to minimize cleanly to the 8px glowing edge tray!
+  3. Bottom AitherOS Online / Living Desktop Taskbar (Gtk4LayerShell, replaces plain waybar-taskbar!):
+       - Far Left: ✦ AI (Multi-Ring Fairy Radial) | ◧ Left Rail | AitherOne · ArtCraft · Living OS · Browser · Files · Freeze Snip
+       - Center: Live Hyprland open-window pills (click focus/raise, right-click close)
+       - Far Right: >_ TERMINAL | ◉ Voice | ▦ System HUD | ◨ awconnect | ● DAVID | Live Clock/Date
+  4. Instant 1-hotkey switch (Super+Shift+A) cleanly restores Standard Hyprland Desktop + plain waybar-taskbar!
+
+Usage:
+  awnix-shell-mode [toggle|on|off|copilot|awconnect|system|spirits|notes|pin-left|pin-right|status|--self-test]
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+CFG_DIR = Path.home() / ".config/awnix"
+STATE_FILE = CFG_DIR / "shell-mode.state"
+ICON_DIR = Path.home() / ".local/share/awnix/icons"
+LEFT_PID_FILE = RT_DIR / "awnix-shell-left.pid"
+RIGHT_PID_FILE = RT_DIR / "awnix-shell-right.pid"
+RIGHT_HANDLE_PID_FILE = RT_DIR / "awnix-shell-right-handle.pid"
+DOCK_PID_FILE = RT_DIR / "awnix-shell-dock.pid"
+USER_HUB_PID_FILE = RT_DIR / "awnix-shell-user-hub.pid"
+PULLDOWN_PID_FILE = RT_DIR / "awnix-shell-pulldown.pid"
+PULLDOWN_KIND_FILE = RT_DIR / "awnix-shell-pulldown.kind"
+CAFFEINE_PID_FILE = RT_DIR / "awnix-caffeine.pid"
+
+AVATAR_PNG = (
+    Path.home() / ".local/share/awnix/avatars/aither-portrait.png"
+    if (Path.home() / ".local/share/awnix/avatars/aither-portrait.png").is_file()
+    else Path("/usr/share/awnix/avatars/aither-portrait.png")
+)
+NOTES_PATH = Path.home() / ".local/share/awnix/notes.md"
+
+AWCONNECT_CLASS = "chrome-127.0.0.1__copilot_sidepanel.html-Default"
+AWCONNECT_CLASSES = (
+    "chrome-127.0.0.1__copilot_sidepanel.html-Default",
+    "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
+)
+AWCONNECT_URL = "http://127.0.0.1:9446/copilot/sidepanel.html"
+
+
+def _is_awconnect_class(cls_name: Any) -> bool:
+    c = str(cls_name or "")
+    if c in AWCONNECT_CLASSES:
+        return True
+    return c.startswith("chrome-") and ("__sidepanel.html" in c or "__copilot_sidepanel.html" in c)
+
+
+def _evaluate_right_rail_autohide(
+    *,
+    pinned: bool,
+    visible: bool,
+    cursor_x: int,
+    mon_x: int,
+    mon_w: int,
+    panel_w: int,
+    active_cls: str,
+    elapsed_s: float,
+    outside_ticks: int,
+    entered_once: bool,
+) -> Tuple[bool, int, bool]:
+    """Pure state-machine step for persistent right-rail auto-minimize.
+
+    Returns ``(should_hide, next_outside_ticks, next_entered_once)``.
+    """
+    if pinned or not visible:
+        return False, 0, entered_once
+    inside = (mon_x + mon_w - panel_w - 32) <= cursor_x <= (mon_x + mon_w)
+    if inside:
+        return False, 0, True
+    if elapsed_s < 1.5:
+        return False, 0, entered_once
+    focus_elsewhere = bool(active_cls) and not _is_awconnect_class(active_cls)
+    if focus_elsewhere:
+        return True, 0, entered_once
+    next_ticks = outside_ticks + 1
+    if next_ticks >= 2:  # >= 360-400ms at 180ms poll
+        return True, 0, entered_once
+    return False, next_ticks, entered_once
+
+
+def _fire_window_fx(x: float, y: float, w: float, h: float, kind: str) -> None:
+    """Trigger instant materialize ('in') or dematerialize ('out') Nightcrawler shader burst."""
+    if w < 16 or h < 16 or kind not in ("in", "out"):
+        return
+    import socket as _sock
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    sock_path = rt / "awnix-window-fx.sock"
+    if not sock_path.exists():
+        return
+    snap_path = ""
+    if kind == "out":
+        tmp_snap = f"/tmp/awnix-fx-rail-{os.getpid()}.png"
+        try:
+            res = subprocess.run(
+                ["grim", "-g", f"{int(x)},{int(y)} {int(w)}x{int(h)}", tmp_snap],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=0.35,
+            )
+            if res.returncode == 0 and Path(tmp_snap).is_file():
+                snap_path = tmp_snap
+        except Exception:
+            snap_path = ""
+    payload = f"{int(x)},{int(y)},{int(w)},{int(h)},{kind}"
+    if snap_path:
+        payload += f",{snap_path}"
+    try:
+        with _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM) as s:
+            s.settimeout(0.15)
+            s.connect(str(sock_path))
+            s.sendall((payload + "\n").encode("utf-8"))
+    except OSError:
+        pass
+AWCONNECT_EXT_DIR = (
+    Path.home() / ".local/share/awconnect-awnix"
+    if (Path.home() / ".local/share/awconnect-awnix/manifest.json").is_file()
+    else Path("/usr/share/awnix/awconnect")
+)
+AWCONNECT_PROFILE_DIR = Path.home() / ".config/chromium-awconnect"
+TASKBAR_CLASS = "chrome-app.aitherium.com__embed_taskbar-Default"
+TASKBAR_URL = "https://app.aitherium.com/embed/taskbar?host=awnix"
+WIN_BRIDGE_PORT = 47935
+DEFAULT_LEFT_W = 248
+DEFAULT_RIGHT_W = 416
+RIGHT_HDR_H = 30
+EDGE_STRIP_W = 8
+TOP_BAR_H = 30
+BOTTOM_DOCK_H = 56
+
+# Core 8 Spirit Studios (live-QA verified: Aither -> AitherChat, all Spirits -> Agents Talk — ZERO AitherRelay!)
+SPIRITS = [
+    ("aither", "Aither", "Command Center & Orchestrator", "#00E5FF", "/home/wzns/.local/bin/awnix-mission-control"),
+    ("atlas", "Atlas", "Planner & Ops Bridge", "#F59E0B", "/home/wzns/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/atlas?embed=1&host=os'"),
+    ("demiurge", "Demiurge", "Code Forge Studio", "#8B5CF6", "/home/wzns/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/demiurge?embed=1&host=os'"),
+    ("lyra", "Lyra", "Library & Research", "#38BDF8", "/home/wzns/.local/bin/awnix-open-app 'https://lyra.aitherium.com/lyra?embed=1&host=os'"),
+    ("iris", "Iris", "Visual Artisan & Media", "#EC4899", "/home/wzns/.local/bin/awnix-media-director"),
+    ("vera", "Vera", "Docs & Spec Studio", "#4ADE80", "/home/wzns/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/vera?embed=1&host=os'"),
+    ("saga", "Saga", "World Builder & Story", "#FACC15", "/home/wzns/.local/bin/awnix-open-app 'https://saga.aitherium.com/?view=creative&embed=1&host=os'"),
+    ("hera", "Hera", "News Wire & Broadcast", "#FB7185", "/home/wzns/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/hera?embed=1&host=os'"),
+]
+
+# Full Signed-In Sovereign Roster (david@aitherium.com — all 44 agents -> verified Agents Talk, right-click: awsh)
+FULL_AGENT_TIERS = [
+    ("CORE SPIRITS", True, SPIRITS),
+    ("SPECIALISTS", False, [
+        ("aeon", "Aeon", "Live Voice Room", "#22D3EE", "/home/wzns/.local/bin/awnix-mission-control"),
+        ("athena", "Athena", "Security & Sentry", "#A78BFA", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=athena&embed=1"),
+        ("prometheus", "Prometheus", "Infrastructure & Forge", "#FB923C", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=prometheus&embed=1"),
+        ("themis", "Themis", "Governance & Decisions", "#E2E8F0", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=themis&embed=1"),
+        ("plutus", "Plutus", "Finance & Sovereign Stats", "#34D399", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=plutus&embed=1"),
+        ("reasoner", "Reasoner", "Deep Multi-Step Research", "#60A5FA", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=reasoner&embed=1"),
+        ("automation", "Automation", "Workflows & Wakes", "#FBBF24", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=automation&embed=1"),
+        ("mrrobot", "MrRobot", "Ops & Task Manager", "#94A3B8", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=mrrobot&embed=1"),
+    ]),
+    ("ELEMENTALS", False, [
+        ("ignis", "Ignis", "Fire · Security Audit", "#F97316", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=ignis&embed=1"),
+        ("aeros", "Aeros", "Air · Network & Latency", "#38BDF8", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=aeros&embed=1"),
+        ("terra", "Terra", "Earth · Fleet & Infra", "#10B981", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=terra&embed=1"),
+        ("hydra", "Hydra", "Water · Code Flow & IDE", "#3B82F6", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=hydra&embed=1"),
+    ]),
+    ("ROUND TABLE KNIGHTS", False, [
+        ("guinevere", "Guinevere", "Council Coordinator", "#C084FC", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=guinevere&embed=1"),
+        ("morgana", "Morgana", "Secrets & Lockbox", "#8B5CF6", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=morgana&embed=1"),
+        ("galatea", "Galatea", "Primary Shield", "#F59E0B", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=galatea&embed=1"),
+        ("isolde", "Isolde", "Dependency Guardian", "#FB7185", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=isolde&embed=1"),
+        ("viviane", "Viviane", "Memory & Archives", "#06B6D4", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=viviane&embed=1"),
+        ("nimue", "Nimue", "Chaos Tester", "#E879F9", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=nimue&embed=1"),
+        ("britomart", "Britomart", "Safety Guardian", "#34D399", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=britomart&embed=1"),
+        ("ragnelle", "Ragnelle", "Failure Analyst", "#FBBF24", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=ragnelle&embed=1"),
+        ("lunette", "Lunette", "Perf Strategist", "#818CF8", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=lunette&embed=1"),
+        ("igraine", "Igraine", "Evolution Tracker", "#F472B6", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=igraine&embed=1"),
+        ("elaine", "Elaine", "Primary Healer", "#F9A8D4", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=elaine&embed=1"),
+        ("enid", "Enid", "Uptime Sentinel", "#2DD4BF", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=enid&embed=1"),
+    ]),
+    ("CHAOS & 7 SINS", False, [
+        ("chaos", "Chaos", "Warden of the Seven", "#A855F7", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=chaos&embed=1"),
+        ("wrath", "Wrath", "Righteous Defender", "#EF4444", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=wrath&embed=1"),
+        ("love", "Love", "Warmth & Community", "#EC4899", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=love&embed=1"),
+        ("pride", "Pride", "Quality Perfectionist", "#9333EA", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=pride&embed=1"),
+        ("greed", "Greed", "Storage & Resources", "#D97706", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=greed&embed=1"),
+        ("envy", "Envy", "Benchmarks & ARC", "#F43F5E", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=envy&embed=1"),
+        ("gluttony", "Gluttony", "Corpus & BeadSpace", "#EA580C", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=gluttony&embed=1"),
+        ("sloth", "Sloth", "Efficiency Auditor", "#64748B", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=sloth&embed=1"),
+    ]),
+    ("CIVIC COUNCIL", False, [
+        ("civic_clerk", "Civic Clerk", "Records & Filings", "#94A3B8", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=civic_clerk&embed=1"),
+        ("civic_herald", "Civic Herald", "Public Notices", "#38BDF8", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=civic_herald&embed=1"),
+        ("civic_registrar", "Civic Registrar", "Identity & Registry", "#4ADE80", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=civic_registrar&embed=1"),
+        ("civic_scout", "Civic Scout", "Recon & Discovery", "#FACC15", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=civic_scout&embed=1"),
+    ]),
+]
+
+# Crisp Lucide-matched colored SVG icons (eliminates ugly tiny monochrome Unicode glyphs!)
+SVG_ICONS: Dict[str, str] = {
+    "aither": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><rect x="2" y="2" width="20" height="20" rx="5.5" fill="#0C1726" stroke="#00E5FF" stroke-width="1.5"/><text x="12" y="16.2" text-anchor="middle" font-family="Inter,sans-serif" font-weight="800" font-size="11.5" fill="#00E5FF">Ai</text></svg>',
+    "aitherone": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#CBD5E1" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>',
+    "studio": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#CBD5E1" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>',
+    "livingos": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#CBD5E1" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3.5 9.5h17M3.5 14.5h17"/></svg>',
+    "browser": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#CBD5E1" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5"/><path d="M12 8.5h7.4M9 13.7L5.3 7.4M15 13.7l-3.7 6.3"/></svg>',
+    "files": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#CBD5E1" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4.5l2 2.2H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>',
+    "awsh": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#CBD5E1" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7.5 9.5L10.5 12L7.5 14.5M12.5 14.5h4"/></svg>',
+    "mic": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#94A3B8" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v4M8.5 21h7"/></svg>',
+    "record": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="#94A3B8" stroke-width="1.7"/><circle cx="12" cy="12" r="4" fill="#EF4444"/></svg>',
+    "rail_left": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#94A3B8" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16" stroke="#00E5FF"/></svg>',
+    "rail_right": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#94A3B8" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M15 4v16" stroke="#00E5FF"/></svg>',
+    "window": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#94A3B8" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9h18"/></svg>',
+    "discord": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#A5B4FC" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="4"/><circle cx="9.2" cy="12" r="1.4" fill="#A5B4FC"/><circle cx="14.8" cy="12" r="1.4" fill="#A5B4FC"/></svg>',
+}
+
+
+def _ensure_icons() -> None:
+    try:
+        ICON_DIR.mkdir(parents=True, exist_ok=True)
+        for name, svg in SVG_ICONS.items():
+            # Inject width="64" height="64" so Gdk.Texture.new_from_filename rasterizes at 3x HiDPI crispness!
+            hi_svg = svg.replace('viewBox="0 0 24 24"', 'width="64" height="64" viewBox="0 0 24 24"', 1)
+            p = ICON_DIR / f"{name}.svg"
+            if not p.is_file() or p.read_text(encoding="utf-8", errors="ignore") != hi_svg:
+                p.write_text(hi_svg, encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _signed_in_email() -> str:
+    try:
+        p = Path.home() / ".aither/auth.json"
+        if p.is_file():
+            d = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            prof = (d.get("profiles") or {}).get(d.get("active_profile") or "", {})
+            em = prof.get("email") or (prof.get("user") or {}).get("email") or ""
+            if em:
+                return str(em)
+    except Exception:
+        pass
+    return "david@aitherium.com"
+
+
+def _fetch_live_swarm_ids() -> set:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:47931/swarm", timeout=1.5) as r:
+            d = json.loads(r.read().decode("utf-8", errors="replace"))
+            out = set()
+            for row in (d.get("roster") or []):
+                if isinstance(row, dict):
+                    for k in ("id", "agent", "name"):
+                        v = str(row.get(k) or "").strip().lower()
+                        if v:
+                            out.add(v)
+            return out
+    except Exception:
+        return set()
+
+SHELL_CSS = b"""
+window, .background {
+    background-color: #07080B;
+    color: #E8F0F8;
+    font-family: "Inter", "Symbols Nerd Font Mono", "Noto Sans", sans-serif;
+    font-size: 12px;
+}
+.rail-left {
+    background-color: #07080B;
+    border-right: 1px solid #1E2433;
+    padding: 9px 8px 9px 9px;
+}
+.rail-materialize {
+    opacity: 1.0;
+    transition: opacity 110ms cubic-bezier(0.16, 1.0, 0.3, 1.0);
+}
+.rail-dematerialize {
+    opacity: 0.0;
+    transition: opacity 90ms ease-in;
+}
+.rail-right {
+    background-color: #07080B;
+    border-left: 1px solid #1E2433;
+    padding: 10px;
+}
+.edge-strip {
+    background-color: #07080B;
+    border-right: 2px solid rgba(0, 229, 255, 0.72);
+    padding: 0;
+    min-width: 6px;
+    font-size: 8px;
+}
+.edge-strip-right {
+    background-color: #07080B;
+    border-left: 1px solid #1E2433;
+    padding: 0;
+}
+.edge-strip:hover, .edge-strip-right:hover {
+    background-color: rgba(0, 229, 255, 0.16);
+}
+.resize-grip {
+    background-color: transparent;
+    min-width: 6px;
+}
+.resize-grip:hover {
+    background-color: rgba(0, 229, 255, 0.42);
+}
+.handle-pill {
+    background-color: #0C0E13;
+    border: 1px solid #1E2433;
+    border-radius: 6px;
+    padding: 2px 3px;
+    min-width: 14px;
+    min-height: 18px;
+    color: #8A94B0;
+    font-size: 9px;
+}
+.handle-pill:hover {
+    background-color: rgba(0, 229, 255, 0.18);
+    border-color: rgba(0, 229, 255, 0.60);
+    color: #00E5FF;
+}
+.handle-pill.pinned {
+    color: #00E5FF;
+    border-color: rgba(0, 229, 255, 0.50);
+}
+.bottom-dock {
+    background-color: #07080B;
+    border-top: 1px solid #1E2433;
+    padding: 4px 10px;
+}
+button.ai-orb-btn {
+    background: linear-gradient(135deg, rgba(0, 229, 255, 0.22), rgba(124, 77, 255, 0.26));
+    border: 1px solid rgba(0, 229, 255, 0.62);
+    border-radius: 9px;
+    padding: 4px 11px;
+    color: #00E5FF;
+    font-weight: 800;
+    font-size: 12px;
+}
+button.ai-orb-btn:hover {
+    background: linear-gradient(135deg, rgba(0, 229, 255, 0.36), rgba(124, 77, 255, 0.40));
+    color: #FFFFFF;
+}
+button.dock-icon {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 4px 7px;
+    min-width: 34px;
+    min-height: 34px;
+    color: #CBD5E1;
+    font-size: 12px;
+}
+button.dock-icon:hover {
+    background-color: rgba(255, 255, 255, 0.07);
+    border-color: rgba(0, 229, 255, 0.32);
+    color: #FFFFFF;
+}
+button.win-pill {
+    background-color: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-bottom: 2px solid transparent;
+    border-radius: 7px;
+    padding: 4px 10px;
+    color: #94A3B8;
+    font-size: 11.5px;
+    font-weight: 500;
+}
+button.win-pill:hover {
+    background-color: rgba(255, 255, 255, 0.08);
+    color: #FFFFFF;
+    border-color: rgba(255, 255, 255, 0.14);
+}
+button.win-pill.focused {
+    background-color: rgba(0, 229, 255, 0.10);
+    border-color: rgba(0, 229, 255, 0.25);
+    border-bottom: 2px solid #00E5FF;
+    color: #FFFFFF;
+    font-weight: 600;
+}
+button.dock-cmd {
+    background-color: #0C0E13;
+    border: 1px solid #1E2433;
+    border-radius: 7px;
+    padding: 4px 9px;
+    color: #C9D6EA;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10.5px;
+    font-weight: 600;
+}
+button.dock-cmd:hover {
+    background-color: #141824;
+    border-color: rgba(0, 229, 255, 0.50);
+    color: #00E5FF;
+}
+button.dock-user {
+    background-color: rgba(74, 222, 128, 0.10);
+    border: 1px solid rgba(74, 222, 128, 0.40);
+    border-radius: 7px;
+    padding: 4px 9px;
+    color: #4ADE80;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+}
+button.dock-user:hover {
+    background-color: rgba(74, 222, 128, 0.20);
+}
+.dock-sep {
+    background-color: #1E2433;
+    min-width: 1px;
+    margin: 5px 4px;
+}
+.dock-clock {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    color: #DCE6F2;
+    padding-left: 6px;
+}
+entry.agent-search {
+    background-color: #0C0E13;
+    border: 1px solid #1E2433;
+    border-radius: 7px;
+    padding: 4px 8px;
+    color: #E8F0F8;
+    font-size: 11px;
+    min-height: 26px;
+}
+entry.agent-search:focus-within {
+    border-color: rgba(0, 229, 255, 0.55);
+}
+button.tier-btn {
+    background: transparent;
+    border: none;
+    padding: 4px 4px 2px 4px;
+    color: #6B7694;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.7px;
+}
+button.tier-btn:hover {
+    color: #00E5FF;
+}
+.card {
+    background-color: rgba(12, 14, 19, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    padding: 8px;
+}
+.avatar-card {
+    background: rgba(12, 14, 19, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 11px;
+    padding: 8px;
+}
+.user-card {
+    background: rgba(11, 13, 18, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 11px;
+    padding: 8px;
+}
+button.user-action-btn {
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 7px;
+    padding: 5px 7px;
+    min-width: 0;
+    color: #CBD5E1;
+    font-size: 10.5px;
+    font-weight: 500;
+}
+button.user-action-btn:hover {
+    background: rgba(255, 255, 255, 0.09);
+    border-color: rgba(255, 255, 255, 0.22);
+    color: #FFFFFF;
+}
+button.user-status-bar {
+    background: #080A0F;
+    border: 1px solid #1A2233;
+    border-radius: 7px;
+    padding: 4px 6px;
+    color: #CBD5E1;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+}
+button.user-status-bar:hover {
+    border-color: rgba(0, 229, 255, 0.45);
+    background: #0F1420;
+}
+button.posture-pill {
+    background: rgba(124, 92, 255, 0.16);
+    border: 1px solid rgba(124, 92, 255, 0.45);
+    border-radius: 6px;
+    padding: 1px 6px;
+    color: #C4B5FD;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+}
+button.posture-pill:hover {
+    background: rgba(124, 92, 255, 0.28);
+    color: #FFFFFF;
+}
+.section-hdr {
+    color: #6B7694;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.8px;
+    margin-top: 7px;
+    margin-bottom: 2px;
+    padding-left: 4px;
+}
+button.nav-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 5px 8px;
+    color: #DCE6F2;
+    font-weight: 500;
+}
+button.nav-btn:hover {
+    background-color: #141824;
+    border-color: rgba(0, 229, 255, 0.35);
+    color: #FFFFFF;
+}
+button.mini-btn {
+    background: #0C0E13;
+    border: 1px solid #1E2433;
+    border-radius: 6px;
+    padding: 2px 6px;
+    color: #8A94B0;
+    font-size: 10px;
+}
+button.mini-btn:hover {
+    background: #141824;
+    border-color: rgba(0, 229, 255, 0.45);
+    color: #00E5FF;
+}
+button.mini-btn.pinned {
+    color: #00E5FF;
+    border-color: rgba(0, 229, 255, 0.55);
+    background: rgba(0, 229, 255, 0.12);
+}
+button.primary-pill {
+    background-color: rgba(0, 229, 255, 0.14);
+    border: 1px solid rgba(0, 229, 255, 0.52);
+    border-radius: 8px;
+    padding: 5px 9px;
+    color: #00E5FF;
+    font-weight: 700;
+}
+button.primary-pill:hover {
+    background-color: rgba(0, 229, 255, 0.24);
+}
+button.tile-btn {
+    background: linear-gradient(180deg, #101522 0%, #0A0D14 100%);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-top: 2px solid rgba(0, 229, 255, 0.45);
+    border-radius: 9px;
+    padding: 5px 6px;
+    min-width: 0;
+    color: #E8F0F8;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+button.tile-btn:hover {
+    background: linear-gradient(180deg, #151C2E 0%, #0E131D 100%);
+    border-color: rgba(0, 229, 255, 0.55);
+}
+button.tile-gpu {
+    border-top: 2px solid rgba(56, 189, 248, 0.72);
+}
+button.tile-pulse {
+    border-top: 2px solid rgba(168, 85, 247, 0.72);
+}
+button.tile-awsh {
+    border-top: 2px solid rgba(74, 222, 128, 0.72);
+}
+button.tile-switch {
+    background: linear-gradient(135deg, rgba(0, 229, 255, 0.12) 0%, rgba(74, 222, 128, 0.14) 100%);
+    border: 1px solid rgba(74, 222, 128, 0.42);
+    border-top: 2px solid #4ADE80;
+    border-radius: 9px;
+    padding: 5px 6px;
+    min-width: 0;
+    color: #4ADE80;
+}
+button.tile-switch:hover {
+    background: linear-gradient(135deg, rgba(0, 229, 255, 0.22) 0%, rgba(74, 222, 128, 0.26) 100%);
+    border-color: rgba(74, 222, 128, 0.75);
+}
+.tile-sub {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+    color: #8A94B0;
+}
+progressbar.tile-bar {
+    min-width: 0;
+    min-height: 4px;
+}
+progressbar.tile-bar trough {
+    background-color: rgba(255, 255, 255, 0.08);
+    border-radius: 3px;
+    min-width: 0;
+    min-height: 4px;
+}
+progressbar.tile-bar progress {
+    background: linear-gradient(90deg, #00E5FF, #8B5CF6);
+    border-radius: 3px;
+    min-width: 0;
+    min-height: 4px;
+}
+progressbar.tile-bar-ram progress {
+    background: linear-gradient(90deg, #A855F7, #EC4899);
+    border-radius: 3px;
+    min-width: 0;
+    min-height: 4px;
+}
+button.tab-btn {
+    background-color: #0C0E13;
+    border: 1px solid #1E2433;
+    border-radius: 7px;
+    padding: 5px 8px;
+    color: #8A94B0;
+    font-weight: 600;
+    font-size: 11px;
+}
+button.tab-btn.active {
+    background-color: rgba(0, 229, 255, 0.14);
+    border-color: rgba(0, 229, 255, 0.60);
+    color: #00E5FF;
+}
+.mono { font-family: "JetBrains Mono", monospace; font-size: 11px; }
+.muted { color: #8A94B0; font-size: 10.5px; }
+.cyan { color: #00E5FF; font-weight: 700; }
+.badge {
+    background-color: rgba(239, 68, 68, 0.85);
+    color: #FFFFFF;
+    border-radius: 9px;
+    padding: 1px 6px;
+    font-size: 10px;
+    font-weight: 700;
+}
+textview, textview text {
+    background-color: #0C0E13;
+    color: #E8F0F8;
+    font-family: "Inter", sans-serif;
+    font-size: 12px;
+}
+scrollbar slider {
+    background-color: #252D40;
+    border-radius: 4px;
+    min-width: 5px;
+    min-height: 24px;
+}
+"""
+
+
+def _resolve_cmd(cmd: str) -> str:
+    parts = cmd.strip().split(None, 1)
+    if not parts:
+        return cmd
+    local = Path.home() / ".local/bin" / parts[0]
+    if local.exists():
+        return f"{local} {parts[1]}" if len(parts) > 1 else str(local)
+    return cmd
+
+
+def _launch(cmd: str) -> None:
+    resolved = _resolve_cmd(cmd)
+    env = dict(os.environ)
+    lb = str(Path.home() / ".local/bin")
+    if lb not in env.get("PATH", ""):
+        env["PATH"] = f"{lb}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    subprocess.Popen(
+        ["/bin/sh", "-c", resolved],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def _pid_alive(pf: Path) -> Optional[int]:
+    if not pf.is_file():
+        return None
+    try:
+        pid = int(pf.read_text().strip())
+        os.kill(pid, 0)
+        return pid
+    except Exception:
+        pf.unlink(missing_ok=True)
+        return None
+
+
+def _kill_pidfile(pf: Path) -> bool:
+    pid = _pid_alive(pf)
+    if pid is None:
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+    pf.unlink(missing_ok=True)
+    return True
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    env["XDG_RUNTIME_DIR"] = rt
+    if not env.get("WAYLAND_DISPLAY"):
+        env["WAYLAND_DISPLAY"] = "wayland-1"
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr_dir = Path(rt) / "hypr"
+        if hypr_dir.is_dir():
+            entries = sorted(hypr_dir.iterdir())
+            if entries:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = entries[0].name
+    return env
+
+
+def _hyprctl(*args: str) -> str:
+    try:
+        return subprocess.check_output(
+            ["hyprctl", *args], env=_hypr_env(), text=True, stderr=subprocess.DEVNULL, timeout=2.0
+        )
+    except Exception:
+        return ""
+
+
+_RATIONAL_SCALES: Tuple[Tuple[int, int], ...] = (
+    (4, 3),
+    (5, 3),
+    (5, 4),
+    (3, 2),
+    (7, 4),
+    (7, 6),
+    (8, 5),
+)
+
+
+def _snap_scale(scale: float) -> float:
+    """Snap Hyprland 2-decimal fractional scales (e.g. 4/3 -> 1.33, 5/3 -> 1.67) to exact rationals."""
+    sc = float(scale or 1.0)
+    if sc <= 0:
+        return 1.0
+    for num, den in _RATIONAL_SCALES:
+        if abs(sc - (num / den)) < 0.006:
+            return num / den
+    return sc
+
+
+def _select_monitor(
+    mons: List[Dict[str, Any]], monitor_name: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """Select monitor from `hyprctl monitors -j`: explicit name > focused > primary."""
+    if not mons:
+        return None
+    want = (monitor_name or "").strip()
+    if want:
+        for m in mons:
+            if str(m.get("name") or "") == want:
+                return m
+        want_low = want.lower()
+        for m in mons:
+            if str(m.get("name") or "").lower() == want_low:
+                return m
+    return next((m for m in mons if m.get("focused")), mons[0])
+
+
+def _get_monitor_rect(
+    monitor_name: Optional[str] = None, mons: Optional[List[Dict[str, Any]]] = None
+) -> Tuple[str, int, int, int, int]:
+    """Return (name, origin_x, origin_y, logical_w, logical_h) for target/focused monitor."""
+    try:
+        if mons is None:
+            mons = json.loads(_hyprctl("monitors", "-j") or "[]")
+        m = _select_monitor(mons, monitor_name)
+        if m:
+            sc = _snap_scale(float(m.get("scale") or 1.0))
+            transform = int(m.get("transform") or 0)
+            raw_w = m["height"] if (transform % 2 == 1) else m["width"]
+            raw_h = m["width"] if (transform % 2 == 1) else m["height"]
+            return (
+                str(m.get("name") or "eDP-1"),
+                int(m.get("x") or 0),
+                int(m.get("y") or 0),
+                int(round(raw_w / sc)),
+                int(round(raw_h / sc)),
+            )
+    except Exception:
+        pass
+    return "eDP-1", 0, 0, 1920, 1200
+
+
+def _get_monitor_logical(monitor_name: Optional[str] = None) -> Tuple[str, int, int]:
+    name, _mx, _my, mw, mh = _get_monitor_rect(monitor_name)
+    return name, mw, mh
+
+
+def _compute_right_panel_geometry(
+    mon_x: int,
+    mon_y: int,
+    mon_w: int,
+    mon_h: int,
+    panel_w: int,
+    top_reserved: int = 0,
+    bottom_reserved: int = BOTTOM_DOCK_H,
+) -> Tuple[int, int, int, int]:
+    """Compute (x, y, w, h) for a right-docked sidebar on a monitor at (mon_x, mon_y)."""
+    w = max(360, min(600, int(panel_w)))
+    top_r = max(0, int(top_reserved))
+    bot_r = max(0, int(bottom_reserved))
+    rx = int(mon_x) + max(0, int(mon_w) - w)
+    ry = int(mon_y) + top_r
+    rh = max(400, int(mon_h) - top_r - bot_r)
+    return (rx, ry, w, rh)
+
+
+def _find_awconnect_addr() -> Optional[str]:
+    try:
+        for c in json.loads(_hyprctl("clients", "-j") or "[]"):
+            if _is_awconnect_class(c.get("class")):
+                return str(c.get("address") or "")
+    except Exception:
+        pass
+    return None
+
+
+def _set_edges_reserve(
+    right_px: int, bottom_px: int = BOTTOM_DOCK_H, monitor_name: Optional[str] = None
+) -> None:
+    mon, _, _, _, _ = _get_monitor_rect(monitor_name)
+    _hyprctl("keyword", "monitor", f"{mon},addreserved,0,{max(0, int(bottom_px))},0,{max(0, int(right_px))}")
+
+
+def _set_right_reserve(width_px: int, monitor_name: Optional[str] = None) -> None:
+    bot = BOTTOM_DOCK_H if _pid_alive(DOCK_PID_FILE) else 0
+    _set_edges_reserve(width_px, bot, monitor_name=monitor_name)
+
+
+def _find_client_by_class(cls_name: str) -> Optional[Dict[str, Any]]:
+    try:
+        for c in json.loads(_hyprctl("clients", "-j") or "[]"):
+            if c.get("class") == cls_name:
+                return c
+    except Exception:
+        pass
+    return None
+
+
+def _awconnect_client_info() -> Optional[Dict[str, Any]]:
+    try:
+        for c in json.loads(_hyprctl("clients", "-j") or "[]"):
+            if _is_awconnect_class(c.get("class")):
+                return c
+    except Exception:
+        pass
+    return None
+
+
+def _taskbar_clients() -> List[Dict[str, Any]]:
+    """Return all Hyprland clients belonging to the Aither taskbar embed (including auth-redirected clones)."""
+    found: List[Dict[str, Any]] = []
+    try:
+        for c in json.loads(_hyprctl("clients", "-j") or "[]"):
+            cls_name = str(c.get("class") or "")
+            title = str(c.get("title") or "").strip()
+            if cls_name == TASKBAR_CLASS or (
+                title.startswith("Aither taskbar")
+                and ("local-handoff" in cls_name or "embed_taskbar" in cls_name or "aitherium.com" in cls_name)
+            ):
+                found.append(c)
+    except Exception:
+        pass
+    # Prefer the canonical TASKBAR_CLASS window first so duplicates close cleanly.
+    found.sort(key=lambda c: (0 if c.get("class") == TASKBAR_CLASS else 1, str(c.get("address") or "")))
+    return found
+
+
+def _taskbar_client_info() -> Optional[Dict[str, Any]]:
+    clients = _taskbar_clients()
+    if len(clients) > 1:
+        for extra in clients[1:]:
+            extra_addr = str(extra.get("address") or "")
+            if extra_addr:
+                _hyprctl("dispatch", "closewindow", f"address:{extra_addr}")
+    return clients[0] if clients else None
+
+
+def _get_monitor_reserved(monitor_name: Optional[str] = None) -> Tuple[int, int, int, int]:
+    try:
+        mons = json.loads(_hyprctl("monitors", "-j") or "[]")
+        m = _select_monitor(mons, monitor_name)
+        if m and isinstance(m.get("reserved"), list) and len(m["reserved"]) >= 4:
+            r = m["reserved"]
+            return (max(0, int(r[0] or 0)), max(0, int(r[1] or 0)), max(0, int(r[2] or 0)), max(0, int(r[3] or 0)))
+    except Exception:
+        pass
+    return (0, 0, 0, 0)
+
+
+def _active_workspace_id() -> int:
+    try:
+        ws = json.loads(_hyprctl("activeworkspace", "-j") or "{}")
+        wid = int(ws.get("id") or 1)
+        return wid if wid > 0 else 1
+    except Exception:
+        return 1
+
+
+def _get_top_reserved(monitor_name: Optional[str] = None) -> int:
+    try:
+        mons = json.loads(_hyprctl("monitors", "-j") or "[]")
+        m = _select_monitor(mons, monitor_name)
+        if m and isinstance(m.get("reserved"), list) and len(m["reserved"]) >= 2:
+            return max(0, int(m["reserved"][1] or 0))
+    except Exception:
+        pass
+    return 0
+
+
+def _chromium_has_awconnect() -> bool:
+    """Check whether a running main Chromium process already loaded --load-extension=.../awconnect."""
+    try:
+        for p in Path("/proc").iterdir():
+            if not p.name.isdigit():
+                continue
+            try:
+                cmd = (p / "cmdline").read_bytes().decode("utf-8", errors="ignore")
+            except OSError:
+                continue
+            if "chromium" in cmd and "--type=" not in cmd and "chromium-awconnect" not in cmd:
+                return "--load-extension=" in cmd and "awconnect" in cmd
+    except Exception:
+        pass
+    return False
+
+
+def _chromium_base_cmd(for_awconnect: bool = False) -> List[str]:
+    cmd = ["chromium-browser", "--ozone-platform=wayland"]
+    if AWCONNECT_EXT_DIR.joinpath("manifest.json").is_file():
+        cmd.append(f"--load-extension={AWCONNECT_EXT_DIR}")
+    if for_awconnect:
+        AWCONNECT_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+        # Clear stale SingletonLock if no chromium-awconnect process is alive
+        try:
+            ps_out = subprocess.check_output(["ps", "-eo", "args"], text=True, stderr=subprocess.DEVNULL)
+            if "chromium-awconnect" not in ps_out:
+                for lk in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+                    (AWCONNECT_PROFILE_DIR / lk).unlink(missing_ok=True)
+        except Exception:
+            pass
+        cmd.extend([
+            f"--user-data-dir={AWCONNECT_PROFILE_DIR}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--force-dark-mode",
+        ])
+    return cmd
+
+
+def _heal_blocked_awconnect(old_addr: str) -> Optional[Dict[str, Any]]:
+    """Recover from Chromium cold-start --load-extension race (ERR_BLOCKED_BY_CLIENT) by opening
+    a warm window in the already-running chromium-awconnect process and closing the stale one."""
+    subprocess.Popen(
+        [*_chromium_base_cmd(for_awconnect=True), f"--app={AWCONNECT_URL}"],
+        env=_hypr_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    for _ in range(25):
+        time.sleep(0.15)
+        for c in json.loads(_hyprctl("clients", "-j") or "[]"):
+            if c.get("class") == AWCONNECT_CLASS and str(c.get("address") or "") != old_addr:
+                _hyprctl("dispatch", "closewindow", f"address:{old_addr}")
+                return c
+    return None
+
+
+def _place_awconnect(
+    width_px: int, visible: bool = True, pinned: bool = True, monitor_name: Optional[str] = None
+) -> int:
+    mon, mx, my, mw, mh = _get_monitor_rect(monitor_name)
+    top_h = _get_top_reserved(mon)
+    rx, ry, w, rh = _compute_right_panel_geometry(mx, my, mw, mh, width_px, top_h, BOTTOM_DOCK_H)
+    info = _awconnect_client_info()
+    addr = str(info.get("address") or "") if info else ""
+
+    if visible:
+        if not addr:
+            subprocess.Popen(
+                [*_chromium_base_cmd(for_awconnect=True), f"--app={AWCONNECT_URL}"],
+                env=_hypr_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            for _ in range(25):
+                time.sleep(0.14)
+                info = _awconnect_client_info()
+                if info:
+                    addr = str(info.get("address") or "")
+                    break
+            # Wait briefly for Chromium to settle its initial title before checking for cold-start block
+            if addr:
+                time.sleep(0.65)
+                info = _awconnect_client_info() or info
+                if str(info.get("title") or "").strip().lower() not in ("awconnect", "awcopilot"):
+                    healed = _heal_blocked_awconnect(addr)
+                    if healed:
+                        info = healed
+                        addr = str(info.get("address") or "")
+        elif str(info.get("title") or "").startswith("chrome-extension://"):
+            healed = _heal_blocked_awconnect(addr)
+            if healed:
+                info = healed
+                addr = str(info.get("address") or "")
+        actual_w = w
+        if addr and info:
+            cur_ws = (info.get("workspace") or {}).get("id", 1)
+            was_hidden = cur_ws < 0
+            batch_cmds: List[str] = []
+            if was_hidden:
+                if info.get("pinned"):
+                    batch_cmds.append(f"dispatch pin address:{addr}")
+                batch_cmds.append(f"dispatch movetoworkspacesilent {_active_workspace_id()},address:{addr}")
+            if not info.get("floating"):
+                batch_cmds.append(f"dispatch setfloating address:{addr}")
+            batch_cmds.append(f"dispatch resizewindowpixel exact {w} {rh},address:{addr}")
+            batch_cmds.append(f"dispatch movewindowpixel exact {rx} {ry},address:{addr}")
+            if not info.get("pinned") or was_hidden:
+                batch_cmds.append(f"dispatch pin address:{addr}")
+            _hyprctl("--batch", ";".join(batch_cmds))
+            post = _awconnect_client_info()
+            final_rx = rx
+            if post and isinstance(post.get("size"), list) and len(post["size"]) == 2:
+                aw = int(post["size"][0] or w)
+                if aw >= 280:
+                    actual_w = aw
+                    if actual_w != w:
+                        final_rx = mx + max(0, mw - actual_w)
+                        _hyprctl("dispatch", "movewindowpixel", f"exact {final_rx} {ry},address:{addr}")
+            if was_hidden:
+                _fire_window_fx(final_rx, ry, actual_w, rh, "in")
+        _set_right_reserve(actual_w if pinned else 0, monitor_name=mon)
+        return actual_w
+    else:
+        if addr and info:
+            cur_ws = (info.get("workspace") or {}).get("id", 1)
+            if cur_ws >= 0:
+                at = info.get("at") or [rx, ry]
+                sz = info.get("size") or [w, rh]
+                _fire_window_fx(float(at[0]), float(at[1]), float(sz[0]), float(sz[1]), "out")
+            # Unpin FIRST and move cleanly to special:awnix-right so Hyprland truly hides it off workspace!
+            batch_hide: List[str] = []
+            if info.get("pinned"):
+                batch_hide.append(f"dispatch pin address:{addr}")
+            batch_hide.append(f"dispatch movetoworkspacesilent special:awnix-right,address:{addr}")
+            _hyprctl("--batch", ";".join(batch_hide))
+        _set_right_reserve(0, monitor_name=mon)
+        return 0
+
+
+def _close_awconnect_completely() -> None:
+    addr = _find_awconnect_addr()
+    if addr:
+        _hyprctl("dispatch", "closewindow", f"address:{addr}")
+    tinfo = _taskbar_client_info()
+    if tinfo and tinfo.get("address"):
+        _hyprctl("dispatch", "closewindow", f"address:{tinfo['address']}")
+    _set_edges_reserve(0, 0)
+
+
+def _toggle_plain_bottom_waybar(show: bool) -> None:
+    """Open-windows taskbar now lives at the TOP (awnix-taskbar-top.service); never spawn bottom waybar-taskbar."""
+    try:
+        out = subprocess.check_output(["ps", "-eo", "pid,args"], text=True, stderr=subprocess.DEVNULL)
+        for ln in out.splitlines():
+            if "waybar-taskbar.jsonc" in ln and "waybar-taskbar-top" not in ln:
+                pid = int(ln.strip().split()[0])
+                os.kill(pid, signal.SIGTERM)
+    except Exception:
+        pass
+
+
+def _read_linux_system_snapshot() -> Dict[str, Any]:
+    snap: Dict[str, Any] = {
+        "load": "0.00",
+        "ram_used_gb": 0.0,
+        "ram_tot_gb": 0.0,
+        "ram_pct": 0,
+        "gpu_name": "RTX 5070",
+        "vram_used_mb": 0,
+        "vram_tot_mb": 0,
+        "gpu_util": 0,
+        "gpu_temp": 0,
+        "bat_pct": "",
+        "awsh_ok": False,
+        "node_ok": False,
+        "model_ok": False,
+        "voice_ok": False,
+        "rc_ok": False,
+        "posture": "creator",
+        "procs": [],
+    }
+    try:
+        snap["load"] = Path("/proc/loadavg").read_text().split()[0]
+    except Exception:
+        pass
+    try:
+        mem: Dict[str, int] = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                mem[parts[0].rstrip(":")] = int(parts[1])
+        tot = mem.get("MemTotal", 0)
+        avail = mem.get("MemAvailable", mem.get("MemFree", 0))
+        used = max(0, tot - avail)
+        snap["ram_tot_gb"] = round(tot / (1024 * 1024), 1)
+        snap["ram_used_gb"] = round(used / (1024 * 1024), 1)
+        snap["ram_pct"] = int(round((used / tot) * 100)) if tot else 0
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.2,
+        ).strip()
+        if out:
+            cols = [c.strip() for c in out.splitlines()[0].split(",")]
+            if len(cols) >= 5:
+                snap["gpu_name"] = cols[0].replace("NVIDIA GeForce ", "")
+                snap["vram_used_mb"] = int(float(cols[1]))
+                snap["vram_tot_mb"] = int(float(cols[2]))
+                snap["gpu_util"] = int(float(cols[3]))
+                snap["gpu_temp"] = int(float(cols[4]))
+    except Exception:
+        pass
+    try:
+        for bat in Path("/sys/class/power_supply").glob("BAT*"):
+            cap = (bat / "capacity").read_text().strip()
+            st = (bat / "status").read_text().strip()
+            snap["bat_pct"] = f"{cap}% ({st[:3]})"
+            break
+    except Exception:
+        pass
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:10001/health", timeout=0.5) as r:
+            snap["awsh_ok"] = r.status == 200
+    except Exception:
+        snap["awsh_ok"] = False
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:9001/health", timeout=0.4) as r:
+            snap["node_ok"] = r.status == 200
+    except Exception:
+        snap["node_ok"] = snap["awsh_ok"]
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:10000/v1/models", timeout=0.4) as r:
+            snap["model_ok"] = r.status == 200
+    except Exception:
+        snap["model_ok"] = False
+    try:
+        import socket as _sock
+        with _sock.create_connection(("127.0.0.1", 10004), timeout=0.3):
+            snap["voice_ok"] = True
+    except Exception:
+        snap["voice_ok"] = False
+    try:
+        rc = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", "awnix-rc.service"],
+            timeout=0.5,
+            check=False,
+        )
+        snap["rc_ok"] = rc.returncode == 0
+    except Exception:
+        snap["rc_ok"] = False
+    try:
+        pf = Path.home() / ".config/aither/active-posture.json"
+        if pf.is_file():
+            pd = json.loads(pf.read_text(encoding="utf-8", errors="ignore"))
+            snap["posture"] = str(pd.get("posture") or pd.get("name") or pd.get("mode") or "creator")
+        else:
+            p_out = subprocess.check_output(
+                ["/usr/bin/awnix-posture", "status"], text=True, stderr=subprocess.DEVNULL, timeout=0.5
+            ).strip().splitlines()
+            if p_out:
+                snap["posture"] = p_out[0].strip()[:14]
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["ps", "-eo", "pid,pcpu,pmem,rss,comm", "--sort=-pcpu"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        )
+        rows = []
+        for line in out.splitlines()[1:18]:
+            parts = line.split(None, 4)
+            if len(parts) == 5:
+                pid_s, cpu_s, mem_s, rss_s, comm = parts
+                rows.append({"pid": int(pid_s), "cpu": cpu_s, "mem": mem_s, "mb": int(int(rss_s) / 1024), "comm": comm[:22]})
+        snap["procs"] = rows
+    except Exception:
+        pass
+    return snap
+
+
+def _fetch_fleet_pulse() -> Dict[str, Any]:
+    try:
+        req = urllib.request.Request(
+            "https://pulse.aitherium.com/status",
+            headers={"Accept": "application/json", "User-Agent": "awnix-shell/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=3.5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        return {"error": str(exc)[:120], "hosts": []}
+
+
+def _init_gtk():
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        pass
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
+
+    ls = None
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as ls  # type: ignore
+    except Exception:
+        ls = None
+
+    css = Gtk.CssProvider()
+    css.load_from_data(SHELL_CSS)
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+    return Gtk, Gdk, GdkPixbuf, Gio, GLib, ls
+
+
+# =============================================================================
+# 1. LEFT AITHER RAIL — Pinnable, Auto-Hide Edge Tray & Draggable Width!
+# =============================================================================
+def _run_left_rail() -> int:
+    Gtk, Gdk, GdkPixbuf, Gio, GLib, ls = _init_gtk()
+    from gi.repository import Pango
+    LEFT_PID_FILE.write_text(str(os.getpid()))
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.shell.left.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a):
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("Aither Shell Left")
+        win.set_decorated(False)
+
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(win)
+            ls.set_namespace(win, "awnix-shell-left")
+            ls.set_layer(win, ls.Layer.TOP)
+            ls.set_anchor(win, ls.Edge.LEFT, True)
+            ls.set_anchor(win, ls.Edge.TOP, True)
+            ls.set_anchor(win, ls.Edge.BOTTOM, True)
+            ls.set_margin(win, ls.Edge.BOTTOM, BOTTOM_DOCK_H)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
+
+        st = {
+            "pinned": True,
+            "expanded": True,
+            "width": DEFAULT_LEFT_W,
+            "hide_timer": 0,
+            "hover_open_timer": 0,
+            "drag_start_w": DEFAULT_LEFT_W,
+        }
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+
+        # Collapsed 8px luminous edge strip (shown when Auto-Hide / Minimized!)
+        strip = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        strip.add_css_class("edge-strip")
+        strip.set_size_request(EDGE_STRIP_W, -1)
+        strip_lbl = Gtk.Label(label="›")
+        strip_lbl.add_css_class("cyan")
+        strip_lbl.set_vexpand(True)
+        strip_lbl.set_width_chars(1)
+        strip_lbl.set_max_width_chars(1)
+        strip_lbl.set_size_request(6, -1)
+        strip.append(strip_lbl)
+        strip.set_visible(False)
+
+        # Full Left Rail content
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        root.add_css_class("rail-left")
+        root.set_size_request(DEFAULT_LEFT_W - 6, -1)
+
+        # Draggable right-edge resize handle (drag to resize 180..360px, drag <125px to minimize!)
+        grip = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        grip.add_css_class("resize-grip")
+        grip.set_size_request(6, -1)
+        grip.set_cursor(Gdk.Cursor.new_from_name("ew-resize", None))
+
+        # Instant full-width materialize/dematerialize container (ZERO SLIDE_RIGHT,
+        # ZERO width-stretching — snaps to full width and cross-fades opacity with particle FX!).
+        rev = Gtk.Revealer()
+        rev.set_transition_type(Gtk.RevealerTransitionType.NONE)
+        rev.set_transition_duration(0)
+        rev.set_reveal_child(True)
+        rev.set_vexpand(True)
+        rev.set_hexpand(False)
+        rev_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        rev_box.add_css_class("rail-materialize")
+        rev.set_child(rev_box)
+
+        st["anim_id"] = 0
+        strip.set_visible(False)
+
+        def _left_rail_fx_rect(width_px: int) -> Tuple[int, int, int, int]:
+            try:
+                mon_name, mx, my, _mw, mh = _get_monitor_rect()
+                top_y = _get_top_reserved(mon_name)
+                bot_r = BOTTOM_DOCK_H if _pid_alive(DOCK_PID_FILE) else 0
+                rail_h = max(320, int(mh) - int(top_y) - int(bot_r))
+                return int(mx), int(my) + int(top_y), int(width_px), rail_h
+            except Exception:
+                return 0, 56, int(width_px), 900
+
+        def _finish_collapse() -> bool:
+            st["anim_id"] = 0
+            if not st["expanded"]:
+                rev.set_visible(False)
+                rev_box.remove_css_class("rail-materialize")
+                rev_box.add_css_class("rail-dematerialize")
+                strip.set_visible(True)
+                win.set_size_request(EDGE_STRIP_W, -1)
+                win.set_default_size(EDGE_STRIP_W, 900)
+                if ls is not None and ls.is_supported():
+                    ls.set_margin(win, ls.Edge.LEFT, 0)
+            return False
+
+        def _apply_geometry():
+            w = max(180, min(360, int(st["width"])))
+            if st["anim_id"]:
+                try:
+                    GLib.source_remove(st["anim_id"])
+                except Exception:
+                    pass
+                st["anim_id"] = 0
+            if st["expanded"]:
+                was_collapsed = not rev.get_visible()
+                if ls is not None and ls.is_supported():
+                    ls.set_margin(win, ls.Edge.LEFT, 0)
+                    if st["pinned"]:
+                        ls.set_layer(win, ls.Layer.TOP)
+                        ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
+                        ls.set_exclusive_zone(win, w)
+                    else:
+                        ls.set_layer(win, ls.Layer.OVERLAY)
+                        ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
+                        ls.set_exclusive_zone(win, EDGE_STRIP_W)
+                strip.set_visible(False)
+                root.set_visible(True)
+                grip.set_visible(True)
+                root.set_size_request(max(174, w - 6), -1)
+                win.set_size_request(w, -1)
+                win.set_default_size(w, 900)
+                rev.set_reveal_child(True)
+                if was_collapsed:
+                    rev_box.remove_css_class("rail-materialize")
+                    rev_box.add_css_class("rail-dematerialize")
+                    rev.set_visible(True)
+                    fx_x, fx_y, fx_w, fx_h = _left_rail_fx_rect(w)
+                    _fire_window_fx(fx_x, fx_y, fx_w, fx_h, "in")
+
+                    def _fade_in() -> bool:
+                        if st["expanded"]:
+                            rev_box.remove_css_class("rail-dematerialize")
+                            rev_box.add_css_class("rail-materialize")
+                        return False
+
+                    GLib.idle_add(_fade_in)
+                else:
+                    rev.set_visible(True)
+                    rev_box.remove_css_class("rail-dematerialize")
+                    rev_box.add_css_class("rail-materialize")
+            else:
+                # Drop keyboard focus, fire dematerialize particles, fade opacity at full width, then collapse to 8px strip
+                if ls is not None and ls.is_supported():
+                    ls.set_margin(win, ls.Edge.LEFT, 0)
+                    ls.set_layer(win, ls.Layer.OVERLAY)
+                    ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
+                    ls.set_exclusive_zone(win, EDGE_STRIP_W)
+                if rev.get_visible():
+                    fx_x, fx_y, fx_w, fx_h = _left_rail_fx_rect(w)
+                    _fire_window_fx(fx_x, fx_y, fx_w, fx_h, "out")
+                    rev_box.remove_css_class("rail-materialize")
+                    rev_box.add_css_class("rail-dematerialize")
+                    st["anim_id"] = GLib.timeout_add(95, _finish_collapse)
+                else:
+                    _finish_collapse()
+            if st["pinned"]:
+                pin_btn.add_css_class("pinned")
+                pin_btn.set_tooltip_text("Pinned (click to enable Auto-Hide tray)")
+            else:
+                pin_btn.remove_css_class("pinned")
+                pin_btn.set_tooltip_text("Auto-Hide mode (click to Pin edge)")
+
+        def _cancel_hide():
+            if st["hide_timer"]:
+                GLib.source_remove(st["hide_timer"])
+                st["hide_timer"] = 0
+
+        def _schedule_hide():
+            _cancel_hide()
+            if st["pinned"]:
+                return
+
+            def _do_hide():
+                st["hide_timer"] = 0
+                if not st["pinned"]:
+                    st["expanded"] = False
+                    _apply_geometry()
+                return False
+
+            st["hide_timer"] = GLib.timeout_add(480, _do_hide)
+
+        # Hover onto 8px edge strip expands smoothly — NEVER while a mouse button is held (click-and-drag)!
+        _BTN_MASK = (
+            Gdk.ModifierType.BUTTON1_MASK
+            | Gdk.ModifierType.BUTTON2_MASK
+            | Gdk.ModifierType.BUTTON3_MASK
+            | Gdk.ModifierType.BUTTON4_MASK
+            | Gdk.ModifierType.BUTTON5_MASK
+        )
+
+        def _pointer_dragging(ctrl) -> bool:
+            try:
+                return bool(ctrl.get_current_event_state() & _BTN_MASK)
+            except Exception:
+                return False
+
+        def _cancel_hover_open():
+            if st["hover_open_timer"]:
+                GLib.source_remove(st["hover_open_timer"])
+                st["hover_open_timer"] = 0
+
+        hover = Gtk.EventControllerMotion.new()
+
+        def _on_enter(_c, _x, _y):
+            if _pointer_dragging(_c):
+                _cancel_hover_open()
+                return
+            _cancel_hide()
+            if not st["expanded"] and not st["hover_open_timer"]:
+                def _do_open():
+                    st["hover_open_timer"] = 0
+                    if not st["expanded"]:
+                        st["expanded"] = True
+                        _apply_geometry()
+                    return False
+
+                st["hover_open_timer"] = GLib.timeout_add(140, _do_open)
+
+        def _on_motion(_c, _x, _y):
+            if _pointer_dragging(_c):
+                _cancel_hover_open()
+
+        def _on_leave(_c):
+            _cancel_hover_open()
+            if not st["pinned"] and st["expanded"]:
+                _schedule_hide()
+
+        hover.connect("enter", _on_enter)
+        hover.connect("motion", _on_motion)
+        hover.connect("leave", _on_leave)
+        outer.add_controller(hover)
+
+        # Click or drag outward on the 8px strip to expand!
+        strip_click = Gtk.GestureClick.new()
+        strip_click.connect("pressed", lambda *_: (_cancel_hide(), st.__setitem__("expanded", True), _apply_geometry()))
+        strip.add_controller(strip_click)
+
+        # Drag inner resize grip!
+        drag = Gtk.GestureDrag.new()
+
+        def _drag_begin(_g, _x, _y):
+            st["drag_start_w"] = st["width"]
+
+        def _drag_update(_g, off_x, _off_y):
+            new_w = int(st["drag_start_w"] + off_x)
+            if new_w < 120:
+                st["pinned"] = False
+                st["expanded"] = False
+                _apply_geometry()
+                return
+            st["width"] = max(180, min(360, new_w))
+            st["expanded"] = True
+            _apply_geometry()
+
+        drag.connect("drag-begin", _drag_begin)
+        drag.connect("drag-update", _drag_update)
+        grip.add_controller(drag)
+
+        # ---- 1. Aither Live Avatar Card + Pin / Minimize / Switch Controls ----
+        av_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        av_card.add_css_class("avatar-card")
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        dot = Gtk.Label(label="●")
+        dot.add_css_class("cyan")
+        title = Gtk.Label()
+        title.set_xalign(0.0)
+        title.set_hexpand(True)
+        title.set_markup("<b>Aither</b> <span foreground='#6B7694' size='small'>Prime</span>")
+
+        pin_btn = Gtk.Button(label="📌")
+        pin_btn.add_css_class("mini-btn")
+
+        def _toggle_pin(*_):
+            st["pinned"] = not st["pinned"]
+            st["expanded"] = True
+            _apply_geometry()
+
+        pin_btn.connect("clicked", _toggle_pin)
+
+        min_btn = Gtk.Button(label="—")
+        min_btn.add_css_class("mini-btn")
+        min_btn.set_tooltip_text("Minimize to Auto-Hide edge tray (hover edge to reveal)")
+
+        def _minimize(*_):
+            st["pinned"] = False
+            st["expanded"] = False
+            _apply_geometry()
+
+        min_btn.connect("clicked", _minimize)
+
+        hdr.append(dot)
+        hdr.append(title)
+        hdr.append(pin_btn)
+        hdr.append(min_btn)
+        av_card.append(hdr)
+
+        if AVATAR_PNG.is_file():
+            try:
+                pic = Gtk.Picture.new_for_filename(str(AVATAR_PNG))
+                pic.set_size_request(188, 136)
+                pic.set_can_shrink(True)
+                pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+                av_card.append(pic)
+            except Exception:
+                pass
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn_row.set_homogeneous(True)
+        cop_btn = Gtk.Button(label="✦ awcopilot")
+        cop_btn.set_hexpand(True)
+        cop_btn.set_size_request(0, -1)
+        cop_btn.add_css_class("primary-pill")
+        cop_btn.set_tooltip_text("Toggle live awcopilot right sidecar")
+        cop_btn.connect("clicked", lambda *_: _launch("/home/wzns/.local/bin/awnix-shell-mode copilot"))
+        rol_btn = Gtk.Button(label="◈ Rolodex")
+        rol_btn.set_hexpand(True)
+        rol_btn.set_size_request(0, -1)
+        rol_btn.add_css_class("primary-pill")
+        rol_btn.set_tooltip_text("Open Rolodex (Left-click: Native Deck · Right-click: Web Living Desktop)")
+        rol_btn.connect("clicked", lambda *_: _launch("/home/wzns/.local/bin/awnix-palette --rolodex"))
+        rol_rc = Gtk.GestureClick.new()
+        rol_rc.set_button(3)
+        rol_rc.connect("pressed", lambda *_a: _launch("/home/wzns/.local/bin/awnix-open-app https://aitherium.com/?app=rolodex"))
+        rol_btn.add_controller(rol_rc)
+        btn_row.append(cop_btn)
+        btn_row.append(rol_btn)
+        av_card.append(btn_row)
+        root.append(av_card)
+
+        # User Hub (David · Posture · Profile/Settings/Telemetry/Command) now lives as a popup above the bottom-right DAVID taskbar button (`awnix-shell-mode user-hub`).
+
+        # ---- 2b. Full-Space TODAY · NEEDS YOU + COGNITIVE PULSE (replaces redundant 44-agent roster) ----
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        scroll.set_propagate_natural_width(False)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        nav = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+
+        today_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        today_card.add_css_class("user-card")
+
+        today_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        today_title = Gtk.Label()
+        today_title.set_xalign(0.0)
+        today_title.set_hexpand(True)
+        today_title.set_markup("<span foreground='#00E5FF'>✦</span> <b>TODAY · NEEDS YOU</b>")
+        today_badge = Gtk.Label()
+        today_badge.set_markup("<span foreground='#64748B' size='x-small'>checking…</span>")
+        today_hdr.append(today_title)
+        today_hdr.append(today_badge)
+        today_card.append(today_hdr)
+
+        today_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        today_card.append(today_list_box)
+
+        exp_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        exp_hdr.set_margin_top(6)
+        exp_title_btn = Gtk.Button()
+        exp_title_btn.add_css_class("nav-btn")
+        exp_title_btn.set_hexpand(True)
+        exp_tlbl = Gtk.Label()
+        exp_tlbl.set_xalign(0.0)
+        exp_tlbl.set_markup("<span foreground='#00E5FF'>✦</span> <b>EXPEDITIONS · RUNS ↗</b>")
+        exp_title_btn.set_child(exp_tlbl)
+        exp_title_btn.connect("clicked", lambda *_: _launch("chromium-browser --app=http://127.0.0.1:9446/expeditions"))
+        exp_badge = Gtk.Label()
+        exp_badge.set_markup("<span foreground='#4ADE80' size='x-small'>checking…</span>")
+        exp_hdr.append(exp_title_btn)
+        exp_hdr.append(exp_badge)
+        today_card.append(exp_hdr)
+
+        exp_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        today_card.append(exp_list_box)
+
+        def _fetch_expeditions() -> List[Dict[str, Any]]:
+            try:
+                req = urllib.request.Request("http://127.0.0.1:9446/api/expeditions", headers={"Accept": "application/json"})
+                with urllib.request.urlopen(req, timeout=3.5) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                rows = data.get("expeditions") if isinstance(data, dict) else []
+                return rows if isinstance(rows, list) else []
+            except Exception:
+                return []
+
+        def _render_expeditions(exps: List[Dict[str, Any]]) -> None:
+            child = exp_list_box.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                exp_list_box.remove(child)
+                child = nxt
+            if not exps:
+                exp_badge.set_markup("<span foreground='#64748B' size='x-small'>idle</span>")
+                lbl = Gtk.Label()
+                lbl.set_xalign(0.0)
+                lbl.set_markup("<span foreground='#64748B' size='x-small'>Approved runs &amp; expeditions track here.</span>")
+                exp_list_box.append(lbl)
+                return
+            exp_badge.set_markup(f"<span foreground='#4ADE80' size='x-small'>{len(exps)} tracked</span>")
+            for item in exps[:6]:
+                eb = Gtk.Button()
+                eb.add_css_class("nav-btn")
+                eb.set_size_request(0, -1)
+                eb_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                t_lbl = Gtk.Label()
+                t_lbl.set_xalign(0.0)
+                t_lbl.set_wrap(True)
+                t_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                t_lbl.set_max_width_chars(28)
+                t_lbl.set_markup(f"<span foreground='#22C55E'>●</span> <b>{GLib.markup_escape_text(str(item.get('title') or 'Expedition')[:72])}</b>")
+                s_lbl = Gtk.Label()
+                s_lbl.set_xalign(0.0)
+                s_lbl.set_markup(f"<span foreground='#64748B' size='x-small'>{GLib.markup_escape_text(str(item.get('status') or 'active'))} · {GLib.markup_escape_text(str(item.get('id') or ''))}</span>")
+                eb_box.append(t_lbl)
+                eb_box.append(s_lbl)
+                eb.set_child(eb_box)
+                eid = str(item.get("full_id") or item.get("id") or "").strip()
+                eurl = (
+                    f"http://127.0.0.1:9446/expeditions?id={urllib.parse.quote(eid, safe='')}"
+                    if eid
+                    else "http://127.0.0.1:9446/expeditions"
+                )
+                eb.connect("clicked", lambda *_, _u=eurl: _launch(f"chromium-browser --app={shlex.quote(_u)}"))
+                exp_list_box.append(eb)
+
+        today_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
+        today_actions.set_homogeneous(True)
+        btn_fairy_read = Gtk.Button(label="🔊 Read")
+        btn_fairy_read.set_hexpand(True)
+        btn_fairy_read.set_size_request(0, -1)
+        btn_fairy_read.add_css_class("user-action-btn")
+        btn_fairy_read.set_tooltip_text("Have Aither's fairy summarize & read the top Decision Card aloud")
+        btn_fairy_read.connect("clicked", lambda *_: _launch("/home/wzns/.local/bin/awnix-fairy-voice --read-now"))
+        btn_decide = Gtk.Button(label="✓ Cards")
+        btn_decide.set_hexpand(True)
+        btn_decide.set_size_request(0, -1)
+        btn_decide.add_css_class("user-action-btn")
+        btn_decide.set_tooltip_text("Open Obsidian Decision Center")
+        btn_decide.connect("clicked", lambda *_: _launch("chromium-browser --app=http://127.0.0.1:9446/decisions"))
+        btn_mail = Gtk.Button(label="✉ Mail")
+        btn_mail.set_hexpand(True)
+        btn_mail.set_size_request(0, -1)
+        btn_mail.add_css_class("user-action-btn")
+        btn_mail.set_tooltip_text("Open AitherMail")
+        btn_mail.connect("clicked", lambda *_: _launch("chromium-browser --app=https://app.aitherium.com/mail?embed=1"))
+        today_actions.append(btn_fairy_read)
+        today_actions.append(btn_decide)
+        today_actions.append(btn_mail)
+        today_card.append(today_actions)
+
+        todo_file = Path.home() / ".config/awnix/today-todos.json"
+        todo_entry = Gtk.Entry()
+        todo_entry.add_css_class("agent-search")
+        todo_entry.set_width_chars(10)
+        todo_entry.set_max_width_chars(24)
+        todo_entry.set_hexpand(True)
+        todo_entry.set_placeholder_text("+ Quick to-do… (Enter)")
+        todo_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+
+        def _load_todos() -> List[Dict[str, Any]]:
+            try:
+                if todo_file.is_file():
+                    d = json.loads(todo_file.read_text(encoding="utf-8"))
+                    if isinstance(d, list):
+                        return d[:6]
+            except Exception:
+                pass
+            return []
+
+        def _save_todos(items: List[Dict[str, Any]]) -> None:
+            try:
+                todo_file.parent.mkdir(parents=True, exist_ok=True)
+                todo_file.write_text(json.dumps(items[:10], indent=2), encoding="utf-8")
+            except Exception:
+                pass
+
+        def _render_todos() -> None:
+            ch = todo_box.get_first_child()
+            while ch is not None:
+                nxt = ch.get_next_sibling()
+                todo_box.remove(ch)
+                ch = nxt
+            items = _load_todos()
+            for idx_t, it in enumerate(items[:5]):
+                tb = Gtk.Button()
+                tb.add_css_class("nav-btn")
+                tl = Gtk.Label(label=f"☐ {str(it.get('text') or '')}")
+                tl.set_xalign(0.0)
+                tl.set_wrap(True)
+                tl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                tl.set_max_width_chars(26)
+                tb.set_child(tl)
+                tb.set_tooltip_text("Click to mark done & clear")
+                def _done(_b, rm_idx=idx_t):
+                    cur = _load_todos()
+                    if 0 <= rm_idx < len(cur):
+                        cur.pop(rm_idx)
+                        _save_todos(cur)
+                        _render_todos()
+                tb.connect("clicked", _done)
+                todo_box.append(tb)
+
+        def _on_todo_add(ent) -> None:
+            txt = ent.get_text().strip()
+            if not txt:
+                return
+            items = _load_todos()
+            items.insert(0, {"text": txt, "ts": int(time.time())})
+            _save_todos(items)
+            ent.set_text("")
+            _render_todos()
+
+        todo_entry.connect("activate", _on_todo_add)
+        _render_todos()
+        today_card.append(todo_entry)
+        today_card.append(todo_box)
+        nav.append(today_card)
+
+        def _read_cloud_bearer() -> str:
+            try:
+                ap = Path.home() / ".aither/auth.json"
+                if ap.is_file():
+                    ad = json.loads(ap.read_text(encoding="utf-8", errors="replace"))
+                    profs = ad.get("profiles") or {}
+                    for pname in ("api.aitherium.com", str(ad.get("active_profile") or ""), "local"):
+                        pv = profs.get(pname) or {}
+                        if isinstance(pv, dict) and pv.get("access_token"):
+                            return str(pv["access_token"]).strip()
+                    if ad.get("access_token"):
+                        return str(ad["access_token"]).strip()
+            except Exception:
+                pass
+            return ""
+
+        def _answer_card_inline(cid: str, choice_key: str) -> None:
+            def _run():
+                tok = _read_cloud_bearer()
+                if tok:
+                    try:
+                        req = urllib.request.Request(
+                            f"https://app.aitherium.com/api/decisions/{cid}/answer",
+                            data=json.dumps({"choice": choice_key, "note": "answered from awnix left sidebar"}).encode("utf-8"),
+                            headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "awdk/1.0"},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req, timeout=8.0) as _:
+                            pass
+                    except Exception:
+                        pass
+                GLib.idle_add(_refresh_tiles)
+            threading.Thread(target=_run, daemon=True).start()
+
+        def _fetch_open_needs_you() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+            """Return (open_cards, recent_history_and_alerts) from app.aitherium.com/api/decisions + local desk/harness + fairy alert log."""
+            open_cards: List[Dict[str, Any]] = []
+            seen_ids = set()
+            # 1) Authoritative AitherOS /decide queue (app.aitherium.com/api/decisions)
+            ctok = _read_cloud_bearer()
+            if ctok:
+                try:
+                    req = urllib.request.Request(
+                        "https://app.aitherium.com/api/decisions?status=open&order=queue&limit=20",
+                        headers={"Authorization": f"Bearer {ctok}", "Accept": "application/json", "User-Agent": "awdk/1.0"},
+                    )
+                    with urllib.request.urlopen(req, timeout=3.5) as r:
+                        d = json.loads(r.read().decode("utf-8", errors="replace"))
+                        for c in (d.get("decisions") or []):
+                            cid = str(c.get("id") or "")
+                            if isinstance(c, dict) and str(c.get("status") or "open") == "open" and cid not in seen_ids:
+                                seen_ids.add(cid)
+                                open_cards.append(c)
+                except Exception:
+                    pass
+            # 2) Local awdesk bridge (:47931) & harness (:10002 / :8362)
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:47931/decisions", timeout=1.0) as r:
+                    d = json.loads(r.read().decode("utf-8", errors="replace"))
+                    for c in (d.get("decisions") or []):
+                        cid = str(c.get("id") or "")
+                        if isinstance(c, dict) and str(c.get("status") or "open") == "open" and cid not in seen_ids:
+                            seen_ids.add(cid)
+                            open_cards.append(c)
+            except Exception:
+                pass
+            # 3) Fairy alert history + deduplicated recent answered decisions
+            history: List[Dict[str, Any]] = []
+            seen_hist = set()
+            hist_log = Path.home() / ".local/state/awnix/fairy-alert-history.jsonl"
+            try:
+                if hist_log.is_file():
+                    lines = hist_log.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+                    for ln in reversed(lines):
+                        try:
+                            rec = json.loads(ln)
+                            t = str(rec.get("title") or "").strip()
+                            if t and t.lower() not in seen_hist:
+                                seen_hist.add(t.lower())
+                                history.append(rec)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            if ctok and len(history) < 4:
+                try:
+                    req = urllib.request.Request(
+                        "https://app.aitherium.com/api/decisions?status=answered&limit=6",
+                        headers={"Authorization": f"Bearer {ctok}", "Accept": "application/json", "User-Agent": "awdk/1.0"},
+                    )
+                    with urllib.request.urlopen(req, timeout=2.5) as r:
+                        d = json.loads(r.read().decode("utf-8", errors="replace"))
+                        for c in (d.get("decisions") or []):
+                            t = str(c.get("title") or c.get("summary") or "").strip()
+                            if t and t.lower() not in seen_hist:
+                                seen_hist.add(t.lower())
+                                history.append({"kind": "answered", "id": str(c.get("id") or ""), "title": t})
+                except Exception:
+                    pass
+            return open_cards, history[:4]
+
+        expanded_card_id = {"id": ""}
+
+        def _fmt_card_age(created_ts: Any) -> str:
+            try:
+                ts = float(created_ts or 0)
+                if ts <= 0:
+                    return ""
+                sec = max(0, int(time.time() - ts))
+                if sec < 60:
+                    return "now"
+                if sec < 3600:
+                    return f"{sec // 60}m"
+                if sec < 86400:
+                    return f"{sec // 3600}h"
+                return f"{sec // 86400}d"
+            except Exception:
+                return ""
+
+        def _extract_card_reason(c: Dict[str, Any]) -> str:
+            """Extract the single most concrete, human-useful reason line from a card."""
+            facts = [str(f).strip() for f in (c.get("facts") or []) if str(f).strip()]
+            raw_sum = str(c.get("summary") or c.get("detail") or "").strip()
+            # Prefer concrete cause/nofix/what-failed lines over boilerplate recommendations
+            for pref in ("cause:", "nofix:", "what failed:", "last_reason="):
+                for f in facts:
+                    if f.lower().startswith(pref):
+                        return f[len(pref):].strip()[:150]
+            if raw_sum:
+                first_para = raw_sum.split("\n\n")[0].strip()
+                if first_para and not first_para.lower().startswith("recommend:"):
+                    return first_para[:150]
+            for f in facts:
+                low = f.lower()
+                if not low.startswith(("raised by the morning briefing", "confidence:")):
+                    cleaned = re.sub(r"^(?:board:\s*[^-]*--\s*)", "", f, flags=re.I).strip()
+                    if cleaned:
+                        return cleaned[:150]
+            return ""
+
+        def _render_needs_you(payload: Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]) -> None:
+            cards, history = payload
+            ch = today_list_box.get_first_child()
+            while ch is not None:
+                nxt = ch.get_next_sibling()
+                today_list_box.remove(ch)
+                ch = nxt
+            n = len(cards)
+            if n == 0:
+                today_badge.set_markup("<span foreground='#4ADE80' size='x-small'>● all clear</span>")
+                ok_lbl = Gtk.Label(label="No pending decisions. Fleet nominal.")
+                ok_lbl.set_xalign(0.0)
+                ok_lbl.set_wrap(True)
+                ok_lbl.add_css_class("muted")
+                today_list_box.append(ok_lbl)
+            else:
+                today_badge.set_markup(f"<span foreground='#FACC15' size='x-small'>● {n} waiting</span>")
+            # Auto-expand the first card when nothing is selected so you immediately see full context & actions!
+            open_ids = {str(c.get("id") or "") for c in cards}
+            if cards and expanded_card_id["id"] not in open_ids:
+                expanded_card_id["id"] = str(cards[0].get("id") or "")
+
+            for c in cards[:5]:
+                title = str(c.get("title") or c.get("summary") or c.get("id") or "Decision").strip()
+                cid = str(c.get("id") or "")
+                age_s = _fmt_card_age(c.get("created_at"))
+                reason = _extract_card_reason(c)
+                opts = [o for o in (c.get("options") or []) if isinstance(o, dict) and o.get("key")]
+                is_exp = (expanded_card_id["id"] == cid)
+
+                card_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+                card_wrap.add_css_class("card")
+
+                ib = Gtk.Button()
+                ib.add_css_class("nav-btn")
+                ib.set_size_request(0, -1)
+                hdr_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                il = Gtk.Label()
+                il.set_xalign(0.0)
+                il.set_wrap(True)
+                il.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                il.set_max_width_chars(28)
+                urg_col = "#FB7185" if str(c.get("urgency") or "") == "critical" else "#FACC15"
+                age_tag = f" <span foreground='#64748B' size='x-small'>· {age_s}</span>" if age_s else ""
+                il.set_markup(f"<span foreground='{urg_col}'>●</span> <b>{GLib.markup_escape_text(title[:110])}</b>{age_tag}")
+                hdr_col.append(il)
+                if reason:
+                    rl = Gtk.Label()
+                    rl.set_xalign(0.0)
+                    rl.set_wrap(True)
+                    rl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                    rl.set_max_width_chars(28)
+                    rl.set_markup(f"<span foreground='#94A3B8' size='x-small'>{GLib.markup_escape_text(reason)}</span>")
+                    hdr_col.append(rl)
+                ib.set_child(hdr_col)
+                ib.set_tooltip_text(f"{title}\n{reason}\nLeft-click: Toggle options · Right-click: Fairy reads aloud")
+                def _tog_card(_b, _cid=cid, _p=payload):
+                    expanded_card_id["id"] = "" if expanded_card_id["id"] == _cid else _cid
+                    _render_needs_you(_p)
+                ib.connect("clicked", _tog_card)
+                irc = Gtk.GestureClick.new()
+                irc.set_button(3)
+                irc.connect("pressed", lambda *_a, _cid=cid: _launch(f"/home/wzns/.local/bin/awnix-fairy-voice --read-card {_cid}"))
+                ib.add_controller(irc)
+                card_wrap.append(ib)
+
+                if is_exp and opts:
+                    orow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
+                    for o in opts[:2]:
+                        ok_key = str(o.get("key") or "")
+                        ok_lbl = str(o.get("label") or ok_key).strip()
+                        if len(ok_lbl) > 16:
+                            ok_lbl = ok_lbl[:15] + "…"
+                        ob = Gtk.Button(label=ok_lbl)
+                        ob.set_hexpand(True)
+                        ob.set_size_request(0, -1)
+                        ob.add_css_class("user-action-btn")
+                        cons = str(o.get("consequence") or "").strip()
+                        ob.set_tooltip_text(f"{o.get('label') or ok_key}" + (f" — {cons}" if cons else ""))
+                        ob.connect("clicked", lambda *_, _cid=cid, _k=ok_key: _answer_card_inline(_cid, _k))
+                        orow.append(ob)
+                    rb_btn = Gtk.Button(label="🔊")
+                    rb_btn.add_css_class("user-action-btn")
+                    rb_btn.set_tooltip_text("Have Aither summarize & read this card aloud")
+                    rb_btn.connect("clicked", lambda *_, _cid=cid: _launch(f"/home/wzns/.local/bin/awnix-fairy-voice --read-card {_cid}"))
+                    orow.append(rb_btn)
+                    card_wrap.append(orow)
+                today_list_box.append(card_wrap)
+
+            if history:
+                hlbl = Gtk.Label()
+                hlbl.set_xalign(0.0)
+                hlbl.set_margin_top(4)
+                hlbl.set_markup("<span foreground='#64748B' size='xx-small'>RECENT ALERTS &amp; VOICE</span>")
+                today_list_box.append(hlbl)
+                hist_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                for h in history[:3]:
+                    ht = str(h.get("title") or "").strip()[:240]
+                    icon = "✓" if h.get("kind") == "answered" else "✦"
+                    hb = Gtk.Button()
+                    hb.add_css_class("nav-btn")
+                    hb.set_size_request(0, -1)
+                    l2 = Gtk.Label()
+                    l2.set_xalign(0.0)
+                    l2.set_wrap(True)
+                    l2.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                    l2.set_max_width_chars(28)
+                    l2.set_markup(f"<span foreground='#94A3B8' size='x-small'>{icon} {GLib.markup_escape_text(ht)}</span>")
+                    hb.set_child(l2)
+                    hb.set_tooltip_text(f"{h.get('title', '')}\nRight-click: Replay aloud")
+                    hb.connect("clicked", lambda *_: _launch("chromium-browser --app=http://127.0.0.1:9446/decisions"))
+                    hrc = Gtk.GestureClick.new()
+                    hrc.set_button(3)
+                    hrc.connect("pressed", lambda *_a, _txt=str(h.get("title") or ""): _launch(f"/home/wzns/.local/bin/awnix-fairy-voice --say {shlex.quote(_txt)}"))
+                    hb.add_controller(hrc)
+                    hist_box.append(hb)
+                today_list_box.append(hist_box)
+
+        # Six Pillars Cognitive Spine + Tasks live in the top-bar System Tray dropdown and
+        # the 6-PILLARS MMO hotbar level so the left rail stays clean and uncluttered.
+        agent_dots: Dict[str, Any] = {}
+
+        # Fleet pulse, GPU VRAM, RAM & Node/LLM/RC/Mic telemetry live in the top Waybar
+        # (~/.local/state/awnix/top-{telemetry,hw,fleet}.json) so the left rail stays clean.
+        scroll.set_child(nav)
+        root.append(scroll)
+
+        # ---- 3. Compact Bottom Action Row (awsh + Minimal Layout Switch) ----
+        grid = Gtk.Grid(column_spacing=5, row_spacing=5)
+        grid.set_column_homogeneous(True)
+        grid.set_hexpand(True)
+
+        def _make_tile(title_markup: str, sub_s: str, cmd: str, extra_cls: str = "", with_bar: str = ""):
+            b = Gtk.Button()
+            b.set_hexpand(True)
+            b.set_size_request(0, -1)
+            b.add_css_class("tile-switch" if extra_cls == "tile-switch" else "tile-btn")
+            if extra_cls and extra_cls != "tile-switch":
+                b.add_css_class(extra_cls)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            box.set_hexpand(True)
+            t = Gtk.Label()
+            t.set_xalign(0.0)
+            t.set_width_chars(1)
+            t.set_max_width_chars(10)
+            t.set_ellipsize(Pango.EllipsizeMode.END)
+            t.set_markup(title_markup)
+            s = Gtk.Label(label=sub_s)
+            s.set_xalign(0.0)
+            s.set_width_chars(1)
+            s.set_max_width_chars(11)
+            s.set_ellipsize(Pango.EllipsizeMode.END)
+            s.add_css_class("tile-sub")
+            box.append(t)
+            box.append(s)
+            b.set_child(box)
+            b.connect("clicked", lambda *_, c=cmd: _launch(c))
+            return b, s, None
+
+        b_awsh, lbl_awsh, _ = _make_tile("<span foreground='#4ADE80'>●</span> <b>awsh</b>", "ready", "foot --app-id=awnix-awsh --title=awsh -e awsh", "tile-awsh")
+        b_desk, _, _ = _make_tile("<b>⇄ Minimal</b>", "Sup+Sh+A", "aither-desktop toggle-layout", "tile-switch")
+
+        grid.attach(b_awsh, 0, 0, 1, 1)
+        grid.attach(b_desk, 1, 0, 1, 1)
+        root.append(grid)
+
+        rev_box.append(root)
+        rev_box.append(grip)
+        outer.append(strip)
+        outer.append(rev)
+
+        def _refresh_tiles() -> bool:
+            def _bg():
+                snap = _read_linux_system_snapshot()
+                pulse = _fetch_fleet_pulse()
+                live_ids = _fetch_live_swarm_ids()
+                needs_you = _fetch_open_needs_you()
+                exps = _fetch_expeditions()
+                GLib.idle_add(_apply, snap, pulse, live_ids, needs_you, exps)
+
+            def _apply(snap, pulse, live_ids, needs_you, exps):
+                _render_needs_you(needs_you)
+                _render_expeditions(exps)
+                try:
+                    telem_path = Path.home() / ".local/state/awnix/top-telemetry.json"
+                    telem_path.parent.mkdir(parents=True, exist_ok=True)
+                    def _d(ok: bool) -> str:
+                        return "●" if ok else "○"
+                    telem_text = (
+                        f"{_d(snap.get('node_ok', False))}Node "
+                        f"{_d(snap.get('model_ok', False))}LLM "
+                        f"{_d(snap.get('rc_ok', False))}RC "
+                        f"{_d(snap.get('voice_ok', False))}Mic"
+                    )
+                    all_ok = all(snap.get(k, False) for k in ("node_ok", "model_ok", "rc_ok", "voice_ok"))
+                    telem_path.write_text(json.dumps({
+                        "text": telem_text,
+                        "tooltip": "Live local statuses (Node · LLM · Remote Control · Mic) — Click: Control Center",
+                        "class": "ok" if all_ok else "warn",
+                    }))
+                except Exception:
+                    pass
+                lbl_awsh.set_text("● ready" if snap["awsh_ok"] else "○ idle")
+                try:
+                    st_dir = Path.home() / ".local/state/awnix"
+                    st_dir.mkdir(parents=True, exist_ok=True)
+                    if snap["vram_tot_mb"]:
+                        gb_u = snap["vram_used_mb"] / 1024.0
+                        gb_t = snap["vram_tot_mb"] / 1024.0
+                        temp_s = f" {snap['gpu_temp']}°" if snap["gpu_temp"] else ""
+                        hw_text = f"◈ {gb_u:.1f}G{temp_s} · {snap['ram_pct']}%"
+                        hw_tip = f"RTX 5070 {gb_u:.1f}/{gb_t:.0f} GiB{temp_s} · RAM {snap['ram_pct']}% · load {snap['load']}\nClick: System HUD"
+                    else:
+                        hw_text = f"RAM {snap['ram_pct']}%"
+                        hw_tip = f"Host RAM {snap['ram_pct']}% · load {snap['load']}\nClick: System HUD"
+                    (st_dir / "top-hw.json").write_text(json.dumps({
+                        "text": hw_text,
+                        "tooltip": hw_tip,
+                        "class": "ok",
+                    }))
+                    hosts = [h for h in (pulse.get("hosts") or []) if isinstance(h, dict)]
+                    if hosts:
+                        live_n = sum(1 for h in hosts if not h.get("stale"))
+                        tip_lines = [telem_text] + [f"{'●' if not h.get('stale') else '○'} {h.get('host')} {h.get('units_active','?')}/{h.get('units_total','?')}" for h in hosts]
+                        fl_text = f"♥ {live_n}/{len(hosts)}"
+                        fl_tip = "\n".join(tip_lines) + "\nClick: pulse.aitherium.com"
+                        fl_cls = "ok" if (live_n == len(hosts) and all_ok) else "warn"
+                    else:
+                        fl_text = "♥ 1/1"
+                        fl_tip = f"{telem_text}\nawnix0 · load {snap['load']}\nClick: pulse.aitherium.com"
+                        fl_cls = "ok" if all_ok else "warn"
+                    (st_dir / "top-fleet.json").write_text(json.dumps({
+                        "text": fl_text,
+                        "tooltip": fl_tip,
+                        "class": fl_cls,
+                    }))
+                except Exception:
+                    pass
+                for aid, dlbl in list(agent_dots.items()):
+                    if aid in live_ids:
+                        dlbl.set_markup("<span foreground='#4ADE80' size='small'>●</span>")
+                    else:
+                        dlbl.set_text("")
+                return False
+
+            threading.Thread(target=_bg, daemon=True).start()
+            return True
+
+        _refresh_tiles()
+        GLib.timeout_add_seconds(6, _refresh_tiles)
+
+        # Allow SIGUSR1 to toggle pin/minimize cleanly from bottom dock button!
+        def _sig_toggle(_signum, _frame):
+            def _do():
+                if not st["expanded"]:
+                    st["expanded"] = True
+                    st["pinned"] = True
+                else:
+                    st["pinned"] = False
+                    st["expanded"] = False
+                _apply_geometry()
+                return False
+            GLib.idle_add(_do)
+
+        def _sig_pin(_sn, _fr):
+            def _dp():
+                st["pinned"] = not st["pinned"]
+                st["expanded"] = True
+                _apply_geometry()
+                return False
+            GLib.idle_add(_dp)
+
+        signal.signal(signal.SIGUSR1, _sig_toggle)
+        signal.signal(signal.SIGUSR2, _sig_pin)
+
+        win.set_child(outer)
+        _apply_geometry()
+        win.present()
+        GLib.timeout_add(250, lambda: (_apply_geometry(), False)[1])
+
+        # Keep Decision Cards ("Aither nudge") from spawning clipped behind the dual top bars!
+        def _guard_nudge_cards() -> bool:
+            try:
+                clients = json.loads(_hyprctl("clients", "-j") or "[]")
+                top_h = _get_top_reserved()
+                min_y = top_h + 12
+                for c in clients:
+                    cls = str(c.get("class") or "")
+                    title = str(c.get("title") or "").lower()
+                    addr = str(c.get("address") or "")
+                    if cls in ("Desk", "desk") and "nudge" in title and addr:
+                        at = c.get("at") or [0, 0]
+                        cx, cy = int(at[0]), int(at[1])
+                        if cy < min_y:
+                            _hyprctl(
+                                "--batch",
+                                f"dispatch movewindowpixel exact {cx} {min_y},address:{addr};"
+                                f"dispatch alterzorder top,address:{addr}",
+                            )
+            except Exception:
+                pass
+            return True
+
+        GLib.timeout_add(900, _guard_nudge_cards)
+
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    finally:
+        if LEFT_PID_FILE.is_file() and LEFT_PID_FILE.read_text().strip() == str(os.getpid()):
+            LEFT_PID_FILE.unlink(missing_ok=True)
+    return 0
+
+
+# =============================================================================
+# 2. RIGHT REAL AWCONNECT TOP HEADER (📌 Pin/Auto-Hide · — Minimize · ⇔ Width)
+#    Lives DIRECTLY ABOVE awconnect (26px tall, exact width w) — ZERO vertical chasing seam!
+# =============================================================================
+def _run_right_awconnect_handle(start_open: bool = False) -> int:
+    Gtk, Gdk, GdkPixbuf, Gio, GLib, ls = _init_gtk()
+    RIGHT_HANDLE_PID_FILE.write_text(str(os.getpid()))
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.shell.rhandle.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a):
+        a.hold()
+        top_reserved = _get_top_reserved()
+        # 1) Top 30px control header directly ABOVE awcopilot (Pin / Auto-Hide / Hide / Width!)
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("awcopilot Header")
+        win.set_decorated(False)
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(win)
+            ls.set_namespace(win, "awnix-shell-rhdr")
+            ls.set_layer(win, ls.Layer.OVERLAY)
+            ls.set_anchor(win, ls.Edge.RIGHT, True)
+            ls.set_anchor(win, ls.Edge.TOP, True)
+            ls.set_margin(win, ls.Edge.TOP, top_reserved)
+            ls.set_margin(win, ls.Edge.RIGHT, 0)
+            ls.set_exclusive_zone(win, -1)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
+
+        # 2) Collapsed 5px far-right edge trigger (ONLY visible when awcopilot is hidden/auto-hidden!)
+        edge_win = Gtk.ApplicationWindow(application=a)
+        edge_win.set_title("awcopilot Edge Trigger")
+        edge_win.set_decorated(False)
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(edge_win)
+            ls.set_namespace(edge_win, "awnix-shell-redge")
+            ls.set_layer(edge_win, ls.Layer.OVERLAY)
+            ls.set_anchor(edge_win, ls.Edge.RIGHT, True)
+            ls.set_anchor(edge_win, ls.Edge.TOP, True)
+            ls.set_anchor(edge_win, ls.Edge.BOTTOM, True)
+            ls.set_margin(edge_win, ls.Edge.TOP, top_reserved)
+            ls.set_margin(edge_win, ls.Edge.BOTTOM, BOTTOM_DOCK_H)
+            ls.set_exclusive_zone(edge_win, -1)
+            ls.set_keyboard_mode(edge_win, ls.KeyboardMode.NONE)
+
+        edge_strip = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        edge_strip.add_css_class("edge-strip-right")
+        edge_strip.set_size_request(5, -1)
+        edge_strip.set_tooltip_text("Click to slide awcopilot out (Super+Shift+C)")
+        edge_win.set_child(edge_strip)
+        edge_win.set_default_size(5, 900)
+
+        WIDTH_STEPS = [416, 480, 560]
+        # Sync initial visibility with any already-open awconnect window so auto-hide works immediately.
+        _init_info = _awconnect_client_info()
+        _init_open = bool(_init_info and int((_init_info.get("workspace") or {}).get("id", -1)) >= 0)
+        st = {
+            "pinned": False,
+            "visible": bool(start_open or _init_open),
+            "width_idx": 0,
+            "width": DEFAULT_RIGHT_W,
+            "outside_ticks": 0,
+            "entered_once": False,
+            "opened_at": time.monotonic(),
+        }
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        hdr.set_size_request(DEFAULT_RIGHT_W, RIGHT_HDR_H)
+        hdr.set_margin_start(0)
+        hdr.set_margin_end(0)
+        hdr.add_css_class("edge-strip-right")
+
+        dot = Gtk.Label()
+        dot.set_markup("  <span foreground='#00E5FF'>●</span> <b>awcopilot</b> <span foreground='#6B7694' size='small'>live rail</span>")
+        dot.set_xalign(0.0)
+        dot.set_hexpand(True)
+
+        w_btn = Gtk.Button(label="⇔")
+        w_btn.add_css_class("mini-btn")
+        w_btn.set_tooltip_text("Cycle awcopilot width: 416px → 480px → 560px")
+
+        pin_btn = Gtk.Button(label="📌")
+        pin_btn.add_css_class("mini-btn")
+        pin_btn.add_css_class("pinned")
+        pin_btn.set_tooltip_text("Pinned (click to switch to Auto-Hide)")
+
+        min_btn = Gtk.Button(label="—")
+        min_btn.add_css_class("mini-btn")
+        min_btn.set_tooltip_text("Minimize awcopilot to right edge (Super+Shift+C to reveal)")
+
+        hdr.append(dot)
+        hdr.append(w_btn)
+        hdr.append(pin_btn)
+        hdr.append(min_btn)
+        win.set_child(hdr)
+
+        _edge_cfg_cache = {"ts": 0.0, "enabled": True}
+
+        def _right_edge_strip_enabled() -> bool:
+            now = time.monotonic()
+            if now - _edge_cfg_cache["ts"] < 2.0:
+                return bool(_edge_cfg_cache["enabled"])
+            enabled = True
+            try:
+                cfg_p = Path.home() / ".config" / "aither" / "desktop.json"
+                if cfg_p.is_file():
+                    data = json.loads(cfg_p.read_text(encoding="utf-8"))
+                    mods = data.get("modules") if isinstance(data, dict) else None
+                    if isinstance(mods, dict) and "right_rail" in mods:
+                        enabled = bool(mods["right_rail"])
+            except Exception:
+                pass
+            _edge_cfg_cache["ts"] = now
+            _edge_cfg_cache["enabled"] = enabled
+            return enabled
+
+        def _sync_handle(_commit: bool = True):
+            st["outside_ticks"] = 0
+            top_h = _get_top_reserved()
+            if ls is not None and ls.is_supported():
+                ls.set_margin(win, ls.Edge.TOP, top_h)
+                ls.set_margin(edge_win, ls.Edge.TOP, top_h)
+            if st["visible"]:
+                actual_w = _place_awconnect(st["width"], visible=True, pinned=st["pinned"])
+                if actual_w >= 280:
+                    st["width"] = actual_w
+                    # Flush awconnect all the way up to top_h (no redundant 30px header gap).
+                    win.set_visible(False)
+                    edge_win.set_visible(False)
+                else:
+                    st["visible"] = False
+                    st["pinned"] = False
+                    win.set_visible(False)
+                    edge_win.set_visible(_right_edge_strip_enabled())
+            else:
+                _place_awconnect(st["width"], visible=False, pinned=False)
+                win.set_visible(False)
+                edge_win.set_visible(_right_edge_strip_enabled())
+            if st["pinned"]:
+                pin_btn.add_css_class("pinned")
+                pin_btn.set_tooltip_text("Pinned (click for Auto-Hide)")
+            else:
+                pin_btn.remove_css_class("pinned")
+                pin_btn.set_tooltip_text("Auto-Hide active (click to Pin)")
+
+        w_btn.connect(
+            "clicked",
+            lambda *_: (
+                st.__setitem__("width_idx", (st["width_idx"] + 1) % len(WIDTH_STEPS)),
+                st.__setitem__("width", WIDTH_STEPS[st["width_idx"]]),
+                st.__setitem__("visible", True),
+                _sync_handle(),
+            ),
+        )
+        pin_btn.connect(
+            "clicked",
+            lambda *_: (
+                st.__setitem__("pinned", not st["pinned"]),
+                st.__setitem__("visible", True),
+                _sync_handle(),
+            ),
+        )
+        min_btn.connect(
+            "clicked",
+            lambda *_: (
+                st.__setitem__("pinned", False),
+                st.__setitem__("visible", False),
+                _sync_handle(),
+            ),
+        )
+
+        win.set_visible(False)
+        edge_win.set_visible((not st["visible"]) and _right_edge_strip_enabled())
+        if st["visible"]:
+            _sync_handle()
+
+        _R_BTN_MASK = (
+            Gdk.ModifierType.BUTTON1_MASK
+            | Gdk.ModifierType.BUTTON2_MASK
+            | Gdk.ModifierType.BUTTON3_MASK
+            | Gdk.ModifierType.BUTTON4_MASK
+            | Gdk.ModifierType.BUTTON5_MASK
+        )
+
+        def _r_pointer_dragging(ctrl) -> bool:
+            try:
+                return bool(ctrl.get_current_event_state() & _R_BTN_MASK)
+            except Exception:
+                return False
+
+        def _cancel_right_hover_open():
+            if st.get("hover_open_timer"):
+                GLib.source_remove(st["hover_open_timer"])
+                st["hover_open_timer"] = 0
+
+        def _reveal_from_edge(*_):
+            _cancel_right_hover_open()
+            if not st["visible"]:
+                st["visible"] = True
+                st["pinned"] = False
+                st["entered_once"] = False
+                st["outside_ticks"] = 0
+                st["opened_at"] = time.monotonic()
+                _sync_handle()
+
+        def _on_edge_enter(ctrl, _x, _y):
+            if _r_pointer_dragging(ctrl):
+                _cancel_right_hover_open()
+                return
+            if not st["visible"] and not st.get("hover_open_timer"):
+                def _do_reveal():
+                    st["hover_open_timer"] = 0
+                    _reveal_from_edge()
+                    return False
+
+                st["hover_open_timer"] = GLib.timeout_add(140, _do_reveal)
+
+        def _on_edge_motion(ctrl, _x, _y):
+            if _r_pointer_dragging(ctrl):
+                _cancel_right_hover_open()
+
+        def _on_edge_leave(_ctrl):
+            _cancel_right_hover_open()
+
+        eclick = Gtk.GestureClick.new()
+        eclick.connect("pressed", _reveal_from_edge)
+        edge_strip.add_controller(eclick)
+        emotion = Gtk.EventControllerMotion.new()
+        emotion.connect("enter", _on_edge_enter)
+        emotion.connect("motion", _on_edge_motion)
+        emotion.connect("leave", _on_edge_leave)
+        edge_strip.add_controller(emotion)
+
+        # Persistent 24/7 auto-hide watchdog: reconciles live Hyprland awcopilot visibility
+        # AND auto-minimizes whenever >= 1.5s elapsed AND (another window took focus OR
+        # cursor stays outside right rail for >= 360ms).
+        def _watch_autohide() -> bool:
+            try:
+                live = _awconnect_client_info()
+                live_open = bool(live and int((live.get("workspace") or {}).get("id", -1)) >= 0)
+                if live_open and not st["visible"]:
+                    # Re-sync if awcopilot appeared externally or after a restart
+                    st["visible"] = True
+                    st["pinned"] = False
+                    st["entered_once"] = False
+                    st["outside_ticks"] = 0
+                    st["opened_at"] = time.monotonic()
+                    edge_win.set_visible(False)
+                    return True
+                if not live_open and st["visible"]:
+                    st["visible"] = False
+                    st["outside_ticks"] = 0
+                    edge_win.set_visible(_right_edge_strip_enabled())
+                    return True
+                if not st["visible"]:
+                    edge_win.set_visible(_right_edge_strip_enabled())
+                if st["pinned"] or not st["visible"]:
+                    st["outside_ticks"] = 0
+                    return True
+
+                pos = _hyprctl("cursorpos").strip()
+                cx = int(pos.split(",")[0].strip()) if "," in pos else 0
+                _, mx, _my, mw, _mh = _get_monitor_rect()
+                active_cls = ""
+                try:
+                    aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
+                    active_cls = str(aw.get("class") or "")
+                except Exception:
+                    pass
+                elapsed = time.monotonic() - float(st.get("opened_at") or 0.0)
+                decision, next_ticks, next_entered = _evaluate_right_rail_autohide(
+                    pinned=bool(st["pinned"]),
+                    visible=bool(st["visible"]),
+                    cursor_x=cx,
+                    mon_x=mx,
+                    mon_w=mw,
+                    panel_w=int(st["width"]),
+                    active_cls=active_cls,
+                    elapsed_s=elapsed,
+                    outside_ticks=int(st.get("outside_ticks") or 0),
+                    entered_once=bool(st.get("entered_once")),
+                )
+                st["outside_ticks"] = next_ticks
+                st["entered_once"] = next_entered
+                if decision:
+                    st["visible"] = False
+                    st["outside_ticks"] = 0
+                    _sync_handle()
+            except Exception:
+                pass
+            return True
+
+        GLib.timeout_add(180, _watch_autohide)
+
+        def _sig_toggle(_sn, _fr):
+            def _do():
+                if not st["visible"]:
+                    st["visible"] = True
+                    # Summon in Auto-Hide mode (pinned=False) with a 4s entry grace so it never
+                    # vanishes instantly AND cleanly auto-hides once your mouse leaves!
+                    st["pinned"] = False
+                    st["entered_once"] = False
+                    st["outside_ticks"] = 0
+                    st["opened_at"] = time.monotonic()
+                else:
+                    st["pinned"] = False
+                    st["visible"] = False
+                _sync_handle()
+                return False
+            GLib.idle_add(_do)
+
+        def _sig_cycle_w(_sn, _fr):
+            def _dc():
+                st["width_idx"] = (st["width_idx"] + 1) % len(WIDTH_STEPS)
+                st["width"] = WIDTH_STEPS[st["width_idx"]]
+                st["visible"] = True
+                _sync_handle()
+                return False
+            GLib.idle_add(_dc)
+
+        signal.signal(signal.SIGUSR1, _sig_toggle)
+        signal.signal(signal.SIGUSR2, _sig_cycle_w)
+
+        # Geometry lock + Fairy Decision Card ("Aither nudge") unclip guard!
+        def _guard_geometry() -> bool:
+            if st["visible"]:
+                try:
+                    clients = json.loads(_hyprctl("clients", "-j") or "[]")
+                    mon_name, mx, my, mw, mh = _get_monitor_rect()
+                    top_h = _get_top_reserved(mon_name)
+                    want_x, ry, _, rh = _compute_right_panel_geometry(
+                        mx, my, mw, mh, st["width"], top_h, BOTTOM_DOCK_H
+                    )
+                    for c in clients:
+                        cls = str(c.get("class") or "")
+                        title = str(c.get("title") or "")
+                        addr = str(c.get("address") or "")
+                        if _is_awconnect_class(cls):
+                            if title.startswith("chrome-extension://"):
+                                _place_awconnect(st["width"], visible=True, pinned=st["pinned"], monitor_name=mon_name)
+                                continue
+                            at = c.get("at") or [0, 0]
+                            sz = c.get("size") or [0, 0]
+                            if abs(int(at[0]) - want_x) > 2 or abs(int(at[1]) - ry) > 2 or abs(int(sz[1]) - rh) > 4:
+                                _place_awconnect(st["width"], visible=True, pinned=st["pinned"], monitor_name=mon_name)
+                        elif cls == "Desk" and "nudge" in title.lower():
+                            at = c.get("at") or [0, 0]
+                            sz = c.get("size") or [0, 0]
+                            cx, cy = int(at[0]), int(at[1])
+                            cw = int(sz[0])
+                            max_x = max(mx + 260, want_x - cw - 14)
+                            if cx > max_x:
+                                _hyprctl(
+                                    "--batch",
+                                    f"dispatch movewindowpixel exact {max_x} {max(my + top_h + 12, cy)},address:{addr};"
+                                    f"dispatch alterzorder top,address:{addr}",
+                                )
+                            else:
+                                _hyprctl("dispatch", "alterzorder", f"top,address:{addr}")
+                        elif cls == "Desk" and ("spirit" in title.lower() or "swarm" in title.lower()):
+                            _hyprctl("dispatch", "alterzorder", f"top,address:{addr}")
+                        elif cls in ("Desk", "desk") and "aither browser" in title.lower():
+                            if (c.get("workspace") or {}).get("id", 0) > 0:
+                                _hyprctl("dispatch", "movetoworkspacesilent", f"special:awdesk-browser,address:{addr}")
+                except Exception:
+                    pass
+            return True
+
+        GLib.timeout_add(850, _guard_geometry)
+
+        win.present()
+        edge_win.present()
+        _sync_handle()
+
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    finally:
+        if RIGHT_HANDLE_PID_FILE.is_file() and RIGHT_HANDLE_PID_FILE.read_text().strip() == str(os.getpid()):
+            RIGHT_HANDLE_PID_FILE.unlink(missing_ok=True)
+    return 0
+
+
+# =============================================================================
+# 3. BOTTOM REAL AITHERIUM.COM/OS TASKBAR (Literal app.aitherium.com/embed/taskbar?host=awnix!)
+#    + Loopback-only (127.0.0.1:47935) Hyprland Open-Windows Bridge so the REAL
+#      aitherium.com/os <Taskbar/> shows & controls every open native Linux window!
+# =============================================================================
+def _start_window_bridge() -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    def _list_windows() -> List[Dict[str, Any]]:
+        try:
+            clients = json.loads(_hyprctl("clients", "-j") or "[]")
+            active = json.loads(_hyprctl("activewindow", "-j") or "{}")
+            active_addr = str(active.get("address") or "")
+            out: List[Dict[str, Any]] = []
+            for c in clients:
+                cls_name = str(c.get("class") or "")
+                title = str(c.get("title") or cls_name or "window").strip()
+                ws_id = (c.get("workspace") or {}).get("id", 0)
+                if _is_awconnect_class(cls_name) or cls_name == TASKBAR_CLASS or cls_name == "Desk":
+                    continue
+                if ws_id < 0:
+                    continue
+                addr = str(c.get("address") or "")
+                out.append({
+                    "address": addr,
+                    "class": cls_name,
+                    "title": title,
+                    "workspace": ws_id,
+                    "focused": addr == active_addr,
+                })
+            return out[:12]
+        except Exception:
+            return []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def _cors(self):
+            origin = self.headers.get("Origin") or ""
+            allow = origin if origin in ("https://app.aitherium.com", "https://aitherium.com", "http://127.0.0.1:3000") else "https://app.aitherium.com"
+            self.send_header("Access-Control-Allow-Origin", allow)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self._cors()
+            self.end_headers()
+
+        def do_GET(self):
+            if self.path.split("?", 1)[0] == "/windows":
+                body = json.dumps({"ok": True, "windows": _list_windows()}).encode("utf-8")
+                self.send_response(200)
+                self._cors()
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self._cors()
+            self.end_headers()
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(min(ln, 4096)) if ln > 0 else b"{}"
+            try:
+                data = json.loads(raw.decode("utf-8", errors="replace"))
+            except Exception:
+                data = {}
+            path = self.path.split("?", 1)[0]
+            addr = str(data.get("address") or "")
+            if path == "/focus" and addr.startswith("0x"):
+                _hyprctl("dispatch", "focuswindow", f"address:{addr}")
+            elif path == "/close" and addr.startswith("0x"):
+                _hyprctl("dispatch", "closewindow", f"address:{addr}")
+            elif path == "/cmd":
+                act = str(data.get("action") or "")
+                if act == "record":
+                    _launch("awnix-record")
+                elif act == "radial":
+                    _launch("awnix-radial")
+                elif act == "toggle-left":
+                    _signal_pid(LEFT_PID_FILE, signal.SIGUSR1)
+                elif act == "toggle-right":
+                    _signal_pid(RIGHT_HANDLE_PID_FILE, signal.SIGUSR1)
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self._cors()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def _serve():
+        try:
+            ThreadingHTTPServer.allow_reuse_address = True
+            srv = ThreadingHTTPServer(("127.0.0.1", WIN_BRIDGE_PORT), _Handler)
+            srv.serve_forever()
+        except Exception:
+            pass
+
+    threading.Thread(target=_serve, daemon=True).start()
+
+
+def _run_bottom_dock() -> int:
+    DOCK_PID_FILE.write_text(str(os.getpid()))
+    _start_window_bridge()
+    _toggle_plain_bottom_waybar(False)
+    stop_flag = {"stop": False}
+
+    def _on_term(_s, _f):
+        stop_flag["stop"] = True
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
+
+    try:
+        info = _taskbar_client_info()
+        if not info:
+            subprocess.Popen(
+                [*_chromium_base_cmd(for_awconnect=False), f"--app={TASKBAR_URL}"],
+                env=_hypr_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            for _ in range(30):
+                if stop_flag["stop"]:
+                    return 0
+                time.sleep(0.15)
+                info = _taskbar_client_info()
+                if info:
+                    break
+
+        last_open: Optional[bool] = None
+        last_geom: Tuple[int, int, int, int] = (0, 0, 0, 0)
+        last_wb_sweep = 0.0
+        last_nudge_snap = 0.0
+        open_box: Tuple[int, int, int, int] = (0, 0, 0, 0)
+
+        def _snap_nudge_to_fairy(mw: int, mh: int, left_r: int, top_h: int) -> None:
+            """Keep Desk's 'Aither nudge' decision card docked directly beneath the fairy / speech bubble."""
+            try:
+                clients = json.loads(_hyprctl("clients", "-j") or "[]")
+            except Exception:
+                return
+            nudges = []
+            fairy_rect = None
+            for c in clients:
+                cls = str(c.get("class") or "")
+                ttl = str(c.get("title") or "").lower()
+                if cls not in ("Desk", "desk"):
+                    continue
+                if "nudge" in ttl:
+                    nudges.append(c)
+                elif any(k in ttl for k in ("pinned fairy", "aither spirit", "aither orb", "aither")):
+                    at = c.get("at") or [0, 0]
+                    sz = c.get("size") or [0, 0]
+                    if int(sz[0]) > 0 and int(sz[1]) > 0:
+                        fairy_rect = (int(at[0]), int(at[1]), int(sz[0]), int(sz[1]))
+            if not nudges:
+                return
+            # Also check live fairy speech bubble layer so the card attaches directly below it
+            bubble_rect = None
+            try:
+                layers = json.loads(_hyprctl("layers", "-j") or "{}")
+                for _mon, v in layers.items():
+                    for _lvl, arr in (v.get("levels") or {}).items():
+                        for l in arr or []:
+                            if "fairy-bubble" in str(l.get("namespace") or ""):
+                                bubble_rect = (int(l.get("x", 0)), int(l.get("y", 0)), int(l.get("w", 0)), int(l.get("h", 0)))
+                                break
+            except Exception:
+                pass
+            for nc in nudges:
+                n_addr = str(nc.get("address") or "")
+                nat = nc.get("at") or [0, 0]
+                nsz = nc.get("size") or [340, 320]
+                nw, nh = max(240, int(nsz[0])), max(160, int(nsz[1]))
+                if bubble_rect and bubble_rect[2] > 0:
+                    bx, by, bw, bh = bubble_rect
+                    want_x = bx + bw - nw
+                    want_y = by + bh + 8
+                elif fairy_rect:
+                    fx, fy, fw, fh = fairy_rect
+                    want_x = fx - nw - 12 if fx > mw // 2 else fx + fw + 12
+                    want_y = fy + 24
+                else:
+                    want_x = mw - nw - 24
+                    want_y = top_h + 16
+                want_x = max(left_r + 12, min(mw - nw - 12, want_x))
+                want_y = max(top_h + 12, min(mh - BOTTOM_DOCK_H - nh - 12, want_y))
+                if abs(int(nat[0]) - want_x) > 12 or abs(int(nat[1]) - want_y) > 12:
+                    _hyprctl(
+                        "--batch",
+                        f"dispatch movewindowpixel exact {want_x} {want_y},address:{n_addr};"
+                        f"dispatch alterzorder top,address:{n_addr}",
+                    )
+
+        while not stop_flag["stop"]:
+            now_mono = time.monotonic()
+            if (now_mono - last_wb_sweep) >= 5.0:
+                last_wb_sweep = now_mono
+                _toggle_plain_bottom_waybar(False)
+            if (now_mono - last_nudge_snap) >= 0.45:
+                last_nudge_snap = now_mono
+                _, _mw, _mh = _get_monitor_logical()
+                _lr, _th, _, _ = _get_monitor_reserved()
+                _snap_nudge_to_fairy(_mw, _mh, _lr, _th)
+            info = _taskbar_client_info()
+            if not info:
+                subprocess.Popen(
+                    [*_chromium_base_cmd(for_awconnect=False), "--force-dark-mode", f"--app={TASKBAR_URL}"],
+                    env=_hypr_env(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                time.sleep(1.5)
+                continue
+
+            addr = str(info.get("address") or "")
+            title = str(info.get("title") or "").strip()
+            _, mw, mh = _get_monitor_logical()
+
+            is_open = (title == "Aither taskbar · open")
+            left_r, top_h, _right_r, _bot_r = _get_monitor_reserved()
+            # Keep popovers cleanly ABOVE the bottom dock/MMO hotbar and RIGHT of the left rail
+            # so neither Layer.TOP bar clips the Ai Apps sheet or pushes it off the bottom edge!
+            usable_h = max(320, mh - top_h - BOTTOM_DOCK_H - 18)
+            min_x = left_r + 8 if left_r > 0 else 8
+            if is_open:
+                if not last_open or open_box[2] == 0:
+                    cx = mw - 80
+                    try:
+                        pos = _hyprctl("cursorpos").strip()
+                        if "," in pos:
+                            cx = int(pos.split(",")[0].strip())
+                    except Exception:
+                        pass
+                    if cx >= int(mw * 0.62):
+                        # Bottom-right: Calendar / Tray / Notifications / User menu
+                        pw = min(380, max(280, mw - min_x - 16))
+                        ph = min(520, usable_h)
+                        px = max(min_x, mw - pw - 8)
+                    elif cx <= int(mw * 0.42):
+                        # Bottom-left: Ai Start / App Launcher opens UPWARD above the dock & clear of left rail
+                        pw = min(560, max(360, mw - min_x - 24))
+                        ph = min(680, usable_h)
+                        px = min_x
+                    else:
+                        pw = min(560, max(360, mw - min_x - 24))
+                        ph = min(560, usable_h)
+                        px = max(min_x, min(mw - pw - 8, cx - pw // 2))
+                    py = max(top_h + 8, mh - BOTTOM_DOCK_H - ph - 8)
+                    open_box = (px, py, pw, ph)
+                wx, wy, ww, wh = open_box
+            else:
+                open_box = (0, 0, 0, 0)
+                wx, wy, ww, wh = (0, mh - BOTTOM_DOCK_H, mw, BOTTOM_DOCK_H)
+            want_geom = (wx, wy, ww, wh)
+
+            at = info.get("at") or [0, 0]
+            sz = info.get("size") or [0, 0]
+            drifted = (
+                abs(int(at[0]) - wx) > 2
+                or abs(int(at[1]) - wy) > 2
+                or abs(int(sz[0]) - ww) > 4
+                or abs(int(sz[1]) - wh) > 4
+            )
+            need_pin = not info.get("pinned")
+            need_float = not info.get("floating")
+
+            if is_open != last_open or want_geom != last_geom or drifted or need_pin or need_float:
+                cmds = []
+                if need_float:
+                    cmds.append(f"dispatch setfloating address:{addr}")
+                if need_pin:
+                    cmds.append(f"dispatch pin address:{addr}")
+                # Move UP first, then resize, then re-pin coordinates so Hyprland never expands downward off-screen!
+                cmds.append(f"dispatch movewindowpixel exact {wx} {wy},address:{addr}")
+                cmds.append(f"dispatch resizewindowpixel exact {ww} {wh},address:{addr}")
+                cmds.append(f"dispatch movewindowpixel exact {wx} {wy},address:{addr}")
+                if is_open:
+                    cmds.append(f"dispatch alterzorder top,address:{addr}")
+                _hyprctl("--batch", ";".join(cmds))
+                mons = json.loads(_hyprctl("monitors", "-j") or "[]")
+                cur_res = (mons[0].get("reserved") if mons else None) or [0, 0, 0, 0]
+                if int(cur_res[3]) != BOTTOM_DOCK_H:
+                    _set_edges_reserve(int(cur_res[2]), BOTTOM_DOCK_H)
+                last_open = is_open
+                last_geom = want_geom
+
+            time.sleep(0.18)
+    finally:
+        if DOCK_PID_FILE.is_file() and DOCK_PID_FILE.read_text().strip() == str(os.getpid()):
+            DOCK_PID_FILE.unlink(missing_ok=True)
+    return 0
+
+
+# =============================================================================
+# 4. TOP-RIGHT PULL-DOWN HEALTH METRICS POPOUT (Compact Card, Zero Redundant Spirits Sidebar!)
+# =============================================================================
+def _run_hud_drawer(initial_tab: str = "system") -> int:
+    Gtk, Gdk, GdkPixbuf, Gio, GLib, ls = _init_gtk()
+    RIGHT_PID_FILE.write_text(str(os.getpid()))
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.shell.hud.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a):
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("Aither Health Popout")
+        win.set_decorated(False)
+        win.set_default_size(380, 500)
+
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(win)
+            ls.set_namespace(win, "awnix-shell-hud")
+            ls.set_layer(win, ls.Layer.OVERLAY)
+            # True top-bar dropdown: ignore exclusive zones (-1) and sit FLUSH at y=30px
+            # directly beneath the clicked top-bar telemetry pill (zero floating gap!).
+            ls.set_exclusive_zone(win, -1)
+            ls.set_anchor(win, ls.Edge.TOP, True)
+            ls.set_anchor(win, ls.Edge.RIGHT, True)
+            ls.set_margin(win, ls.Edge.TOP, 30)
+            # Center dropdown directly beneath the clicked top-bar pill (fallback right=180)
+            drop_right = 180
+            try:
+                _, mw, _ = _get_monitor_logical()
+                pos = _hyprctl("cursorpos").strip()
+                if "," in pos and mw > 420:
+                    cx = int(pos.split(",")[0].strip())
+                    drop_right = max(12, min(mw - 400, mw - cx - 190))
+            except Exception:
+                pass
+            ls.set_margin(win, ls.Edge.RIGHT, drop_right)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
+
+        # Escape closes the pull-down popout immediately
+        key_ctrl = Gtk.EventControllerKey()
+        def _on_key(_ctrl, keyval, _keycode, _state):
+            if keyval == Gdk.KEY_Escape:
+                win.close()
+                return True
+            return False
+        key_ctrl.connect("key-pressed", _on_key)
+        win.add_controller(key_ctrl)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        root.add_css_class("rail-right")
+        root.set_size_request(380, 480)
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        hdr_lbl = Gtk.Label()
+        hdr_lbl.set_markup("<b>✦ Health &amp; Telemetry</b> <span foreground='#00E5FF' size='small'>● awnix0</span>")
+        hdr_lbl.set_xalign(0.0)
+        hdr_lbl.set_hexpand(True)
+        x_btn = Gtk.Button(label="✕")
+        x_btn.add_css_class("nav-btn")
+        x_btn.set_tooltip_text("Close (Esc)")
+        x_btn.connect("clicked", lambda *_: win.close())
+        top.append(hdr_lbl)
+        top.append(x_btn)
+        root.append(top)
+
+        tabs_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        tabs_box.set_homogeneous(True)
+        stack = Gtk.Stack()
+        stack.set_vexpand(True)
+        tab_btns: Dict[str, Gtk.Button] = {}
+
+        def _select_tab(tid: str):
+            stack.set_visible_child_name(tid)
+            for k, b in tab_btns.items():
+                if k == tid:
+                    b.add_css_class("active")
+                else:
+                    b.remove_css_class("active")
+
+        # Consolidated Health Metrics + Scratch Notes only (redundant Spirits tab removed)
+        for tid, tlabel in (("system", "Health Metrics"), ("notes", "Notes")):
+            b = Gtk.Button(label=tlabel)
+            b.add_css_class("tab-btn")
+            b.connect("clicked", lambda *_, t=tid: _select_tab(t))
+            tabs_box.append(b)
+            tab_btns[tid] = b
+        root.append(tabs_box)
+
+        # ---- HEALTH METRICS TAB ----
+        sys_scroll = Gtk.ScrolledWindow()
+        sys_scroll.set_vexpand(True)
+        sys_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        hw_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        hw_card.add_css_class("card")
+        hw_lbl = Gtk.Label(label="Reading Linux /proc & RTX 5070…")
+        hw_lbl.set_xalign(0.0)
+        hw_lbl.set_wrap(True)
+        hw_lbl.add_css_class("mono")
+        hw_card.append(hw_lbl)
+        sys_box.append(hw_card)
+
+        # Quick System Tray controls (moved off top-bar text bloat into this flush dropdown)
+        tray_row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        tray_row1.set_homogeneous(True)
+        for lbl, tip, cmd in (
+            ("❯ Ask", "Quick Ask / Command Palette", "awnix-palette"),
+            ("📋 Clip", "Clipboard History", "awnix-clipboard"),
+            ("👁 Vision", "Screen Region Vision", "/home/wzns/.local/bin/awnix-vision region"),
+            ("🎨 Theme", "DarkGlass Theme Picker", "awnix-theme"),
+        ):
+            tb = Gtk.Button(label=lbl)
+            tb.add_css_class("nav-btn")
+            tb.set_tooltip_text(tip)
+            tb.connect("clicked", lambda *_, c=cmd: _launch(c))
+            tray_row1.append(tb)
+        sys_box.append(tray_row1)
+
+        act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        act_row.set_homogeneous(True)
+        btn_model = Gtk.Button(label="⚡ Model Lane")
+        btn_model.add_css_class("nav-btn")
+        btn_model.set_tooltip_text("Open Local Model Engine Swapper (:9444)")
+        btn_model.connect("clicked", lambda *_: _launch("chromium-browser --app=http://127.0.0.1:9444/"))
+        btn_pulse = Gtk.Button(label="♥ Full Pulse")
+        btn_pulse.add_css_class("nav-btn")
+        btn_pulse.set_tooltip_text("Drop down live pulse.aitherium.com metrics")
+        btn_pulse.connect("clicked", lambda *_: (win.close(), _launch("/home/wzns/.local/bin/awnix-shell-mode fleet-drop")))
+        btn_layout = Gtk.Button(label="⇄ Minimal/Desk")
+        btn_layout.add_css_class("nav-btn")
+        btn_layout.set_tooltip_text("Toggle Full Desktop / Minimal Mode (Super+Shift+A)")
+        btn_layout.connect("clicked", lambda *_: _launch("/home/wzns/.local/bin/aither-desktop toggle-layout"))
+        act_row.append(btn_model)
+        act_row.append(btn_pulse)
+        act_row.append(btn_layout)
+        sys_box.append(act_row)
+
+        fleet_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        fleet_card.add_css_class("card")
+        fleet_lbl = Gtk.Label(label="Querying pulse.aitherium.com…")
+        fleet_lbl.set_xalign(0.0)
+        fleet_lbl.set_wrap(True)
+        fleet_lbl.add_css_class("mono")
+        fleet_card.append(fleet_lbl)
+        sys_box.append(fleet_card)
+
+        proc_hdr = Gtk.Label(label="TOP PROCESSES (/proc)")
+        proc_hdr.set_xalign(0.0)
+        proc_hdr.add_css_class("section-hdr")
+        sys_box.append(proc_hdr)
+        proc_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        sys_box.append(proc_list)
+
+        def _refresh_sys() -> bool:
+            def _bg():
+                snap = _read_linux_system_snapshot()
+                pulse = _fetch_fleet_pulse()
+                GLib.idle_add(_paint, snap, pulse)
+
+            def _paint(snap, pulse):
+                def _dot(ok: bool, name: str) -> str:
+                    c = "#4ADE80" if ok else "#64748B"
+                    return f"<span foreground='{c}'>●</span>{name}"
+                svc_line = "  ".join([
+                    _dot(snap["node_ok"], "Node"),
+                    _dot(snap["model_ok"], "LLM"),
+                    _dot(snap["voice_ok"], "Voice"),
+                    _dot(snap["rc_ok"], "RC"),
+                    _dot(snap["awsh_ok"], "awsh"),
+                ])
+                hw_lbl.set_markup(
+                    f"<b>HOST HEALTH · awnix0</b>\n"
+                    f"GPU: <span foreground='#4ADE80'>{snap['gpu_name']}</span>  {snap['vram_used_mb']}/{snap['vram_tot_mb']} MiB  {snap['gpu_util']}%  {snap['gpu_temp']}°C\n"
+                    f"RAM: <b>{snap['ram_used_gb']}/{snap['ram_tot_gb']} GB</b> ({snap['ram_pct']}%)   Load: <span foreground='#00E5FF'>{snap['load']}</span>\n"
+                    f"Power: {snap['bat_pct'] or 'AC'}   Services: {svc_line}"
+                )
+                hosts = pulse.get("hosts") or []
+                if hosts:
+                    lines = ["<b>FLEET PULSE (LIVE)</b>"]
+                    for h in hosts:
+                        if not isinstance(h, dict):
+                            continue
+                        col = "#4ADE80" if not h.get("stale") else "#F59E0B"
+                        lines.append(
+                            f"<span foreground='{col}'>●</span> <b>{h.get('host')}</b> "
+                            f"{h.get('units_active','?')}/{h.get('units_total','?')} up · "
+                            f"fail {h.get('failed',0)} · {h.get('age_s','?')}s ago"
+                        )
+                    fleet_lbl.set_markup("\n".join(lines))
+                else:
+                    fleet_lbl.set_text(f"Fleet Pulse: {pulse.get('error', 'unreachable')}")
+                ch = proc_list.get_first_child()
+                while ch is not None:
+                    nxt = ch.get_next_sibling()
+                    proc_list.remove(ch)
+                    ch = nxt
+                for p in snap["procs"][:10]:
+                    pl = Gtk.Label(label=f"{p['pid']:>6}  {p['cpu']:>4}%  {p['mb']:>4}M  {p['comm']}")
+                    pl.set_xalign(0.0)
+                    pl.add_css_class("mono")
+                    proc_list.append(pl)
+                return False
+
+            threading.Thread(target=_bg, daemon=True).start()
+            return True
+
+        _refresh_sys()
+        GLib.timeout_add_seconds(5, _refresh_sys)
+        sys_scroll.set_child(sys_box)
+        stack.add_named(sys_scroll, "system")
+
+        # ---- NOTES TAB ----
+        notes_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        n_scroll = Gtk.ScrolledWindow()
+        n_scroll.set_vexpand(True)
+        n_tv = Gtk.TextView()
+        n_tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        n_buf = n_tv.get_buffer()
+        NOTES_PATH.parent.mkdir(parents=True, exist_ok=True)
+        if NOTES_PATH.is_file():
+            n_buf.set_text(NOTES_PATH.read_text(encoding="utf-8", errors="replace"))
+        n_scroll.set_child(n_tv)
+        notes_box.append(n_scroll)
+        n_buf.connect("changed", lambda *_: NOTES_PATH.write_text(n_buf.get_text(*n_buf.get_bounds(), True), encoding="utf-8"))
+        stack.add_named(notes_box, "notes")
+
+        root.append(stack)
+        _select_tab("notes" if initial_tab == "notes" else "system")
+        win.set_child(root)
+        win.present()
+
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    finally:
+        if RIGHT_PID_FILE.is_file() and RIGHT_PID_FILE.read_text().strip() == str(os.getpid()):
+            RIGHT_PID_FILE.unlink(missing_ok=True)
+    return 0
+
+
+def _toggle_pulse_dropdown() -> int:
+    """Toggle Fleet Pulse (pulse.aitherium.com) as a flush top-bar dropdown directly under the top Waybar (y=30)."""
+    PULSE_CLS = "chrome-pulse.aitherium.com__-Default"
+    existing = _find_client_by_class(PULSE_CLS)
+    if existing:
+        addr = str(existing.get("address") or "")
+        if addr:
+            _hyprctl("dispatch", "closewindow", f"address:{addr}")
+        return 0
+    _, mw, mh = _get_monitor_logical()
+    pw = min(560, max(420, mw - 300))
+    ph = min(720, max(420, mh - 110))
+    px = max(256, mw - pw - 16)
+    try:
+        pos = _hyprctl("cursorpos").strip()
+        if "," in pos:
+            cx = int(pos.split(",")[0].strip())
+            px = max(256, min(mw - pw - 12, cx - pw // 2))
+    except Exception:
+        pass
+    py = 30  # Flush directly beneath the 30px top Waybar
+    subprocess.Popen(
+        [*_chromium_base_cmd(for_awconnect=False), "--force-dark-mode", "--app=https://pulse.aitherium.com/"],
+        env=_hypr_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    for _ in range(40):
+        time.sleep(0.12)
+        c = _find_client_by_class(PULSE_CLS)
+        if c and c.get("address"):
+            addr = str(c["address"])
+            _hyprctl(
+                "--batch",
+                f"dispatch setfloating address:{addr};"
+                f"dispatch pin address:{addr};"
+                f"dispatch movewindowpixel exact {px} {py},address:{addr};"
+                f"dispatch resizewindowpixel exact {pw} {ph},address:{addr};"
+                f"dispatch movewindowpixel exact {px} {py},address:{addr};"
+                f"dispatch alterzorder top,address:{addr}",
+            )
+            return 0
+    return 0
+
+
+def _signal_pid(pf: Path, sig: int = signal.SIGUSR1) -> None:
+    pid = _pid_alive(pf)
+    if pid is not None:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+def _spawn_self(arg: str) -> None:
+    subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), arg],
+        env=_hypr_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def _cmd_on() -> int:
+    CFG_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text("shell")
+    _kill_pidfile(RIGHT_PID_FILE)
+    _toggle_plain_bottom_waybar(False)
+    if _pid_alive(DOCK_PID_FILE) is None:
+        _spawn_self("--bottom-dock")
+    if _pid_alive(LEFT_PID_FILE) is None:
+        _spawn_self("--left-rail")
+    if _pid_alive(RIGHT_HANDLE_PID_FILE) is None:
+        _spawn_self("--right-handle")
+    if _pid_alive(RT_DIR / "awnix-mmo-hotbar.pid") is None:
+        _launch("awnix-mmo-hotbar")
+    return 0
+
+
+def _cmd_off() -> int:
+    CFG_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text("desktop")
+    _kill_pidfile(LEFT_PID_FILE)
+    _kill_pidfile(RIGHT_HANDLE_PID_FILE)
+    _kill_pidfile(RIGHT_PID_FILE)
+    _kill_pidfile(DOCK_PID_FILE)
+    _kill_pidfile(RT_DIR / "awnix-mmo-hotbar.pid")
+    _close_awconnect_completely()
+    _toggle_plain_bottom_waybar(True)
+    return 0
+
+
+def _cmd_restore() -> int:
+    """Restore persisted shell mode across reboots (called from Hyprland exec-once)."""
+    want = STATE_FILE.read_text().strip() if STATE_FILE.is_file() else "shell"
+    if want == "shell":
+        return _cmd_on()
+    return 0
+
+
+def _self_test() -> int:
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    snap = _read_linux_system_snapshot()
+    assert snap["ram_tot_gb"] > 0
+    assert len(snap["procs"]) >= 3
+    print(
+        f"awnix-shell-mode --self-test: PASS "
+        f"(RAM {snap['ram_used_gb']}/{snap['ram_tot_gb']}GB, GPU {snap['gpu_name']} {snap['vram_used_mb']}/{snap['vram_tot_mb']}M, procs={len(snap['procs'])})"
+    )
+    return 0
+
+
+def _run_user_hub_popup() -> int:
+    """Obsidian DarkGlass popup anchored above the bottom-right DAVID taskbar button."""
+    Gtk, Gdk, GdkPixbuf, Gio, GLib, ls = _init_gtk()
+    import gi
+    gi.require_version("Pango", "1.0")
+    from gi.repository import Pango  # type: ignore
+
+    USER_HUB_PID_FILE.write_text(str(os.getpid()))
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.shell.userhub.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a):
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("Aither User Hub")
+        win.set_decorated(False)
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(win)
+            ls.set_namespace(win, "awnix-user-hub")
+            ls.set_layer(win, ls.Layer.OVERLAY)
+            ls.set_anchor(win, ls.Edge.TOP, True)
+            ls.set_anchor(win, ls.Edge.BOTTOM, True)
+            ls.set_anchor(win, ls.Edge.LEFT, True)
+            ls.set_anchor(win, ls.Edge.RIGHT, True)
+            ls.set_exclusive_zone(win, -1)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.EXCLUSIVE)
+
+        user_email = _signed_in_email()
+        user_name = user_email.split("@", 1)[0].capitalize() if "@" in user_email else "David"
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.add_css_class("user-card")
+        card.set_size_request(280, -1)
+        card.set_margin_top(2)
+        card.set_margin_bottom(2)
+        card.set_margin_start(2)
+        card.set_margin_end(2)
+
+        acct_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        acct_lbl = Gtk.Label()
+        acct_lbl.set_xalign(0.0)
+        acct_lbl.set_hexpand(True)
+        acct_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        acct_lbl.set_markup(
+            f"<span foreground='#34D399'>●</span> <b>{GLib.markup_escape_text(user_name)}</b> "
+            f"<span foreground='#64748B' size='small'>{GLib.markup_escape_text(user_email)}</span>"
+        )
+        acct_row.append(acct_lbl)
+        card.append(acct_row)
+
+        ugrid = Gtk.Grid(column_spacing=6, row_spacing=6)
+        ugrid.set_column_homogeneous(True)
+        ugrid.set_hexpand(True)
+
+        def _hub_btn(label_s: str, lcmd: str, rcmd: str = "", tip: str = ""):
+            ub = Gtk.Button(label=label_s)
+            ub.set_hexpand(True)
+            ub.add_css_class("user-action-btn")
+            if tip:
+                ub.set_tooltip_text(tip)
+            ub.connect("clicked", lambda *_, c=lcmd: (_launch(c), a.quit()))
+            if rcmd:
+                urc = Gtk.GestureClick.new()
+                urc.set_button(3)
+                urc.connect("pressed", lambda _g, _n, _x, _y, c=rcmd: (_launch(c), a.quit()))
+                ub.add_controller(urc)
+            return ub
+
+        ugrid.attach(
+            _hub_btn(
+                "Profile",
+                "chromium-browser --ozone-platform=wayland --app=https://app.aitherium.com/workspace/settings?embed=1",
+                "chromium-browser --ozone-platform=wayland --app=http://127.0.0.1:9446/decisions",
+                "Left-click: Profile & Account · Right-click: Decisions Inbox",
+            ),
+            0, 0, 1, 1,
+        )
+        ugrid.attach(
+            _hub_btn(
+                "Settings",
+                "/home/wzns/.local/bin/awnix-console-app",
+                "foot --app-id=awnix-awsettings --title=awSettings -e bash -lc '/usr/local/bin/awsettings status; exec bash'",
+                "Left-click: Control Center (:9444) · Right-click: awSettings CLI",
+            ),
+            1, 0, 1, 1,
+        )
+        ugrid.attach(
+            _hub_btn(
+                "Telemetry",
+                "/home/wzns/.local/bin/awnix-shell-mode system",
+                "chromium-browser --ozone-platform=wayland --app=https://pulse.aitherium.com/",
+                "Left-click: Local GPU/VRAM HUD · Right-click: Fleet Pulse",
+            ),
+            0, 1, 1, 1,
+        )
+        ugrid.attach(
+            _hub_btn(
+                "Command",
+                "/home/wzns/.local/bin/awnix-mission-control",
+                "/home/wzns/.local/bin/awnix-shell-mode copilot",
+                "Left-click: Command Center (:9446) · Right-click: Toggle awcopilot",
+            ),
+            1, 1, 1, 1,
+        )
+        card.append(ugrid)
+
+        key_ctrl = Gtk.EventControllerKey.new()
+        key_ctrl.connect("key-pressed", lambda _c, keyval, _kc, _st: (a.quit(), True)[1] if keyval == Gdk.KEY_Escape else False)
+        win.add_controller(key_ctrl)
+
+        # Auto-dismiss when clicking anywhere outside the User Hub card
+        backdrop = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        backdrop.set_hexpand(True)
+        backdrop.set_vexpand(True)
+        card.set_halign(Gtk.Align.END)
+        card.set_valign(Gtk.Align.START)
+        card.set_margin_top(34)
+        card.set_margin_end(48)
+        card_click = Gtk.GestureClick.new()
+        card_click.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
+        card_click.connect("pressed", lambda g, _n, _x, _y: g.set_state(Gtk.EventSequenceState.CLAIMED))
+        card.add_controller(card_click)
+        bg_click = Gtk.GestureClick.new()
+        bg_click.connect("pressed", lambda *_: a.quit())
+        backdrop.add_controller(bg_click)
+        backdrop.append(card)
+        win.set_child(backdrop)
+        win.present()
+
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    finally:
+        if USER_HUB_PID_FILE.is_file() and USER_HUB_PID_FILE.read_text().strip() == str(os.getpid()):
+            USER_HUB_PID_FILE.unlink(missing_ok=True)
+    return 0
+
+
+def _wpctl_list_devices() -> Tuple[List[Tuple[str, str, bool]], List[Tuple[str, str, bool]]]:
+    """Parse PipeWire sinks and sources from `wpctl status` -> [(id, name, is_default)]."""
+    sinks: List[Tuple[str, str, bool]] = []
+    sources: List[Tuple[str, str, bool]] = []
+    try:
+        out = subprocess.check_output(["wpctl", "status"], text=True, stderr=subprocess.DEVNULL, timeout=2.0)
+        section = ""
+        in_audio = False
+        for raw in out.splitlines():
+            s = raw.strip()
+            if s.startswith("Audio"):
+                in_audio = True
+                continue
+            if s.startswith("Video") or s.startswith("Settings"):
+                in_audio = False
+                continue
+            if not in_audio:
+                continue
+            if "Sinks:" in s:
+                section = "sinks"
+                continue
+            if "Sources:" in s:
+                section = "sources"
+                continue
+            if s.endswith(":") and any(k in s for k in ("Devices:", "Filters:", "Streams:", "Endpoints:")):
+                section = ""
+                continue
+            if section in ("sinks", "sources"):
+                cleaned = s.lstrip("│├└─ ").strip()
+                is_def = cleaned.startswith("*")
+                cleaned = cleaned.lstrip("* ").strip()
+                if "." in cleaned:
+                    dev_id, rest = cleaned.split(".", 1)
+                    dev_id = dev_id.strip()
+                    if dev_id.isdigit():
+                        name = rest.split("[vol:", 1)[0].strip()
+                        if section == "sinks":
+                            sinks.append((dev_id, name, is_def))
+                        else:
+                            sources.append((dev_id, name, is_def))
+    except Exception:
+        pass
+    return sinks, sources
+
+
+def _wpctl_vol(target: str) -> Tuple[int, bool]:
+    try:
+        out = subprocess.check_output(["wpctl", "get-volume", target], text=True, stderr=subprocess.DEVNULL, timeout=1.5).strip()
+        muted = "MUTED" in out.upper()
+        parts = out.split()
+        pct = int(round(float(parts[1]) * 100)) if len(parts) >= 2 else 50
+        return max(0, min(150, pct)), muted
+    except Exception:
+        return 50, False
+
+
+def _run_topbar_pulldown(kind: str) -> int:
+    """Unified AitherOS Obsidian DarkGlass pull-down menu anchored under top-right Waybar icons."""
+    Gtk, Gdk, GdkPixbuf, Gio, GLib, ls = _init_gtk()
+    import gi
+    gi.require_version("Pango", "1.0")
+    from gi.repository import Pango  # type: ignore
+
+    PULLDOWN_PID_FILE.write_text(str(os.getpid()))
+    PULLDOWN_KIND_FILE.write_text(kind)
+
+    margin_right_map = {
+        "theme": 22,
+        "power": 56,
+        "wifi": 100,
+        "bluetooth": 128,
+        "agent": 165,
+        "posture": 200,
+        "audio": 240,
+    }
+    width_map = {
+        "power": 300,
+        "audio": 320,
+        "wifi": 320,
+        "bluetooth": 310,
+        "theme": 260,
+        "agent": 340,
+        "posture": 340,
+    }
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.shell.pd.{kind}.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a):
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title(f"Aither {kind.capitalize()}")
+        win.set_decorated(False)
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(win)
+            ls.set_namespace(win, f"awnix-pd-{kind}")
+            ls.set_layer(win, ls.Layer.OVERLAY)
+            ls.set_anchor(win, ls.Edge.TOP, True)
+            ls.set_anchor(win, ls.Edge.BOTTOM, True)
+            ls.set_anchor(win, ls.Edge.LEFT, True)
+            ls.set_anchor(win, ls.Edge.RIGHT, True)
+            ls.set_exclusive_zone(win, -1)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.EXCLUSIVE)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.add_css_class("user-card")
+        card.set_size_request(width_map.get(kind, 310), -1)
+        card.set_margin_top(2)
+        card.set_margin_bottom(2)
+        card.set_margin_start(2)
+        card.set_margin_end(2)
+
+        def _hdr(title: str, badge_markup: str = ""):
+            r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            l = Gtk.Label()
+            l.set_xalign(0.0)
+            l.set_hexpand(True)
+            l.set_markup(f"<b>{GLib.markup_escape_text(title)}</b>")
+            r.append(l)
+            if badge_markup:
+                b = Gtk.Label()
+                b.set_markup(badge_markup)
+                r.append(b)
+            card.append(r)
+
+        def _sub(text: str):
+            l = Gtk.Label()
+            l.set_xalign(0.0)
+            l.set_markup(f"<span foreground='#64748B' size='x-small'>{GLib.markup_escape_text(text)}</span>")
+            card.append(l)
+
+        if kind == "power":
+            bat_pct, bat_st = "—", "AC"
+            try:
+                for bat in Path("/sys/class/power_supply").glob("BAT*"):
+                    bat_pct = (bat / "capacity").read_text().strip() + "%"
+                    bat_st = (bat / "status").read_text().strip()
+                    break
+            except Exception:
+                pass
+            cur_prof = "balanced"
+            try:
+                cur_prof = subprocess.check_output(["powerprofilesctl", "get"], text=True, stderr=subprocess.DEVNULL, timeout=1.5).strip() or "balanced"
+            except Exception:
+                pass
+            _hdr("Power & Performance", f"<span foreground='#34D399' size='small'>{bat_pct} · {GLib.markup_escape_text(bat_st)}</span>")
+
+            # Brightness slider
+            try:
+                bm = subprocess.check_output(["brightnessctl", "-m"], text=True, stderr=subprocess.DEVNULL, timeout=1.5).strip().split(",")
+                cur_br = int(bm[3].rstrip("%")) if len(bm) >= 4 else 80
+            except Exception:
+                cur_br = 80
+            br_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            br_lbl = Gtk.Label(label=f"BR {cur_br}%")
+            br_lbl.set_width_chars(7)
+            br_lbl.set_xalign(0.0)
+            br_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 100, 1)
+            br_scale.set_value(cur_br)
+            br_scale.set_draw_value(False)
+            br_scale.set_hexpand(True)
+            def _on_br(sc):
+                v = int(sc.get_value())
+                br_lbl.set_text(f"BR {v}%")
+                subprocess.Popen(["brightnessctl", "set", f"{v}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            br_scale.connect("value-changed", _on_br)
+            br_row.append(br_lbl)
+            br_row.append(br_scale)
+            card.append(br_row)
+
+            # Performance profile buttons
+            _sub("POWER PROFILE")
+            prow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            prow.set_homogeneous(True)
+            prof_btns: Dict[str, Any] = {}
+            def _set_prof(pid: str):
+                subprocess.Popen(["powerprofilesctl", "set", pid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                for k, btn in prof_btns.items():
+                    if k == pid:
+                        btn.add_css_class("primary-pill")
+                        btn.remove_css_class("user-action-btn")
+                    else:
+                        btn.remove_css_class("primary-pill")
+                        btn.add_css_class("user-action-btn")
+            for pid, plbl in (("power-saver", "Saver"), ("balanced", "Balanced"), ("performance", "Perf")):
+                pb = Gtk.Button(label=plbl)
+                pb.add_css_class("primary-pill" if pid == cur_prof else "user-action-btn")
+                pb.connect("clicked", lambda *_, _p=pid: _set_prof(_p))
+                prof_btns[pid] = pb
+                prow.append(pb)
+            card.append(prow)
+
+            # Stay awake (inhibit sleep) toggle
+            _sub("SLEEP & SESSION")
+            caf_alive = _pid_alive(CAFFEINE_PID_FILE) is not None
+            caf_btn = Gtk.Button(label="Stay Awake: ON (click to allow sleep)" if caf_alive else "Stay Awake: OFF (prevent sleep)")
+            caf_btn.add_css_class("primary-pill" if caf_alive else "user-action-btn")
+            def _toggle_caf(_b):
+                if _pid_alive(CAFFEINE_PID_FILE) is not None:
+                    _kill_pidfile(CAFFEINE_PID_FILE)
+                    caf_btn.set_label("Stay Awake: OFF (prevent sleep)")
+                    caf_btn.remove_css_class("primary-pill")
+                    caf_btn.add_css_class("user-action-btn")
+                else:
+                    p = subprocess.Popen(
+                        ["systemd-inhibit", "--what=idle:sleep", "--who=AitherOS", "--why=Stay Awake toggle", "sleep", "infinity"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                    )
+                    CAFFEINE_PID_FILE.write_text(str(p.pid))
+                    caf_btn.set_label("Stay Awake: ON (click to allow sleep)")
+                    caf_btn.add_css_class("primary-pill")
+                    caf_btn.remove_css_class("user-action-btn")
+            caf_btn.connect("clicked", _toggle_caf)
+            card.append(caf_btn)
+
+            sgrid = Gtk.Grid(column_spacing=5, row_spacing=5)
+            sgrid.set_column_homogeneous(True)
+            for idx, (lbl, cmd) in enumerate([
+                ("Sleep", "systemctl suspend"),
+                ("Lock", "loginctl lock-session"),
+                ("Reboot", "systemctl reboot"),
+                ("Power Off", "systemctl poweroff"),
+            ]):
+                b = Gtk.Button(label=lbl)
+                b.add_css_class("user-action-btn")
+                b.connect("clicked", lambda *_, _c=cmd: (_launch(_c), a.quit()))
+                sgrid.attach(b, idx % 2, idx // 2, 1, 1)
+            card.append(sgrid)
+
+        elif kind == "audio":
+            out_vol, out_muted = _wpctl_vol("@DEFAULT_AUDIO_SINK@")
+            mic_vol, mic_muted = _wpctl_vol("@DEFAULT_AUDIO_SOURCE@")
+            _hdr("Sound & Devices", f"<span foreground='#CBD5E1' size='small'>{'Muted' if out_muted else str(out_vol) + '%'}</span>")
+
+            # Output slider + mute
+            orow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            omute = Gtk.Button(label="MUTE" if out_muted else "OUT")
+            omute.add_css_class("user-action-btn")
+            olbl = Gtk.Label(label=f"{out_vol}%")
+            olbl.set_width_chars(4)
+            oscale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+            oscale.set_value(min(100, out_vol))
+            oscale.set_draw_value(False)
+            oscale.set_hexpand(True)
+            def _on_ovol(sc):
+                v = int(sc.get_value())
+                olbl.set_text(f"{v}%")
+                subprocess.Popen(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{v}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            oscale.connect("value-changed", _on_ovol)
+            def _on_omute(_b):
+                subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                _, m = _wpctl_vol("@DEFAULT_AUDIO_SINK@")
+                omute.set_label("MUTE" if m else "OUT")
+            omute.connect("clicked", _on_omute)
+            orow.append(omute)
+            orow.append(oscale)
+            orow.append(olbl)
+            card.append(orow)
+
+            # Mic slider + mute
+            mrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            mmute = Gtk.Button(label="OFF" if mic_muted else "MIC")
+            mmute.add_css_class("user-action-btn")
+            mlbl = Gtk.Label(label=f"{mic_vol}%")
+            mlbl.set_width_chars(4)
+            mscale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+            mscale.set_value(min(100, mic_vol))
+            mscale.set_draw_value(False)
+            mscale.set_hexpand(True)
+            def _on_mvol(sc):
+                v = int(sc.get_value())
+                mlbl.set_text(f"{v}%")
+                subprocess.Popen(["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", f"{v}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            mscale.connect("value-changed", _on_mvol)
+            def _on_mmute(_b):
+                subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                _, m = _wpctl_vol("@DEFAULT_AUDIO_SOURCE@")
+                mmute.set_label("OFF" if m else "MIC")
+            mmute.connect("clicked", _on_mmute)
+            mrow.append(mmute)
+            mrow.append(mscale)
+            mrow.append(mlbl)
+            card.append(mrow)
+
+            sinks, sources = _wpctl_list_devices()
+            if sinks:
+                _sub("OUTPUT DEVICE")
+                for sid, sname, sdef in sinks[:4]:
+                    sb = Gtk.Button(label=("● " if sdef else "○ ") + sname[:36])
+                    sb.add_css_class("primary-pill" if sdef else "user-action-btn")
+                    sb.connect("clicked", lambda *_, _id=sid: (subprocess.run(["wpctl", "set-default", _id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
+                    card.append(sb)
+            if sources:
+                _sub("INPUT DEVICE")
+                for sid, sname, sdef in sources[:3]:
+                    sb = Gtk.Button(label=("● " if sdef else "○ ") + sname[:36])
+                    sb.add_css_class("primary-pill" if sdef else "user-action-btn")
+                    sb.connect("clicked", lambda *_, _id=sid: (subprocess.run(["wpctl", "set-default", _id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
+                    card.append(sb)
+
+            adv = Gtk.Button(label="Advanced Mixer (pavucontrol)…")
+            adv.add_css_class("user-action-btn")
+            adv.connect("clicked", lambda *_: (_launch("pavucontrol"), a.quit()))
+            card.append(adv)
+
+        elif kind == "agent":
+            _hdr("Local Agent Stack", "<span foreground='#34D399' size='small'>● loopback</span>")
+            checks = [
+                ("Local LLM", 10000),
+                ("Agent Daemon", 10001),
+                ("Harness Daemon", 10002),
+                ("MCP Hub", 10003),
+                ("Voice STT", 10004),
+                ("awdesk Fairies", 47931),
+            ]
+            for label_s, port in checks:
+                up = False
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                        up = True
+                except OSError:
+                    pass
+                r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                l = Gtk.Label()
+                l.set_xalign(0.0)
+                l.set_hexpand(True)
+                l.set_markup(f"<span foreground='{'#34D399' if up else '#F87171'}'>●</span> {label_s}")
+                p = Gtk.Label()
+                p.set_markup(f"<span foreground='#64748B' size='small'>127.0.0.1:{port}</span>")
+                r.append(l)
+                r.append(p)
+                card.append(r)
+
+            tok_ok = (Path.home() / ".aither/harness_token").is_file()
+            auth_ok = (Path.home() / ".aither/auth.json").is_file()
+            _sub(f"Account: {'signed in' if auth_ok else 'signed out'} · Harness token: {'present' if tok_ok else 'missing'}")
+
+            arow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            arow.set_homogeneous(True)
+            b1 = Gtk.Button(label="Open awsh")
+            b1.add_css_class("primary-pill")
+            b1.connect("clicked", lambda *_: (_launch("foot --app-id=awnix-awsh --title=awsh -e awsh"), a.quit()))
+            b2 = Gtk.Button(label="Control Center")
+            b2.add_css_class("user-action-btn")
+            b2.connect("clicked", lambda *_: (_launch("/home/wzns/.local/bin/awnix-console-app"), a.quit()))
+            arow.append(b1)
+            arow.append(b2)
+            card.append(arow)
+
+        elif kind == "wifi":
+            wifi_on = True
+            try:
+                wifi_on = subprocess.check_output(["nmcli", "radio", "wifi"], text=True, stderr=subprocess.DEVNULL, timeout=1.5).strip().lower() == "enabled"
+            except Exception:
+                pass
+            _hdr("Wi-Fi & Network", f"<span foreground='{'#34D399' if wifi_on else '#64748B'}' size='small'>{'ON' if wifi_on else 'OFF'}</span>")
+            tbtn = Gtk.Button(label="Turn Wi-Fi OFF" if wifi_on else "Turn Wi-Fi ON")
+            tbtn.add_css_class("user-action-btn")
+            tbtn.connect("clicked", lambda *_: (subprocess.Popen(["nmcli", "radio", "wifi", "off" if wifi_on else "on"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
+            card.append(tbtn)
+            if wifi_on:
+                _sub("NETWORKS")
+                nets: List[Tuple[str, str, bool]] = []
+                seen_ssids = set()
+                try:
+                    raw = subprocess.check_output(
+                        ["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL", "dev", "wifi", "list", "--rescan", "no"],
+                        text=True, stderr=subprocess.DEVNULL, timeout=2.5,
+                    )
+                    for ln in raw.splitlines():
+                        parts = ln.split(":")
+                        if len(parts) >= 3:
+                            in_use = parts[0].strip() == "*"
+                            ssid = parts[1].strip()
+                            sig = parts[2].strip()
+                            if ssid and ssid not in seen_ssids:
+                                seen_ssids.add(ssid)
+                                nets.append((ssid, sig, in_use))
+                except Exception:
+                    pass
+                for ssid, sig, in_use in nets[:6]:
+                    nb = Gtk.Button(label=f"{'● ' if in_use else '○ '}{ssid[:26]}  ({sig}%)")
+                    nb.add_css_class("primary-pill" if in_use else "user-action-btn")
+                    nb.connect("clicked", lambda *_, _s=ssid: (subprocess.Popen(["nmcli", "dev", "wifi", "connect", _s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
+                    card.append(nb)
+            adv = Gtk.Button(label="Network Connections…")
+            adv.add_css_class("user-action-btn")
+            adv.connect("clicked", lambda *_: (_launch("nm-connection-editor"), a.quit()))
+            card.append(adv)
+
+        elif kind == "bluetooth":
+            bt_on = False
+            try:
+                out = subprocess.check_output(["bluetoothctl", "show"], text=True, stderr=subprocess.DEVNULL, timeout=1.5)
+                bt_on = "Powered: yes" in out
+            except Exception:
+                pass
+            _hdr("Bluetooth", f"<span foreground='{'#34D399' if bt_on else '#64748B'}' size='small'>{'ON' if bt_on else 'OFF'}</span>")
+            tbtn = Gtk.Button(label="Turn Bluetooth OFF" if bt_on else "Turn Bluetooth ON")
+            tbtn.add_css_class("user-action-btn")
+            tbtn.connect("clicked", lambda *_: (subprocess.Popen(["bluetoothctl", "power", "off" if bt_on else "on"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
+            card.append(tbtn)
+            if bt_on:
+                _sub("PAIRED DEVICES")
+                devs: List[Tuple[str, str, bool]] = []
+                try:
+                    raw = subprocess.check_output(["bluetoothctl", "devices", "Paired"], text=True, stderr=subprocess.DEVNULL, timeout=2.0)
+                    conn_raw = subprocess.check_output(["bluetoothctl", "devices", "Connected"], text=True, stderr=subprocess.DEVNULL, timeout=2.0)
+                    for ln in raw.splitlines():
+                        parts = ln.strip().split(None, 2)
+                        if len(parts) >= 3 and parts[0] == "Device":
+                            mac, name = parts[1], parts[2]
+                            devs.append((mac, name, mac in conn_raw))
+                except Exception:
+                    pass
+                if not devs:
+                    _sub("No paired devices")
+                for mac, name, is_conn in devs[:6]:
+                    db = Gtk.Button(label=f"{'● ' if is_conn else '○ '}{name[:28]}")
+                    db.add_css_class("primary-pill" if is_conn else "user-action-btn")
+                    act_bt = "disconnect" if is_conn else "connect"
+                    db.connect("clicked", lambda *_, _a=act_bt, _m=mac: (subprocess.Popen(["bluetoothctl", _a, _m], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
+                    card.append(db)
+            adv = Gtk.Button(label="Bluetooth Manager…")
+            adv.add_css_class("user-action-btn")
+            adv.connect("clicked", lambda *_: (_launch("blueman-manager"), a.quit()))
+            card.append(adv)
+
+        elif kind == "theme":
+            cur_file = Path.home() / ".config/awnix/theme/current"
+            cur_theme = cur_file.read_text(encoding="utf-8").strip() if cur_file.is_file() else "aitherium-dark-glass"
+            themes: List[Tuple[str, str]] = [
+                ("aitherium-dark-glass", "Aitherium Dark Glass"),
+                ("aither-dark", "Aither Neon (Classic)"),
+                ("catppuccin-mocha", "Catppuccin Mocha"),
+                ("gruvbox", "Gruvbox Dark"),
+                ("tokyo-night", "Tokyo Night"),
+            ]
+            _hdr("Desktop Theme", f"<span foreground='#CBD5E1' size='small'>{GLib.markup_escape_text(cur_theme)}</span>")
+            for tid, tlabel in themes:
+                is_act = (tid == cur_theme)
+                tb = Gtk.Button(label=("● " if is_act else "○ ") + tlabel)
+                tb.add_css_class("primary-pill" if is_act else "user-action-btn")
+                def _apply_t(_b, _tid=tid):
+                    if _tid == "aitherium-dark-glass":
+                        cmd_s = (
+                            "printf 'aitherium-dark-glass\\n' > ~/.config/awnix/theme/current; "
+                            "hyprctl keyword general:col.active_border 'rgba(ffffff38)' >/dev/null 2>&1; "
+                            "hyprctl keyword general:col.inactive_border 'rgba(ffffff12)' >/dev/null 2>&1; "
+                            "pkill -SIGUSR2 waybar 2>/dev/null || true"
+                        )
+                    else:
+                        cmd_s = (
+                            f"awnix-theme set {_tid} >/dev/null 2>&1 || awnix-theme apply {_tid} >/dev/null 2>&1; "
+                            "pkill -SIGUSR2 waybar 2>/dev/null || true"
+                        )
+                    subprocess.Popen(["sh", "-c", cmd_s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                    a.quit()
+                tb.connect("clicked", _apply_t)
+                card.append(tb)
+
+        elif kind == "posture":
+            cur_posture = "dual-spirit"
+            try:
+                pf = Path.home() / ".config/aither/active-posture.json"
+                if pf.is_file():
+                    cur_posture = str(json.loads(pf.read_text(encoding="utf-8")).get("posture") or cur_posture)
+            except Exception:
+                pass
+            postures: List[Dict[str, Any]] = []
+            try:
+                raw = subprocess.check_output(["awnix-posture", "list", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=2.0)
+                postures = (json.loads(raw) or {}).get("postures") or []
+            except Exception:
+                postures = [
+                    {"id": "dual-spirit", "label": "Dual Spirit", "summary": "Host 5090 (:8092 protected) + Spark/local"},
+                    {"id": "fleet-multi", "label": "Fleet Multi", "summary": "Hot Bonsai 2.5 + Spark specialists"},
+                    {"id": "heavy-moe", "label": "Heavy MoE", "summary": "DeepSeek-V4-Flash across Spark + RPC"},
+                    {"id": "creator", "label": "Creator", "summary": "Media/image/voice headroom + Bonsai"},
+                    {"id": "quiet", "label": "Quiet", "summary": "Park local model (leaves :8092 protected)"},
+                ]
+            _hdr("Mesh Model Posture", f"<span foreground='#38BDF8' size='small'>{GLib.markup_escape_text(cur_posture)}</span>")
+            _sub(":8092 protected · click a posture to apply")
+            for pitem in postures:
+                pid = str(pitem.get("id") or "")
+                plbl = str(pitem.get("label") or pid)
+                psum = str(pitem.get("summary") or "")
+                is_act = (pid == cur_posture)
+                pb = Gtk.Button()
+                pb.add_css_class("primary-pill" if is_act else "user-action-btn")
+                col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                t = Gtk.Label()
+                t.set_xalign(0.0)
+                t.set_markup(f"<b>{'● ' if is_act else ''}{GLib.markup_escape_text(plbl)}</b> <span foreground='#64748B' size='x-small'>{GLib.markup_escape_text(pid)}</span>")
+                s = Gtk.Label()
+                s.set_xalign(0.0)
+                s.set_wrap(True)
+                s.set_max_width_chars(38)
+                s.set_markup(f"<span foreground='#94A3B8' size='x-small'>{GLib.markup_escape_text(psum)}</span>")
+                col.append(t)
+                col.append(s)
+                pb.set_child(col)
+                def _apply_p(_b, _pid=pid):
+                    subprocess.Popen(
+                        ["sh", "-c", f"awnix-posture apply {_pid} --json >/dev/null 2>&1; pkill -RTMIN+9 waybar 2>/dev/null || true"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                    )
+                    a.quit()
+                pb.connect("clicked", _apply_p)
+                card.append(pb)
+
+        key_ctrl = Gtk.EventControllerKey.new()
+        key_ctrl.connect("key-pressed", lambda _c, keyval, _kc, _st: (a.quit(), True)[1] if keyval == Gdk.KEY_Escape else False)
+        win.add_controller(key_ctrl)
+
+        # Transparent full-screen backdrop catches any click outside the pull-down card to close immediately
+        backdrop = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        backdrop.set_hexpand(True)
+        backdrop.set_vexpand(True)
+        card.set_halign(Gtk.Align.END)
+        card.set_valign(Gtk.Align.START)
+        card.set_margin_top(34)
+        card.set_margin_end(margin_right_map.get(kind, 20))
+        card_click = Gtk.GestureClick.new()
+        card_click.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
+        card_click.connect("pressed", lambda g, _n, _x, _y: g.set_state(Gtk.EventSequenceState.CLAIMED))
+        card.add_controller(card_click)
+        bg_click = Gtk.GestureClick.new()
+        bg_click.connect("pressed", lambda *_: a.quit())
+        backdrop.add_controller(bg_click)
+        backdrop.append(card)
+        win.set_child(backdrop)
+        win.present()
+
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    finally:
+        if PULLDOWN_PID_FILE.is_file() and PULLDOWN_PID_FILE.read_text().strip() == str(os.getpid()):
+            PULLDOWN_PID_FILE.unlink(missing_ok=True)
+            PULLDOWN_KIND_FILE.unlink(missing_ok=True)
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    cmd = argv[1] if len(argv) > 1 else "toggle"
+    if cmd == "--self-test":
+        return _self_test()
+    if cmd == "--left-rail":
+        return _run_left_rail()
+    if cmd == "--user-hub":
+        return _run_user_hub_popup()
+    if cmd.startswith("--pulldown="):
+        return _run_topbar_pulldown(cmd.split("=", 1)[1])
+    if cmd == "power":
+        pwr_bin = Path.home() / ".local/bin/awnix-power"
+        if pwr_bin.is_file():
+            subprocess.Popen(
+                [str(pwr_bin), "settings"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return 0
+    if cmd in ("pulldown", "power", "audio", "wifi", "bluetooth", "agent", "posture", "theme"):
+        kind = argv[2] if (cmd == "pulldown" and len(argv) > 2) else (cmd if cmd != "pulldown" else "power")
+        prev_kind = PULLDOWN_KIND_FILE.read_text().strip() if PULLDOWN_KIND_FILE.is_file() else ""
+        if _pid_alive(PULLDOWN_PID_FILE):
+            _kill_pidfile(PULLDOWN_PID_FILE)
+            PULLDOWN_KIND_FILE.unlink(missing_ok=True)
+            if prev_kind == kind:
+                return 0
+        _spawn_self(f"--pulldown={kind}")
+        return 0
+    if cmd in ("user-hub", "profile", "account"):
+        if _pid_alive(USER_HUB_PID_FILE):
+            _kill_pidfile(USER_HUB_PID_FILE)
+            return 0
+        _spawn_self("--user-hub")
+        return 0
+    if cmd == "--right-handle":
+        return _run_right_awconnect_handle(start_open="--open" in argv)
+    if cmd == "--right-handle-open":
+        return _run_right_awconnect_handle(start_open=True)
+    if cmd == "--bottom-dock":
+        return _run_bottom_dock()
+    if cmd.startswith("--hud="):
+        return _run_hud_drawer(cmd.split("=", 1)[1])
+    if cmd == "on":
+        return _cmd_on()
+    if cmd == "off":
+        return _cmd_off()
+    if cmd == "restore":
+        return _cmd_restore()
+    if cmd == "toggle":
+        if _pid_alive(LEFT_PID_FILE) or _pid_alive(DOCK_PID_FILE) or _pid_alive(RIGHT_HANDLE_PID_FILE):
+            return _cmd_off()
+        return _cmd_on()
+    if cmd in ("copilot", "awconnect", "connect"):
+        if _pid_alive(RIGHT_HANDLE_PID_FILE):
+            _signal_pid(RIGHT_HANDLE_PID_FILE)
+        else:
+            # If an orphan awconnect window is already visible on screen, hide it; otherwise open cleanly!
+            info = _awconnect_client_info()
+            if info and (info.get("workspace") or {}).get("id", 0) > 0:
+                _place_awconnect(DEFAULT_RIGHT_W, visible=False, pinned=False)
+                _spawn_self("--right-handle")
+            else:
+                _spawn_self("--right-handle-open")
+        return 0
+    if cmd in ("system", "spirits", "notes"):
+        if _pid_alive(RIGHT_PID_FILE):
+            _kill_pidfile(RIGHT_PID_FILE)
+            return 0
+        _spawn_self(f"--hud={cmd}")
+        return 0
+    if cmd in ("fleet", "fleet-drop", "pulse"):
+        return _toggle_pulse_dropdown()
+    if cmd == "status":
+        print(json.dumps({
+            "mode": "shell" if (_pid_alive(LEFT_PID_FILE) or _pid_alive(DOCK_PID_FILE)) else "desktop",
+            "left_pid": _pid_alive(LEFT_PID_FILE),
+            "right_handle_pid": _pid_alive(RIGHT_HANDLE_PID_FILE),
+            "dock_pid": _pid_alive(DOCK_PID_FILE),
+            "hud_pid": _pid_alive(RIGHT_PID_FILE),
+        }))
+        return 0
+    print("usage: awnix-shell-mode [toggle|on|off|copilot|system|spirits|notes|status|--self-test]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

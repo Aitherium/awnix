@@ -1,0 +1,114 @@
+#!/bin/sh
+# awnix-browser -- open AitherBrowser (Chromium Wayland dark mode + awconnect extension)
+# or the user's configured Chromium/Wayland browser.
+set -u
+url=""
+if [ "$#" -gt 0 ]; then
+    has_adk=0
+    if command -v adk >/dev/null 2>&1; then
+        has_adk=1
+    fi
+    n=$#
+    while [ "$n" -gt 0 ]; do
+        arg=$1
+        shift
+        case "$arg" in
+            --app=https://aitherium.com|--app=https://aitherium.com/*|--app=https://*.aitherium.com|--app=https://*.aitherium.com/*)
+                raw_u=${arg#--app=}
+                [ -z "$url" ] && url="$raw_u"
+                if [ "$has_adk" -eq 1 ]; then
+                    rewritten=$(adk awconnect handoff-url --url "$raw_u" --timeout 1.5 2>/dev/null || true)
+                    if [ -n "$rewritten" ]; then
+                        arg="--app=$rewritten"
+                    fi
+                fi
+                ;;
+            https://aitherium.com|https://aitherium.com/*|https://*.aitherium.com|https://*.aitherium.com/*)
+                [ -z "$url" ] && url="$arg"
+                if [ "$has_adk" -eq 1 ]; then
+                    rewritten=$(adk awconnect handoff-url --url "$arg" --timeout 1.5 2>/dev/null || true)
+                    if [ -n "$rewritten" ]; then
+                        arg="$rewritten"
+                    fi
+                fi
+                ;;
+            http://*|https://*)
+                [ -z "$url" ] && url="$arg"
+                ;;
+        esac
+        set -- "$@" "$arg"
+        n=$((n - 1))
+    done
+    [ -n "$url" ] || url="${1:-}"
+fi
+
+pick_browser() {
+    if [ -n "${AWNIX_BROWSER:-}" ] && command -v "$AWNIX_BROWSER" >/dev/null 2>&1; then
+        printf '%s' "$AWNIX_BROWSER"
+        return 0
+    fi
+    if [ -n "${BROWSER:-}" ] && [ "$(basename "$BROWSER")" != "awnix-browser" ] && command -v "$BROWSER" >/dev/null 2>&1; then
+        printf '%s' "$BROWSER"
+        return 0
+    fi
+    for cand in chromium chromium-browser google-chrome brave-browser epiphany; do
+        if command -v "$cand" >/dev/null 2>&1; then
+            printf '%s' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+if bin=$(pick_browser); then
+    case "$(basename "$bin")" in
+        chromium|chromium-browser|google-chrome|brave-browser)
+            ext_flag=""
+            if [ -n "${AWNIX_AWCONNECT_DIR:-}" ] && [ -f "${AWNIX_AWCONNECT_DIR}/manifest.json" ]; then
+                ext_flag="--load-extension=${AWNIX_AWCONNECT_DIR}"
+            else
+                for ext_dir in /usr/share/awnix/awconnect "${HOME:-}/.local/share/awconnect"; do
+                    if [ -f "$ext_dir/manifest.json" ]; then
+                        ext_flag="--load-extension=$ext_dir"
+                        break
+                    fi
+                done
+            fi
+            if [ -n "$ext_flag" ]; then
+                set -- \
+                    --ozone-platform=wayland \
+                    --enable-features=UseOzonePlatform,WebUIDarkMode \
+                    --force-dark-mode \
+                    --password-store=basic \
+                    --no-first-run \
+                    --no-default-browser-check \
+                    "$ext_flag" \
+                    "$@"
+            else
+                set -- \
+                    --ozone-platform=wayland \
+                    --enable-features=UseOzonePlatform,WebUIDarkMode \
+                    --force-dark-mode \
+                    --password-store=basic \
+                    --no-first-run \
+                    --no-default-browser-check \
+                    "$@"
+            fi
+            exec "$bin" "$@"
+            ;;
+    esac
+    if [ "$#" -gt 0 ]; then
+        exec "$bin" "$@"
+    fi
+    exec "$bin"
+fi
+
+if [ -z "${AWNIX_BROWSER_XDG_GUARD:-}" ] && [ -n "$url" ] && command -v xdg-open >/dev/null 2>&1; then
+    AWNIX_BROWSER_XDG_GUARD=1 exec xdg-open "$url"
+fi
+
+msg="No browser installed. Install one with: sudo dnf install chromium (or set BROWSER)."
+[ -n "$url" ] && msg="$msg URL: $url"
+notify-send -a awnix -t 6000 "Browser" "$msg" >/dev/null 2>&1 || true
+echo "awnix-browser: $msg" >&2
+exit 1

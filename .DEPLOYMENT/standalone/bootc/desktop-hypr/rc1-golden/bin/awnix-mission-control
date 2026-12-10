@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Single-instance launcher for AitherOS Command Center (:9446).
+# Pulls an existing Command Center window out of special:hotbar / special:minimized
+# onto the active workspace and focuses it instead of leaving it invisible in the background.
+# Pass --new to explicitly open a second window.
+set -euo pipefail
+
+if ! curl -fsS --max-time 1 http://127.0.0.1:9446/health >/dev/null 2>&1; then
+    MC_BIN="$HOME/.local/bin/awnix-mission-control-server"
+    [ -x "$MC_BIN" ] || MC_BIN="/usr/local/bin/awnix-mission-control-server"
+    systemctl --user start awnix-mission-control.service >/dev/null 2>&1 || \
+        nohup "$MC_BIN" >/tmp/awnix-mc.log 2>&1 &
+    for _ in $(seq 1 20); do
+        curl -fsS --max-time 1 http://127.0.0.1:9446/health >/dev/null 2>&1 && break
+        sleep 0.1
+    done
+fi
+
+if [ "${1:-}" != "--new" ] && command -v hyprctl >/dev/null 2>&1; then
+    RECALL_CMD="$(hyprctl clients -j 2>/dev/null | python3 -c '
+import json, subprocess, sys
+try:
+    cs = json.load(sys.stdin)
+except Exception:
+    cs = []
+try:
+    aw = json.loads(subprocess.check_output(["hyprctl", "activeworkspace", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "{}")
+    active_ws = int(aw.get("id") or 1)
+except Exception:
+    active_ws = 1
+if active_ws <= 0:
+    active_ws = 1
+for c in cs:
+    cls = str(c.get("class") or "").lower()
+    title = str(c.get("title") or "").lower()
+    # Match root Command Center ONLY (not /chat, /copilot, /decisions, /brain, /calendar, /tasks)
+    is_root_cls = cls in ("chrome-127.0.0.1__-default", "awnix-app-127-0-0-1-9446")
+    is_root_title = ("command center" in title or "mission control" in title) and "aitherchat" not in title and "chat" not in cls and "copilot" not in cls
+    if is_root_cls or ("127.0.0.1" in cls and is_root_title):
+        addr = str(c.get("address") or "")
+        ws_id = int((c.get("workspace") or {}).get("id") or 0)
+        ws_name = str((c.get("workspace") or {}).get("name") or "")
+        if addr:
+            print(f"{addr}|{active_ws}|{ws_id}|{ws_name}")
+            break
+' 2>/dev/null || true)"
+    if [ -n "$RECALL_CMD" ]; then
+        IFS='|' read -r ADDR ACTIVE_WS WS_ID WS_NAME <<< "$RECALL_CMD"
+        if [ "$WS_ID" != "$ACTIVE_WS" ] || [[ "$WS_NAME" == special:* ]]; then
+            hyprctl --batch "dispatch movetoworkspacesilent ${ACTIVE_WS},address:${ADDR}; dispatch focuswindow address:${ADDR}; dispatch alterzorder top,address:${ADDR}" >/dev/null 2>&1 || true
+        else
+            hyprctl --batch "dispatch focuswindow address:${ADDR}; dispatch alterzorder top,address:${ADDR}" >/dev/null 2>&1 || true
+        fi
+        exit 0
+    fi
+fi
+
+# Launch fresh Command Center and guard against Chromium IPC spawning it inside special:hotbar
+ACTIVE_WS=1
+if command -v hyprctl >/dev/null 2>&1; then
+    ACTIVE_WS="$(hyprctl activeworkspace -j 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(max(1, int(d.get("id") or 1)))' 2>/dev/null || echo 1)"
+fi
+chromium-browser --ozone-platform=wayland --disable-pinch --app="http://127.0.0.1:9446/" >/dev/null 2>&1 &
+if command -v hyprctl >/dev/null 2>&1; then
+    python3 - "$ACTIVE_WS" <<'PY' >/dev/null 2>&1 &
+import json, subprocess, sys, time
+target_ws = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+for _ in range(25):
+    time.sleep(0.12)
+    try:
+        cs = json.loads(subprocess.check_output(["hyprctl", "clients", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "[]")
+    except Exception:
+        continue
+    for c in cs:
+        cls = str(c.get("class") or "").lower()
+        if cls in ("chrome-127.0.0.1__-default", "awnix-app-127-0-0-1-9446"):
+            addr = str(c.get("address") or "")
+            ws_name = str((c.get("workspace") or {}).get("name") or "")
+            ws_id = int((c.get("workspace") or {}).get("id") or 0)
+            if addr and (ws_name.startswith("special:") or ws_id != target_ws):
+                subprocess.run(
+                    ["hyprctl", "--batch", f"dispatch movetoworkspacesilent {target_ws},address:{addr}; dispatch focuswindow address:{addr}; dispatch alterzorder top,address:{addr}"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+            sys.exit(0)
+PY
+fi
+exit 0

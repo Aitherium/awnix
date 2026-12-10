@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Single-instance launcher for AitherStrata Mesh File Manager (:9445).
+# Focuses/summons an existing AitherStrata window if open (unless a specific path or --new is passed).
+set -euo pipefail
+
+if ! curl -fsS --max-time 1 http://127.0.0.1:9445/health >/dev/null 2>&1; then
+    systemctl --user start awnix-strata-files.service >/dev/null 2>&1 || \
+        nohup /home/wzns/.local/bin/awnix-strata-server >/tmp/awnix-strata-server.log 2>&1 &
+    for _ in $(seq 1 20); do
+        curl -fsS --max-time 1 http://127.0.0.1:9445/health >/dev/null 2>&1 && break
+        sleep 0.1
+    done
+fi
+
+if [ -z "${1:-}" ] && command -v hyprctl >/dev/null 2>&1; then
+    ADDR=$(hyprctl clients -j 2>/dev/null | python3 -c '
+import sys, json
+for c in json.load(sys.stdin):
+    if "aitherstrata" in str(c.get("title") or "").lower():
+        print(c.get("address") or "")
+        break
+' 2>/dev/null || true)
+    if [ -n "$ADDR" ]; then
+        WS=$(hyprctl activeworkspace -j 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("id", 1))' 2>/dev/null || echo 1)
+        hyprctl --batch "dispatch movetoworkspacesilent ${WS},address:${ADDR} ; dispatch focuswindow address:${ADDR}" >/dev/null 2>&1 || true
+        exit 0
+    fi
+fi
+
+URL="http://127.0.0.1:9445/"
+if [ -n "${1:-}" ] && [ "${1:-}" != "--new" ]; then
+    RAW="$1"
+    RAW="${RAW#file://}"
+    ENC=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(urllib.parse.unquote(sys.argv[1])))' "$RAW")
+    URL="http://127.0.0.1:9445/?path=${ENC}"
+fi
+
+exec chromium-browser --disable-pinch --window-size=1280,840 --app="$URL"

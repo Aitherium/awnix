@@ -1,0 +1,31 @@
+# awnix-enroll.service -- zero-touch workspace enrollment on first boot.
+#
+# Runs ONCE: the condition is the marker `awnix enroll` writes LAST (/etc/awnix/workspace.json),
+# so "enrolled" and "marker written" cannot disagree and a crash half-way re-runs next boot.
+# After awnix-setup.service so a box linked at setup finds /etc/awnix/link.token and enrolls
+# with no prompt; a box that skipped the link prints a device code on the console instead
+# (RFC 8628, same flow as `awnix-setup --link`). `--auto` makes it a no-op on an air-gapped
+# image and when the admin put `auto=0` in /etc/awnix/enroll.conf.
+#
+# Exit 2 (offline / control plane not ready) and 3 (workspace not entitled) are not unit
+# failures: awnix-reconcile.timer retries a linked-but-unenrolled box every few minutes.
+[Unit]
+Description=Zero-touch workspace enrollment (awnix enroll)
+Documentation=man:awnix-enroll(8)
+Wants=network-online.target
+After=network-online.target NetworkManager.service awnix-setup.service
+ConditionPathExists=/usr/libexec/awnix/awnix-enroll
+ConditionPathExists=!/etc/awnix/workspace.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/awnix/awnix-enroll run --auto
+SuccessExitStatus=2 3
+# The device code is good for 15 minutes; a person is walking to a phone.
+TimeoutStartSec=1200
+StandardOutput=journal+console
+StandardError=journal+console
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

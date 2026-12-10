@@ -37,8 +37,12 @@ STATUS="${AWNIX_UPDATE_STATUS:-/var/lib/awnix/update-status.json}"
 # them verify anything -- so "something is staged" is never proof, only a match here is.
 VERIFIED="${AWNIX_UPDATE_VERIFIED:-/var/lib/awnix/verified-staged-digest}"
 CONF="${AWNIX_UPDATE_CONF:-/etc/awnix/update.conf}"
+AWPACK_CONF="${AWPACK_CONFIG:-/etc/aither/awpack.yaml}"
+AWPACK_USER_CONF="${AWPACK_USER_CONFIG:-${XDG_CONFIG_HOME:-${HOME:-/root}/.config}/aither/awpack.yaml}"
+AWPACK_OS_PACKAGE="${AWNIX_AWPACK_OS_PACKAGE:-}"
 AUTH="${AWNIX_UPDATE_AUTH:-/etc/ostree/auth.json}"
 SIGNERS="${AWNIX_SIGNERS:-/usr/share/awnix/signers.conf}"
+SIGNERS_EXTRA="${AWNIX_SIGNERS_EXTRA:-/etc/awnix/signers.conf}"
 RELEASE_ENV="${AWNIX_RELEASE_ENV:-/usr/lib/awnix/release.env}"
 LICENSE_FILE="${AWNIX_LICENSE_FILE:-/etc/aither/appliance.lic}"
 POLICY="${AWNIX_POLICY:-/etc/containers/policy.json}"
@@ -51,6 +55,7 @@ AITHEROS="${AWNIX_AITHEROS:-aitheros}"
 RENEWAL="${AWNIX_RENEWAL:-/usr/libexec/awnix/awnix-renewal}"
 SYSTEMD_RUN="${AWNIX_SYSTEMD_RUN:-systemd-run}"
 SYSTEMCTL="${AWNIX_SYSTEMCTL:-systemctl}"
+LOGINCTL="${AWNIX_LOGINCTL:-loginctl}"
 OIDC_ISSUER="https://token.actions.githubusercontent.com"
 # Every network call is bounded: awnix-update.service is a oneshot, and a check that hangs
 # keeps the unit "activating", so awnix-update.timer never fires again on that box.
@@ -60,6 +65,11 @@ ENDPOINT_FILES="${AWNIX_ENDPOINT_FILES:-/usr/lib/awnix/endpoints.env /etc/awnix/
 
 CHANNEL=stable
 AUTO_APPLY=0
+AWPACK_OS_SUBSCRIBED=1
+AWPACK_OS_HELD=0
+AWPACK_NOTIFY_ONLY=0
+AWPACK_MANUAL_ONLY=0
+AWPACK_POLICY_SOURCE=""
 
 say()  { printf '%s\n' "$*"; }
 bounded() {  # bounded <cmd...> -- run under NET_TIMEOUT when coreutils timeout exists
@@ -82,11 +92,114 @@ read_kv() {  # read_kv <file> <key>  -> value of the LAST assignment, or nothing
     sed -n "s/^[[:space:]]*$2=[\"']\{0,1\}\([^\"']*\)[\"']\{0,1\}[[:space:]]*\$/\1/p" "$1" | tail -1 | tr -d '\r'
 }
 
+load_awpack_policy() {
+    # Overlay /etc/aither/awpack.yaml + ~/.config/aither/awpack.yaml (schema_version=1).
+    # Absent files keep legacy /etc/awnix/update.conf semantics untouched.
+    AWPACK_OS_SUBSCRIBED=1; AWPACK_OS_HELD=0; AWPACK_NOTIFY_ONLY=0; AWPACK_MANUAL_ONLY=0; AWPACK_POLICY_SOURCE=""
+    [ -r "$AWPACK_CONF" ] || [ -r "$AWPACK_USER_CONF" ] || return 0
+    [ -n "$PY" ] || return 0
+    local os_pkg="$AWPACK_OS_PACKAGE"
+    if [ -z "$os_pkg" ]; then
+        local r; r=$(image_repo)
+        os_pkg="${r##*/}"
+    fi
+    local line key val
+    while IFS='=' read -r key val; do
+        case "$key" in
+            SUBSCRIBED) AWPACK_OS_SUBSCRIBED="$val" ;;
+            HELD)       AWPACK_OS_HELD="$val" ;;
+            CHANNEL)    [ -n "$val" ] && CHANNEL="$val" ;;
+            AUTO_APPLY)
+                case "$val" in
+                    apply)  AUTO_APPLY=1; AWPACK_NOTIFY_ONLY=0; AWPACK_MANUAL_ONLY=0 ;;
+                    stage)  AUTO_APPLY=0; AWPACK_NOTIFY_ONLY=0; AWPACK_MANUAL_ONLY=0 ;;
+                    notify) AUTO_APPLY=0; AWPACK_NOTIFY_ONLY=1; AWPACK_MANUAL_ONLY=0 ;;
+                    manual) AUTO_APPLY=0; AWPACK_NOTIFY_ONLY=0; AWPACK_MANUAL_ONLY=1 ;;
+                esac
+                ;;
+            SOURCE)     AWPACK_POLICY_SOURCE="$val" ;;
+        esac
+    done < <("$PY" - "$AWPACK_CONF" "$AWPACK_USER_CONF" "$os_pkg" <<'PYEOF'
+import json, os, sys
+
+sys_p, usr_p, os_pkg = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def load_doc(path):
+    if not path or not os.path.isfile(path):
+        return None
+    raw = open(path, "r", encoding="utf-8").read()
+    try:
+        import yaml
+        d = yaml.safe_load(raw)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        pass
+    try:
+        d = json.loads(raw)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+cfg = {}
+sources = []
+for p in (sys_p, usr_p):
+    d = load_doc(p)
+    if d is not None:
+        sources.append(p)
+        for k, v in d.items():
+            if k == "subscriptions" and isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                merged_sub = dict(cfg[k])
+                merged_sub.update(v)
+                if isinstance(cfg[k].get("overrides"), dict) and isinstance(v.get("overrides"), dict):
+                    ov = dict(cfg[k]["overrides"])
+                    ov.update(v["overrides"])
+                    merged_sub["overrides"] = ov
+                cfg[k] = merged_sub
+            elif k == "holds" and isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                h = dict(cfg[k]); h.update(v); cfg[k] = h
+            else:
+                cfg[k] = v
+
+if not sources:
+    sys.exit(0)
+
+subs = cfg.get("subscriptions") if isinstance(cfg.get("subscriptions"), dict) else {}
+inc = list(subs.get("include") if isinstance(subs.get("include"), list) else ["*"])
+exc = list(subs.get("exclude") if isinstance(subs.get("exclude"), list) else [])
+ov = subs.get("overrides") if isinstance(subs.get("overrides"), dict) else {}
+holds = cfg.get("holds") if isinstance(cfg.get("holds"), dict) else {}
+
+cands = [x for x in (os_pkg, "kind:os-image", "*") if x]
+def matches(selectors):
+    return any(s in selectors for s in cands)
+
+subscribed = matches(inc) and not matches(exc)
+held = any(k in holds for k in (os_pkg, "kind:os-image") if k)
+
+eff_ch = str(cfg.get("default_channel") or "")
+eff_aa = str(cfg.get("auto_apply") or "")
+for sel in ("kind:os-image", os_pkg):
+    if sel and isinstance(ov.get(sel), dict):
+        if ov[sel].get("channel"):
+            eff_ch = str(ov[sel]["channel"])
+        if ov[sel].get("auto_apply"):
+            eff_aa = str(ov[sel]["auto_apply"])
+
+print(f"SUBSCRIBED={1 if subscribed else 0}")
+print(f"HELD={1 if held else 0}")
+print(f"CHANNEL={eff_ch}")
+print(f"AUTO_APPLY={eff_aa}")
+print(f"SOURCE={','.join(sources)}")
+PYEOF
+    )
+}
+
 load_conf() {
     local v
     v=$(read_kv "$CONF" CHANNEL); [ -n "$v" ] && CHANNEL=$v
     v=$(read_kv "$CONF" AUTO_APPLY); [ -n "$v" ] && AUTO_APPLY=$v
     case "$AUTO_APPLY" in 1|yes|true|on) AUTO_APPLY=1 ;; *) AUTO_APPLY=0 ;; esac
+    load_awpack_policy
 }
 
 set_conf() {  # set_conf <KEY> <VALUE> -- rewrite one key, keep every other line
@@ -153,9 +266,15 @@ image_repo() {
     printf '%s' "$ref"
 }
 
-signer_for() {  # signer_for <repo> -> identity regexp from signers.conf
-    [ -r "$SIGNERS" ] || return 0
-    awk -v r="$1" '$0 !~ /^[[:space:]]*#/ && $1 == r { print $2; exit }' "$SIGNERS" | tr -d '\r'
+signer_for() {  # signer_for <repo> -> identity regexp from signers.conf (with optional /etc overlay)
+    local out=""
+    if [ -r "$SIGNERS" ]; then
+        out=$(awk -v r="$1" '$0 !~ /^[[:space:]]*#/ && $1 == r { print $2; exit }' "$SIGNERS" | tr -d '\r')
+    fi
+    if [ -z "$out" ] && [ -n "$SIGNERS_EXTRA" ] && [ -r "$SIGNERS_EXTRA" ]; then
+        out=$(awk -v r="$1" '$0 !~ /^[[:space:]]*#/ && $1 == r { print $2; exit }' "$SIGNERS_EXTRA" | tr -d '\r')
+    fi
+    printf '%s' "$out"
 }
 
 # ── the status file: one writer, atomic, parsed by python so it is always JSON ─────
@@ -169,6 +288,7 @@ contract_state() {  # contract_state <verdict> -> the contract enum value for it
         rolled-back)         printf staged ;;            # the previous deployment is queued to boot
         staged-unverified)   printf unsigned-refused ;;  # a foreign stage that did not verify: refused
         channel-unpublished) printf offline ;;           # could not judge (exit 2): nothing to resolve yet
+        notify-available|awpack-opted-out|awpack-held|awpack-manual) printf current ;;
         *)                   printf '%s' "$1" ;;
     esac
 }
@@ -199,12 +319,60 @@ print(json.dumps(doc, sort_keys=True))
     say "$1: $2"
 }
 
+preserve_active_sessions() {
+    # Flush open desktop window/tab snapshots for active graphical users before an update reboot.
+    [ "${AWNIX_SKIP_SNAPSHOT:-0}" = "1" ] && return 0
+    local u home_dir snap_bin uid
+    for home_dir in /var/home/* /home/*; do
+        [ -d "$home_dir" ] || continue
+        u=$(basename "$home_dir")
+        snap_bin=""
+        if [ -x "$home_dir/.local/bin/awnix-snapshot" ]; then
+            snap_bin="$home_dir/.local/bin/awnix-snapshot"
+        elif [ -x /usr/local/bin/awnix-snapshot ]; then
+            snap_bin=/usr/local/bin/awnix-snapshot
+        fi
+        [ -n "$snap_bin" ] || continue
+        uid=$(id -u "$u" 2>/dev/null || true)
+        [ -n "$uid" ] && [ -d "/run/user/$uid/hypr" ] || continue
+        if command -v runuser >/dev/null 2>&1; then
+            timeout 5 runuser -u "$u" -- env XDG_RUNTIME_DIR="/run/user/$uid" HOME="$home_dir" \
+                "$snap_bin" save --reason pre-update --flush >/dev/null 2>&1 || true
+        fi
+    done
+}
+
 schedule_reboot() {
     # Detached, so the console (or ssh session) that asked gets its answer first.
+    preserve_active_sessions
     if [ -n "${AWNIX_NO_REBOOT:-}" ]; then say "would reboot in 5s"; return 0; fi
     "$SYSTEMD_RUN" --on-active=5 --unit=awnix-update-reboot "$SYSTEMCTL" reboot >/dev/null 2>&1 \
         || { warn "could not schedule the reboot"; return 1; }
     say "rebooting in 5 seconds"
+}
+
+active_desktop_session() {
+    # Never surprise-reboot an active Wayland/X11 desktop session during background check.
+    command -v "$LOGINCTL" >/dev/null 2>&1 || [ -x "$LOGINCTL" ] || return 1
+    local sid st typ act
+    for sid in $("$LOGINCTL" list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do
+        st=$("$LOGINCTL" show-session "$sid" -p Type -p Active -p State 2>/dev/null)
+        typ=$(printf '%s\n' "$st" | sed -n 's/^Type=//p')
+        act=$(printf '%s\n' "$st" | sed -n 's/^Active=//p')
+        case "$typ:$act" in
+            wayland:yes|x11:yes) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+maybe_auto_apply() {
+    [ "$AUTO_APPLY" = 1 ] || return 0
+    if active_desktop_session; then
+        say "active graphical session detected -- keeping staged update for next reboot"
+        return 0
+    fi
+    cmd_apply
 }
 
 # ── check ──────────────────────────────────────────────────────────────────────────
@@ -290,10 +458,25 @@ except Exception:
 }
 
 cmd_check() {
-    local repo digest err rc tmpd
+    local repo digest err rc tmpd force=0
+    [ "${1:-}" = "--force" ] && force=1
     load_conf
-    case "$CHANNEL" in stable|beta) ;; *) record error "CHANNEL=$CHANNEL in $CONF is not stable|beta"; return 1 ;; esac
+    case "$CHANNEL" in stable|beta|canary|pinned) ;; *) record error "CHANNEL=$CHANNEL in $CONF is not stable|beta|canary|pinned"; return 1 ;; esac
     [ -n "$PY" ] || { warn "no python3 on this box -- cannot parse registry or bootc JSON"; return 2; }
+    if [ "$force" = 0 ]; then
+        if [ "$AWPACK_OS_SUBSCRIBED" = 0 ]; then
+            record awpack-opted-out "os-image unsubscribed in awpack.yaml ($AWPACK_POLICY_SOURCE) -- skipping check"
+            return 0
+        fi
+        if [ "$AWPACK_OS_HELD" = 1 ]; then
+            record awpack-held "os-image held in awpack.yaml ($AWPACK_POLICY_SOURCE) -- pinned, skipping check"
+            return 0
+        fi
+        if [ "$AWPACK_MANUAL_ONLY" = 1 ]; then
+            record awpack-manual "os-image auto_apply=manual in awpack.yaml ($AWPACK_POLICY_SOURCE) -- awaiting explicit pull"
+            return 0
+        fi
+    fi
 
     # 1. The license decides whether this box may pull at all (activation owns it).
     if [ -e "$LICENSE_FILE" ]; then
@@ -362,7 +545,7 @@ cmd_check() {
             mark_verified "$digest"
         fi
         record staged "$repo@$digest is verified and staged; it takes effect on the next reboot (awnix update apply)"
-        [ "$AUTO_APPLY" = 1 ] && cmd_apply
+        maybe_auto_apply
         return 0
     fi
 
@@ -374,13 +557,17 @@ cmd_check() {
     fi
 
     # 5. Stage exactly what was verified. bootc switch never reboots on its own.
+    if [ "$force" = 0 ] && [ "$AWPACK_NOTIFY_ONLY" = 1 ]; then
+        record notify-available "$repo@$digest is signed by $S_SIGNER (awpack auto_apply=notify -- run 'awpack upgrade --kind os-image' or 'awnix update check --force' to stage)"
+        return 0
+    fi
     err=$("$BOOTC" switch "$repo@$digest" 2>&1); rc=$?
     if [ $rc -ne 0 ] || [ "$(bootc_field staged_digest)" != "$digest" ]; then
         record error "verified $digest but could not stage it: $(printf '%s' "$err" | tail -1)"; return 1
     fi
     mark_verified "$digest"
     record staged "$repo@$digest is signed by $S_SIGNER and staged; it takes effect on the next reboot (awnix update apply)"
-    [ "$AUTO_APPLY" = 1 ] && cmd_apply
+    maybe_auto_apply
     return 0
 }
 
@@ -467,8 +654,30 @@ print(json.dumps(doc, sort_keys=True))
 
 http_code() { curl -s -o /dev/null --max-time 20 -w '%{http_code}' "$@" 2>/dev/null || printf 000; }
 
+registry_ping_url() {
+    # Normalize AWNIX_REGISTRY (e.g. 'ghcr.io/aitherium') to '<scheme>://<host>/v2/' so
+    # doctor pings 'https://ghcr.io/v2/' (HTTP 401/200) instead of 'ghcr.io/aitherium/v2/' (301).
+    local explicit raw scheme rest host
+    explicit=$(endpoint GARG_REGISTRY_PING "")
+    if [ -n "$explicit" ]; then
+        case "$explicit" in http://*|https://*) ;; *) explicit="https://$explicit" ;; esac
+        case "$explicit" in */v2/) ;; *) explicit="${explicit%/}/v2/" ;; esac
+        printf '%s' "$explicit"
+        return 0
+    fi
+    raw=$(endpoint AWNIX_REGISTRY "https://ghcr.io")
+    case "$raw" in
+        http://*)  scheme=http;  rest=${raw#http://} ;;
+        https://*) scheme=https; rest=${raw#https://} ;;
+        *)         scheme=https; rest=$raw ;;
+    esac
+    host=${rest%%/*}
+    [ -n "$host" ] || host=ghcr.io
+    printf '%s://%s/v2/' "$scheme" "$host"
+}
+
 cmd_doctor() {
-    local bad=0 c repo reg weights feedback origin
+    local bad=0 c repo reg weights feedback origin profile_file profile_val
     load_conf
     repo=$(image_repo)
     say "info  image $repo  channel $CHANNEL  auto-apply $AUTO_APPLY"
@@ -483,7 +692,10 @@ cmd_doctor() {
     case "$c" in masked) say "ok    bootc-fetch-apply-updates.timer masked" ;;
                  *) say "FAIL  bootc-fetch-apply-updates.timer is '$c' -- it pulls unverified AND reboots"; bad=1 ;; esac
     c=$("$SYSTEMCTL" is-enabled awnix-update.timer 2>/dev/null)
-    if [ "$(tr -d ' \r\n' < "${AWNIX_PROFILE_FILE:-/usr/lib/awnix/profile}" 2>/dev/null)" = airgap ]; then
+    profile_file="${AWNIX_PROFILE_FILE:-/usr/lib/awnix/profile}"
+    profile_val=""
+    [ -r "$profile_file" ] && profile_val=$(tr -d ' \r\n' < "$profile_file" 2>/dev/null)
+    if [ "$profile_val" = airgap ]; then
         # awnix-zero-ports masks it: the timer would reach ghcr.io inside the no-egress window.
         case "$c" in masked) say "ok    awnix-update.timer masked (airgap profile: offline bundles only)" ;;
                      *) say "FAIL  awnix-update.timer is '$c' on the airgap profile -- it calls the registry"; bad=1 ;; esac
@@ -494,10 +706,10 @@ cmd_doctor() {
     case "$origin" in *@sha256:*) say "ok    booted from a verified digest" ;;
                       "") say "info  booted ref unknown" ;;
                       *) say "WARN  booted from a tag ($origin) -- a raw 'bootc upgrade' would bypass verification; use 'awnix update'" ;; esac
+    if [ -d /var/home ]; then say "ok    /var/home persistent across bootc image updates"; fi
     if [ -s "$AUTH" ]; then say "ok    registry credential present ($AUTH)"
     else say "info  no registry credential -- fine for a public image, fatal for a private one"; fi
-    reg=$(endpoint GARG_REGISTRY_PING "$(endpoint AWNIX_REGISTRY https://ghcr.io)/v2/")
-    case "$reg" in */v2/) ;; *) reg="${reg%/}/v2/" ;; esac
+    reg=$(registry_ping_url)
     c=$(http_code "$reg")
     case "$c" in 200|401) say "ok    update registry reachable ($c) $reg" ;; *) say "FAIL  update registry unreachable ($c) -- $reg"; bad=1 ;; esac
     weights=$(endpoint GARG_WEIGHTS_PING "")
@@ -523,11 +735,12 @@ self_test() {
     local tmp rc=0 got
     [ -n "$PY" ] || { say "SELF-TEST DEAD: no python"; return 2; }
     tmp=$(mktemp -d) || { say "SELF-TEST DEAD: no temp dir"; return 2; }
-    STATUS="$tmp/status.json"; VERIFIED="$tmp/verified"; CONF="$tmp/update.conf"; AUTH="$tmp/auth.json"; SIGNERS="$tmp/signers.conf"
+    STATUS="$tmp/status.json"; VERIFIED="$tmp/verified"; CONF="$tmp/update.conf"; AUTH="$tmp/auth.json"; SIGNERS="$tmp/signers.conf"; SIGNERS_EXTRA="$tmp/signers-extra.conf"; AWNIX_SKIP_SNAPSHOT=1
+    AWPACK_CONF="$tmp/awpack.yaml"; AWPACK_USER_CONF="$tmp/user-awpack.yaml"; AWPACK_OS_PACKAGE=""
     RELEASE_ENV="$tmp/release.env"; LICENSE_FILE="$tmp/appliance.lic"; POLICY="$tmp/policy.json"
     REGISTRIES_D="$tmp/aitherium.yaml"; ENDPOINT_FILES="$tmp/endpoints.env"
     BOOTC="$tmp/bootc"; SKOPEO="$tmp/skopeo"; COSIGN="$tmp/cosign"; AITHEROS="$tmp/aitheros"
-    SYSTEMD_RUN="$tmp/systemd-run"; SYSTEMCTL="$tmp/systemctl"; unset AWNIX_NO_REBOOT
+    SYSTEMD_RUN="$tmp/systemd-run"; SYSTEMCTL="$tmp/systemctl"; LOGINCTL="$tmp/loginctl"; unset AWNIX_NO_REBOOT
     RENEWAL="$tmp/awnix-renewal"   # absent until arm 10b: never the box's real gate
     local REPO=ghcr.io/aitherium/awnix
     local D_N="sha256:1111111111111111111111111111111111111111111111111111111111111111"
@@ -671,9 +884,21 @@ EOF
         NET_TIMEOUT=1 cmd_check >/dev/null 2>&1; t "a hung skopeo is bounded (could-not-judge)" "$?" "2"
         t "  state offline" "$(state)" "offline"; rm -f "$tmp/skopeo-hang"
     fi
-    # 12. AUTO_APPLY=1 applies a freshly staged update.
+    # 12. AUTO_APPLY=1 applies a freshly staged update, UNLESS an active desktop session is open.
     reset; manifest hhh; printf 'CHANNEL=stable\nAUTO_APPLY=1\n' > "$CONF"
-    cmd_check >/dev/null 2>&1; [ -e "$tmp/reboot-scheduled" ]; t "AUTO_APPLY=1 schedules the reboot" "$?" "0"
+    cmd_check >/dev/null 2>&1; [ -e "$tmp/reboot-scheduled" ]; t "AUTO_APPLY=1 schedules the reboot when headless" "$?" "0"
+    reset; manifest hhh2; printf 'CHANNEL=stable\nAUTO_APPLY=1\n' > "$CONF"
+    cat > "$LOGINCTL" <<'LEOF'
+#!/bin/sh
+case "$1" in
+  list-sessions) echo "2 1000 user seat0 tty1" ;;
+  show-session) printf 'Type=wayland\nActive=yes\nState=active\n' ;;
+esac
+LEOF
+    chmod +x "$LOGINCTL"
+    cmd_check >/dev/null 2>&1; t "AUTO_APPLY=1 still stages during active desktop session" "$(state)" "staged"
+    [ -e "$tmp/reboot-scheduled" ]; t "  and NEVER surprise-reboots an active Wayland session" "$?" "1"
+    rm -f "$LOGINCTL"
 
     # 13. rollback needs a previous deployment, then queues it and reboots detached.
     reset
@@ -713,9 +938,33 @@ EOF
     # 17. doctor passes on a complete, stubbed box (no network: pings pointed at a dead port).
     reset; echo '{"default":[{"type":"insecureAcceptAnything"}]}' > "$POLICY"; echo "docker: {}" > "$REGISTRIES_D"
     printf 'GARG_REGISTRY_PING=http://127.0.0.1:9/v2/\n' > "$tmp/endpoints.env"
-    got=$(cmd_doctor 2>&1)
+    got=$(AWNIX_PROFILE_FILE="$tmp/nonexistent-profile" cmd_doctor 2>&1)
     case "$got" in *"FAIL  cosign"*|*"FAIL  no signer"*|*"FAIL  bootc-fetch"*|*"policy.json missing"*) t "doctor sees the chain intact" "broken" "intact" ;; esac
     case "$got" in *"127.0.0.1:9/v2/"*) : ;; *) t "doctor reads the registry ping from the endpoints chain" "missing" "present" ;; esac
+    case "$got" in *"No such file"*) t "doctor is silent when profile file is absent" "leaked stderr" "silent" ;; esac
+    printf 'AWNIX_REGISTRY=ghcr.io/aitherium\n' > "$tmp/endpoints.env"
+    t "registry_ping_url normalizes org-scoped AWNIX_REGISTRY to https://<host>/v2/" "$(registry_ping_url)" "https://ghcr.io/v2/"
+
+    # 18. awpack.yaml policy: GARG opt-out, holds, and notify-only mode.
+    reset; manifest lll
+    cat > "$AWPACK_CONF" <<'AWY'
+{"schema_version":1,"profile":"garg","default_channel":"stable","auto_apply":"notify","subscriptions":{"include":["aitheros-ui","kind:toolpack"],"exclude":["kind:os-image"]},"holds":{}}
+AWY
+    cmd_check >/dev/null 2>&1; t "awpack.yaml GARG opt-out exits 0" "$?" "0"
+    t "  GARG opt-out does not stage" "$(cat "$tmp/s" 2>/dev/null)" ""
+    t "  GARG opt-out reason is awpack-opted-out" "$(field reason)" "awpack-opted-out"
+    cat > "$AWPACK_CONF" <<'AWY'
+{"schema_version":1,"profile":"garg","default_channel":"stable","auto_apply":"notify","subscriptions":{"include":["*"],"exclude":[]},"holds":{}}
+AWY
+    cmd_check >/dev/null 2>&1; t "awpack.yaml notify verifies without staging" "$?" "0"
+    t "  notify leaves staged empty" "$(cat "$tmp/s" 2>/dev/null)" ""
+    t "  notify records notify-available" "$(field reason)" "notify-available"
+    cat > "$AWPACK_CONF" <<'AWY'
+{"schema_version":1,"profile":"aitherium-fleet","default_channel":"stable","auto_apply":"stage","subscriptions":{"include":["*"],"exclude":[]},"holds":{"awnix":"1.0.0"}}
+AWY
+    cmd_check >/dev/null 2>&1; t "awpack.yaml hold skips staging" "$?" "0"
+    t "  hold records awpack-held" "$(field reason)" "awpack-held"
+    rm -f "$AWPACK_CONF" "$AWPACK_USER_CONF"
 
     rm -rf "$tmp"
     [ "$rc" = 0 ] && say "self-test OK - current, signed-stage, unsigned-refused, no-signer, no-credential, auth-refused, offline, channel-unpublished, foreign-stage, license-refused, apply, auto-apply, rollback, channel and status rules all hold"
@@ -726,7 +975,7 @@ list_verbs() { printf '%s\n' status check apply rollback channel auto-apply doct
 
 case "${1:-status}" in
     status)      shift; cmd_status "${1:-}" ;;
-    check)       cmd_check ;;
+    check)       shift; cmd_check "${1:-}" ;;
     apply)       load_conf; cmd_apply ;;
     rollback)    cmd_rollback ;;
     channel)     cmd_channel "${2:-}" ;;

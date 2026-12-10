@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the AitherOS _aither._tcp LAN beacon (hostname, tenant, GPU, model, mesh IP)
+Documentation=https://aitherium.com/docs/awconnect/lan-discovery
+ConditionPathExists=/etc/avahi/services/aither-beacon.service
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+# Idempotent: rewrites /etc/avahi/services/aither-beacon.service only when a fact changed
+# (new model loaded, mesh IP assigned, tenant changed); Avahi picks the file up by itself.
+ExecStart=/usr/bin/env adk awconnect beacon enable

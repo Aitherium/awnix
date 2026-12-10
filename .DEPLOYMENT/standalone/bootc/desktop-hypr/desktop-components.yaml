@@ -37,11 +37,11 @@ components:
     source: "fedora-42 distrobox (podman backend)"
     provides: [distrobox]
     removable: false
-  - id: firefox
+  - id: chromium
     kind: baked
     version: "fedora-42"
-    source: "fedora-42 firefox"
-    provides: [firefox]
+    source: "fedora-42 chromium"
+    provides: [chromium, chromium-browser, awnix-browser]
     removable: false
   - id: foot
     kind: baked

@@ -1,0 +1,528 @@
+#!/usr/bin/python3.11
+"""awnix-clipboard -- Wayland clipboard history & persistent scratchpad/notes.
+
+Backed by SQLite (`~/.local/share/awnix/clipboard.db`) for deduplicated
+Wayland clipboard history (`wl-paste --watch awnix-clipboard store`) and
+persistent Markdown/JSON scratchpad notes (`~/.local/share/awnix/notes/`).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+MAX_HISTORY = 200
+PREVIEW_LEN = 96
+
+
+def resolve_data_dir(data_dir: Optional[Path] = None) -> Path:
+    if data_dir is not None:
+        return Path(data_dir)
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg) if xdg else (Path.home() / ".local" / "share")
+    return base / "awnix"
+
+
+def db_path(data_dir: Optional[Path] = None) -> Path:
+    root = resolve_data_dir(data_dir)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return root / "clipboard.db"
+
+
+def notes_dir(data_dir: Optional[Path] = None) -> Path:
+    nd = resolve_data_dir(data_dir) / "notes"
+    nd.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return nd
+
+
+def _connect(data_dir: Optional[Path] = None) -> sqlite3.Connection:
+    path = db_path(data_dir)
+    conn = sqlite3.connect(str(path), timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sha256 TEXT NOT NULL UNIQUE,
+            content TEXT NOT NULL,
+            preview TEXT NOT NULL,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    try:
+        os.chmod(path, 0o600)
+    except OSError as exc:
+        print(f"awnix-clipboard: chmod warning: {exc}", file=sys.stderr)
+    return conn
+
+
+def _make_preview(text: str) -> str:
+    compact = re.sub(r"\s+", " ", text.strip())
+    if len(compact) <= PREVIEW_LEN:
+        return compact
+    return compact[: PREVIEW_LEN - 3] + "..."
+
+
+def store_text(text: str, data_dir: Optional[Path] = None) -> Optional[int]:
+    """Store clipboard text deduplicated by SHA-256; return row id or None if blank."""
+    text = text.encode("utf-8", errors="replace").decode("utf-8")
+    if not text or not text.strip():
+        return None
+    digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+    now = time.time()
+    preview = _make_preview(text)
+    conn = _connect(data_dir)
+    try:
+        conn.execute(
+            """
+            INSERT INTO history (sha256, content, preview, pinned, created_at, updated_at)
+            VALUES (?, ?, ?, 0, ?, ?)
+            ON CONFLICT(sha256) DO UPDATE SET
+                content = excluded.content,
+                preview = excluded.preview,
+                updated_at = excluded.updated_at
+            """,
+            (digest, text, preview, now, now),
+        )
+        conn.execute(
+            """
+            DELETE FROM history
+            WHERE pinned = 0
+              AND id NOT IN (
+                  SELECT id FROM history WHERE pinned = 0
+                  ORDER BY updated_at DESC, id DESC LIMIT ?
+              )
+            """,
+            (MAX_HISTORY,),
+        )
+        conn.commit()
+        row = conn.execute("SELECT id FROM history WHERE sha256 = ?", (digest,)).fetchone()
+        return int(row["id"]) if row else None
+    finally:
+        conn.close()
+
+
+def list_history(
+    query: str = "",
+    limit: int = 50,
+    data_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    conn = _connect(data_dir)
+    try:
+        q = query.strip().lower()
+        cap = max(1, min(int(limit), MAX_HISTORY))
+        if q:
+            like = f"%{q}%"
+            rows = conn.execute(
+                """
+                SELECT id, sha256, content, preview, pinned, created_at, updated_at
+                FROM history
+                WHERE lower(content) LIKE ?
+                ORDER BY pinned DESC, updated_at DESC, id DESC
+                LIMIT ?
+                """,
+                (like, cap),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, sha256, content, preview, pinned, created_at, updated_at
+                FROM history
+                ORDER BY pinned DESC, updated_at DESC, id DESC
+                LIMIT ?
+                """,
+                (cap,),
+            ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "sha256": str(r["sha256"]),
+                "content": str(r["content"]),
+                "preview": str(r["preview"]),
+                "pinned": bool(r["pinned"]),
+                "created_at": float(r["created_at"]),
+                "updated_at": float(r["updated_at"]),
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def copy_text(text: str) -> bool:
+    """Copy text to the Wayland clipboard via wl-copy without blocking the UI loop."""
+    wl = shutil.which("wl-copy")
+    if wl and os.environ.get("WAYLAND_DISPLAY"):
+        try:
+            with tempfile.TemporaryFile() as tf:
+                tf.write(text.encode("utf-8", errors="replace"))
+                tf.seek(0)
+                subprocess.Popen(
+                    [wl],
+                    stdin=tf,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    start_new_session=True,
+                )
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def copy_entry(entry_id: int, data_dir: Optional[Path] = None) -> Optional[str]:
+    conn = _connect(data_dir)
+    try:
+        row = conn.execute(
+            "SELECT content FROM history WHERE id = ?", (int(entry_id),)
+        ).fetchone()
+        if not row:
+            return None
+        content = str(row["content"])
+        conn.execute(
+            "UPDATE history SET updated_at = ? WHERE id = ?",
+            (time.time(), int(entry_id)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    copy_text(content)
+    return content
+
+
+def toggle_pin(entry_id: int, data_dir: Optional[Path] = None) -> Optional[bool]:
+    conn = _connect(data_dir)
+    try:
+        row = conn.execute(
+            "SELECT pinned FROM history WHERE id = ?", (int(entry_id),)
+        ).fetchone()
+        if not row:
+            return None
+        new_val = 0 if int(row["pinned"]) else 1
+        conn.execute("UPDATE history SET pinned = ? WHERE id = ?", (new_val, int(entry_id)))
+        conn.commit()
+        return bool(new_val)
+    finally:
+        conn.close()
+
+
+def delete_entry(entry_id: int, data_dir: Optional[Path] = None) -> bool:
+    conn = _connect(data_dir)
+    try:
+        cur = conn.execute("DELETE FROM history WHERE id = ?", (int(entry_id),))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def clear_history(keep_pinned: bool = True, data_dir: Optional[Path] = None) -> int:
+    conn = _connect(data_dir)
+    try:
+        if keep_pinned:
+            cur = conn.execute("DELETE FROM history WHERE pinned = 0")
+        else:
+            cur = conn.execute("DELETE FROM history")
+        conn.commit()
+        return int(cur.rowcount)
+    finally:
+        conn.close()
+
+
+def scratchpad_path(data_dir: Optional[Path] = None) -> Path:
+    return notes_dir(data_dir) / "scratchpad.md"
+
+
+def load_scratchpad(data_dir: Optional[Path] = None) -> str:
+    p = scratchpad_path(data_dir)
+    if not p.is_file():
+        return ""
+    return p.read_text(encoding="utf-8", errors="replace")
+
+
+def save_scratchpad(text: str, data_dir: Optional[Path] = None) -> Path:
+    p = scratchpad_path(data_dir)
+    p.write_text(text, encoding="utf-8")
+    try:
+        os.chmod(p, 0o600)
+    except OSError as exc:
+        print(f"awnix-clipboard: scratchpad chmod warning: {exc}", file=sys.stderr)
+    return p
+
+
+def _notes_json_path(data_dir: Optional[Path] = None) -> Path:
+    return notes_dir(data_dir) / "notes.json"
+
+
+def list_notes(data_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+    p = _notes_json_path(data_dir)
+    if not p.is_file():
+        return []
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        return []
+    notes = [row for row in raw if isinstance(row, dict) and row.get("id")]
+    notes.sort(key=lambda row: float(row.get("updated_at") or 0.0), reverse=True)
+    return notes
+
+
+def _write_notes(notes: Sequence[Dict[str, Any]], data_dir: Optional[Path] = None) -> None:
+    p = _notes_json_path(data_dir)
+    p.write_text(json.dumps(list(notes), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        os.chmod(p, 0o600)
+    except OSError as exc:
+        print(f"awnix-clipboard: notes chmod warning: {exc}", file=sys.stderr)
+
+
+def upsert_note(
+    title: str,
+    body: str,
+    note_id: Optional[str] = None,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    now = time.time()
+    nid = (note_id or "").strip() or uuid.uuid4().hex[:10]
+    clean_title = title.strip() or "Untitled note"
+    notes = list_notes(data_dir)
+    updated: Optional[Dict[str, Any]] = None
+    for row in notes:
+        if row.get("id") == nid:
+            row["title"] = clean_title
+            row["body"] = body
+            row["updated_at"] = now
+            updated = row
+            break
+    if updated is None:
+        updated = {
+            "id": nid,
+            "title": clean_title,
+            "body": body,
+            "created_at": now,
+            "updated_at": now,
+        }
+        notes.insert(0, updated)
+    _write_notes(notes, data_dir)
+    return updated
+
+
+def delete_note(note_id: str, data_dir: Optional[Path] = None) -> bool:
+    notes = list_notes(data_dir)
+    kept = [n for n in notes if n.get("id") != note_id]
+    if len(kept) == len(notes):
+        return False
+    _write_notes(kept, data_dir)
+    return True
+
+
+def self_test() -> int:
+    with tempfile.TemporaryDirectory(prefix="awnix-clip-test-") as td:
+        dd = Path(td)
+        assert store_text("   \n\t ", data_dir=dd) is None
+        id1 = store_text("hello world", data_dir=dd)
+        id2 = store_text("second clipboard item", data_dir=dd)
+        assert id1 is not None and id2 is not None and id1 != id2
+        # Deduplication bumps timestamp and preserves single row
+        id1_dup = store_text("hello world", data_dir=dd)
+        assert id1_dup == id1
+        rows = list_history(data_dir=dd)
+        assert len(rows) == 2 and rows[0]["id"] == id1
+
+        # Search filtering
+        filtered = list_history(query="second", data_dir=dd)
+        assert len(filtered) == 1 and filtered[0]["id"] == id2
+
+        # Pinning survives clear_history(keep_pinned=True)
+        assert toggle_pin(id2, data_dir=dd) is True
+        removed = clear_history(keep_pinned=True, data_dir=dd)
+        assert removed == 1
+        after_clear = list_history(data_dir=dd)
+        assert len(after_clear) == 1 and after_clear[0]["id"] == id2
+        assert delete_entry(id2, data_dir=dd) is True
+        assert list_history(data_dir=dd) == []
+
+        # Persistent scratchpad + structured notes
+        save_scratchpad("# Scratchpad\nRemember Super+V", data_dir=dd)
+        assert "Remember Super+V" in load_scratchpad(data_dir=dd)
+        note = upsert_note("Standup", "Test F34 clipboard + notes", data_dir=dd)
+        assert len(list_notes(data_dir=dd)) == 1
+        upsert_note("Standup", "Updated body", note_id=note["id"], data_dir=dd)
+        assert list_notes(data_dir=dd)[0]["body"] == "Updated body"
+        assert delete_note(note["id"], data_dir=dd) is True
+        assert list_notes(data_dir=dd) == []
+
+        # Non-UTF-8 / lone-surrogate payloads never raise UnicodeEncodeError in sqlite3
+        surrogate_id = store_text("\udcff\udcfehello\n", data_dir=dd)
+        assert surrogate_id is not None
+        surrogate_rows = list_history(query="hello", data_dir=dd)
+        assert len(surrogate_rows) == 1 and "hello" in surrogate_rows[0]["content"]
+
+        # F44: copy_text() must return immediately even when wl-copy stays resident
+        bin_dir = dd / "bin"
+        bin_dir.mkdir()
+        copied_out = dd / "wl_copied.txt"
+        pid_out = dd / "wl_copy.pid"
+        stub = bin_dir / "wl-copy"
+        stub.write_text(
+            "#!/bin/sh\n"
+            f"cat > {copied_out!s}\n"
+            "sleep 2 &\n"
+            f"echo $! > {pid_out!s}\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        old_path = os.environ.get("PATH", "")
+        old_wd = os.environ.get("WAYLAND_DISPLAY")
+        try:
+            os.environ["PATH"] = f"{bin_dir}:{old_path}"
+            os.environ["WAYLAND_DISPLAY"] = "wayland-test-0"
+            t0 = time.monotonic()
+            assert copy_text("f44-nonblocking-clipboard-payload") is True
+            assert time.monotonic() - t0 < 1.0
+            for _ in range(30):
+                if copied_out.is_file() and copied_out.read_text(encoding="utf-8"):
+                    break
+                time.sleep(0.02)
+            assert copied_out.read_text(encoding="utf-8") == "f44-nonblocking-clipboard-payload"
+        finally:
+            os.environ["PATH"] = old_path
+            if old_wd is None:
+                os.environ.pop("WAYLAND_DISPLAY", None)
+            else:
+                os.environ["WAYLAND_DISPLAY"] = old_wd
+
+    print("awnix-clipboard self-test: PASS")
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="awnix-clipboard")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--data-dir", type=Path, default=None)
+    sub = ap.add_subparsers(dest="cmd")
+
+    sub.add_parser("store", help="read stdin and append to clipboard history")
+
+    p_list = sub.add_parser("list", help="list clipboard history")
+    p_list.add_argument("--query", default="")
+    p_list.add_argument("--limit", type=int, default=50)
+    p_list.add_argument("--json", action="store_true")
+
+    p_copy = sub.add_parser("copy", help="copy history entry back to clipboard")
+    p_copy.add_argument("id", type=int)
+
+    p_pin = sub.add_parser("pin", help="toggle pin on history entry")
+    p_pin.add_argument("id", type=int)
+
+    p_del = sub.add_parser("delete", help="delete a history entry")
+    p_del.add_argument("id", type=int)
+
+    p_clr = sub.add_parser("clear", help="clear unpinned clipboard history")
+    p_clr.add_argument("--all", action="store_true", help="also delete pinned items")
+
+    p_notes = sub.add_parser("notes", help="manage persistent scratchpad and notes")
+    nsub = p_notes.add_subparsers(dest="notes_cmd")
+    pnl = nsub.add_parser("list")
+    pnl.add_argument("--json", action="store_true")
+    pna = nsub.add_parser("add")
+    pna.add_argument("--title", required=True)
+    pna.add_argument("--body", default="")
+    pnu = nsub.add_parser("update")
+    pnu.add_argument("id")
+    pnu.add_argument("--title", default=None)
+    pnu.add_argument("--body", required=True)
+    pnd = nsub.add_parser("delete")
+    pnd.add_argument("id")
+    pns = nsub.add_parser("scratchpad")
+    pns.add_argument("--set", dest="set_text", default=None)
+
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return self_test()
+
+    dd = args.data_dir
+    if args.cmd == "store":
+        raw_stream = getattr(sys.stdin, "buffer", None)
+        if raw_stream is not None:
+            data = raw_stream.read().decode("utf-8", errors="replace")
+        else:
+            data = sys.stdin.read()
+        store_text(data, data_dir=dd)
+        return 0
+    if args.cmd == "list":
+        rows = list_history(query=args.query, limit=args.limit, data_dir=dd)
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            for r in rows:
+                pin_tag = "*" if r["pinned"] else " "
+                print(f"{r['id']}\t{pin_tag}\t{r['preview']}")
+        return 0
+    if args.cmd == "copy":
+        val = copy_entry(args.id, data_dir=dd)
+        if val is None:
+            return 1
+        print(val)
+        return 0
+    if args.cmd == "pin":
+        res = toggle_pin(args.id, data_dir=dd)
+        return 0 if res is not None else 1
+    if args.cmd == "delete":
+        return 0 if delete_entry(args.id, data_dir=dd) else 1
+    if args.cmd == "clear":
+        clear_history(keep_pinned=not args.all, data_dir=dd)
+        return 0
+    if args.cmd == "notes":
+        if args.notes_cmd == "list":
+            rows = list_notes(data_dir=dd)
+            if args.json:
+                print(json.dumps(rows, indent=2))
+            else:
+                for n in rows:
+                    print(f"{n['id']}\t{n['title']}")
+            return 0
+        if args.notes_cmd == "add":
+            n = upsert_note(args.title, args.body, data_dir=dd)
+            print(json.dumps(n))
+            return 0
+        if args.notes_cmd == "update":
+            existing = next((n for n in list_notes(dd) if n["id"] == args.id), None)
+            if existing is None:
+                return 1
+            t = args.title if args.title is not None else str(existing.get("title") or "Note")
+            n = upsert_note(t, args.body, note_id=args.id, data_dir=dd)
+            print(json.dumps(n))
+            return 0
+        if args.notes_cmd == "delete":
+            return 0 if delete_note(args.id, data_dir=dd) else 1
+        if args.notes_cmd == "scratchpad":
+            if args.set_text is not None:
+                save_scratchpad(args.set_text, data_dir=dd)
+            else:
+                print(load_scratchpad(data_dir=dd), end="")
+            return 0
+        p_notes.print_help()
+        return 0
+
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

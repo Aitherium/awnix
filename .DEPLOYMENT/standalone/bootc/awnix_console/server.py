@@ -22,10 +22,14 @@ authenticated by cookie must carry an Origin.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import http.server
 import importlib
 import json
+import math
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -33,7 +37,8 @@ import sys
 import threading
 import time
 from http import HTTPStatus
-from typing import Any, Callable, Dict, Optional, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 
 from . import BOOTC_DIR, VERSION, Settings, auth, read_release, resolve_bind, usertheme
@@ -41,6 +46,26 @@ from . import actions as act
 from . import tls as tlsmod
 
 MAX_BODY = 64 * 1024
+MAX_UPLOAD_BODY = 14 * 1024 * 1024
+MAX_VOICE_REF_BYTES = 10 * 1024 * 1024
+TZ_RE = re.compile(r"^[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+){0,2}$")
+VOICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:_.-]{0,95}$")
+VOICE_REF_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\.(wav|mp3)$", re.I)
+POSTURE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+DISPLAY_MONITOR_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+DISPLAY_MODE_RE = re.compile(r"^(?:preferred|\d{3,5}x\d{3,5}(?:@\d+(?:\.\d+)?)?)$")
+DEFAULT_VOICES = [
+    {"id": "local:aither", "engine": "local", "label": "Local Aither (Piper / ONNX, offline)"},
+    {"id": "chatterbox:aither", "engine": "chatterbox", "label": "Aither (Chatterbox-Turbo)"},
+    {"id": "chatterbox:atlas", "engine": "chatterbox", "label": "Atlas (Chatterbox-Turbo)"},
+    {"id": "chatterbox:demiurge", "engine": "chatterbox", "label": "Demiurge (Chatterbox-Turbo)"},
+    {"id": "chatterbox:lyra", "engine": "chatterbox", "label": "Lyra (Chatterbox-Turbo)"},
+    {"id": "chatterbox:iris", "engine": "chatterbox", "label": "Iris (Chatterbox-Turbo)"},
+    {"id": "chatterbox:saga", "engine": "chatterbox", "label": "Saga (Chatterbox-Turbo)"},
+    {"id": "chatterbox:vera", "engine": "chatterbox", "label": "Vera (Chatterbox-Turbo)"},
+    {"id": "chatterbox:hera", "engine": "chatterbox", "label": "Hera (Chatterbox-Turbo)"},
+]
+DEFAULT_POSTURES = ["dual-spirit", "fleet-multi", "heavy-moe", "creator", "quiet"]
 # A peer gets this long to finish the TLS handshake, and each request this long per
 # socket read/write. Both run on the connection's own thread, never the accept loop.
 HANDSHAKE_TIMEOUT = 10.0
@@ -322,12 +347,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body.update(more)
         self._json(status, body, extra)
 
-    def _body(self) -> Optional[Dict[str, Any]]:
+    def _body(self, max_bytes: int = MAX_BODY) -> Optional[Dict[str, Any]]:
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             n = -1
-        if n < 0 or n > MAX_BODY:
+        if n < 0 or n > max_bytes:
             self._err(413, "request body too large")
             return None
         raw = self.rfile.read(n) if n else b""
@@ -458,6 +483,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.startswith("/api/setup/"):
             self._setup(method, path[len("/api/setup/"):], mode)
             return
+        if path.startswith("/api/desktop/"):
+            self._desktop(method, path[len("/api/desktop/"):])
+            return
         if path.startswith("/api/appliance/"):
             if mode != "console":
                 self._err(409, "the appliance is in setup mode; finish setup first",
@@ -469,9 +497,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 body = self._body()
                 if body is None:
                     return
-                status, env = act.run_action(verb, body, dirs=s.tool_dirs(),
-                                             lock_path=s.components_lock,
-                                             extra_env=s.child_env)
+                extra_env = s.child_env
+                user_ids = None
+                if verb.startswith("desktop-") and verb != "desktop-timezone":
+                    peer = self._resolve_desktop_user()
+                    if peer is None:
+                        return
+                    uid, gid, home, use_setpriv = peer
+                    extra_env = self._desktop_env(uid, home, s.child_env)
+                    if use_setpriv:
+                        user_ids = (uid, gid)
+                status, env = act.run_action(
+                    verb, body, dirs=s.tool_dirs(),
+                    lock_path=s.components_lock,
+                    extra_env=extra_env,
+                    user_ids=user_ids,
+                )
                 self._json(status, env)
                 return
             if method == "GET" and rest in SECTIONS:
@@ -642,6 +683,716 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._json(200, act.envelope("surfaces", 200, "ok", exit_code=0,
                                      result={"variant": variant, "console": console,
                                              "surfaces": out})[1])
+
+    # -- desktop settings (loopback + peer_uid scoped) ----------------------------
+
+    def _resolve_desktop_user(self) -> Optional[Tuple[int, int, Path, bool]]:
+        if not auth.is_loopback(self.client_address[0]):
+            self._err(403, "desktop settings are loopback-only", state="refused")
+            return None
+        s = self.server.settings
+        if s.desktop_home:
+            return os.geteuid(), os.getegid(), Path(s.desktop_home), False
+        if os.geteuid() == 0:
+            uid = usertheme.peer_uid(self.client_address[1], self.server.server_address[1])
+            if uid is None or uid <= 0:
+                self._err(403, "desktop settings require a non-root loopback desktop session",
+                          state="refused")
+                return None
+            try:
+                import pwd  # noqa: PLC0415
+                pw = pwd.getpwuid(uid)
+            except (ImportError, KeyError):
+                self._err(403, f"unknown desktop user uid {uid}", state="refused")
+                return None
+            return uid, pw.pw_gid, Path(pw.pw_dir), True
+        return os.geteuid(), os.getegid(), Path(os.environ.get("HOME", str(Path.home()))), False
+
+    @staticmethod
+    def _desktop_env(uid: int, home: Path, extra_env: Optional[Dict[str, str]]) -> Dict[str, str]:
+        env = act.child_env(extra_env)
+        env["HOME"] = str(home)
+        env["XDG_CONFIG_HOME"] = str(home / ".config")
+        env["XDG_DATA_HOME"] = str(home / ".local" / "share")
+        explicit_rt = (extra_env or {}).get("XDG_RUNTIME_DIR", "").strip()
+        runtime = Path(explicit_rt) if explicit_rt else Path(f"/run/user/{uid}")
+        if runtime.is_dir():
+            env["XDG_RUNTIME_DIR"] = str(runtime)
+            if (runtime / "bus").exists():
+                env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime / 'bus'}"
+            try:
+                wlist = sorted(
+                    (p for p in runtime.glob("wayland-*") if not p.name.endswith(".lock")),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                if wlist:
+                    env["WAYLAND_DISPLAY"] = wlist[0].name
+            except OSError:
+                pass
+            hypr_dir = runtime / "hypr"
+            if hypr_dir.is_dir() and not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+                try:
+                    hlist = sorted(
+                        (p for p in hypr_dir.iterdir() if p.is_dir() and (p / ".socket.sock").exists()),
+                        key=lambda p: (p / ".socket.sock").stat().st_mtime,
+                        reverse=True,
+                    )
+                    if not hlist:
+                        hlist = sorted(
+                            (p for p in hypr_dir.iterdir() if p.is_dir()),
+                            key=lambda p: p.stat().st_mtime,
+                            reverse=True,
+                        )
+                    if hlist:
+                        env["HYPRLAND_INSTANCE_SIGNATURE"] = hlist[0].name
+                except OSError:
+                    pass
+        return env
+
+    def _run_desktop_cli(
+        self,
+        argv: List[str],
+        *,
+        uid: int,
+        gid: int,
+        home: Path,
+        use_setpriv: bool,
+        timeout: int = 15,
+    ) -> Tuple[Optional[int], str, str]:
+        s = self.server.settings
+        dirs = list(s.tool_dirs())
+        for d in ("/usr/libexec/awnix", "/usr/bin"):
+            if d not in dirs:
+                dirs.append(d)
+        prefix = act.resolve_tool(argv[0], dirs)
+        if prefix is None:
+            return None, "", f"{argv[0]} is not installed"
+        cmd = prefix + argv[1:]
+        if use_setpriv:
+            sp = act.resolve_tool("setpriv", ["/usr/bin", "/bin"])
+            if sp is None:
+                return None, "", "setpriv is not available"
+            cmd = sp + [f"--reuid={uid}", f"--regid={gid}", "--clear-groups"] + cmd
+        env = self._desktop_env(uid, home, s.child_env)
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                shell=False,
+                check=False,
+            )
+            return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return 1, "", str(exc)
+
+    def _run_root_cli(self, argv: List[str], timeout: int = 15) -> Tuple[Optional[int], str, str]:
+        s = self.server.settings
+        dirs = list(s.tool_dirs())
+        for d in ("/usr/libexec/awnix", "/usr/bin"):
+            if d not in dirs:
+                dirs.append(d)
+        prefix = act.resolve_tool(argv[0], dirs)
+        if prefix is None:
+            return None, "", f"{argv[0]} is not installed"
+        try:
+            proc = subprocess.run(
+                prefix + argv[1:],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                env=act.child_env(s.child_env),
+                stdin=subprocess.DEVNULL,
+                shell=False,
+                check=False,
+            )
+            return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return 1, "", str(exc)
+
+    @staticmethod
+    def _read_voice_cfg(home: Path) -> Dict[str, Any]:
+        default: Dict[str, Any] = {
+            "engine": "local",
+            "voice": "local:aither",
+            "speed": 1.0,
+            "exaggeration": 0.5,
+            "reference_clip": "",
+        }
+        for cfg_path in (
+            home / ".config" / "awnix" / "voice.json",
+            home / ".config" / "aither" / "voice.json",
+        ):
+            data = _read_json(str(cfg_path))
+            if not data:
+                continue
+            for k in ("engine", "voice"):
+                if isinstance(data.get(k), str):
+                    default[k] = data[k]
+            if "ref_clip" in data and isinstance(data["ref_clip"], str):
+                default["reference_clip"] = Path(data["ref_clip"]).name if data["ref_clip"] else ""
+            elif isinstance(data.get("reference_clip"), str):
+                default["reference_clip"] = Path(data["reference_clip"]).name if data["reference_clip"] else ""
+            for k, lo, hi in (("speed", 0.5, 2.0), ("exaggeration", 0.0, 1.0)):
+                v = data.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and lo <= float(v) <= hi:
+                    default[k] = round(float(v), 2)
+            break
+        return default
+
+    @staticmethod
+    def _write_user_file(
+        path: Path,
+        data: bytes,
+        uid: int,
+        gid: int,
+        mode: int,
+        *,
+        home: Optional[Path] = None,
+    ) -> None:
+        missing: List[Path] = []
+        cur = path.parent
+        stop = home.resolve() if home is not None else None
+        while not cur.exists():
+            if stop is not None and cur.resolve() == stop:
+                missing.append(cur)
+                break
+            missing.append(cur)
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if os.geteuid() == 0 and uid > 0:
+            for anc in reversed(missing):
+                if anc.is_dir():
+                    try:
+                        if anc.stat().st_uid == 0:
+                            os.chown(anc, uid, gid)
+                    except OSError:
+                        pass
+            if home is not None:
+                anc = path.parent
+                while anc != home and home in anc.parents:
+                    if anc.is_dir():
+                        try:
+                            if anc.stat().st_uid == 0:
+                                os.chown(anc, uid, gid)
+                        except OSError:
+                            pass
+                    anc = anc.parent
+        tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(tmp), flags, mode)
+        try:
+            os.write(fd, data)
+            if os.geteuid() == 0 and uid > 0:
+                os.fchown(fd, uid, gid)
+        finally:
+            os.close(fd)
+        os.replace(str(tmp), str(path))
+
+    @staticmethod
+    def _voice_ref_dirs(home: Path) -> Tuple[Path, Path]:
+        primary = home / ".local" / "share" / "awnix" / "voice" / "ref_clips"
+        legacy = home / ".local" / "share" / "awnix" / "voice" / "refs"
+        return primary, legacy
+
+    @classmethod
+    def _list_voice_refs(cls, home: Path) -> List[str]:
+        found: set[str] = set()
+        for d in cls._voice_ref_dirs(home):
+            if not d.is_dir():
+                continue
+            for p in d.iterdir():
+                if p.is_file() and VOICE_REF_NAME_RE.match(p.name):
+                    found.add(p.name)
+        return sorted(found)
+
+    @classmethod
+    def _resolve_voice_ref(cls, home: Path, name: str) -> Optional[Path]:
+        if not name or not VOICE_REF_NAME_RE.match(name):
+            return None
+        for d in cls._voice_ref_dirs(home):
+            cand = d / name
+            if cand.is_file():
+                return cand
+        return None
+
+    def _merge_write_voice_cfg(
+        self, home: Path, updates: Dict[str, Any], uid: int, gid: int
+    ) -> None:
+        awnix_path = home / ".config" / "awnix" / "voice.json"
+        aither_path = home / ".config" / "aither" / "voice.json"
+        seed = _read_json(str(awnix_path)) or _read_json(str(aither_path)) or {}
+        for target in (awnix_path, aither_path):
+            existing = _read_json(str(target))
+            merged: Dict[str, Any] = dict(seed) if not existing else dict(existing)
+            merged.setdefault("schema", 1)
+            merged.update(updates)
+            raw = (json.dumps(merged, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            self._write_user_file(target, raw, uid, gid, 0o600, home=home)
+
+    @staticmethod
+    def _valid_audio_magic(raw: bytes, ext: str = "") -> bool:
+        if len(raw) < 2 or len(raw) > MAX_VOICE_REF_BYTES:
+            return False
+        ext_l = ext.lower()
+        if ext_l == ".wav":
+            return len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE"
+        if ext_l == ".mp3":
+            return raw[:3] == b"ID3" or (raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0)
+        if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+            return True
+        if raw[:3] == b"ID3" or (raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0):
+            return True
+        return False
+
+    @staticmethod
+    def _posture_nodes_from_devices(ddata: Dict[str, Any]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+
+        def add_node(node: Dict[str, Any]) -> None:
+            base = str(node.get("name") or "node").strip() or "node"
+            name = base
+            idx = 2
+            while name in seen:
+                name = f"{base} #{idx}"
+                idx += 1
+            seen.add(name)
+            node["name"] = name
+            out.append(node)
+
+        for g in ddata.get("gpus") or []:
+            if not isinstance(g, dict):
+                continue
+            gname = str(g.get("name") or g.get("kind") or "local-gpu").strip()
+            vram = g.get("vram_mb")
+            gpu_desc = (
+                f"{gname} ({vram} MiB)"
+                if isinstance(vram, int) and not isinstance(vram, bool) and vram > 0
+                else gname
+            )
+            bus_id = str(g.get("bus_id") or "").strip()
+            node_name = gname if not bus_id else f"{gname} [{bus_id}]"
+            add_node({"name": node_name, "host": "127.0.0.1", "gpu": gpu_desc, "status": "local"})
+
+        for ep in ddata.get("endpoints") or []:
+            if not isinstance(ep, dict) or not ep.get("online"):
+                continue
+            host = str(ep.get("host") or "").strip()
+            port = ep.get("port")
+            role = str(ep.get("role") or "").strip()
+            host_str = f"{host}:{port}" if host and port else host
+            models = [str(m) for m in (ep.get("models") or []) if m]
+            status = "online (protected)" if ep.get("protected") else "online"
+            entry: Dict[str, Any] = {
+                "name": role or host_str or "endpoint",
+                "status": status,
+            }
+            if host_str:
+                entry["host"] = host_str
+            if models:
+                entry["gpu"] = ", ".join(models[:2])
+            add_node(entry)
+
+        for mp in ddata.get("mesh_peers") or []:
+            if not isinstance(mp, dict):
+                continue
+            mp_name = str(
+                mp.get("name") or mp.get("hostname") or mp.get("id")
+                or mp.get("ip") or mp.get("host") or "mesh-peer"
+            ).strip()
+            mp_host = str(mp.get("ip") or mp.get("host") or mp.get("address") or "").strip()
+            mp_gpu = str(mp.get("gpu") or "").strip()
+            mp_status = str(mp.get("status") or ("online" if mp.get("online", True) else "offline")).strip()
+            entry = {"name": mp_name, "status": mp_status}
+            if mp_host:
+                entry["host"] = mp_host
+            if mp_gpu:
+                entry["gpu"] = mp_gpu
+            add_node(entry)
+
+        return out
+
+    def _desktop_snapshot(self, uid: int, gid: int, home: Path, use_setpriv: bool) -> Dict[str, Any]:
+        # 1. Timezone (root)
+        tz_cur = "UTC"
+        tz_opts: List[str] = ["UTC", "America/Los_Angeles", "America/New_York", "Europe/London"]
+        rc, out, _ = self._run_root_cli(["awnix-timezone", "get"])
+        if rc == 0 and out:
+            try:
+                tz_cur = str(json.loads(out).get("timezone") or tz_cur)
+            except ValueError:
+                pass
+        rc, out, _ = self._run_root_cli(["awnix-timezone", "list"])
+        if rc == 0 and out:
+            try:
+                lst = json.loads(out).get("timezones")
+                if isinstance(lst, list) and lst:
+                    tz_opts = [str(x) for x in lst if isinstance(x, str)]
+            except ValueError:
+                pass
+
+        # 2. Scroll (user)
+        scroll_mode = "traditional"
+        rc, out, _ = self._run_desktop_cli(
+            ["awnix-scroll", "get", "--json"], uid=uid, gid=gid, home=home, use_setpriv=use_setpriv
+        )
+        if rc == 0 and out:
+            try:
+                scroll_mode = str(json.loads(out).get("mode") or scroll_mode)
+            except ValueError:
+                pass
+
+        # 3. Voice (user config + ref_clips)
+        voice_cfg = self._read_voice_cfg(home)
+        refs = self._list_voice_refs(home)
+        voices = list(DEFAULT_VOICES)
+        seen_stems: set[str] = set()
+        for clip in refs:
+            stem = Path(clip).stem
+            if stem not in seen_stems:
+                seen_stems.add(stem)
+                voices.append({
+                    "id": f"custom:{stem}",
+                    "engine": "custom",
+                    "label": f"{stem} (Reference Clip)",
+                })
+        voice_cfg["available_voices"] = voices
+        voice_cfg["reference_clips"] = refs
+
+        # 4. Posture (user)
+        posture_cur = "fleet-multi"
+        postures = list(DEFAULT_POSTURES)
+        nodes: List[Dict[str, Any]] = []
+        rc, out, _ = self._run_desktop_cli(
+            ["awnix-posture", "status", "--json"], uid=uid, gid=gid, home=home, use_setpriv=use_setpriv
+        )
+        if rc == 0 and out:
+            try:
+                pdata = json.loads(out)
+                if isinstance(pdata, dict):
+                    posture_cur = str(pdata.get("posture") or pdata.get("current") or posture_cur)
+                    if isinstance(pdata.get("nodes"), list) and pdata["nodes"]:
+                        nodes = pdata["nodes"]
+                    if isinstance(pdata.get("postures"), list) and pdata["postures"]:
+                        postures = [str(x) for x in pdata["postures"]]
+            except ValueError:
+                posture_cur = out.splitlines()[0].strip() or posture_cur
+        else:
+            rc2, out2, _ = self._run_desktop_cli(
+                ["awnix-posture", "status"], uid=uid, gid=gid, home=home, use_setpriv=use_setpriv
+            )
+            if rc2 == 0 and out2:
+                posture_cur = out2.splitlines()[0].strip() or posture_cur
+        rc_dev, out_dev, _ = self._run_desktop_cli(
+            ["awnix-posture", "devices"],
+            uid=uid, gid=gid, home=home, use_setpriv=use_setpriv, timeout=5,
+        )
+        if rc_dev == 0 and out_dev:
+            try:
+                ddata = json.loads(out_dev)
+                if isinstance(ddata, dict):
+                    dev_nodes = self._posture_nodes_from_devices(ddata)
+                    if dev_nodes or not nodes:
+                        nodes = dev_nodes
+            except ValueError:
+                pass
+        rc_ls, out_ls, _ = self._run_desktop_cli(
+            ["awnix-posture", "list"], uid=uid, gid=gid, home=home, use_setpriv=use_setpriv
+        )
+        if rc_ls == 0 and out_ls:
+            listed = [ln.strip() for ln in out_ls.splitlines() if ln.strip()]
+            if listed:
+                postures = listed
+
+        # 5. Display & UI Scale (user)
+        display_cfg: Dict[str, Any] = {
+            "monitor": "eDP-1",
+            "mode": "preferred",
+            "scale": 1.0,
+            "text_scale": 1.0,
+            "monitors": [],
+            "available_modes": [],
+            "has_manual_override": False,
+        }
+        rc_dp, out_dp, _ = self._run_desktop_cli(
+            ["awnix-display", "get", "--json"],
+            uid=uid, gid=gid, home=home, use_setpriv=use_setpriv, timeout=5,
+        )
+        if rc_dp == 0 and out_dp:
+            try:
+                dp_data = json.loads(out_dp)
+                if isinstance(dp_data, dict):
+                    for key in ("monitor", "mode", "scale", "text_scale", "monitors",
+                                "available_modes", "has_manual_override"):
+                        if key in dp_data:
+                            display_cfg[key] = dp_data[key]
+            except ValueError as exc:
+                display_cfg["parse_error"] = str(exc)
+
+        return {
+            "timezone": {"current": tz_cur, "options": tz_opts},
+            "scroll": {"mode": scroll_mode, "natural_scroll": scroll_mode == "natural"},
+            "voice": voice_cfg,
+            "posture": {"current": posture_cur, "postures": postures, "nodes": nodes},
+            "display": display_cfg,
+        }
+
+    def _desktop(self, method: str, rest: str) -> None:
+        peer = self._resolve_desktop_user()
+        if peer is None:
+            return
+        uid, gid, home, use_setpriv = peer
+
+        if method == "GET" and rest == "settings":
+            snap = self._desktop_snapshot(uid, gid, home, use_setpriv)
+            self._json(200, snap)
+            return
+
+        if method == "POST" and rest == "voice-ref":
+            body = self._body(max_bytes=MAX_UPLOAD_BODY)
+            if body is None:
+                return
+            fname = str(body.get("filename") or "").strip()
+            b64 = body.get("data_b64")
+            if not VOICE_REF_NAME_RE.match(fname) or "/" in fname or "\\" in fname or ".." in fname:
+                self._err(422, "filename must match <name>.(wav|mp3)")
+                return
+            if not isinstance(b64, str) or not b64.strip():
+                self._err(422, "data_b64 is required")
+                return
+            try:
+                raw = base64.b64decode(b64.strip(), validate=True)
+            except (binascii.Error, ValueError):
+                self._err(422, "invalid base64 audio payload")
+                return
+            if len(raw) > MAX_VOICE_REF_BYTES:
+                self._err(413, "reference clip exceeds 10 MiB")
+                return
+            if not self._valid_audio_magic(raw, Path(fname).suffix):
+                self._err(422, "uploaded file is not a valid WAV/MP3 audio clip")
+                return
+            dest = home / ".local" / "share" / "awnix" / "voice" / "ref_clips" / fname
+            self._write_user_file(dest, raw, uid, gid, 0o600, home=home)
+            self._merge_write_voice_cfg(
+                home,
+                {"reference_clip": fname, "ref_clip": str(dest)},
+                uid,
+                gid,
+            )
+            self._json(200, {
+                "ok": True,
+                "filename": fname,
+                "reference_clips": self._list_voice_refs(home),
+            })
+            return
+
+        if method == "POST" and rest == "settings":
+            body = self._body()
+            if body is None:
+                return
+            section = str(body.get("section") or "").strip()
+            if section == "timezone":
+                tz = str(body.get("timezone") or "").strip()
+                if not tz or ".." in tz or not TZ_RE.match(tz):
+                    self._err(422, "invalid timezone")
+                    return
+                rc, out, err = self._run_root_cli(["awnix-timezone", "set", tz])
+                if rc is None:
+                    self._err(501, err or "awnix-timezone is not installed", state="unavailable")
+                    return
+                if rc != 0:
+                    self._err(422 if rc == 2 else 409, err or out or "timezone update failed")
+                    return
+                self._json(200, {"ok": True, "section": "timezone", "timezone": tz})
+                return
+
+            if section == "scroll":
+                mode_val = str(body.get("mode") or "").strip()
+                if mode_val not in ("traditional", "natural"):
+                    self._err(422, "scroll mode must be traditional or natural")
+                    return
+                rc, out, err = self._run_desktop_cli(
+                    ["awnix-scroll", "set", mode_val, "--json"],
+                    uid=uid, gid=gid, home=home, use_setpriv=use_setpriv,
+                )
+                if rc is None:
+                    self._err(501, err or "awnix-scroll is not installed", state="unavailable")
+                    return
+                if rc != 0:
+                    self._err(409, err or out or "scroll update failed")
+                    return
+                self._json(200, {"ok": True, "section": "scroll", "mode": mode_val,
+                                 "natural_scroll": mode_val == "natural"})
+                return
+
+            if section == "voice":
+                engine = str(body.get("engine") or "local").strip()
+                voice = str(body.get("voice") or "local:aither").strip()
+                ref = str(body.get("reference_clip") or "").strip()
+                raw_speed = body.get("speed", 1.0)
+                raw_exag = body.get("exaggeration", 0.5)
+                if isinstance(raw_speed, bool) or isinstance(raw_exag, bool):
+                    self._err(422, "speed and exaggeration must be numbers")
+                    return
+                try:
+                    speed = float(raw_speed)
+                    exag = float(raw_exag)
+                except (TypeError, ValueError):
+                    self._err(422, "speed and exaggeration must be numbers")
+                    return
+                if not (math.isfinite(speed) and math.isfinite(exag)):
+                    self._err(422, "speed and exaggeration must be finite numbers")
+                    return
+                if engine not in ("local", "chatterbox", "custom"):
+                    self._err(422, "voice engine must be local, chatterbox, or custom")
+                    return
+                if not VOICE_ID_RE.match(voice):
+                    self._err(422, "invalid voice identifier")
+                    return
+                if not (0.5 <= speed <= 2.0) or not (0.0 <= exag <= 1.0):
+                    self._err(422, "speed must be 0.5..2.0 and exaggeration 0.0..1.0")
+                    return
+                ref_path_str = ""
+                if ref:
+                    resolved = self._resolve_voice_ref(home, ref)
+                    if resolved is None:
+                        self._err(422, "unknown reference clip")
+                        return
+                    ref_path_str = str(resolved)
+                cfg = {
+                    "engine": engine,
+                    "voice": voice,
+                    "speed": round(speed, 2),
+                    "exaggeration": round(exag, 2),
+                    "reference_clip": ref,
+                }
+                ctl_argv = [
+                    "awnix-voice-ctl", "set", "--engine", engine, "--voice", voice,
+                    "--speed", str(cfg["speed"]), "--exaggeration", str(cfg["exaggeration"]),
+                    "--ref-clip", ref_path_str, "--user", "--json",
+                ]
+                rc, out, err = self._run_desktop_cli(
+                    ctl_argv, uid=uid, gid=gid, home=home, use_setpriv=use_setpriv,
+                )
+                if rc is not None and rc != 0:
+                    self._err(422 if rc == 1 else 409, err or out or "voice settings update failed")
+                    return
+                self._merge_write_voice_cfg(
+                    home,
+                    dict(cfg, ref_clip=ref_path_str),
+                    uid,
+                    gid,
+                )
+                self._json(200, {"ok": True, "section": "voice", "voice": cfg})
+                return
+
+            if section == "voice-test":
+                text = str(body.get("text") or "Aither voice check ready.").strip()[:240]
+                if not text:
+                    self._err(422, "text cannot be empty")
+                    return
+                rc, out, err = self._run_desktop_cli(
+                    ["awnix-voice", "say", text],
+                    uid=uid, gid=gid, home=home, use_setpriv=use_setpriv, timeout=30,
+                )
+                if rc is None:
+                    self._err(501, err or "awnix-voice is not installed", state="unavailable")
+                    return
+                if rc != 0:
+                    self._err(409, err or out or "voice test failed")
+                    return
+                self._json(200, {"ok": True, "section": "voice-test", "text": text})
+                return
+
+            if section == "posture":
+                posture = str(body.get("posture") or "").strip()
+                if not POSTURE_RE.match(posture):
+                    self._err(422, "invalid posture name")
+                    return
+                rc, out, err = self._run_desktop_cli(
+                    ["awnix-posture", "apply", posture],
+                    uid=uid, gid=gid, home=home, use_setpriv=use_setpriv, timeout=30,
+                )
+                if rc is None:
+                    self._err(501, err or "awnix-posture is not installed", state="unavailable")
+                    return
+                if rc != 0:
+                    self._err(409, err or out or "posture switch failed")
+                    return
+                self._json(200, {"ok": True, "section": "posture", "posture": posture})
+                return
+
+            if section == "display":
+                mon = str(body.get("monitor") or "eDP-1").strip()
+                mode = str(body.get("mode") or "preferred").strip()
+                raw_scale = body.get("scale", 1.0)
+                raw_tscale = body.get("text_scale", 1.0)
+                if not mon or not DISPLAY_MONITOR_RE.match(mon):
+                    self._err(422, "invalid display monitor name")
+                    return
+                if not mode or not DISPLAY_MODE_RE.match(mode):
+                    self._err(422, "invalid display mode")
+                    return
+                if isinstance(raw_scale, bool) or isinstance(raw_tscale, bool):
+                    self._err(422, "scale and text_scale must be numbers")
+                    return
+                try:
+                    sc = float(raw_scale)
+                    tsc = float(raw_tscale)
+                except (TypeError, ValueError):
+                    self._err(422, "scale and text_scale must be numbers")
+                    return
+                if not (math.isfinite(sc) and math.isfinite(tsc)):
+                    self._err(422, "scale and text_scale must be finite numbers")
+                    return
+                if not (0.75 <= sc <= 3.0) or not (0.75 <= tsc <= 2.5):
+                    self._err(422, "scale must be 0.75..3.0 and text_scale 0.75..2.5")
+                    return
+                argv = [
+                    "awnix-display", "set", "--monitor", mon, "--mode", mode,
+                    "--scale", str(round(sc, 2)), "--text-scale", str(round(tsc, 2)),
+                    "--json",
+                ]
+                rc, out, err = self._run_desktop_cli(
+                    argv, uid=uid, gid=gid, home=home, use_setpriv=use_setpriv, timeout=15,
+                )
+                if rc is None:
+                    self._err(501, err or "awnix-display is not installed", state="unavailable")
+                    return
+                if rc != 0:
+                    self._err(409, err or out or "display update failed")
+                    return
+                parsed_disp: Dict[str, Any] = {
+                    "monitor": mon,
+                    "mode": mode,
+                    "scale": round(sc, 2),
+                    "text_scale": round(tsc, 2),
+                }
+                if out:
+                    try:
+                        maybe = json.loads(out)
+                        if isinstance(maybe, dict):
+                            parsed_disp = maybe
+                    except ValueError as exc:
+                        parsed_disp["raw_warning"] = str(exc)
+                self._json(200, {"ok": True, "section": "display", "display": parsed_disp})
+                return
+
+            self._err(422, "unknown desktop settings section")
+            return
+
+        self._err(404, "no such desktop route")
 
     # -- files --------------------------------------------------------------------
 

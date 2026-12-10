@@ -1,0 +1,15 @@
+[Unit]
+Description=Aither Mesh Phone & Smartwatch Voice Remote (HTTPS, loopback :9448)
+After=network-online.target
+ConditionEnvironment=AWNIX_AGENT_PORT
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/awnix-voice-remote serve --host 127.0.0.1 --port 9448
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

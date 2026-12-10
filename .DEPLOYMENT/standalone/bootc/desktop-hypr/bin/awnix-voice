@@ -1,0 +1,1526 @@
+#!/bin/sh
+# awnix-voice -- hands-free local voice STT + TTS + OS-control agent loop (Alt+V).
+#
+#   awnix-voice toggle              press once to listen, press again to transcribe + act + speak
+#   awnix-voice ask "prompt..."     run one voice-style command/question and speak the reply
+#   awnix-voice say [--voice V] [--speed S] [--exaggeration E] [--ref-clip P] "text..."
+#   awnix-voice transcribe file.wav transcribe WAV locally (STT URL -> voice venv -> whisper-cli)
+#   awnix-voice voices [--json]     list local + Chatterbox voices offline (no AITHER_API_KEY)
+#   awnix-voice pick-voice          quick voice picker (radial/fuzzel)
+#   awnix-voice bio [args...]       voice-passphrase + face biometric check (awnix-bio-auth)
+#   awnix-voice ensure-mic          prefer AMD ACP digital mic over unplugged analog jack
+#   awnix-voice status [--waybar]   show ready / listening / thinking / speaking state
+set -u
+
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}/awnix-voice"
+PID_FILE="$RUNTIME_DIR/rec.pid"
+WATCH_PID_FILE="$RUNTIME_DIR/vad.pid"
+TTS_PID_FILE="$RUNTIME_DIR/tts.pid"
+PROCESS_LOCK="$RUNTIME_DIR/process.lock"
+STATE_FILE="$RUNTIME_DIR/state"
+STATE_JSON="$RUNTIME_DIR/state.json"
+LOG_FILE="${AWNIX_VOICE_LOG_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/awnix/voice.log}"
+WAV_FILE="$RUNTIME_DIR/input.wav"
+OUT_WAV="$RUNTIME_DIR/reply.wav"
+MODEL_PORT="${AWNIX_MODEL_PORT:-10000}"
+AGENT_PORT="${AWNIX_AGENT_PORT:-10001}"
+SILENCE_S="${AWNIX_VOICE_SILENCE_S:-1.5}"
+_HOLD_LOCK=0
+
+if [ -n "${AWNIX_VOICE_VENV:-}" ]; then
+    VOICE_VENV="$AWNIX_VOICE_VENV"
+elif [ -d "/opt/awnix/voice-venv" ]; then
+    VOICE_VENV="/opt/awnix/voice-venv"
+elif [ -d "$HOME/.local/share/awnix/voice-venv" ]; then
+    VOICE_VENV="$HOME/.local/share/awnix/voice-venv"
+else
+    VOICE_VENV="$HOME/.local/share/awnix/voice-venv"
+fi
+
+if [ -n "${AITHER_VOICE_DIR:-}" ]; then
+    VOICE_DIR="$AITHER_VOICE_DIR"
+elif [ -s "/usr/share/awnix/voice/aither-voice.onnx" ] || [ -s "/usr/share/awnix/voice/ggml-base.en-q8_0.bin" ] || [ -d "/usr/share/awnix/voice/whisper" ]; then
+    VOICE_DIR="/usr/share/awnix/voice"
+elif [ -s "$HOME/.local/share/awnix/voice/aither-voice.onnx" ] || [ -s "$HOME/.local/share/awnix/voice/ggml-base.en-q8_0.bin" ]; then
+    VOICE_DIR="$HOME/.local/share/awnix/voice"
+elif [ -d "/usr/share/awnix/voice" ]; then
+    VOICE_DIR="/usr/share/awnix/voice"
+else
+    VOICE_DIR="$HOME/.local/share/awnix/voice"
+fi
+
+mkdir -p "$RUNTIME_DIR" "$VOICE_DIR" 2>/dev/null || mkdir -p "$RUNTIME_DIR"
+
+vlog() {
+    lvl="${1:-INFO}"
+    shift || true
+    log_dir=$(dirname "$LOG_FILE")
+    mkdir -p "$log_dir" 2>/dev/null || return 0
+    printf '[%s] [%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date)" "$lvl" "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+set_state() {
+    st="$1"
+    detail="${2:-}"
+    mkdir -p "$RUNTIME_DIR" 2>/dev/null || true
+    printf '%s\n' "$st" > "$STATE_FILE"
+    py=$(voice_python)
+    "$py" - "$STATE_JSON" "$st" "$detail" <<'PY' 2>/dev/null || true
+import json, pathlib, sys, time
+out, st, detail = sys.argv[1:4]
+tmp = pathlib.Path(out + ".tmp")
+tmp.write_text(json.dumps({
+    "state": st,
+    "detail": detail,
+    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+}), encoding="utf-8")
+tmp.replace(out)
+PY
+    pkill -RTMIN+10 waybar >/dev/null 2>&1 || true
+}
+
+get_state() {
+    if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+        echo "listening"
+        return
+    fi
+    [ -f "$STATE_FILE" ] && cat "$STATE_FILE" 2>/dev/null && return
+    echo "ready"
+}
+
+emit_json_status() {
+    st=$(get_state)
+    py=$(voice_python)
+    cfg_v=$(load_voice_cfg_field voice 2>/dev/null || echo "local:aither")
+    "$py" - "$st" "$STATE_JSON" "$PID_FILE" "$PROCESS_LOCK" "$LOG_FILE" "${cfg_v:-local:aither}" "$SILENCE_S" <<'PY'
+import json, os, pathlib, sys
+st, sjson, pid_f, lock_d, log_f, voice, sil = sys.argv[1:8]
+detail = ""
+if pathlib.Path(sjson).is_file():
+    try:
+        detail = str(json.loads(pathlib.Path(sjson).read_text(encoding="utf-8")).get("detail") or "")
+    except Exception:
+        pass
+pid_alive = False
+if pathlib.Path(pid_f).is_file():
+    try:
+        os.kill(int(pathlib.Path(pid_f).read_text().strip()), 0)
+        pid_alive = True
+    except Exception:
+        pass
+print(json.dumps({
+    "state": st,
+    "detail": detail,
+    "pid_alive": pid_alive,
+    "process_lock": pathlib.Path(lock_d).exists(),
+    "log_file": log_f,
+    "voice": voice,
+    "silence_s": float(sil),
+}))
+PY
+}
+
+_cleanup_lock() {
+    if [ "${_HOLD_LOCK:-0}" -eq 1 ]; then
+        _HOLD_LOCK=0
+        if [ -f "$PID_FILE" ]; then
+            _rpid=$(cat "$PID_FILE" 2>/dev/null || true)
+            rm -f "$PID_FILE"
+            if [ -n "$_rpid" ] && kill -0 "$_rpid" 2>/dev/null; then
+                kill -INT "$_rpid" 2>/dev/null || true
+            fi
+        fi
+        if [ -f "$WATCH_PID_FILE" ]; then
+            _wpid=$(cat "$WATCH_PID_FILE" 2>/dev/null || true)
+            rm -f "$WATCH_PID_FILE"
+            if [ -n "$_wpid" ] && [ "$_wpid" != "$$" ] && kill -0 "$_wpid" 2>/dev/null; then
+                kill "$_wpid" 2>/dev/null || true
+            fi
+        fi
+        rm -rf "$PROCESS_LOCK" 2>/dev/null || true
+        cur=$(cat "$STATE_FILE" 2>/dev/null || echo "ready")
+        case "$cur" in
+            ready|idle) ;;
+            *) set_state "ready" ;;
+        esac
+    fi
+}
+
+note() { notify-send -a awnix -t 5000 "Aither Voice" "$@" >/dev/null 2>&1 || true; }
+
+voice_python() {
+    if [ -x "$VOICE_VENV/bin/python" ]; then
+        printf '%s' "$VOICE_VENV/bin/python"
+    else
+        command -v python3.11 || command -v python3
+    fi
+}
+
+voice_ctl_bin() {
+    if [ -x "/usr/libexec/awnix/awnix-voice-ctl" ]; then
+        printf '%s' "/usr/libexec/awnix/awnix-voice-ctl"
+    else
+        local_ctl="$(dirname "$0")/../libexec/awnix-voice-ctl"
+        [ -x "$local_ctl" ] && printf '%s' "$local_ctl" || printf ''
+    fi
+}
+
+load_voice_cfg_field() {
+    py=$(voice_python)
+    "$py" - "$1" <<'PY' 2>/dev/null
+import json, os, pathlib, sys
+key = sys.argv[1]
+defaults = {
+    "engine": "local",
+    "voice": "local:aither",
+    "speed": "1.0",
+    "exaggeration": "0.5",
+    "ref_clip": "",
+    "aither_voice_url": "",
+    "tts_url": "",
+    "stt_url": "",
+}
+cfg = dict(defaults)
+sys_p = pathlib.Path(os.environ.get("AWNIX_VOICE_SYSTEM_CONFIG", "/etc/awnix/voice.json"))
+usr_p = pathlib.Path(os.environ.get("AWNIX_VOICE_USER_CONFIG", str(pathlib.Path(os.environ.get("XDG_CONFIG_HOME", pathlib.Path.home() / ".config")) / "awnix" / "voice.json")))
+for p in (sys_p, usr_p):
+    if p.is_file():
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                for k, v in d.items():
+                    if v is not None:
+                        cfg[k] = v
+        except Exception:
+            pass
+print(cfg.get(key, ""))
+PY
+}
+
+ensure_mic_source() {
+    command -v wpctl >/dev/null 2>&1 || return 0
+    if command -v pw-dump >/dev/null 2>&1; then
+        py=$(voice_python)
+        acp_id=$("$py" - <<'PY' 2>/dev/null
+import json, subprocess
+try:
+    nodes = json.loads(subprocess.check_output(["pw-dump"], text=True, timeout=2))
+except Exception:
+    nodes = []
+best = None
+for obj in nodes:
+    if obj.get("type") != "PipeWire:Interface:Node":
+        continue
+    props = (obj.get("info") or {}).get("props") or {}
+    if props.get("media.class") != "Audio/Source":
+        continue
+    name = str(props.get("node.name") or "").lower()
+    desc = str(props.get("node.description") or "").lower()
+    if "acp-pdm-mach" in name or "audio coprocessor" in desc or ".acp" in name:
+        best = obj.get("id")
+        if "acp-pdm-mach" in name:
+            break
+if best is not None:
+    print(best)
+PY
+)
+        if [ -n "$acp_id" ]; then
+            cur_info=$(wpctl inspect @DEFAULT_AUDIO_SOURCE@ 2>/dev/null || true)
+            case "$cur_info" in
+                *analog-stereo*|*Analog\ Stereo*|"")
+                    wpctl set-default "$acp_id" >/dev/null 2>&1 || true ;;
+            esac
+            return 0
+        fi
+    fi
+    # Fallback parse of wpctl status when pw-dump is unavailable.
+    cur_line=$(wpctl status 2>/dev/null | sed -n '/Sources:/,/Sinks:\|Filters:\|Streams:/p' | grep '\*' | head -n1 || true)
+    case "$cur_line" in
+        *Analog\ Stereo*|*analog-stereo*)
+            acp_num=$(wpctl status 2>/dev/null | sed -n '/Sources:/,/Sinks:\|Filters:\|Streams:/p' | grep -Ei 'Audio Coprocessor|acp-pdm-mach' | head -n1 | sed -E 's/^[^0-9]*([0-9]+)\..*/\1/')
+            [ -n "$acp_num" ] && wpctl set-default "$acp_num" >/dev/null 2>&1 || true
+            ;;
+    esac
+}
+
+stop_tts() {
+    if [ -f "$TTS_PID_FILE" ]; then
+        tpid=$(cat "$TTS_PID_FILE" 2>/dev/null || true)
+        rm -f "$TTS_PID_FILE"
+        if [ -n "$tpid" ]; then
+            kill -TERM "-$tpid" >/dev/null 2>&1 || true
+            kill -TERM "$tpid" >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+play_wav() {
+    f="$1"
+    [ -s "$f" ] || return 1
+    stop_tts
+    player_pid=""
+    if command -v pw-play >/dev/null 2>&1; then
+        pw-play "$f" >/dev/null 2>&1 &
+        player_pid=$!
+    elif command -v paplay >/dev/null 2>&1; then
+        paplay "$f" >/dev/null 2>&1 &
+        player_pid=$!
+    elif command -v aplay >/dev/null 2>&1; then
+        aplay -q "$f" >/dev/null 2>&1 &
+        player_pid=$!
+    else
+        return 1
+    fi
+    printf '%s\n' "$player_pid" > "$TTS_PID_FILE"
+    trap 'kill -TERM "$player_pid" 2>/dev/null || true; rm -f "$TTS_PID_FILE"; _cleanup_lock; exit 143' TERM INT
+    wait "$player_pid" 2>/dev/null
+    rc=$?
+    if [ "${_HOLD_LOCK:-0}" -eq 1 ]; then
+        trap '_cleanup_lock' EXIT INT TERM
+    else
+        trap - TERM INT
+    fi
+    rm -f "$TTS_PID_FILE"
+    return $rc
+}
+
+cmd_voices() {
+    as_json=0
+    [ "${1:-}" = "--json" ] && as_json=1
+    ctl=$(voice_ctl_bin)
+    if [ -n "$ctl" ]; then
+        if [ "$as_json" -eq 1 ]; then
+            "$ctl" voices --json && return 0
+        else
+            "$ctl" voices && return 0
+        fi
+    fi
+    py=$(voice_python)
+    "$py" - "$as_json" <<'PY'
+import json, sys
+as_json = sys.argv[1] == "1"
+voices = [
+    {"id": "local:aither", "engine": "local", "display": "Aither (Local ONNX)", "offline": True},
+    {"id": "chatterbox:aither", "engine": "chatterbox", "display": "Aither (Chatterbox-Turbo)", "offline": True},
+    {"id": "chatterbox:atlas", "engine": "chatterbox", "display": "Atlas (Chatterbox-Turbo)", "offline": True},
+    {"id": "chatterbox:demiurge", "engine": "chatterbox", "display": "Demiurge (Chatterbox-Turbo)", "offline": True},
+    {"id": "chatterbox:lyra", "engine": "chatterbox", "display": "Lyra (Chatterbox-Turbo)", "offline": True},
+    {"id": "chatterbox:iris", "engine": "chatterbox", "display": "Iris (Chatterbox-Turbo)", "offline": True},
+    {"id": "chatterbox:saga", "engine": "chatterbox", "display": "Saga (Chatterbox-Turbo)", "offline": True},
+    {"id": "chatterbox:vera", "engine": "chatterbox", "display": "Vera (Chatterbox-Turbo)", "offline": True},
+    {"id": "chatterbox:hera", "engine": "chatterbox", "display": "Hera (Chatterbox-Turbo)", "offline": True},
+]
+if as_json:
+    print(json.dumps({"voices": voices, "offline": True}, indent=2))
+else:
+    for v in voices:
+        print(f"{v['id']}\t{v['display']}")
+PY
+}
+
+cmd_pick_voice() {
+    ctl=$(voice_ctl_bin)
+    menu=$(cmd_voices)
+    if command -v awnix-palette >/dev/null 2>&1 && [ -n "${WAYLAND_DISPLAY:-}" ] && awnix-palette --help 2>/dev/null | grep -q -- '--dmenu'; then
+        pick=$(printf '%s\n' "$menu" | awnix-palette --dmenu --prompt="Voice: " | awk '{print $1}')
+    elif command -v fuzzel >/dev/null 2>&1 && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        pick=$(printf '%s\n' "$menu" | fuzzel --dmenu --prompt="Voice: " | awk '{print $1}')
+    else
+        printf '%s\nPick voice id: ' "$menu"
+        read -r pick
+    fi
+    [ -n "${pick:-}" ] || return 0
+    case "$pick" in
+        chatterbox:*) eng="chatterbox" ;;
+        custom:*)     eng="custom" ;;
+        *)            eng="local" ;;
+    esac
+    if [ -n "$ctl" ]; then
+        "$ctl" set --engine "$eng" --voice "$pick" --user --json >/dev/null 2>&1 || true
+    fi
+    note "Voice set to $pick"
+}
+
+cmd_say() {
+    voice_arg=""
+    speed_arg=""
+    exag_arg=""
+    clip_arg=""
+    clip_set=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --voice)        [ "$#" -ge 2 ] || { echo "awnix-voice: $1 requires a value" >&2; exit 2; }; voice_arg="$2"; shift 2 ;;
+            --speed)        [ "$#" -ge 2 ] || { echo "awnix-voice: $1 requires a value" >&2; exit 2; }; speed_arg="$2"; shift 2 ;;
+            --exaggeration) [ "$#" -ge 2 ] || { echo "awnix-voice: $1 requires a value" >&2; exit 2; }; exag_arg="$2"; shift 2 ;;
+            --ref-clip)     [ "$#" -ge 2 ] || { echo "awnix-voice: $1 requires a value" >&2; exit 2; }; clip_arg="$2"; clip_set=1; shift 2 ;;
+            --)             shift; break ;;
+            -*)             shift ;;
+            *)              break ;;
+        esac
+    done
+    text="$*"
+    [ -n "$text" ] || return 0
+
+    cfg_voice=$(load_voice_cfg_field voice)
+    voice="${voice_arg:-$cfg_voice}"
+    speed="${speed_arg:-$(load_voice_cfg_field speed)}"
+    exag="${exag_arg:-$(load_voice_cfg_field exaggeration)}"
+    if [ "$clip_set" -eq 1 ]; then
+        ref_clip="$clip_arg"
+    elif [ -n "$voice_arg" ]; then
+        case "$voice_arg" in
+            custom:*)
+                py=$(voice_python)
+                ctl=$(voice_ctl_bin)
+                ref_clip=$("$py" - "$voice_arg" "$ctl" <<'PY' 2>/dev/null
+import importlib.machinery, importlib.util, os, pathlib, sys
+voice_arg, ctl_path = sys.argv[1:3]
+stem = voice_arg[len("custom:"):].strip()
+resolved = None
+if ctl_path and pathlib.Path(ctl_path).is_file():
+    try:
+        loader = importlib.machinery.SourceFileLoader("awnix_voice_ctl_mod", ctl_path)
+        spec = importlib.util.spec_from_loader("awnix_voice_ctl_mod", loader)
+        if spec:
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            resolved = mod.resolve_ref_clip(stem)
+    except Exception:
+        resolved = None
+if resolved is None and stem:
+    sys_dir = pathlib.Path(os.environ.get("AWNIX_VOICE_SYSTEM_CLIPS_DIR", "/var/lib/awnix/voice/ref_clips"))
+    usr_default = pathlib.Path(os.environ.get("XDG_DATA_HOME", pathlib.Path.home() / ".local" / "share")) / "awnix" / "voice" / "ref_clips"
+    usr_dir = pathlib.Path(os.environ.get("AWNIX_VOICE_USER_CLIPS_DIR", str(usr_default)))
+    for d in (usr_dir, sys_dir):
+        if not d.is_dir():
+            continue
+        for p in sorted(d.iterdir()):
+            if not p.is_symlink() and p.is_file() and p.suffix.lower() in (".wav", ".mp3") and p.stem == stem:
+                resolved = p
+                break
+        if resolved is not None:
+            break
+if resolved is not None:
+    print(resolved)
+PY
+)
+                if [ -z "$ref_clip" ] && [ "$voice_arg" = "$cfg_voice" ]; then
+                    ref_clip=$(load_voice_cfg_field ref_clip)
+                fi
+                ;;
+            *)
+                ref_clip=""
+                ;;
+        esac
+    else
+        ref_clip=$(load_voice_cfg_field ref_clip)
+    fi
+    av_url="${AITHER_VOICE_URL:-$(load_voice_cfg_field aither_voice_url)}"
+    [ -n "$av_url" ] || av_url="http://127.0.0.1:8084"
+    cloner_url="${AWVOICE_CLONER_URL:-http://127.0.0.1:8768}"
+    tts_url="${AWVOICE_TTS_URL:-$(load_voice_cfg_field tts_url)}"
+
+    [ -n "$voice" ] || voice="local:aither"
+    [ -n "$speed" ] || speed="1.0"
+    [ -n "$exag" ] || exag="0.5"
+
+    set_state "speaking"
+    py=$(voice_python)
+    rm -f "$OUT_WAV"
+    spoken=0
+
+    # 1a. VoiceCloner (:8768) when chatterbox:*, custom:*, or explicit ref_clip is active.
+    try_cloner=0
+    case "$voice" in
+        chatterbox:*|custom:*) try_cloner=1 ;;
+        *) [ -n "$ref_clip" ] && try_cloner=1 ;;
+    esac
+    if [ "$try_cloner" -eq 1 ] && [ -n "$cloner_url" ]; then
+        if "$py" - "$cloner_url" "$text" "$voice" "$speed" "$exag" "$OUT_WAV" "$ref_clip" <<'PY' 2>/dev/null
+import base64, json, os, pathlib, sys, urllib.request
+cloner_url, text, voice, speed, exag, out_wav, ref_clip = sys.argv[1:8]
+base = cloner_url.rstrip("/")
+payload = {
+    "text": text,
+    "voice": voice,
+    "speed": float(speed),
+    "affect_intensity": float(exag),
+    "format": "wav",
+}
+if ref_clip:
+    payload["ref_clip"] = ref_clip
+    rp = pathlib.Path(ref_clip)
+    if rp.is_file() and rp.stat().st_size <= 10 * 1024 * 1024:
+        payload["reference_audio_b64"] = base64.b64encode(rp.read_bytes()).decode("ascii")
+headers = {"Content-Type": "application/json"}
+sec = (os.environ.get("AITHER_INTERNAL_SECRET") or "").strip()
+if sec:
+    headers["X-Internal-Key"] = sec
+req = urllib.request.Request(
+    f"{base}/v1/speech/synthesize",
+    data=json.dumps(payload).encode("utf-8"),
+    headers=headers,
+)
+with urllib.request.urlopen(req, timeout=20) as resp:
+    ctype = (resp.headers.get("Content-Type") or "").lower()
+    raw = resp.read()
+if "audio/" in ctype and raw:
+    pathlib.Path(out_wav).write_bytes(raw)
+else:
+    data = json.loads(raw.decode("utf-8"))
+    b64 = data.get("audio_b64") or data.get("audio_base64") or data.get("audio")
+    if not b64:
+        sys.exit(1)
+    pathlib.Path(out_wav).write_bytes(base64.b64decode(b64))
+PY
+        then
+            if [ -s "$OUT_WAV" ]; then
+                play_wav "$OUT_WAV" || true
+                spoken=1
+            fi
+        fi
+    fi
+
+    # 1b. Chatterbox-Turbo via AitherVoice (:8084) when chatterbox:*, custom:*, or ref_clip is selected.
+    try_av=0
+    case "$voice" in
+        chatterbox:*|custom:*) try_av=1 ;;
+        *) [ -n "$ref_clip" ] && try_av=1 ;;
+    esac
+    if [ "$spoken" -eq 0 ] && [ "$try_av" -eq 1 ]; then
+        if "$py" - "$av_url" "$text" "$voice" "$speed" "$exag" "$OUT_WAV" "$ref_clip" <<'PY' 2>/dev/null
+import base64, json, pathlib, sys, urllib.request
+av_url, text, voice, speed, exag, out_wav, ref_clip = sys.argv[1:8]
+base = av_url.rstrip("/")
+with urllib.request.urlopen(f"{base}/health", timeout=1.5) as r:
+    if r.status != 200:
+        sys.exit(1)
+payload = {
+    "text": text,
+    "voice": voice,
+    "speed": float(speed),
+    "affect_intensity": float(exag),
+    "format": "wav",
+    "return_base64": True,
+}
+if ref_clip:
+    payload["ref_clip"] = ref_clip
+req = urllib.request.Request(
+    f"{base}/synthesize",
+    data=json.dumps(payload).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+)
+with urllib.request.urlopen(req, timeout=20) as resp:
+    data = json.loads(resp.read().decode("utf-8"))
+b64 = data.get("audio_base64") or data.get("audio_b64") or data.get("audio")
+if not b64:
+    sys.exit(1)
+pathlib.Path(out_wav).write_bytes(base64.b64decode(b64))
+PY
+        then
+            if [ -s "$OUT_WAV" ]; then
+                play_wav "$OUT_WAV" || true
+                spoken=1
+            fi
+        fi
+    fi
+
+    # 2. Local awvoice fallback — preserve custom:<stem> first, then fall back to local:aither.
+    if [ "$spoken" -eq 0 ]; then
+        awvoice_bin=""
+        if [ -x "$VOICE_VENV/bin/awvoice" ]; then
+            awvoice_bin="$VOICE_VENV/bin/awvoice"
+        elif command -v awvoice >/dev/null 2>&1; then
+            awvoice_bin=$(command -v awvoice)
+        fi
+        if [ -n "$awvoice_bin" ]; then
+            case "$voice" in
+                custom:*)
+                    if AITHER_VOICE_DIR="$VOICE_DIR" "$awvoice_bin" say --voice "$voice" --speed "$speed" -o "$OUT_WAV" "$text" >/dev/null 2>&1 && [ -s "$OUT_WAV" ]; then
+                        play_wav "$OUT_WAV" || true
+                        spoken=1
+                    fi
+                    ;;
+            esac
+            if [ "$spoken" -eq 0 ]; then
+                if AITHER_VOICE_DIR="$VOICE_DIR" "$awvoice_bin" say --voice local:aither --speed "$speed" -o "$OUT_WAV" "$text" >/dev/null 2>&1 && [ -s "$OUT_WAV" ]; then
+                    play_wav "$OUT_WAV" || true
+                    spoken=1
+                fi
+            fi
+        fi
+    fi
+
+    # 3. Configured AWVOICE_TTS_URL HTTP service (OpenAI /v1/audio/speech).
+    if [ "$spoken" -eq 0 ] && [ -n "$tts_url" ]; then
+        if curl -sf -X POST "$tts_url" -H "Content-Type: application/json" \
+            -d "$("$py" -c 'import json,sys; print(json.dumps({"model":"tts-1","voice":"alloy","input":sys.argv[1]}))' "$text")" \
+            -o "$OUT_WAV" && [ -s "$OUT_WAV" ]; then
+            play_wav "$OUT_WAV" || true
+            spoken=1
+        fi
+    fi
+
+    # 4. Lightweight female system fallback (espeak-ng en+f3) + visual notification.
+    if [ "$spoken" -eq 0 ] && command -v espeak-ng >/dev/null 2>&1; then
+        stop_tts
+        espeak-ng -v en+f3 -s 165 "$text" >/dev/null 2>&1 &
+        player_pid=$!
+        printf '%s\n' "$player_pid" > "$TTS_PID_FILE"
+        trap 'kill -TERM "$player_pid" 2>/dev/null || true; rm -f "$TTS_PID_FILE"; _cleanup_lock; exit 143' TERM INT
+        if wait "$player_pid" 2>/dev/null; then
+            spoken=1
+        fi
+        if [ "${_HOLD_LOCK:-0}" -eq 1 ]; then
+            trap '_cleanup_lock' EXIT INT TERM
+        else
+            trap - TERM INT
+        fi
+        rm -f "$TTS_PID_FILE"
+    fi
+
+    note "$text"
+    set_state "ready"
+    printf '%s\n' "$text"
+}
+
+cmd_transcribe() {
+    wav="${1:-$WAV_FILE}"
+    [ -s "$wav" ] || { echo "awnix-voice: missing audio file $wav" >&2; return 1; }
+    py=$(voice_python)
+    stt_url="${AWVOICE_STT_URL:-$(load_voice_cfg_field stt_url)}"
+
+    # 1. Configured AWVOICE_STT_URL (OpenAI-compatible /v1/audio/transcriptions).
+    if [ -n "$stt_url" ]; then
+        txt=$(curl -sf -X POST "$stt_url" -F "file=@$wav" -F "model=whisper-1" \
+            | "$py" -c 'import json,sys; d=json.load(sys.stdin); print((d.get("text") or "").strip())' 2>/dev/null)
+        [ -n "$txt" ] && { printf '%s\n' "$txt"; return 0; }
+    fi
+
+    # 2. Local faster-whisper inside the voice venv (zero daemon, runs on CPU/GPU).
+    if [ -x "$VOICE_VENV/bin/python" ]; then
+        wcache="${XDG_CACHE_HOME:-$HOME/.cache}/awnix/whisper"
+        mkdir -p "$wcache" 2>/dev/null || wcache="/tmp/awnix-whisper-cache"
+        mkdir -p "$wcache" 2>/dev/null || true
+        txt=$("$VOICE_VENV/bin/python" - "$wav" "$wcache" "$VOICE_DIR/whisper" <<'PY' 2>/dev/null
+import os, sys
+wav, wcache, baked = sys.argv[1:4]
+try:
+    from faster_whisper import WhisperModel
+except Exception:
+    sys.exit(1)
+model_name = os.environ.get("AWNIX_STT_MODEL", "base.en")
+snap_dir = os.path.join(baked, f"models--Systran--faster-whisper-{model_name}")
+if model_name == "base.en" and os.path.isdir(snap_dir):
+    model = WhisperModel(
+        model_name,
+        device="cpu",
+        compute_type="int8",
+        download_root=baked,
+        local_files_only=True,
+    )
+else:
+    model = WhisperModel(model_name, device="cpu", compute_type="int8", download_root=wcache)
+segs, _ = model.transcribe(wav, beam_size=1, vad_filter=False)
+print(" ".join(s.text.strip() for s in segs).strip())
+PY
+)
+        [ -n "$txt" ] && { printf '%s\n' "$txt"; return 0; }
+    fi
+
+    # 3. Local whisper-cli (whisper.cpp) against the catalogued ggml-base.en-q8_0.bin.
+    if command -v whisper-cli >/dev/null 2>&1 && [ -s "$VOICE_DIR/ggml-base.en-q8_0.bin" ]; then
+        txt=$(whisper-cli -m "$VOICE_DIR/ggml-base.en-q8_0.bin" -f "$wav" -nt 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//')
+        [ -n "$txt" ] && { printf '%s\n' "$txt"; return 0; }
+    fi
+
+    echo "awnix-voice: no local STT engine ready (install voice pack or set AWVOICE_STT_URL)" >&2
+    return 1
+}
+
+ensure_wayland_env() {
+    uid=$(id -u)
+    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$uid}"
+    if [ -z "${WAYLAND_DISPLAY:-}" ] || [ ! -S "$XDG_RUNTIME_DIR/${WAYLAND_DISPLAY:-}" ]; then
+        wdisp=$(ls -t "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | grep -v '\.lock$' | head -n 1)
+        [ -n "$wdisp" ] && export WAYLAND_DISPLAY="$(basename "$wdisp")"
+    fi
+    if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] || [ ! -d "$XDG_RUNTIME_DIR/hypr/${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+        hsig=$(ls -td "$XDG_RUNTIME_DIR"/hypr/*/ 2>/dev/null | head -n 1)
+        [ -n "$hsig" ] && export HYPRLAND_INSTANCE_SIGNATURE="$(basename "$hsig")"
+    fi
+}
+
+hypr_exec() {
+    if command -v hyprctl >/dev/null 2>&1 && [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+        hyprctl dispatch exec "$1" >/dev/null 2>&1 && return 0
+    fi
+    nohup sh -c "$1" </dev/null >/dev/null 2>&1 &
+    return 0
+}
+
+describe_open_windows() {
+    py=$(voice_python)
+    if ! command -v hyprctl >/dev/null 2>&1 || [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+        echo "Hyprland desktop session is not active."
+        return 0
+    fi
+    ws=$(hyprctl activeworkspace -j 2>/dev/null | "$py" -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id","?"))' 2>/dev/null || echo "?")
+    hyprctl clients -j 2>/dev/null | "$py" -c '
+import json, sys
+ws = sys.argv[1]
+clients = json.load(sys.stdin)
+if not clients:
+    print("Workspace " + ws + " is active with no open windows.")
+else:
+    parts = [(c.get("class") or "window") + " on workspace " + str(c.get("workspace", {}).get("id", "?")) for c in clients[:6]]
+    extra = (" plus " + str(len(clients) - 6) + " more") if len(clients) > 6 else ""
+    print("Workspace " + ws + " active. Open: " + ", ".join(parts) + extra + ".")
+' "$ws"
+}
+
+run_os_action() {
+    ensure_wayland_env
+    low=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    posture_bin=$(command -v awnix-posture 2>/dev/null || printf '%s' "$HOME/.local/bin/awnix-posture")
+
+    case "$low" in
+        *"dual spirit"*|*"dual-spirit"*)
+            "$posture_bin" apply dual-spirit >/dev/null 2>&1 && echo "Switched to dual spirit posture." && return 0 ;;
+        *"quiet posture"*|*"quiet mode"*|*"park all models"*|*"go quiet"*)
+            "$posture_bin" apply quiet >/dev/null 2>&1 && echo "Switched to quiet posture. Background models parked." && return 0 ;;
+        *"heavy moe"*|*"deepseek posture"*|*"heavy posture"*|*"switch to deepseek"*)
+            "$posture_bin" apply heavy-moe >/dev/null 2>&1 && echo "Switched to heavy M O E posture. Starting DeepSeek V4 Flash." && return 0 ;;
+        *"creator posture"*|*"creator mode"*)
+            "$posture_bin" apply creator >/dev/null 2>&1 && echo "Switched to creator posture." && return 0 ;;
+        *"fleet multi"*|*"multi specialist"*|*"default posture"*|*"multi posture"*)
+            "$posture_bin" apply fleet-multi >/dev/null 2>&1 && echo "Switched to fleet multi posture." && return 0 ;;
+        *"open browser"*|*"launch browser"*|*"open aitherbrowser"*|*"open web"*)
+            hypr_exec "awnix-browser" && echo "Opened AitherBrowser." && return 0 ;;
+        *"open aither"*|*"open aitheros"*|*"open dashboard"*|*"living desktop"*)
+            hypr_exec "awnix-browser https://aitherium.com/os/" && echo "Opened AitherOS in AitherBrowser." && return 0 ;;
+        *"open youtube"*|*"launch youtube"*)
+            hypr_exec "awnix-browser https://www.youtube.com" && echo "Opened YouTube in AitherBrowser." && return 0 ;;
+        *"open terminal"*|*"launch terminal"*)
+            hypr_exec "foot" && echo "Opened terminal." && return 0 ;;
+        *"open files"*|*"file manager"*)
+            hypr_exec "thunar" && echo "Opened Files." && return 0 ;;
+        *"open agent"*|*"open awsh"*|*"launch awsh"*)
+            hypr_exec "foot --app-id=awnix-awsh --title=awsh -e awsh" && echo "Opened Aither shell." && return 0 ;;
+        *"show apps"*|*"open launcher"*|*"app menu"*|*"open menu"*|*"open apps"*)
+            if command -v awnix-palette >/dev/null 2>&1; then
+                hypr_exec "awnix-palette" && echo "Opened command launcher." && return 0
+            elif command -v fuzzel >/dev/null 2>&1; then
+                hypr_exec "fuzzel" && echo "Opened app launcher." && return 0
+            elif command -v wofi >/dev/null 2>&1; then
+                hypr_exec "wofi --show drun" && echo "Opened app launcher." && return 0
+            fi ;;
+        *"close window"*|*"close this"*|*"kill window"*|*"close app"*)
+            if command -v hyprctl >/dev/null 2>&1; then
+                hyprctl dispatch killactive >/dev/null 2>&1 && echo "Closed active window." && return 0
+            fi ;;
+        *"fullscreen"*|*"maximize"*|*"full screen"*)
+            if command -v hyprctl >/dev/null 2>&1; then
+                hyprctl dispatch fullscreen 0 >/dev/null 2>&1 && echo "Toggled fullscreen." && return 0
+            fi ;;
+        *"float window"*|*"toggle float"*|*"tile window"*|*"floating"*)
+            if command -v hyprctl >/dev/null 2>&1; then
+                hyprctl dispatch togglefloating >/dev/null 2>&1 && echo "Toggled floating window." && return 0
+            fi ;;
+        *"next window"*|*"switch window"*|*"focus next"*)
+            if command -v hyprctl >/dev/null 2>&1; then
+                hyprctl dispatch cyclenext >/dev/null 2>&1 && echo "Switched to next window." && return 0
+            fi ;;
+        *"next workspace"*)
+            if command -v hyprctl >/dev/null 2>&1; then
+                hyprctl dispatch workspace e+1 >/dev/null 2>&1 && echo "Switched to next workspace." && return 0
+            fi ;;
+        *"previous workspace"*|*"last workspace"*|*"prev workspace"*)
+            if command -v hyprctl >/dev/null 2>&1; then
+                hyprctl dispatch workspace e-1 >/dev/null 2>&1 && echo "Switched to previous workspace." && return 0
+            fi ;;
+        *"what's open"*|*"whats open"*|*"list windows"*|*"show windows"*|*"open windows"*)
+            describe_open_windows && return 0 ;;
+        *"next theme"*|*"change theme"*|*"switch theme"*)
+            awnix-theme next >/dev/null 2>&1 && echo "Switched desktop theme." && return 0 ;;
+        *"mute audio"*|*"toggle mute"*|*"mute volume"*|"mute")
+            wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle >/dev/null 2>&1 && echo "Toggled mute." && return 0 ;;
+        *"volume up"*|*"louder"*)
+            wpctl set-volume @DEFAULT_AUDIO_SINK@ 10%+ >/dev/null 2>&1 && echo "Turned volume up." && return 0 ;;
+        *"volume down"*|*"quieter"*)
+            wpctl set-volume @DEFAULT_AUDIO_SINK@ 10%- >/dev/null 2>&1 && echo "Turned volume down." && return 0 ;;
+        *"lock screen"*|*"lock the screen"*|"lock")
+            hypr_exec "awnix-lock" && echo "Locking screen." && return 0 ;;
+        "draw "*|"generate an image of "*|"generate image of "*|"create a picture of "*)
+            img_prompt=$(printf '%s' "$1" | sed -E 's/^(draw|generate an image of|generate image of|create a picture of)[[:space:]]+//I')
+            mkdir -p "$HOME/Pictures"
+            out_png="$HOME/Pictures/awnix-voice-$(date +%Y%m%d-%H%M%S).png"
+            if command -v adk >/dev/null 2>&1 && adk image "$img_prompt" --out "$out_png" >/dev/null 2>&1; then
+                echo "Image saved to Pictures." && return 0
+            fi
+            echo "Local image backend Sana on port 8202 is not running yet." && return 0 ;;
+        *"workspace "[1-9]*)
+            ws=$(printf '%s' "$low" | sed -n 's/.*workspace \([1-9]\).*/\1/p')
+            if [ -n "$ws" ] && command -v hyprctl >/dev/null 2>&1; then
+                hyprctl dispatch workspace "$ws" >/dev/null 2>&1 && echo "Switched to workspace $ws." && return 0
+            fi ;;
+    esac
+    return 1
+}
+
+query_awsh_agent() {
+    prompt="$1"
+    py=$(voice_python)
+    "$py" - "$AGENT_PORT" "$prompt" <<'PY' 2>/dev/null
+import json, os, pathlib, sys, urllib.error, urllib.request
+port, prompt = sys.argv[1:3]
+token = (os.environ.get("AWNIX_DAEMON_TOKEN") or "").strip()
+if not token:
+    tp = pathlib.Path(os.environ.get("AWNIX_DAEMON_TOKEN_FILE", str(pathlib.Path.home() / ".aither" / "daemon-token")))
+    if tp.is_file():
+        try:
+            token = tp.read_text(encoding="utf-8").strip()
+        except OSError:
+            token = ""
+headers = {"Content-Type": "application/json"}
+if token:
+    headers["X-Aither-Local-Token"] = token
+    headers["Authorization"] = f"Bearer {token}"
+payload = {
+    "message": prompt,
+    "agent": os.environ.get("AWNIX_VOICE_AGENT", "aither"),
+    "session_id": os.environ.get("AWNIX_VOICE_SESSION", "awnix-voice"),
+    "max_tokens": 220,
+}
+url = os.environ.get("AWNIX_AGENT_URL", f"http://127.0.0.1:{port}/chat")
+req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)
+try:
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        if resp.status != 200:
+            sys.exit(1)
+        d = json.loads(resp.read().decode("utf-8"))
+except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+    sys.exit(1)
+text = (d.get("response") or d.get("content") or d.get("text") or "").strip()
+if not text:
+    sys.exit(1)
+print(text)
+PY
+}
+
+_write_voice_card_script() {
+    card_py="$RUNTIME_DIR/voice_card.py"
+    cat > "$card_py" <<'PY'
+#!/usr/bin/env python3
+import os
+import pathlib
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+
+def _stop_tts(tts_pid_path: pathlib.Path | None) -> None:
+    if tts_pid_path is None or not tts_pid_path.is_file():
+        return
+    try:
+        tpid = int(tts_pid_path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        tts_pid_path.unlink(missing_ok=True)
+        return
+    tts_pid_path.unlink(missing_ok=True)
+    if tpid > 0:
+        try:
+            os.killpg(tpid, signal.SIGTERM)
+        except OSError:
+            try:
+                os.kill(tpid, signal.SIGTERM)
+            except OSError:
+                pass
+
+
+def main() -> int:
+    if "--validate" in sys.argv:
+        return 0
+    kind = sys.argv[1] if len(sys.argv) > 1 else "reply"
+    transcript = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace").strip() if len(sys.argv) > 2 and pathlib.Path(sys.argv[2]).is_file() else ""
+    reply = pathlib.Path(sys.argv[3]).read_text(encoding="utf-8", errors="replace").strip() if len(sys.argv) > 3 and pathlib.Path(sys.argv[3]).is_file() else ""
+    tts_pid_path = pathlib.Path(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else None
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk
+
+    GLib.set_prgname("awnix-voice")
+    GLib.set_application_name("Aither Voice")
+
+    css = b"""
+window.awnix-voice-card {
+    background: transparent;
+    color: #E8ECF4;
+}
+.v-card {
+    background: #07080B;
+    border: 1px solid #1E2433;
+    border-radius: 12px;
+    padding: 10px 12px;
+}
+.v-head {
+    background: #0C0E13;
+    border-bottom: 1px solid #1E2433;
+    padding-bottom: 6px;
+}
+.v-title { font-weight: 700; font-size: 13px; color: #E8ECF4; }
+.v-badge {
+    background: #141A26;
+    color: #7AA2F7;
+    border: 1px solid #263147;
+    border-radius: 6px;
+    padding: 2px 7px;
+    font-size: 10px;
+}
+.v-badge-err {
+    background: #24131A;
+    color: #F7768E;
+    border: 1px solid #4E2230;
+    border-radius: 6px;
+    padding: 2px 7px;
+    font-size: 10px;
+}
+.v-scroll {
+    background: #0C0E13;
+    border: 1px solid #1A202E;
+    border-radius: 8px;
+}
+textview.v-text, textview.v-text text {
+    background: #0C0E13;
+    color: #E8ECF4;
+    font-size: 12px;
+}
+.v-status { color: #8B95A8; font-size: 11px; }
+button.v-btn {
+    background: #141822;
+    color: #E8ECF4;
+    border: 1px solid #252C3D;
+    border-radius: 7px;
+    padding: 4px 9px;
+    font-size: 11px;
+}
+button.v-primary {
+    background: #1E325C;
+    color: #E8ECF4;
+    border: 1px solid #3B5B9E;
+    border-radius: 7px;
+    padding: 4px 10px;
+    font-size: 11px;
+}
+"""
+    sections = []
+    if transcript:
+        sections.append(f"You:\n{transcript}")
+    if reply:
+        label = "Error:" if kind == "error" else "Aither:"
+        sections.append(f"{label}\n{reply}")
+    full_text = "\n\n".join(sections) or "Ready."
+
+    app = Gtk.Application(
+        application_id="com.aitherium.awnix.voice",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def on_activate(a: Gtk.Application) -> None:
+        prov = Gtk.CssProvider()
+        prov.load_from_data(css)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        win = Gtk.ApplicationWindow(application=a, title="Aither Voice")
+        win.add_css_class("awnix-voice-card")
+        win.set_default_size(440, 240)
+        win.set_resizable(True)
+        win.set_decorated(False)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        root.add_css_class("v-card")
+
+        status_lbl = Gtk.Label(label="Drag header · Esc closes & stops audio", xalign=0.0)
+        status_lbl.add_css_class("v-status")
+        status_lbl.set_hexpand(True)
+
+        handle = Gtk.WindowHandle()
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        head.add_css_class("v-head")
+        title = Gtk.Label(label="◆ Aither Voice", xalign=0.0)
+        title.add_css_class("v-title")
+        title.set_hexpand(True)
+        badge = Gtk.Label(label="error" if kind == "error" else "voice")
+        badge.add_css_class("v-badge-err" if kind == "error" else "v-badge")
+
+        mute_btn = Gtk.Button(label="Mute")
+        mute_btn.add_css_class("v-btn")
+        mute_btn.set_tooltip_text("Stop spoken audio")
+        mute_btn.connect(
+            "clicked",
+            lambda _b: (_stop_tts(tts_pid_path), status_lbl.set_text("Audio stopped")),
+        )
+
+        def _minimize(_b=None) -> None:
+            if shutil.which("hyprctl") and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+                res = subprocess.run(
+                    [
+                        "hyprctl",
+                        "dispatch",
+                        "movetoworkspacesilent",
+                        "special:minimized,class:^(com\\.aitherium\\.awnix\\.voice|awnix-voice|awnix-voice-card)$",
+                    ],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if res.returncode == 0:
+                    return
+            win.minimize()
+
+        min_btn = Gtk.Button(label="—")
+        min_btn.add_css_class("v-btn")
+        min_btn.connect("clicked", _minimize)
+
+        close_top = Gtk.Button(label="×")
+        close_top.add_css_class("v-btn")
+        close_top.connect("clicked", lambda _b: win.close())
+
+        head.append(title)
+        head.append(badge)
+        head.append(mute_btn)
+        head.append(min_btn)
+        head.append(close_top)
+        handle.set_child(head)
+        root.append(handle)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.add_css_class("v-scroll")
+        scroll.set_vexpand(True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        tv = Gtk.TextView()
+        tv.add_css_class("v-text")
+        tv.set_editable(False)
+        tv.set_cursor_visible(False)
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        tv.set_left_margin(8)
+        tv.set_right_margin(8)
+        tv.set_top_margin(6)
+        tv.set_bottom_margin(6)
+        tv.get_buffer().set_text(full_text)
+        scroll.set_child(tv)
+        root.append(scroll)
+
+        def do_copy(_btn=None) -> None:
+            disp = Gdk.Display.get_default()
+            if disp is not None:
+                disp.get_clipboard().set(full_text)
+                status_lbl.set_text("Copied to clipboard")
+                return
+            wl = shutil.which("wl-copy")
+            if wl:
+                subprocess.Popen(
+                    [wl],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                ).communicate(full_text.encode("utf-8"), timeout=1)
+                status_lbl.set_text("Copied to clipboard")
+
+        def do_save(_btn=None) -> None:
+            cb = shutil.which("awnix-clipboard")
+            if not cb:
+                status_lbl.set_text("awnix-clipboard not available")
+                return
+            ts = time.strftime("%Y-%m-%d %H:%M")
+            subprocess.Popen(
+                [cb, "notes", "add", "--title", f"Voice ({ts})", "--body", full_text],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            status_lbl.set_text("Saved to notes")
+
+        foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        foot.append(status_lbl)
+        copy_btn = Gtk.Button(label="Copy")
+        copy_btn.add_css_class("v-btn")
+        copy_btn.connect("clicked", do_copy)
+        save_btn = Gtk.Button(label="Save to Scratchpad")
+        save_btn.add_css_class("v-primary")
+        save_btn.connect("clicked", do_save)
+        close_btn = Gtk.Button(label="Close")
+        close_btn.add_css_class("v-btn")
+        close_btn.connect("clicked", lambda _b: win.close())
+        foot.append(copy_btn)
+        foot.append(save_btn)
+        foot.append(close_btn)
+        root.append(foot)
+
+        kc = Gtk.EventControllerKey()
+        def on_key(_c, keyval, _kc, _st) -> bool:
+            if keyval == Gdk.KEY_Escape:
+                win.close()
+                return True
+            return False
+        kc.connect("key-pressed", on_key)
+        win.add_controller(kc)
+        win.connect("close-request", lambda _w: (_stop_tts(tts_pid_path), False)[1])
+        win.set_child(root)
+        win.present()
+
+    app.connect("activate", on_activate)
+    return app.run([])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PY
+    printf '%s' "$card_py"
+}
+
+show_voice_card() {
+    kind="$1"
+    transcript="${2:-}"
+    reply="${3:-}"
+    [ "${AWNIX_VOICE_NO_UI:-0}" = "1" ] && return 0
+    if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ]; then
+        return 0
+    fi
+    card_py=$(_write_voice_card_script)
+    tr_file="$RUNTIME_DIR/card_transcript.txt"
+    rp_file="$RUNTIME_DIR/card_reply.txt"
+    printf '%s' "$transcript" > "$tr_file"
+    printf '%s' "$reply" > "$rp_file"
+    dpid_file="$RUNTIME_DIR/card.pid"
+    if [ -f "$dpid_file" ]; then
+        old_pid=$(cat "$dpid_file" 2>/dev/null || true)
+        [ -n "$old_pid" ] && kill "$old_pid" >/dev/null 2>&1 || true
+    fi
+    py=$(command -v python3 || voice_python)
+    nohup "$py" "$card_py" "$kind" "$tr_file" "$rp_file" "$TTS_PID_FILE" </dev/null >/dev/null 2>&1 &
+    echo "$!" > "$dpid_file"
+}
+
+ask_reply_text() {
+    prompt="$*"
+    [ -n "$prompt" ] || return 2
+
+    if act_reply=$(run_os_action "$prompt"); then
+        printf '%s\n' "$act_reply"
+        return 0
+    fi
+
+    reply=""
+    if reply=$(query_awsh_agent "$prompt") && [ -n "$reply" ]; then
+        printf '%s\n' "$reply"
+        return 0
+    fi
+
+    py=$(voice_python)
+    mem_avail=$(awk '/MemAvailable:/ {printf "%.0f GiB", $2/1048576}' /proc/meminfo 2>/dev/null || echo "unknown")
+    cur_posture=$( (command -v awnix-posture >/dev/null 2>&1 && awnix-posture status) || "$HOME/.local/bin/awnix-posture" status 2>/dev/null || echo "local" )
+    reply=$("$py" - "$MODEL_PORT" "$prompt" "$cur_posture" "$mem_avail" <<'PY' 2>/dev/null
+import json, sys, urllib.request
+port, prompt, posture, mem = sys.argv[1:5]
+payload = {
+    "model": "bonsai-selfhost",
+    "messages": [
+        {
+            "role": "system",
+            "content": (
+                f"You are Aither on awnix. Active model posture: {posture}. "
+                f"Free memory: {mem}. Reply in 1 to 2 crisp spoken sentences with "
+                "zero markdown, zero bullet points, and zero filler."
+            ),
+        },
+        {"role": "user", "content": prompt},
+    ],
+    "max_tokens": 512,
+    "temperature": 0.2,
+    "chat_template_kwargs": {"enable_thinking": False},
+}
+req = urllib.request.Request(
+    f"http://127.0.0.1:{port}/v1/chat/completions",
+    data=json.dumps(payload).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+)
+with urllib.request.urlopen(req, timeout=30) as resp:
+    d = json.loads(resp.read().decode("utf-8"))
+msg = (d.get("choices") or [{}])[0].get("message") or {}
+text = (msg.get("content") or "").strip()
+print(text or "Done.")
+PY
+)
+    [ -n "$reply" ] || reply="Local agent and model did not answer. Check awnix agent status."
+    printf '%s\n' "$reply"
+}
+
+cmd_ask() {
+    prompt="$*"
+    [ -n "$prompt" ] || { echo "usage: awnix-voice ask <prompt>" >&2; return 2; }
+    vlog INFO "ask: $prompt"
+    reply=$(ask_reply_text "$prompt")
+    vlog INFO "reply: $reply"
+    show_voice_card "reply" "$prompt" "$reply"
+    cmd_say "$reply"
+}
+
+vad_wait_silence() {
+    rec_pid="$1"
+    wav_path="$2"
+    silence_s="${3:-$SILENCE_S}"
+    py=$(voice_python)
+    "$py" - "$rec_pid" "$wav_path" "$silence_s" <<'PY'
+import array, math, os, pathlib, sys, time
+
+rec_pid = int(sys.argv[1])
+wav_path = pathlib.Path(sys.argv[2])
+silence_s = max(0.4, float(sys.argv[3]))
+no_speech_s = max(4.0, float(os.environ.get("AWNIX_VOICE_NO_SPEECH_S", "12.0")))
+max_rec_s = max(10.0, float(os.environ.get("AWNIX_VOICE_MAX_S", "45.0")))
+vad_override = os.environ.get("AWNIX_VOICE_VAD_RMS", "").strip()
+fixed_rms = float(vad_override) if vad_override else None
+
+frame_bytes = 3200  # 100ms at 16kHz s16 mono
+skip_frames = 2     # skip initial 200ms AMD ACP DMIC stream-open transient pop
+pos = 44
+frame_idx = 0
+t0 = time.monotonic()
+noise_samples = []
+speech_frames = 0
+silent_frames = 0
+speech_started = False
+last_speech_ts = None
+
+
+def _median(vals):
+    if not vals:
+        return 120.0
+    s = sorted(vals)
+    m = len(s)
+    if m % 2 == 1:
+        return s[m // 2]
+    return 0.5 * (s[m // 2 - 1] + s[m // 2])
+
+
+while True:
+    now = time.monotonic()
+    elapsed = now - t0
+    if elapsed >= max_rec_s:
+        sys.exit(0)
+    if rec_pid > 0:
+        try:
+            os.kill(rec_pid, 0)
+        except OSError:
+            sys.exit(2)
+
+    if wav_path.is_file():
+        size = wav_path.stat().st_size
+        if size >= pos + frame_bytes:
+            with wav_path.open("rb") as fh:
+                fh.seek(pos)
+                while pos + frame_bytes <= size:
+                    chunk = fh.read(frame_bytes)
+                    if len(chunk) < frame_bytes:
+                        break
+                    pos += frame_bytes
+                    frame_idx += 1
+                    if frame_idx <= skip_frames:
+                        continue
+                    arr = array.array("h")
+                    arr.frombytes(chunk)
+                    if sys.byteorder != "little":
+                        arr.byteswap()
+                    n = len(arr)
+                    rms = math.sqrt(sum(s * s for s in arr) / n) if n else 0.0
+                    now = time.monotonic()
+                    if not speech_started:
+                        if len(noise_samples) < 2:
+                            noise_samples.append(rms)
+                        base = max(60.0, min(_median(noise_samples), 900.0))
+                        speech_thresh = (
+                            fixed_rms if fixed_rms is not None else max(220.0, base * 1.65)
+                        )
+                        if len(noise_samples) < 4 and rms < speech_thresh:
+                            noise_samples.append(rms)
+                            base = max(60.0, min(_median(noise_samples), 900.0))
+                            speech_thresh = (
+                                fixed_rms if fixed_rms is not None else max(220.0, base * 1.65)
+                            )
+                        if rms >= speech_thresh:
+                            speech_frames += 1
+                            if speech_frames >= 2:
+                                speech_started = True
+                                silent_frames = 0
+                                last_speech_ts = now
+                        else:
+                            speech_frames = 0
+                    else:
+                        base = max(60.0, min(_median(noise_samples), 900.0))
+                        silence_thresh = (
+                            (fixed_rms * 0.7)
+                            if fixed_rms is not None
+                            else max(160.0, base * 1.25)
+                        )
+                        if rms >= silence_thresh:
+                            silent_frames = 0
+                            last_speech_ts = now
+                        else:
+                            silent_frames += 1
+
+    if speech_started and last_speech_ts is not None:
+        if (silent_frames * 0.1) >= silence_s or (time.monotonic() - last_speech_ts) >= silence_s:
+            sys.exit(0)
+    elif not speech_started and elapsed >= no_speech_s:
+        sys.exit(3)
+
+    time.sleep(0.08)
+PY
+}
+
+_acquire_process_lock() {
+    if mkdir "$PROCESS_LOCK" 2>/dev/null; then
+        printf '%s\n' "$$" > "$PROCESS_LOCK/pid" 2>/dev/null || true
+        return 0
+    fi
+    if [ -d "$PROCESS_LOCK" ] && [ ! -f "$PROCESS_LOCK/pid" ]; then
+        sleep 0.2
+    fi
+    if [ -f "$PROCESS_LOCK/pid" ]; then
+        lpid=$(cat "$PROCESS_LOCK/pid" 2>/dev/null || true)
+        if [ -n "$lpid" ] && kill -0 "$lpid" 2>/dev/null; then
+            return 1
+        fi
+        vlog WARN "clearing stale process.lock (dead pid ${lpid:-none})"
+        rm -rf "$PROCESS_LOCK" 2>/dev/null || true
+        if mkdir "$PROCESS_LOCK" 2>/dev/null; then
+            printf '%s\n' "$$" > "$PROCESS_LOCK/pid" 2>/dev/null || true
+            return 0
+        fi
+    elif [ -d "$PROCESS_LOCK" ]; then
+        vlog WARN "clearing stale process.lock (missing pid)"
+        rm -rf "$PROCESS_LOCK" 2>/dev/null || true
+        if mkdir "$PROCESS_LOCK" 2>/dev/null; then
+            printf '%s\n' "$$" > "$PROCESS_LOCK/pid" 2>/dev/null || true
+            return 0
+        fi
+    fi
+    return 1
+}
+
+stop_and_process() {
+    mode="${1:-process}"
+    _acquire_process_lock || return 0
+    _HOLD_LOCK=1
+    trap '_cleanup_lock' EXIT INT TERM
+
+    if [ -f "$PID_FILE" ]; then
+        pid=$(cat "$PID_FILE" 2>/dev/null || true)
+        rm -f "$PID_FILE"
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            kill -INT "$pid" 2>/dev/null || true
+            sleep 0.25
+        fi
+    fi
+
+    if [ -f "$WATCH_PID_FILE" ]; then
+        wpid=$(cat "$WATCH_PID_FILE" 2>/dev/null || true)
+        rm -f "$WATCH_PID_FILE"
+        if [ -n "$wpid" ] && [ "$wpid" != "$$" ] && kill -0 "$wpid" 2>/dev/null; then
+            kill "$wpid" 2>/dev/null || true
+        fi
+    fi
+
+    if [ "$mode" = "no_speech" ]; then
+        vlog INFO "listening timed out (no speech detected)"
+        set_state "ready" "no_speech"
+        note "Listening timed out (no speech detected)."
+        show_voice_card "error" "" "Listening timed out — no speech detected."
+        _cleanup_lock
+        trap - EXIT INT TERM
+        return 0
+    fi
+
+    set_state "thinking" "transcribing"
+    vlog INFO "transcribing $WAV_FILE"
+    note "Transcribing..."
+    if transcript=$(cmd_transcribe "$WAV_FILE") && [ -n "$transcript" ]; then
+        vlog INFO "transcribed: $transcript"
+        note "Heard: $transcript"
+        cmd_ask "$transcript"
+    else
+        vlog ERROR "STT failed or empty for $WAV_FILE"
+        set_state "ready" "stt_failed"
+        note "Nothing heard (or no local STT engine ready)."
+        show_voice_card "error" "" "Nothing heard (or local STT engine unavailable). Check $LOG_FILE."
+    fi
+    _cleanup_lock
+    trap - EXIT INT TERM
+}
+
+cmd_toggle() {
+    if [ -f "$PID_FILE" ]; then
+        pid=$(cat "$PID_FILE" 2>/dev/null || true)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            stop_and_process "process"
+            return 0
+        fi
+        rm -f "$PID_FILE"
+    fi
+
+    if ! command -v pw-record >/dev/null 2>&1; then
+        vlog ERROR "pw-record missing — cannot capture mic"
+        note "pw-record missing — cannot capture mic."
+        return 1
+    fi
+    ensure_mic_source
+    rm -rf "$PROCESS_LOCK" 2>/dev/null || true
+    rm -f "$WAV_FILE" "$WATCH_PID_FILE"
+    vlog INFO "recording started ($WAV_FILE, silence=${SILENCE_S}s)"
+    pw-record --format=s16 --rate=16000 --channels=1 "$WAV_FILE" >/dev/null 2>&1 &
+    rec_pid=$!
+    echo "$rec_pid" > "$PID_FILE"
+    set_state "listening"
+    note "Listening... speak and pause (${SILENCE_S}s) to send, or press Alt+V."
+
+    (
+        vad_wait_silence "$rec_pid" "$WAV_FILE" "$SILENCE_S"
+        vrc=$?
+        if [ "$vrc" -eq 0 ]; then
+            stop_and_process "process"
+        elif [ "$vrc" -eq 3 ]; then
+            stop_and_process "no_speech"
+        fi
+    ) </dev/null >/dev/null 2>&1 &
+    echo "$!" > "$WATCH_PID_FILE"
+}
+
+emit_waybar() {
+    st=$(get_state)
+    case "$st" in
+        listening) icon="󰍬"; text="listening"; cls="listening" ;;
+        thinking)  icon="󰔟"; text="thinking";  cls="thinking" ;;
+        speaking)  icon="󰔊"; text="speaking";  cls="speaking" ;;
+        *)         icon="󰍬"; text="voice";     cls="ready" ;;
+    esac
+    printf '{"text":"%s %s","tooltip":"Voice control — Alt+V once to talk (auto-sends after %.1fs silence) or click again","class":"%s"}\n' \
+        "$icon" "$text" "$SILENCE_S" "$cls"
+}
+
+self_test() {
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/awnix-voice-test-XXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    py=$(voice_python)
+    wav="$tmp/vad.wav"
+    "$py" - "$wav" <<'PY'
+import array, math, struct, sys, wave
+out = sys.argv[1]
+sr = 16000
+samples = array.array("h")
+# 0.5s quiet floor, 0.5s speech tone, 1.0s silence tail
+samples.extend([20] * (sr // 2))
+samples.extend([int(4000 * math.sin(2 * math.pi * 440 * i / sr)) for i in range(sr // 2)])
+samples.extend([10] * sr)
+with wave.open(out, "wb") as wf:
+    wf.setnchannels(1)
+    wf.setsampwidth(2)
+    wf.setframerate(sr)
+    wf.writeframes(samples.tobytes())
+PY
+    AWNIX_VOICE_NO_SPEECH_S=4 AWNIX_VOICE_MAX_S=5 vad_wait_silence 0 "$wav" "0.6"
+    rc=$?
+    [ "$rc" -eq 0 ] || { echo "FAIL: vad_wait_silence returned $rc" >&2; return 1; }
+    # Verify AMD ACP DMIC stream-open transient pop (200ms @ 25k amp) + quiet DMIC speech (850 RMS)
+    dmic_wav="$tmp/dmic_vad.wav"
+    "$py" - "$dmic_wav" <<'PY'
+import array, math, sys, wave
+out = sys.argv[1]
+sr = 16000
+samples = array.array("h")
+# 0.2s stream-open pop, 0.5s 350-RMS ambient, 0.6s 900-RMS speech, 1.0s 350-RMS tail
+samples.extend([int(25000 * math.sin(2 * math.pi * 60 * i / sr)) for i in range(int(sr * 0.2))])
+samples.extend([int(495 * math.sin(2 * math.pi * 120 * i / sr)) for i in range(int(sr * 0.5))])
+samples.extend([int(1275 * math.sin(2 * math.pi * 320 * i / sr)) for i in range(int(sr * 0.6))])
+samples.extend([int(495 * math.sin(2 * math.pi * 120 * i / sr)) for i in range(sr)])
+with wave.open(out, "wb") as wf:
+    wf.setnchannels(1)
+    wf.setsampwidth(2)
+    wf.setframerate(sr)
+    wf.writeframes(samples.tobytes())
+PY
+    AWNIX_VOICE_NO_SPEECH_S=4 AWNIX_VOICE_MAX_S=5 vad_wait_silence 0 "$dmic_wav" "0.6"
+    drc=$?
+    [ "$drc" -eq 0 ] || { echo "FAIL: DMIC transient vad_wait_silence returned $drc" >&2; return 1; }
+    TTS_PID_FILE="$tmp/tts.pid"
+    sleep 5 </dev/null >/dev/null 2>&1 &
+    tpid=$!
+    printf '%s\n' "$tpid" > "$TTS_PID_FILE"
+    stop_tts
+    [ ! -f "$TTS_PID_FILE" ] || { echo "FAIL: tts.pid not removed" >&2; return 1; }
+    vjson=$(cmd_voices --json)
+    "$py" -c 'import json,sys; d=json.loads(sys.argv[1]); ids={v["id"] for v in d["voices"]}; assert "local:aither" in ids and "chatterbox:aither" in ids' "$vjson"
+    wb=$(emit_waybar)
+    "$py" -c 'import json,sys; d=json.loads(sys.argv[1]); assert "tooltip" in d and "class" in d' "$wb"
+    js=$(emit_json_status)
+    "$py" -c 'import json,sys; d=json.loads(sys.argv[1]); assert "state" in d and "log_file" in d and "process_lock" in d' "$js"
+    card_py=$(_write_voice_card_script)
+    "$py" -m py_compile "$card_py"
+    "$py" "$card_py" --validate
+    # Verify EXIT trap clears process.lock, resets state to ready, and writes voice.log on STT failure
+    (
+        export XDG_RUNTIME_DIR="$tmp/rt"
+        export XDG_STATE_HOME="$tmp/st"
+        export AWNIX_VOICE_LOG_FILE="$tmp/st/awnix/voice.log"
+        export AWNIX_VOICE_NO_UI=1
+        RUNTIME_DIR="$tmp/rt/awnix-voice"
+        PID_FILE="$RUNTIME_DIR/rec.pid"
+        WATCH_PID_FILE="$RUNTIME_DIR/vad.pid"
+        PROCESS_LOCK="$RUNTIME_DIR/process.lock"
+        STATE_FILE="$RUNTIME_DIR/state"
+        STATE_JSON="$RUNTIME_DIR/state.json"
+        LOG_FILE="$tmp/st/awnix/voice.log"
+        WAV_FILE="$RUNTIME_DIR/missing.wav"
+        mkdir -p "$RUNTIME_DIR"
+        set_state "thinking"
+        stop_and_process "process"
+    )
+    [ ! -d "$tmp/rt/awnix-voice/process.lock" ] || { echo "FAIL: process.lock leaked" >&2; return 1; }
+    [ "$(cat "$tmp/rt/awnix-voice/state")" = "ready" ] || { echo "FAIL: state not reset to ready" >&2; return 1; }
+    [ -s "$tmp/st/awnix/voice.log" ] || { echo "FAIL: voice.log not written" >&2; return 1; }
+    echo "SELF-TEST PASS"
+}
+
+usage() {
+    cat <<'EOF'
+usage: awnix-voice [toggle | ask <text> | say [--voice V] [--speed S] [--exaggeration E] [--ref-clip P] <text> | transcribe <wav> | voices [--json] | pick-voice | bio [enroll|verify|status] | ensure-mic | status [--waybar|--json] | --json-status | --state | --self-test]
+EOF
+}
+
+case "${1:-status}" in
+    toggle)     cmd_toggle ;;
+    ask)        shift; cmd_ask "$@" ;;
+    say)        shift; cmd_say "$@" ;;
+    transcribe) shift; cmd_transcribe "${1:-$WAV_FILE}" ;;
+    voices)     shift; cmd_voices "${1:-}" ;;
+    pick-voice|voice-pick) cmd_pick_voice ;;
+    bio|bio-check) shift; exec awnix-bio-auth "$@" ;;
+    ensure-mic) ensure_mic_source ;;
+    status)
+        case "${2:-}" in
+            --waybar) emit_waybar ;;
+            --json)   emit_json_status ;;
+            *)        get_state ;;
+        esac ;;
+    --waybar)   emit_waybar ;;
+    --json-status) emit_json_status ;;
+    --state)    get_state ;;
+    --self-test) self_test ;;
+    --help|-h)  usage ;;
+    *)          usage >&2; exit 2 ;;
+esac

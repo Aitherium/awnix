@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""awnix-read-aloud — Unified Screen Reader + Highlight-to-Read AI voice tool.
+
+Usage:
+  awnix-read-aloud toggle        # Left-click: stop if speaking; else read highlighted text; else read screen via vision
+  awnix-read-aloud watch-toggle  # Right-click: toggle auto-read whenever you highlight text anywhere
+  awnix-read-aloud watch         # Background selection watcher
+  awnix-read-aloud status        # JSON status for hotbar
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+STATE_DIR = Path.home() / ".local/state/awnix"
+WATCH_PID = STATE_DIR / "read-aloud-watch.pid"
+SPEAK_PID = STATE_DIR / "read-aloud-speak.pid"
+STATE_JSON = STATE_DIR / "read-aloud-state.json"
+FAIRY_BIN = str(Path.home() / ".local/bin/awnix-fairy-voice")
+
+
+def _osd(title: str, body: str = "") -> None:
+    try:
+        subprocess.Popen(["notify-send", "-t", "2600", title, body[:180]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def _pid_alive(pid_file: Path) -> int:
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+        os.kill(pid, 0)
+        return pid
+    except Exception:
+        return 0
+
+
+def _write_state(watch: bool) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_JSON.write_text(json.dumps({"watch": bool(watch), "ts": time.time()}), encoding="utf-8")
+
+
+def _get_primary_selection() -> str:
+    try:
+        out = subprocess.check_output(
+            ["wl-paste", "--primary", "--no-newline"],
+            text=True, stderr=subprocess.DEVNULL, timeout=1.0,
+        )
+        return out.strip()
+    except Exception:
+        return ""
+
+
+def _get_clipboard() -> str:
+    try:
+        out = subprocess.check_output(
+            ["wl-paste", "--no-newline"],
+            text=True, stderr=subprocess.DEVNULL, timeout=1.0,
+        )
+        return out.strip()
+    except Exception:
+        return ""
+
+
+def _stop_speaking() -> bool:
+    pid = _pid_alive(SPEAK_PID)
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+        try:
+            SPEAK_PID.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return True
+    return False
+
+
+def _speak_async(text: str) -> None:
+    clean = " ".join(text.split())[:900].strip()
+    if not clean:
+        return
+    _stop_speaking()
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(
+        [FAIRY_BIN, "--say", clean],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    SPEAK_PID.write_text(str(proc.pid), encoding="utf-8")
+
+
+def _describe_screen_via_vision() -> str:
+    shot = Path("/tmp/awnix-read-screen.png")
+    try:
+        subprocess.run(["grim", str(shot)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3.0)
+        b64 = base64.b64encode(shot.read_bytes()).decode("ascii")
+    except Exception:
+        return ""
+    for port in (10000, 10004):
+        url = f"http://127.0.0.1:{port}/v1/chat/completions"
+        payload = {
+            "model": "bonsai-selfhost",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "Act as a crisp screen reader for David. Read the primary visible text or "
+                                "explain what is on the active window in 2 to 4 natural spoken sentences. "
+                                "Zero markdown, no bullet symbols, no file paths."
+                            ),
+                        },
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                    ],
+                }
+            ],
+            "max_tokens": 180,
+            "temperature": 0.2,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        try:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=18.0) as r:
+                d = json.loads(r.read().decode("utf-8", errors="replace"))
+            txt = str((((d.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
+            if txt:
+                return txt
+        except Exception:
+            continue
+    return ""
+
+
+def cmd_toggle() -> int:
+    if _stop_speaking():
+        _osd("🔇 Read Aloud", "Stopped speaking")
+        return 0
+    sel = _get_primary_selection()
+    if len(sel) >= 2:
+        _osd("🔊 Reading Selection", sel[:100])
+        _speak_async(sel)
+        return 0
+    _osd("👁 Reading Screen…", "Analyzing active screen")
+    vision_txt = _describe_screen_via_vision()
+    if vision_txt:
+        _speak_async(vision_txt)
+        return 0
+    clip = _get_clipboard()
+    if clip:
+        _osd("🔊 Reading Clipboard", clip[:100])
+        _speak_async(clip)
+        return 0
+    _osd("Read Aloud", "Highlight text to read aloud, or enable Auto-Read (right-click).")
+    return 0
+
+
+def cmd_watch() -> int:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    WATCH_PID.write_text(str(os.getpid()), encoding="utf-8")
+    _write_state(True)
+    last_seen = _get_primary_selection()
+    pending = ""
+    pending_since = 0.0
+    try:
+        while True:
+            cur = _get_primary_selection()
+            now = time.monotonic()
+            if cur and cur != last_seen and len(cur) >= 3:
+                if cur != pending:
+                    pending = cur
+                    pending_since = now
+                elif (now - pending_since) >= 0.55:
+                    last_seen = cur
+                    pending = ""
+                    _speak_async(cur)
+            else:
+                pending = ""
+            time.sleep(0.35)
+    finally:
+        _write_state(False)
+        try:
+            WATCH_PID.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return 0
+
+
+def cmd_watch_toggle() -> int:
+    pid = _pid_alive(WATCH_PID)
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+        try:
+            WATCH_PID.unlink(missing_ok=True)
+        except Exception:
+            pass
+        _write_state(False)
+        _stop_speaking()
+        _osd("🔇 Auto-Read OFF", "Highlight-to-read disabled")
+        return 0
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "watch"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    _write_state(True)
+    _osd("🔊 Auto-Read ON", "Highlight any text and Aither will read it aloud")
+    return 0
+
+
+def main() -> int:
+    arg = sys.argv[1] if len(sys.argv) > 1 else "toggle"
+    if arg == "toggle":
+        return cmd_toggle()
+    if arg == "watch-toggle":
+        return cmd_watch_toggle()
+    if arg == "watch":
+        return cmd_watch()
+    if arg == "status":
+        print(json.dumps({"watch": bool(_pid_alive(WATCH_PID)), "speaking": bool(_pid_alive(SPEAK_PID))}))
+        return 0
+    print("usage: awnix-read-aloud [toggle|watch-toggle|watch|status]")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

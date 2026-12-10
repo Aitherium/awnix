@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""awnix-window-strip — Scrollable & Compactable Spatial Hyprland window bar for Waybar.
+
+Lists open windows in exact physical order: (workspace_id, x, y), with:
+  - Dynamic title compaction so the bar NEVER overflows past the right controls
+  - 1-click Compact toggle (icons + workspace number only vs titles)
+  - Scrollable viewport (`scroll-left` / `scroll-right` + mouse wheel)
+
+Usage:
+  awnix-window-strip slot <0..7>       # print Waybar JSON for visible slot i
+  awnix-window-strip focus <0..7>      # focus/restore window in visible slot i
+  awnix-window-strip minimize <0..7>   # move window in visible slot i to special:minimized
+  awnix-window-strip close <0..7>      # close window in visible slot i
+  awnix-window-strip scroll-left       # scroll viewport left by 1
+  awnix-window-strip scroll-right      # scroll viewport right by 1
+  awnix-window-strip nav-left          # Waybar JSON for ◀ indicator
+  awnix-window-strip nav-right         # Waybar JSON for ▶ indicator
+  awnix-window-strip toggle-compact    # toggle compact icon-only mode
+  awnix-window-strip compact-btn       # Waybar JSON for compact toggle pill
+"""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List
+
+STATE_FILE = Path.home() / ".cache/awnix/window-strip-state.json"
+VISIBLE_SLOTS_NORMAL = 6
+VISIBLE_SLOTS_COMPACT = 10
+
+IGNORE_TITLES = {
+    "Aither spirit",
+    "Aither spirit trail",
+    "Aither taskbar",
+    "Aither pinned fairy",
+    "Aither swarm",
+    "Aither nudge",
+    "awconnect",
+}
+
+ICON_MAP = (
+    ("antigravity", "⚡"),
+    ("chromium", "󰊯"),
+    ("chrome", "󰊯"),
+    ("foot", "󰆍"),
+    ("code", "󰨞"),
+    ("thunar", "󰉋"),
+    ("strata", "󰉋"),
+    ("desk", "✦"),
+    ("mpv", "󰐌"),
+    ("pavucontrol", "󰕾"),
+)
+
+
+def _load_state() -> Dict[str, Any]:
+    try:
+        if STATE_FILE.exists():
+            d = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return {"offset": max(0, int(d.get("offset", 0))), "compact": bool(d.get("compact", False))}
+    except Exception:
+        pass
+    return {"offset": 0, "compact": False}
+
+
+def _save_state(st: Dict[str, Any]) -> None:
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(json.dumps(st), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _hypr_json(cmd: str) -> Any:
+    if not shutil.which("hyprctl"):
+        return None
+    try:
+        out = subprocess.check_output(["hyprctl", cmd, "-j"], text=True, timeout=1.5)
+        return json.loads(out)
+    except Exception:
+        return None
+
+
+def _clean_title(cls: str, title: str, max_len: int) -> str:
+    t = (title or "").strip()
+    t = re.sub(r"\s*[-—]\s*(Chromium|Google Chrome)$", "", t, flags=re.I)
+    t = re.sub(r"^Google Antigravity\s*[-—]\s*", "AGY · ", t, flags=re.I)
+    t = re.sub(r"\s*[-—]\s*Google Antigravity$", "", t, flags=re.I)
+    if t.lower() == "aither — aither browser":
+        t = "Aither"
+    if not t:
+        t = cls or "Window"
+    return t[:max_len] + ("…" if len(t) > max_len else "")
+
+
+def _icon_for(cls: str, title: str) -> str:
+    s = f"{cls} {title}".lower()
+    for key, ico in ICON_MAP:
+        if key in s:
+            return ico
+    return "󰖯"
+
+
+def _sorted_windows() -> List[Dict[str, Any]]:
+    clients = _hypr_json("clients") or []
+    visible: List[Dict[str, Any]] = []
+    for c in clients:
+        if not isinstance(c, dict):
+            continue
+        title = str(c.get("title") or "").strip()
+        cls = str(c.get("class") or "").strip()
+        ws = c.get("workspace") or {}
+        ws_name = str(ws.get("name") or "")
+        ws_id = int(ws.get("id") or 0)
+        if title in IGNORE_TITLES or cls in IGNORE_TITLES:
+            continue
+        if ws_name in ("special:minimized", "special:desk-nudge-muted") or c.get("mapped") is False:
+            continue
+        at = c.get("at") or [0, 0]
+        x = int(at[0]) if len(at) > 0 else 0
+        y = int(at[1]) if len(at) > 1 else 0
+        visible.append({
+            "address": str(c.get("address") or ""),
+            "ws_id": ws_id,
+            "ws_name": ws_name,
+            "x": x,
+            "y": y,
+            "class": cls,
+            "title": title,
+            "sort_key": (ws_id if ws_id > 0 else 999, x, y, str(c.get("address") or "")),
+        })
+    visible.sort(key=lambda w: w["sort_key"])
+    return visible
+
+
+def _clamped_window_slice(wins: List[Dict[str, Any]], st: Dict[str, Any]):
+    cap = VISIBLE_SLOTS_COMPACT if st["compact"] else VISIBLE_SLOTS_NORMAL
+    max_off = max(0, len(wins) - cap)
+    off = min(max(0, st["offset"]), max_off)
+    if off != st["offset"]:
+        st["offset"] = off
+        _save_state(st)
+    return wins[off:off + cap], off, max_off, cap
+
+
+def main(argv: List[str]) -> int:
+    if len(argv) < 2:
+        print(json.dumps({"text": "", "class": "empty"}))
+        return 0
+    action = argv[1]
+    st = _load_state()
+    wins = _sorted_windows()
+    sliced, off, max_off, cap = _clamped_window_slice(wins, st)
+
+    if action == "scroll-left":
+        st["offset"] = max(0, off - 1)
+        _save_state(st)
+        return 0
+    if action == "scroll-right":
+        st["offset"] = min(max_off, off + 1)
+        _save_state(st)
+        return 0
+    if action == "toggle-compact":
+        st["compact"] = not st["compact"]
+        st["offset"] = 0
+        _save_state(st)
+        return 0
+    if action == "nav-left":
+        if off > 0:
+            print(json.dumps({"text": f"◀ {off}", "tooltip": f"Scroll left ({off} hidden)", "class": "nav"}))
+        else:
+            print(json.dumps({"text": "", "class": "empty"}))
+        return 0
+    if action == "nav-right":
+        rem = len(wins) - (off + len(sliced))
+        if rem > 0:
+            print(json.dumps({"text": f"+{rem} ▶", "tooltip": f"Scroll right ({rem} more windows)", "class": "nav"}))
+        else:
+            print(json.dumps({"text": "", "class": "empty"}))
+        return 0
+    if action == "compact-btn":
+        lbl = "⊟" if st["compact"] else "⊞"
+        tip = "Compact mode ON (click to expand titles)" if st["compact"] else "Compact mode OFF (click to collapse to icons)"
+        cls = ["ctrl", "active"] if st["compact"] else ["ctrl"]
+        print(json.dumps({"text": lbl, "tooltip": tip, "class": cls}))
+        return 0
+
+    if len(argv) < 3:
+        print(json.dumps({"text": "", "class": "empty"}))
+        return 0
+    try:
+        idx = int(argv[2])
+    except ValueError:
+        print(json.dumps({"text": "", "class": "empty"}))
+        return 0
+
+    if idx < 0 or idx >= len(sliced):
+        if action == "slot":
+            print(json.dumps({"text": "", "class": "empty"}))
+        return 0
+
+    w = sliced[idx]
+    addr = w["address"]
+
+    if action == "slot":
+        aw = _hypr_json("activewindow") or {}
+        aws = _hypr_json("activeworkspace") or {}
+        active_addr = str(aw.get("address") or "")
+        active_ws = int(aws.get("id") or 0)
+        ws_badge = str(w["ws_id"]) if w["ws_id"] > 0 else ("⬇" if w["ws_name"].startswith("special:") else "✦")
+        ico = _icon_for(w["class"], w["title"])
+        # Dynamic title budget so the bar stays crisp and never overflows
+        n_vis = len(sliced)
+        if st["compact"]:
+            text = f"{ws_badge}·{ico}"
+        else:
+            max_ch = 24 if n_vis <= 4 else (16 if n_vis == 5 else 13)
+            short = _clean_title(w["class"], w["title"], max_ch)
+            text = f"{ws_badge} · {ico} {short}"
+        cls_list = ["win"]
+        if st["compact"]:
+            cls_list.append("compact")
+        if addr and addr == active_addr:
+            cls_list.append("active")
+        elif w["ws_id"] < 0:
+            cls_list.append("shelved")
+        elif w["ws_id"] == active_ws:
+            cls_list.append("same-ws")
+        else:
+            cls_list.append("other-ws")
+        tip_extra = " (shelved — click to restore here)" if w["ws_id"] < 0 else ""
+        print(json.dumps({
+            "text": text,
+            "tooltip": f"[WS {ws_badge}] {w['title']} ({w['class']}) @ ({w['x']},{w['y']}){tip_extra}\nLeft: focus/restore · Scroll: pan bar · Right: minimize · Middle: close",
+            "class": cls_list,
+        }))
+        return 0
+
+    if action == "focus" and addr:
+        if w["ws_id"] < 0:
+            aws = _hypr_json("activeworkspace") or {}
+            cur_ws = int(aws.get("id") or 1)
+            subprocess.run(["hyprctl", "dispatch", "movetoworkspace", f"{cur_ws},address:{addr}"], check=False)
+        elif w["ws_id"] > 0:
+            subprocess.run(["hyprctl", "dispatch", "workspace", str(w["ws_id"])], check=False)
+        subprocess.run(["hyprctl", "dispatch", "focuswindow", f"address:{addr}"], check=False)
+    elif action == "minimize" and addr:
+        subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"special:minimized,address:{addr}"], check=False)
+    elif action == "close" and addr:
+        subprocess.run(["hyprctl", "dispatch", "closewindow", f"address:{addr}"], check=False)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

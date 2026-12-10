@@ -1,0 +1,11 @@
+#!/bin/sh
+# awnix-appimage-run -- mark a downloaded AppImage executable and run it.
+set -eu
+target="${1:-}"
+[ -n "$target" ] && [ -f "$target" ] || {
+    echo "usage: awnix-appimage-run <file.AppImage> [args...]" >&2
+    exit 2
+}
+chmod +x "$target"
+shift
+exec "$target" "$@"

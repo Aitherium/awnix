@@ -1,0 +1,12 @@
+[Unit]
+Description=AitherOS automatic timezone detection
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=!/var/lib/awnix/tz-auto.done
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/awnix/awnix-tz-auto
+
+[Install]
+WantedBy=multi-user.target

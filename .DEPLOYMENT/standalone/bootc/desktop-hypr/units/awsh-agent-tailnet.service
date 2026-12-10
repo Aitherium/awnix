@@ -1,0 +1,24 @@
+# /usr/lib/systemd/user/awsh-agent-tailnet.service -- dynamic Tailnet-only
+# TCP forwarder from the node's live Tailscale IPv4 (`tailscale ip -4`) to
+# the per-user loopback awsh-agent.service (`127.0.0.1:${AWNIX_AGENT_PORT}`).
+# Never binds 0.0.0.0 or any non-Tailnet interface; paired with
+# 80-a2a-tailnet.conf (`AITHER_A2A_REQUIRE_TRUST=true`) for zero-touch
+# N×N signed A2A across AitherMesh.
+[Unit]
+Description=AitherMesh Tailnet-only A2A listener (dynamic tailscale ip -> 127.0.0.1)
+After=awsh-agent.service network-online.target
+Requires=awsh-agent.service
+ConditionEnvironment=AWNIX_AGENT_PORT
+ConditionPathExists=/usr/bin/tailscale
+ConditionPathExists=/usr/bin/socat
+
+[Service]
+Type=simple
+ExecCondition=/usr/libexec/awnix/awnix-a2a-tailnet --check
+ExecStart=/usr/libexec/awnix/awnix-a2a-tailnet
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

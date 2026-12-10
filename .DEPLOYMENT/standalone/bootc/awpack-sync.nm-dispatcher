@@ -1,0 +1,101 @@
+#!/bin/sh
+# NetworkManager dispatcher hook, installed as
+# /usr/lib/NetworkManager/dispatcher.d/90-awpack-sync (0755).
+# Triggers a non-blocking awpack-sync run when a network interface comes up or
+# full connectivity returns (e.g. after sleep/wake or roaming) instead of
+# waiting up to 15 minutes for awpack-sync.timer.
+# Never blocks NM: starts awpack-sync.service with --no-block.
+set -u
+
+SYSTEMCTL_BIN="${AWNIX_SYSTEMCTL_BIN:-/usr/bin/systemctl}"
+AWPACK_SYNC_BIN="${AWNIX_AWPACK_SYNC_BIN:-/usr/libexec/awnix/awpack-sync}"
+AWPACK_CONF="${AWPACK_CONFIG:-/etc/aither/awpack.yaml}"
+
+handle_event() {
+    _iface="${1:-}"
+    _action="${2:-}"
+    case "$_action" in
+        up) ;;
+        connectivity-change)
+            case "${CONNECTIVITY_STATE:-FULL}" in
+                FULL|full) ;;
+                *) return 0 ;;
+            esac
+            ;;
+        *) return 0 ;;
+    esac
+    case "$_iface" in
+        lo|docker*|podman*|cni-*|virbr*|veth*) return 0 ;;
+    esac
+    [ -e "$AWPACK_SYNC_BIN" ] || return 0
+    [ -e "$AWPACK_CONF" ] || return 0
+    "$SYSTEMCTL_BIN" start --no-block awpack-sync.service
+}
+
+self_test() {
+    _t="$(mktemp -d)" || exit 2
+    trap 'rm -rf "$_t"' EXIT
+    _fail=0
+    _chk() {
+        if [ "$1" = "$2" ]; then
+            printf '  ok   %s\n' "$3"
+        else
+            printf '  FAIL %s (got %s, want %s)\n' "$3" "$1" "$2" >&2
+            _fail=1
+        fi
+    }
+
+    SYSTEMCTL_BIN="$_t/systemctl"
+    AWPACK_SYNC_BIN="$_t/awpack-sync"
+    AWPACK_CONF="$_t/awpack.yaml"
+    _log="$_t/systemctl.log"
+    cat > "$SYSTEMCTL_BIN" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$_log"
+EOF
+    chmod 0755 "$SYSTEMCTL_BIN"
+    : > "$AWPACK_SYNC_BIN"
+    printf 'schema_version: 1\n' > "$AWPACK_CONF"
+
+    # 1. Interface up on wlan0 triggers non-blocking awpack-sync.service
+    : > "$_log"
+    handle_event wlan0 up
+    _chk "$(cat "$_log")" "start --no-block awpack-sync.service" "wlan0 up triggers non-blocking sync"
+
+    # 2. connectivity-change FULL triggers non-blocking sync
+    : > "$_log"
+    CONNECTIVITY_STATE=FULL handle_event enp0s3 connectivity-change
+    _chk "$(cat "$_log")" "start --no-block awpack-sync.service" "connectivity-change FULL triggers sync"
+
+    # 3. connectivity-change NONE or LIMITED is a no-op
+    : > "$_log"
+    CONNECTIVITY_STATE=NONE handle_event wlan0 connectivity-change
+    CONNECTIVITY_STATE=LIMITED handle_event wlan0 connectivity-change
+    _chk "$(wc -l < "$_log" | tr -d ' ')" "0" "NONE/LIMITED connectivity-change skipped"
+
+    # 4. down event and virtual/loopback interfaces are no-ops
+    : > "$_log"
+    handle_event wlan0 down
+    handle_event lo up
+    handle_event podman0 up
+    handle_event docker0 up
+    handle_event cni-podman0 up
+    handle_event virbr0 up
+    handle_event vethabc123 up
+    _chk "$(wc -l < "$_log" | tr -d ' ')" "0" "down and loopback/bridge interfaces skipped"
+
+    # 5. Missing config or binary exits cleanly without calling systemctl
+    : > "$_log"
+    rm -f "$AWPACK_CONF"
+    handle_event wlan0 up
+    _chk "$(wc -l < "$_log" | tr -d ' ')" "0" "missing awpack.yaml skips cleanly"
+
+    [ "$_fail" -eq 0 ] && { echo "SELF-TEST PASS"; exit 0; } || { echo "SELF-TEST FAILED"; exit 1; }
+}
+
+if [ "${1:-}" = "--self-test" ]; then
+    self_test
+fi
+
+handle_event "${1:-}" "${2:-}"
+exit $?

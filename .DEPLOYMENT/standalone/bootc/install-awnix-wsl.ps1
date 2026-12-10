@@ -49,6 +49,7 @@ param(
     [string]$StageDir = $(if ($env:AWNIX_WSL_STAGE) { $env:AWNIX_WSL_STAGE } else { Join-Path $env:LOCALAPPDATA 'awnix\wsl' }),
     [string]$ExportDistro = '',
     [switch]$Force,
+    [switch]$WipeData,
     [switch]$SelfTest
 )
 
@@ -251,6 +252,55 @@ function Set-DistroWslConf {
     return $true
 }
 
+function Resolve-WslReplaceMode {
+    <# Decide how an existing WSL distro is handled on upgrade.
+       Default -Force preserves user data (/home, /root/.aither, /root/.ssh, /root/.config,
+       /etc/awnix, /etc/aither) across the rootfs swap; pass -WipeData to opt into a clean wipe. #>
+    param([bool]$Exists, [bool]$ForceFlag, [bool]$WipeFlag)
+    if (-not $Exists) { return 'fresh' }
+    if (-not $ForceFlag) { return 'refuse' }
+    if ($WipeFlag) { return 'wipe' }
+    return 'preserve-upgrade'
+}
+
+function Get-WslPreservePaths {
+    return @('/home', '/root/.aither', '/root/.ssh', '/root/.config', '/etc/awnix', '/etc/aither')
+}
+
+function Backup-WslUserData {
+    <# Archive persistent user data & credentials out of an existing WSL distro before replacing its rootfs. #>
+    param([string]$Name, [string]$BackupTar)
+    $tarWsl = ConvertTo-WslPath $BackupTar
+    $paths = (Get-WslPreservePaths) -join ' '
+    $sh = @"
+set -e
+existing=""
+for p in $paths; do
+  if [ -e "`$p" ]; then existing="`$existing `$p"; fi
+done
+if [ -z "`$existing" ]; then
+  echo "  no persistent user paths found in '$Name'"
+  exit 0
+fi
+mkdir -p "`$(dirname '$tarWsl')"
+tar --ignore-failed-read --warning=no-file-changed -czf '$tarWsl' `$existing 2>/dev/null || [ -s '$tarWsl' ]
+"@
+    $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($sh))
+    & wsl.exe -d $Name -u root -- sh -c "echo $b64 | base64 -d | sh"
+    if ($LASTEXITCODE -ne 0) { Die "could not back up user data from '$Name' before upgrade - refusing to unregister (pass -WipeData to force a destructive wipe)" }
+    return (Test-Path -LiteralPath $BackupTar)
+}
+
+function Restore-WslUserData {
+    param([string]$Name, [string]$BackupTar)
+    if (-not (Test-Path -LiteralPath $BackupTar)) { return $false }
+    $tarWsl = ConvertTo-WslPath $BackupTar
+    Say "restoring preserved user data & logins into '$Name'"
+    & wsl.exe -d $Name -u root -- tar -xzpf $tarWsl -C /
+    if ($LASTEXITCODE -ne 0) { Die "failed to restore user data backup ($BackupTar) into '$Name' - backup kept on disk" }
+    return $true
+}
+
 function Confirm-Systemd {
     <# Restart the distro and prove systemd is PID 1 -- the only fact that says
        the services (and first-boot setup) will actually run. #>
@@ -305,6 +355,14 @@ function Invoke-SelfTest {
     # self-test the moment someone "simplifies" it back to :latest.
     Ck 'default image is a dated tag, not :latest' ($Image -match ':20\d\d\.\d\d\.\d\d$')
 
+    # Data-preservation upgrade contract: -Force preserves user data by default; -WipeData opts into wipe
+    Ck 'fresh distro mode' ((Resolve-WslReplaceMode -Exists $false -ForceFlag $false -WipeFlag $false) -eq 'fresh')
+    Ck 'existing without -Force refuses' ((Resolve-WslReplaceMode -Exists $true -ForceFlag $false -WipeFlag $false) -eq 'refuse')
+    Ck 'existing with -Force preserves user data by default' ((Resolve-WslReplaceMode -Exists $true -ForceFlag $true -WipeFlag $false) -eq 'preserve-upgrade')
+    Ck 'existing with -Force -WipeData wipes explicitly' ((Resolve-WslReplaceMode -Exists $true -ForceFlag $true -WipeFlag $true) -eq 'wipe')
+    $pp = Get-WslPreservePaths
+    Ck 'preserve paths cover /home and /root/.aither' (($pp -contains '/home') -and ($pp -contains '/root/.aither') -and ($pp -contains '/etc/awnix'))
+
     Write-Host ''
     if ($script:fail -eq 0) { Write-Host 'SELF-TEST PASS'; return 0 }
     Write-Host "SELF-TEST FAILED ($script:fail)"; return $script:fail
@@ -323,19 +381,25 @@ Say "awnix in WSL2 as '$Name', from $Image"
 $raw = Get-WslListRaw
 $list = ConvertFrom-WslList $raw
 
-if ($list.ContainsKey($Name)) {
-    if (-not $Force) {
-        Die "a WSL distro named '$Name' already exists. Pass -Force to REPLACE IT (only '$Name' - your other distros are untouched), or -Name <other>."
-    }
-    Say "replacing existing distro '$Name' (-Force)"
-    & wsl.exe --terminate $Name *> $null
-    & wsl.exe --unregister $Name
-    if ($LASTEXITCODE -ne 0) { Die "wsl --unregister $Name failed" }
+$replaceMode = Resolve-WslReplaceMode -Exists ($list.ContainsKey($Name)) -ForceFlag ([bool]$Force) -WipeFlag ([bool]$WipeData)
+if ($replaceMode -eq 'refuse') {
+    Die "a WSL distro named '$Name' already exists. Pass -Force to UPGRADE IT in place (preserving /home, ~/.aither, ~/.ssh, /etc/awnix), or -Force -WipeData for a clean wipe, or -Name <other>."
 }
 
 $why = Test-FreeSpacePure -FreeBytes (Get-DriveFreeBytes $StageDir) -NeedBytes $MinFreeBytes -Where $StageDir
 if ($why) { Die $why }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+
+$userBackupTar = ''
+if ($replaceMode -eq 'preserve-upgrade') {
+    $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
+    $userBackupTar = Join-Path $StageDir "$Name-userdata-backup-$stamp.tar.gz"
+    Say "backing up persistent user data & logins from '$Name' -> $userBackupTar"
+    if (-not (Backup-WslUserData -Name $Name -BackupTar $userBackupTar)) {
+        $userBackupTar = ''
+    }
+}
+
 $tar = Join-Path $StageDir "$Name-rootfs.tar"
 if (Test-Path -LiteralPath $tar) { Remove-Item -LiteralPath $tar -Force }
 
@@ -351,10 +415,21 @@ $size = (Get-Item -LiteralPath $tar).Length
 if ($size -lt $MinTarBytes) { Die "the exported tarball is only $size bytes - that is not a rootfs" }
 Say ('exported {0:N2} GB' -f ($size / 1GB))
 
+if ($replaceMode -in @('preserve-upgrade', 'wipe')) {
+    Say "replacing existing distro '$Name' ($replaceMode)"
+    & wsl.exe --terminate $Name *> $null
+    & wsl.exe --unregister $Name
+    if ($LASTEXITCODE -ne 0) { Die "wsl --unregister $Name failed" }
+}
+
 Install-WslDistro -Name $Name -StageDir $StageDir -Tar $tar
 Set-DistroWslConf -Name $Name | Out-Null
 if (-not (Confirm-Systemd -Name $Name)) {
     Die 'imported, but PID 1 is not systemd after the wsl.conf write - copy the output above into an issue'
+}
+if ($userBackupTar) {
+    Restore-WslUserData -Name $Name -BackupTar $userBackupTar | Out-Null
+    Say "preserved user data restored (backup retained at $userBackupTar)"
 }
 
 Say ''

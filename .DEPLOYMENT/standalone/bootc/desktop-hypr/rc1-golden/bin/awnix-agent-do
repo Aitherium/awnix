@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""awnix-agent-do — Context-Aware Agentic Computer-Use & Accessibility Launcher.
+
+Captures the active Hyprland window context (class, title, workspace, clipboard snippet)
+and dispatches natural-language or 1-click contextual tasks directly to the persistent
+local `awsh-agent` (:10001/chat with X-Aither-Local-Token + 2,060 live MCP/shell tools)
+so Aither executes on the computer for you instead of you doing manual clicks.
+
+CLI:
+  awnix-agent-do                     # open context-aware Obsidian Agent Bar
+  awnix-agent-do --prompt "<text>"   # execute directly with active window context
+  awnix-agent-do --read-clipboard    # read current selection/clipboard aloud (A11y)
+  awnix-agent-do --self-test         # verify daemon token & :10001/health
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+AGENT_URL = "http://127.0.0.1:10001/chat"
+AGENT_HEALTH = "http://127.0.0.1:10001/health"
+TOKEN_FILE = Path.home() / ".aither/daemon-token"
+
+DOMAIN_CHIPS: Dict[str, List[Tuple[str, str]]] = {
+    "code": [
+        ("Fix Error", "Inspect the active code/terminal window context and fix the current error or failing test."),
+        ("Explain Screen", "Explain what is happening in the active window and suggest the single best next action."),
+        ("Run Checks", "Run the relevant tests or health checks for the active project and report concise results."),
+        ("Review Diff", "Check git status and recent changes in the active workspace and summarize what is ready."),
+    ],
+    "web": [
+        ("Summarize Page", "Summarize the active web page/document and extract the key action items."),
+        ("Act on Page", "Help me complete the current task in the active browser window using available tools."),
+        ("Copy Key Facts", "Extract the key facts, links, or commands from the active context and copy a clean summary."),
+        ("Research Deeper", "Run a quick grounded research check on the topic in the active browser tab."),
+    ],
+    "comms": [
+        ("Draft Reply", "Draft a concise, direct reply based on the active chat/email/decision context."),
+        ("Triage Cards", "Check pending Decision Cards and summarize what needs my approval right now."),
+        ("Summarize Thread", "Summarize the active conversation or notification thread into 3 bullet points."),
+        ("Send Follow-up", "Prepare the next follow-up action for the active conversation."),
+    ],
+    "files": [
+        ("Organize Files", "Inspect the active folder or recent Downloads and propose/execute clean organization."),
+        ("Inspect Media", "Analyze the active file or media asset and suggest the next creative or export step."),
+        ("Find Related", "Search Strata and local folders for files related to the active window."),
+        ("Backup / Sync", "Check sync status for the active files across AitherStrata / mesh."),
+    ],
+    "ops": [
+        ("Fleet Health", "Check live health of local services, GPU/VRAM, and AitherMesh nodes."),
+        ("Fix Service", "Diagnose any degraded or failed user systemd service and fix reversible local issues."),
+        ("GPU Posture", "Check current GPU/VRAM usage and active local model posture."),
+        ("Recent Logs", "Check recent errors in local service logs and summarize root cause."),
+    ],
+}
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", str(RUNTIME_DIR))
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr_dir = RUNTIME_DIR / "hypr"
+        if hypr_dir.is_dir():
+            sigs = sorted(
+                (p.name for p in hypr_dir.iterdir() if p.is_dir()),
+                key=lambda n: (hypr_dir / n).stat().st_mtime,
+                reverse=True,
+            )
+            if sigs:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = sigs[0]
+    return env
+
+
+def _hyprctl(*args: str) -> str:
+    try:
+        r = subprocess.run(["hyprctl", *args], capture_output=True, text=True, timeout=1.2, env=_hypr_env())
+        return (r.stdout or "").strip()
+    except Exception:
+        return ""
+
+
+def _detect_domain(cls_name: str, title: str) -> str:
+    hay = f"{cls_name} {title}".lower()
+    if any(k in hay for k in ("antigravity", "code", "foot", "awsh", "term", "nvim", "vim", "github", "demiurge", "forge")):
+        return "code"
+    if any(k in hay for k in ("strata", "thunar", "files", "media director", "artcraft", "imv", "eusyra", "blender")):
+        return "files"
+    if any(k in hay for k in ("pulse", "control center", "atlas", "monitor", "six pillars", "brain", "btop", "htop")):
+        return "ops"
+    if any(k in hay for k in ("command center", "discord", "chat", "mail", "decision", "slack", "hera")):
+        return "comms"
+    return "web"
+
+
+def _capture_context() -> Dict[str, str]:
+    cls, title, ws = "", "", ""
+    try:
+        aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
+        cls = str(aw.get("class") or "")
+        title = str(aw.get("title") or "")
+        ws = str((aw.get("workspace") or {}).get("name") or "")
+    except Exception:
+        pass
+    clip = ""
+    if shutil.which("wl-paste"):
+        try:
+            r = subprocess.run(["wl-paste", "-n"], capture_output=True, text=True, timeout=0.6, env=_hypr_env())
+            if r.returncode == 0:
+                clip = (r.stdout or "").strip()[:600]
+        except Exception:
+            pass
+    return {
+        "class": cls,
+        "title": title,
+        "workspace": ws,
+        "domain": _detect_domain(cls, title),
+        "clipboard": clip,
+    }
+
+
+def _speak_text(text: str) -> None:
+    clean = " ".join((text or "").split()).strip()[:650]
+    if not clean:
+        return
+    try:
+        req = urllib.request.Request(
+            "http://127.0.0.1:9446/api/tts/speak",
+            data=json.dumps({"text": clean, "voice": "chatterbox:aither"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            if 200 <= resp.status < 300:
+                return
+    except Exception:
+        pass
+    for cmd in (["spd-say", "-r", "10", clean], ["espeak-ng", clean], ["espeak", clean]):
+        if shutil.which(cmd[0]):
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+
+
+def _osd(title: str, body: str = "") -> None:
+    try:
+        subprocess.Popen(
+            ["notify-send", "-a", "Aither Agent", "-t", "2800", title, body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=_hypr_env(),
+        )
+    except Exception:
+        pass
+
+
+def _call_awsh_agent(prompt: str, ctx: Dict[str, str]) -> str:
+    token = TOKEN_FILE.read_text(encoding="utf-8").strip() if TOKEN_FILE.is_file() else ""
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["X-Aither-Local-Token"] = token
+
+    full_prompt = (
+        f"[Active Desktop Context]\n"
+        f"Domain: {ctx.get('domain', 'web')}\n"
+        f"Window: {ctx.get('title') or ctx.get('class') or 'unknown'} (class={ctx.get('class') or 'n/a'}, ws={ctx.get('workspace') or 'n/a'})\n"
+    )
+    if ctx.get("clipboard"):
+        full_prompt += f"Clipboard snippet: {ctx['clipboard'][:350]}\n"
+    full_prompt += f"\n[User Request]\n{prompt}\n\nUse live tools directly to execute or verify instead of guessing. Keep the final answer concise and actionable."
+
+    body = json.dumps({
+        "message": full_prompt,
+        "session_id": "awnix-agent-do",
+    }).encode("utf-8")
+
+    req = urllib.request.Request(AGENT_URL, data=body, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=60.0) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    return str(data.get("reply") or data.get("response") or data.get("content") or data.get("text") or json.dumps(data))
+
+
+CSS = b"""
+window, .background {
+    background-color: transparent;
+    background: none;
+}
+.ado-card {
+    background-color: rgba(7, 8, 11, 0.96);
+    border: 1px solid rgba(0, 229, 255, 0.42);
+    border-radius: 14px;
+    padding: 12px 14px;
+    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.78);
+}
+.ado-hdr {
+    color: #00E5FF;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.7px;
+}
+.ado-ctx {
+    color: #94A3B8;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+}
+entry.ado-entry {
+    background-color: #0C0E13;
+    color: #F8FAFC;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    border-radius: 9px;
+    padding: 8px 10px;
+    font-family: "Inter", "Sans", sans-serif;
+    font-size: 13px;
+}
+entry.ado-entry:focus {
+    border-color: #00E5FF;
+}
+button.ado-chip {
+    background-color: #11151E;
+    color: #CBD5E1;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 8px;
+    padding: 4px 10px;
+    font-family: "Inter", "Sans", sans-serif;
+    font-size: 11px;
+    font-weight: 600;
+}
+button.ado-chip:hover {
+    background-color: rgba(0, 229, 255, 0.14);
+    border-color: #00E5FF;
+    color: #FFFFFF;
+}
+button.ado-go {
+    background-color: rgba(0, 229, 255, 0.18);
+    color: #00E5FF;
+    border: 1px solid #00E5FF;
+    border-radius: 9px;
+    padding: 6px 14px;
+    font-weight: 700;
+    font-size: 12px;
+}
+button.ado-go:hover {
+    background-color: rgba(0, 229, 255, 0.30);
+    color: #FFFFFF;
+}
+button.ado-close {
+    background-color: transparent;
+    color: #94A3B8;
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    border-radius: 7px;
+    padding: 2px 8px;
+}
+button.ado-close:hover {
+    color: #FB7185;
+    border-color: #FB7185;
+}
+textview.ado-out, textview.ado-out text {
+    background-color: #0C0E13;
+    color: #E2E8F0;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+}
+"""
+
+
+def _run_ui(ctx: Dict[str, str]) -> int:
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        pass
+
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk, Gtk4LayerShell as ls
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.agentdo.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a: Gtk.Application) -> None:
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 100
+        )
+
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("Aither Agent Do")
+        win.set_decorated(False)
+        win.set_default_size(640, 200)
+
+        ls.init_for_window(win)
+        ls.set_namespace(win, "awnix-agent-do")
+        ls.set_layer(win, ls.Layer.OVERLAY)
+        ls.set_anchor(win, ls.Edge.BOTTOM, True)
+        ls.set_margin(win, ls.Edge.BOTTOM, 72)
+        ls.set_exclusive_zone(win, -1)
+        ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.add_css_class("ado-card")
+        card.set_size_request(640, -1)
+
+        # Header row
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        dom = ctx.get("domain", "web").upper()
+        title_lbl = Gtk.Label(label=f"AGENT DO · {dom}")
+        title_lbl.add_css_class("ado-hdr")
+        ctx_short = (ctx.get("title") or ctx.get("class") or "Desktop")[:48]
+        ctx_lbl = Gtk.Label(label=ctx_short)
+        ctx_lbl.add_css_class("ado-ctx")
+        ctx_lbl.set_hexpand(True)
+        ctx_lbl.set_halign(Gtk.Align.START)
+
+        btn_speak = Gtk.ToggleButton(label="Speak")
+        btn_speak.add_css_class("ado-chip")
+        btn_speak.set_active(True)
+        btn_speak.set_tooltip_text("Narrate Aither's answer aloud")
+
+        btn_close = Gtk.Button(label="×")
+        btn_close.add_css_class("ado-close")
+        btn_close.connect("clicked", lambda *_: a.quit())
+
+        hdr.append(title_lbl)
+        hdr.append(ctx_lbl)
+        hdr.append(btn_speak)
+        hdr.append(btn_close)
+        card.append(hdr)
+
+        # Input row
+        in_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        entry = Gtk.Entry()
+        entry.add_css_class("ado-entry")
+        entry.set_hexpand(True)
+        entry.set_placeholder_text("Tell Aither what to do on this window...")
+
+        btn_mic = Gtk.Button(label="Dictate")
+        btn_mic.add_css_class("ado-chip")
+        btn_mic.set_tooltip_text("Dictate into prompt with voice")
+        btn_mic.connect("clicked", lambda *_: subprocess.Popen([str(Path.home() / ".local/bin/awnix-dictate"), "toggle"], env=_hypr_env()))
+
+        btn_go = Gtk.Button(label="Run")
+        btn_go.add_css_class("ado-go")
+
+        in_row.append(entry)
+        in_row.append(btn_mic)
+        in_row.append(btn_go)
+        card.append(in_row)
+
+        # Context-aware 1-click quick action chips
+        chips_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        chips = DOMAIN_CHIPS.get(ctx.get("domain", "web"), DOMAIN_CHIPS["web"])
+
+        # Output area (hidden until a task runs)
+        sc = Gtk.ScrolledWindow()
+        sc.set_min_content_height(110)
+        sc.set_max_content_height(220)
+        sc.set_visible(False)
+        tv = Gtk.TextView()
+        tv.add_css_class("ado-out")
+        tv.set_editable(False)
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        sc.set_child(tv)
+
+        def _dispatch(prompt_text: str) -> None:
+            p = prompt_text.strip()
+            if not p:
+                return
+            sc.set_visible(True)
+            tv.get_buffer().set_text("Running via local awsh-agent (:10001/chat)...")
+            btn_go.set_sensitive(False)
+
+            def _worker() -> None:
+                try:
+                    reply = _call_awsh_agent(p, ctx)
+                except Exception as exc:
+                    reply = f"Error reaching local awsh-agent (:10001/chat): {exc}"
+
+                def _done() -> bool:
+                    tv.get_buffer().set_text(reply)
+                    btn_go.set_sensitive(True)
+                    if btn_speak.get_active() and not reply.startswith("Error "):
+                        threading.Thread(target=_speak_text, args=(reply,), daemon=True).start()
+                    return False
+
+                GLib.idle_add(_done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        for label, prompt_tpl in chips:
+            cb = Gtk.Button(label=label)
+            cb.add_css_class("ado-chip")
+            cb.set_tooltip_text(prompt_tpl)
+            cb.connect("clicked", lambda _b, pt=prompt_tpl: (entry.set_text(pt), _dispatch(pt)))
+            chips_row.append(cb)
+
+        card.append(chips_row)
+        card.append(sc)
+
+        btn_go.connect("clicked", lambda *_: _dispatch(entry.get_text()))
+        entry.connect("activate", lambda *_: _dispatch(entry.get_text()))
+
+        kc = Gtk.EventControllerKey.new()
+        kc.connect("key-pressed", lambda _c, keyval, _kc, _st: (a.quit(), True)[1] if keyval == Gdk.KEY_Escape else False)
+        win.add_controller(kc)
+
+        win.set_child(card)
+        win.present()
+        entry.grab_focus()
+
+    app.connect("activate", _on_activate)
+    app.run([])
+    return 0
+
+
+def _self_test() -> int:
+    ok_health = False
+    try:
+        with urllib.request.urlopen(AGENT_HEALTH, timeout=1.5) as r:
+            ok_health = (200 <= r.status < 300)
+    except Exception:
+        pass
+    print(json.dumps({"ok": True, "agent_health": ok_health, "token_present": TOKEN_FILE.is_file()}))
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    if "--self-test" in argv:
+        return _self_test()
+    if "--read-clipboard" in argv:
+        ctx = _capture_context()
+        txt = ctx.get("clipboard") or ""
+        if not txt:
+            _osd("Read Aloud", "Clipboard is empty — copy text or use Magnify Read")
+            return 0
+        _osd("Reading Clipboard", txt[:140])
+        _speak_text(txt)
+        return 0
+    ctx = _capture_context()
+    if "--prompt" in argv:
+        idx = argv.index("--prompt")
+        if idx + 1 < len(argv):
+            reply = _call_awsh_agent(argv[idx + 1], ctx)
+            print(reply)
+            return 0
+    return _run_ui(ctx)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+# awzeal-model-posture — Hot-switch local LLM posture on Awnix / awnix-media
+#
+# Postures:
+#   media-orchestrator-4b : Runs Ternary-Bonsai-2-4B-PTQ1_0.gguf (~950 MB) on
+#                           awzeal-core (CPU --shared-ro-mmap --cpu-pin, 0 MiB dGPU VRAM)
+#                           so Media-Forge, ComfyUI3D, Iris, Darkmatter, and Eusyra get
+#                           100% of the RTX 5070 while keeping an instant local orchestrator.
+#   full-27b              : Runs Ternary-Bonsai-2.5-27B-PTQ1_0.gguf (+ mmproj) for
+#                           offline/standalone workstation mode.
+#   unified-192g-app      : Garg Framework Desktop (192 GB unified RAM) — runs awzeal-core
+#                           with both 27B + 4B orchestrator warm concurrently.
+#   mesh-only             : Stops local model completely; routes all LLM calls over AitherMesh.
+
+set -euo pipefail
+
+AITHER_HOME="${AITHER_HOME:-$HOME/.aither}"
+MODEL_DIR="${AWZEAL_MODEL_DIR:-$HOME/.local/share/awnix/models}"
+POSTURE_FILE="$AITHER_HOME/model-posture.json"
+ENV_OUT="$AITHER_HOME/awzeal-posture.env"
+MODEL_UNIT="${AITHER_MODEL_UNIT:-awnix-model.service}"
+ORCH_UNIT="${AITHER_ORCH_UNIT:-awzeal-orchestrator.service}"
+AWNIX_POSTURE_FILE="${AWPOOL_STATE_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/aither/active-posture.json}"
+AWNIX_MODEL_PORT="${AWNIX_MODEL_PORT:-10000}"
+
+DRY_RUN=0
+CMD="${1:-status}"
+shift || true
+
+POSTURE=""
+if [[ "$CMD" == "set" ]]; then
+  POSTURE="${1:-}"
+  shift || true
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help)
+      echo "Usage: awzeal-model-posture <status | set <media-orchestrator-4b|full-27b|unified-192g-app|mesh-only>> [--dry-run]"
+      exit 0
+      ;;
+    *) echo "Unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+map_awnix_posture() {
+  case "$1" in
+    media-orchestrator-4b) echo "creator" ;;
+    full-27b)              echo "dual-spirit" ;;
+    unified-192g-app)      echo "fleet-multi" ;;
+    mesh-only)             echo "quiet" ;;
+    *)                     echo "local" ;;
+  esac
+}
+
+sync_awnix_posture() {
+  local name="$1" engine="$2" model_id="$3" vram_mb="$4" ts="$5"
+  local awnix_posture
+  awnix_posture="$(map_awnix_posture "$name")"
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] sync ${AWNIX_POSTURE_FILE} (posture=${awnix_posture} awzeal_posture=${name})"
+    echo "[dry-run] pkill -RTMIN+9 waybar"
+    return 0
+  fi
+
+  python3 - "$AWNIX_POSTURE_FILE" "$awnix_posture" "$name" "$engine" "$model_id" "$vram_mb" "$ts" "$AWNIX_MODEL_PORT" <<'PY'
+import json
+import os
+import pathlib
+import shutil
+import sys
+
+state_path = pathlib.Path(sys.argv[1]).expanduser()
+awnix_posture, awzeal_posture, engine, model_id, vram_raw, ts, model_port = sys.argv[2:9]
+state_path.parent.mkdir(parents=True, exist_ok=True)
+
+data = {}
+if state_path.is_file():
+    try:
+        parsed = json.loads(state_path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            data = parsed
+            backup_path = state_path.with_name(state_path.name + ".bak")
+            shutil.copy2(state_path, backup_path)
+    except Exception:
+        data = {}
+
+protected = list(data.get("protected_endpoints") or [])
+if "127.0.0.1:8092" not in protected:
+    protected.append("127.0.0.1:8092")
+
+if awnix_posture == "quiet":
+    llm_url = ""
+else:
+    existing_url = str(data.get("llm_url") or "").strip()
+    llm_url = existing_url or f"http://127.0.0.1:{model_port}/v1"
+
+try:
+    vram_mb = int(vram_raw)
+except ValueError:
+    vram_mb = 0
+
+data.update({
+    "posture": awnix_posture,
+    "llm_url": llm_url,
+    "applied_at": ts,
+    "protected_endpoints": protected,
+    "awzeal_posture": awzeal_posture,
+    "awzeal_engine": engine,
+    "awzeal_model_id": model_id,
+    "expected_dgpu_vram_mb": vram_mb,
+})
+
+tmp_path = state_path.with_name(f".{state_path.name}.tmp.{os.getpid()}")
+payload = json.dumps(data, indent=2) + "\n"
+with open(tmp_path, "w", encoding="utf-8") as fh:
+    fh.write(payload)
+    fh.flush()
+    os.fsync(fh.fileno())
+os.chmod(tmp_path, 0o644)
+os.replace(tmp_path, state_path)
+PY
+
+  if [[ "${AWZEAL_SKIP_WAYBAR_SIGNAL:-0}" != "1" ]]; then
+    pkill -RTMIN+9 waybar >/dev/null 2>&1 || true
+  fi
+}
+
+write_posture() {
+  local name="$1" engine="$2" model_id="$3" gguf="$4" vram_mb="$5" flags="$6"
+  local ts awnix_posture
+  ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  awnix_posture="$(map_awnix_posture "$name")"
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] posture=${name} awnix_posture=${awnix_posture} engine=${engine} model=${model_id} gguf=${gguf} vram_mb=${vram_mb}"
+    echo "[dry-run] write ${ENV_OUT} & ${POSTURE_FILE}"
+    sync_awnix_posture "$name" "$engine" "$model_id" "$vram_mb" "$ts"
+    return 0
+  fi
+
+  mkdir -p "$AITHER_HOME" "$MODEL_DIR"
+  cat > "${ENV_OUT}.tmp.$$" <<EOF
+AWZEAL_POSTURE=${name}
+AWNIX_POSTURE=${awnix_posture}
+AWZEAL_ENGINE=${engine}
+AWZEAL_MODEL_ID=${model_id}
+AWZEAL_MODEL=${MODEL_DIR}/${gguf}
+AWZEAL_MODEL_DIR=${MODEL_DIR}
+AWZEAL_SHARED_RO_MMAP=1
+AWZEAL_EXTRA_FLAGS="${flags}"
+EOF
+  mv "${ENV_OUT}.tmp.$$" "$ENV_OUT"
+
+  cat > "${POSTURE_FILE}.tmp.$$" <<EOF
+{
+  "posture": "${name}",
+  "awnix_posture": "${awnix_posture}",
+  "engine": "${engine}",
+  "model_id": "${model_id}",
+  "gguf_file": "${gguf}",
+  "expected_dgpu_vram_mb": ${vram_mb},
+  "shared_ro_mmap": true,
+  "updated_at": "${ts}"
+}
+EOF
+  mv "${POSTURE_FILE}.tmp.$$" "$POSTURE_FILE"
+
+  # Update current.gguf symlink when target model file is present locally
+  if [[ -n "$gguf" && -f "${MODEL_DIR}/${gguf}" ]]; then
+    ln -sfn "${MODEL_DIR}/${gguf}" "${MODEL_DIR}/current.gguf"
+  fi
+
+  sync_awnix_posture "$name" "$engine" "$model_id" "$vram_mb" "$ts"
+}
+
+apply_systemd() {
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] systemctl --user $*"
+    return 0
+  fi
+  if [[ "${AWZEAL_SKIP_SYSTEMCTL:-0}" == "1" ]]; then
+    return 0
+  fi
+  if ! command -v systemctl >/dev/null 2>&1; then
+    return 0
+  fi
+  local unit="${!#}"
+  case "${1:-}" in
+    mask|unmask|enable|disable)
+      if ! systemctl --user list-unit-files --no-legend "$unit" 2>/dev/null | grep -q .; then
+        return 0
+      fi
+      ;;
+  esac
+  systemctl --user --no-block "$@" 2>/dev/null || true
+}
+
+has_cpu_orchestrator_runtime() {
+  if [[ -x "/usr/bin/awzeal-serve" && -f "/opt/awzeal/out-bonsai/libawzeal_bonsai.so" ]]; then
+    return 0
+  fi
+  if compgen -G "/opt/bonsai/bin/llama-prism-*/llama-server" >/dev/null 2>&1 || command -v llama-server >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+case "$CMD" in
+  set)
+    case "$POSTURE" in
+      media-orchestrator-4b)
+        write_posture "media-orchestrator-4b" "awzeal-core" "bonsai2-4b" \
+          "Ternary-Bonsai-2-4B-PTQ1_0.gguf" 0 "--shared-ro-mmap --cpu-pin"
+        # Mask + stop the 27B dGPU model unit so reboots never resurrect the 8+ GiB GPU model
+        apply_systemd mask --now "$MODEL_UNIT"
+        if [[ -s "${MODEL_DIR}/Ternary-Bonsai-2-4B-PTQ1_0.gguf" ]] && has_cpu_orchestrator_runtime; then
+          apply_systemd enable --now "$ORCH_UNIT"
+          apply_systemd restart "$ORCH_UNIT"
+          echo "awzeal-model-posture: switched to media-orchestrator-4b (awzeal-core CPU, 0 MiB dGPU VRAM via ${ORCH_UNIT}; ${MODEL_UNIT} masked)"
+        else
+          apply_systemd disable --now "$ORCH_UNIT"
+          echo "awzeal-model-posture: configured media-orchestrator-4b (masked & stopped 27B GPU model; stage Ternary-Bonsai-2-4B-PTQ1_0.gguf + awzeal-serve/llama-server to activate local 4B orchestrator)"
+        fi
+        ;;
+      full-27b)
+        write_posture "full-27b" "llama-server" "bonsai2-27b" \
+          "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf" 7727 ""
+        apply_systemd disable --now "$ORCH_UNIT"
+        apply_systemd unmask "$MODEL_UNIT"
+        apply_systemd restart "$MODEL_UNIT"
+        echo "awzeal-model-posture: switched to full-27b"
+        ;;
+      unified-192g-app)
+        write_posture "unified-192g-app" "awzeal-core" "bonsai2-27b+bonsai2-4b" \
+          "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf" 0 "--shared-ro-mmap --dual-orchestrator=Ternary-Bonsai-2-4B-PTQ1_0.gguf"
+        apply_systemd disable --now "$ORCH_UNIT"
+        apply_systemd unmask "$MODEL_UNIT"
+        apply_systemd restart "$MODEL_UNIT"
+        echo "awzeal-model-posture: switched to unified-192g-app (Framework Desktop 192GB dual orchestrator)"
+        ;;
+      mesh-only)
+        write_posture "mesh-only" "none" "" "" 0 ""
+        apply_systemd disable --now "$ORCH_UNIT"
+        apply_systemd mask --now "$MODEL_UNIT"
+        echo "awzeal-model-posture: switched to mesh-only (0 MiB local VRAM/RAM)"
+        ;;
+      *)
+        echo "Unknown posture: '${POSTURE}'. Expected: media-orchestrator-4b | full-27b | unified-192g-app | mesh-only" >&2
+        exit 2
+        ;;
+    esac
+    ;;
+  status)
+    if [[ -f "$POSTURE_FILE" ]]; then
+      cat "$POSTURE_FILE"
+    else
+      cat <<EOF
+{
+  "posture": "unconfigured",
+  "engine": "llama-server",
+  "model_id": "bonsai2-27b",
+  "gguf_file": "$(basename "$(readlink -f "${MODEL_DIR}/current.gguf" 2>/dev/null || echo none)")",
+  "expected_dgpu_vram_mb": 7727
+}
+EOF
+    fi
+    ;;
+  *)
+    echo "Unknown command: ${CMD} (expected status|set)" >&2
+    exit 2
+    ;;
+esac

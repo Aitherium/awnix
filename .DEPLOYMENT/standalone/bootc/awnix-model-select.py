@@ -189,24 +189,32 @@ def plan(cfg: dict, model_id: str) -> dict:
 
     base = str(src["base"])
     parts = int(m.get("parts", 0) or 0)
+    # A bare filename under our own mirror (weights.aitherium.com).
+    # First-party sovereign weights are PRIMARY; HuggingFace is demoted to fallback.
+    part_pad = int(m.get("part_pad", 0) or 0)
     if m["source"] == "aitherkvcache" or src.get("kind") == "github-release":
         stem = f"{base}{m['release']}/{m['file']}"
-        urls = ([f"{stem}.part{i}" for i in range(parts)] if parts else [stem])
+        if parts:
+            urls = [f"{stem}.part{i:0{part_pad}d}" if part_pad > 1 else f"{stem}.part{i}" for i in range(parts)]
+        else:
+            urls = [stem]
     else:
         urls = [f"{base}{m['path']}"]
         if parts:
             raise Dead(f"'{model_id}' declares parts on a direct source — unsupported")
 
-    # A bare filename under our own mirror (weights.aitherium.com), tried AFTER the
-    # primary URL when the primary is unreachable. Same bytes, first-party host, so a
-    # first boot that picked a small tier still works if Hugging Face moves (BON2-03).
     fallback_urls: list[str] = []
     mirror_path = m.get("mirror_path")
     if mirror_path:
         msrc = srcs.get("weights")
         if not msrc or not msrc.get("base"):
             raise Dead(f"'{model_id}' names a mirror_path but no 'weights' source is defined")
-        fallback_urls = [f"{str(msrc['base'])}{mirror_path}"]
+        first_party = [f"{str(msrc['base'])}{mirror_path}"]
+        if m["source"] != "weights":
+            fallback_urls = urls
+            urls = first_party
+        else:
+            fallback_urls = []
     return {
         "id": model_id,
         "file": m["file"],
@@ -216,6 +224,89 @@ def plan(cfg: dict, model_id: str) -> dict:
         "urls": urls,
         "fallback_urls": fallback_urls,
         "opt_in": bool(m.get("opt_in", False)),
+    }
+
+
+def voice_plan(cfg: dict) -> dict:
+    """Download plan for the default local voice companions (STT + TTS)."""
+    voice = cfg.get("voice") or {}
+    srcs = cfg.get("sources") or {}
+    out: dict = {}
+    total_mb = 0
+    for role in ("stt", "tts"):
+        entry = voice.get(role)
+        if not isinstance(entry, dict):
+            continue
+        src = srcs.get(entry.get("source"))
+        if not src or not src.get("base"):
+            raise Dead(f"voice.{role} names unknown source '{entry.get('source')}'")
+        base = str(src["base"])
+        files = [{"file": entry["file"], "url": f"{base}{entry['path']}"}]
+        if entry.get("config_path") and entry.get("config_file"):
+            files.append({"file": entry["config_file"], "url": f"{base}{entry['config_path']}"})
+        mb = int(entry.get("size_mb", 0))
+        total_mb += mb
+        out[role] = {
+            "id": entry.get("id", role),
+            "size_mb": mb,
+            "files": files,
+        }
+    return {"total_mb": total_mb, "companions": out}
+
+
+def companions_plan(cfg: dict) -> dict:
+    """Download plan for default non-LLM companions: voice (STT + TTS) and image (Sana)."""
+    vp = voice_plan(cfg)
+    srcs = cfg.get("sources") or {}
+    img_cfg = (cfg.get("image") or {}).get("sana")
+    image_out: dict | None = None
+    if isinstance(img_cfg, dict):
+        src = srcs.get(img_cfg.get("source"))
+        if not src or not src.get("base"):
+            raise Dead(f"image.sana names unknown source '{img_cfg.get('source')}'")
+        base = str(src["base"])
+        files = [{"file": img_cfg["file"], "url": f"{base}{img_cfg['path']}"}]
+        if img_cfg.get("vae_path") and img_cfg.get("vae_file"):
+            files.append({"file": img_cfg["vae_file"], "url": f"{base}{img_cfg['vae_path']}"})
+        image_out = {
+            "id": img_cfg.get("id", "sana-sprint-0.6b"),
+            "repo": img_cfg.get("repo", ""),
+            "port": int(img_cfg.get("port", 8202)),
+            "size_mb": int(img_cfg.get("size_mb", 0)),
+            "files": files,
+        }
+    return {
+        "voice": vp,
+        "image": image_out,
+        "total_mb": vp["total_mb"] + (image_out["size_mb"] if image_out else 0),
+    }
+
+
+def vision_plan(cfg: dict) -> dict:
+    """Download plan for the multimodal vision projector (--mmproj)."""
+    vis = cfg.get("vision") or {}
+    srcs = cfg.get("sources") or {}
+    entry = vis.get("bonsai2.5-mmproj")
+    if not isinstance(entry, dict):
+        return {"id": "", "file": "", "size_mb": 0, "size_bytes": 0, "sha256": "", "urls": [], "fallback_urls": []}
+    src = srcs.get(entry.get("source"))
+    if not src or not src.get("base"):
+        raise Dead(f"vision.bonsai2.5-mmproj names unknown source '{entry.get('source')}'")
+    urls = [f"{str(src['base'])}{entry['path']}"]
+    fb_urls: list[str] = []
+    fb_key = entry.get("fallback_source")
+    if fb_key and srcs.get(fb_key, {}).get("base"):
+        rel = entry.get("release") or "bonsai25-v1"
+        fb_urls = [f"{str(srcs[fb_key]['base'])}/{rel}/{entry['file']}"]
+    return {
+        "id": entry.get("id", "bonsai2.5-27b-mmproj"),
+        "file": entry["file"],
+        "size_mb": int(entry.get("size_mb", 0)),
+        "size_bytes": int(entry.get("size_bytes", 0)),
+        "sha256": str(entry.get("sha256", "")),
+        "quant": str(entry.get("quant", "Q8_0")),
+        "urls": urls,
+        "fallback_urls": fb_urls,
     }
 
 
@@ -268,10 +359,29 @@ def self_test() -> int:
     chk(all((cfg["models"][m].get("opt_in") is not True) for m in ladder),
         "nothing opt-in is reachable from the default ladder")
     optin = [k for k, v in cfg["models"].items() if v.get("opt_in")]
-    chk(sorted(optin) == ["deepseek-v4-flash", "gemma4-12b", "orchestrator", "qwen36-27b"],
-        "the four fleet models are present and marked opt-in")
+    chk(sorted(optin) == ["aitherbits-4b-v2", "aitherzeal-35b-v2", "aitherzeal-35b-v2-128e", "deepseek-v4-flash", "gemma4-12b", "orchestrator", "qwen38-27b"],
+        "the seven fleet/sovereign models are present and marked opt-in")
 
     # Plans.
+    az = plan(cfg, "aitherzeal-35b-v2")
+    chk(len(az["urls"]) == 13 and az["urls"][0].endswith(".part00") and az["urls"][-1].endswith(".part12")
+        and az["urls"][0].startswith("https://github.com/Aitherium/aitherkvcache/releases/download/aitherzeal-35b-v2-ptq1-mote/")
+        and az["opt_in"] is True,
+        "aitherzeal-35b-v2 resolves 13 zero-padded parts from aitherkvcache")
+    az128 = plan(cfg, "aitherzeal-35b-v2-128e")
+    chk(len(az128["urls"]) == 11 and az128["urls"][0].endswith(".part00") and az128["urls"][-1].endswith(".part10")
+        and az128["urls"][0].startswith("https://github.com/Aitherium/aitherkvcache/releases/download/aitherzeal-35b-v2-128e-ptq1-mote/")
+        and az128["opt_in"] is True,
+        "aitherzeal-35b-v2-128e resolves 11 zero-padded parts from aitherkvcache")
+    ab = plan(cfg, "aitherbits-4b-v2")
+    chk(len(ab["urls"]) == 2 and ab["urls"][0].endswith(".part00") and ab["urls"][1].endswith(".part01")
+        and ab["urls"][0].startswith("https://github.com/Aitherium/aitherkvcache/releases/download/aitherbits-4b-v2-ptq1/")
+        and ab["opt_in"] is True,
+        "aitherbits-4b-v2 resolves 2 zero-padded parts from aitherkvcache")
+    q38 = plan(cfg, "qwen38-27b")
+    chk(len(q38["urls"]) == 9 and q38["urls"][0].startswith("https://github.com/Aitherium/aitherkvcache/releases/download/qwen38-27b-q4-v1/")
+        and q38["size_mb"] == 15701 and q38["opt_in"] is True,
+        "qwen38-27b resolves 9 parts from first-party aitherkvcache")
     p = plan(cfg, "bonsai-4b")
     chk(len(p["urls"]) == 1 and p["urls"][0].startswith("https://huggingface.co/"),
         "a direct model yields one huggingface URL")
@@ -286,25 +396,42 @@ def self_test() -> int:
     chk(g["opt_in"] is True, "a fleet model is flagged opt-in in its plan")
     chk(g["fallback_urls"] == [], "a model with no mirror_path carries no fallback")
 
-    # Every default-ladder Bonsai 2 tier MUST carry our-infra fallback (BON2-03): the
-    # primary is Hugging Face, the fallback is weights.aitherium.com under the bare name.
+    # Every default-ladder Bonsai 2 tier MUST pull PRIMARY from first-party weights.aitherium.com
+    # (so fresh installs never depend on HuggingFace) with HuggingFace demoted to fallback.
     for mid in ladder:
         fp = plan(cfg, mid)
-        chk(len(fp["fallback_urls"]) == 1
-            and fp["fallback_urls"][0] == f"https://weights.aitherium.com/{fp['file']}",
-            f"{mid} falls back to weights.aitherium.com/{fp['file']}")
-        chk(fp["urls"][0].startswith("https://huggingface.co/"),
-            f"{mid} primary is still Hugging Face")
+        chk(fp["urls"] == [f"https://weights.aitherium.com/{fp['file']}"],
+            f"{mid} primary is first-party weights.aitherium.com/{fp['file']}")
+        chk(len(fp["fallback_urls"]) == 1 and fp["fallback_urls"][0].startswith("https://huggingface.co/"),
+            f"{mid} keeps HuggingFace only as fallback")
 
     # The IMAGE runs with no PyYAML, so the mini reader is the only parser there; it
     # must agree with this plan. A trailing inline comment on `mirror_path` once stayed
-    # inside the value and produced a malformed fallback URL on exactly such a box.
+    # inside the value and produced a malformed URL on exactly such a box.
     _mini = _mini_yaml(CATALOG.read_text(encoding="utf-8"))
     _pm = plan(_mini, "bonsai2-2b")
-    chk(_pm["fallback_urls"] == ["https://weights.aitherium.com/Ternary-Bonsai-2-2B-PTQ1_0.gguf"],
+    chk(_pm["urls"] == ["https://weights.aitherium.com/Ternary-Bonsai-2-2B-PTQ1_0.gguf"],
         "the no-PyYAML reader strips an inline comment from mirror_path")
     chk(_pm["urls"] == plan(cfg, "bonsai2-2b")["urls"],
         "the mini reader yields the same primary URL as PyYAML")
+
+    # Voice companions (STT + TTS) must parse identically under PyYAML and _mini_yaml.
+    vp = voice_plan(cfg)
+    vp_mini = voice_plan(_mini)
+    chk(vp == vp_mini and set(vp["companions"]) == {"stt", "tts"},
+        "voice_plan resolves default STT + TTS identically under PyYAML and _mini_yaml")
+    chk(vp["total_mb"] == 139 and len(vp["companions"]["tts"]["files"]) == 2,
+        "default voice pack is ~139 MB (Whisper base.en Q8_0 + Aither ONNX TTS + config)")
+    cp = companions_plan(cfg)
+    cp_mini = companions_plan(_mini)
+    chk(cp == cp_mini and cp["image"] is not None and cp["image"]["id"] == "sana-sprint-0.6b",
+        "companions_plan resolves voice + Sana Sprint 0.6B identically under PyYAML and _mini_yaml")
+    chk(cp["image"]["port"] == 8202 and cp["image"]["size_mb"] == 2323,
+        "Sana Sprint 0.6B uses default port 8202 and measured 2323 MB transformer+VAE")
+    vis_p = vision_plan(cfg)
+    vis_mini = vision_plan(_mini)
+    chk(vis_p == vis_mini and vis_p["file"] == "Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf",
+        "vision_plan resolves Bonsai 2.5 mmproj identically under PyYAML and _mini_yaml")
 
     try:
         plan(cfg, "nope")
@@ -329,6 +456,12 @@ def main() -> int:
     ap.add_argument("--budget-mb", type=int, default=None)
     ap.add_argument("--model", default=None)
     ap.add_argument("--plan", action="store_true")
+    ap.add_argument("--voice-plan", action="store_true",
+                    help="emit download plan for default local STT + TTS voice companions")
+    ap.add_argument("--companions-plan", action="store_true",
+                    help="emit download plan for all default companions (voice STT/TTS + Sana image)")
+    ap.add_argument("--vision-plan", action="store_true",
+                    help="emit download plan for the multimodal vision projector (--mmproj)")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args()
@@ -336,6 +469,15 @@ def main() -> int:
         return self_test()
     try:
         cfg = _load()
+        if a.voice_plan:
+            print(json.dumps(voice_plan(cfg), indent=2))
+            return 0
+        if a.companions_plan:
+            print(json.dumps(companions_plan(cfg), indent=2))
+            return 0
+        if a.vision_plan:
+            print(json.dumps(vision_plan(cfg), indent=2))
+            return 0
         if a.list:
             for mid, m in (cfg.get("models") or {}).items():
                 tag = " [opt-in]" if m.get("opt_in") else ""

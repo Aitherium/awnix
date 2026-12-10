@@ -1,0 +1,28 @@
+// awnix desktop -- dedicated Obsidian bottom window/tab taskbar (/usr/share/awnix/desktop/waybar-taskbar.jsonc).
+// Colours live in ~/.config/awnix/theme/waybar-taskbar.css (rendered by awnix-theme).
+{
+    "layer": "top",
+    "position": "bottom",
+    "height": 38,
+    "spacing": 6,
+    "modules-left": ["wlr/taskbar"],
+    "modules-center": [],
+    "modules-right": ["custom/minimized"],
+
+    "wlr/taskbar": {
+        "all-outputs": true,
+        "format": "{icon} {title:.26}",
+        "icon-size": 18,
+        "tooltip-format": "{title} ({app_id}) \u2014 Left: focus/minimize | Right: minimize/restore | Middle: close",
+        "on-click": "activate",
+        "on-click-right": "minimize-raise",
+        "on-click-middle": "close",
+        "ignore-list": ["Aither spirit", "Aither spirit trail"]
+    },
+    "custom/minimized": {
+        "exec": "python3 -c 'import json,shutil,subprocess; cs=json.loads(subprocess.check_output([\"hyprctl\",\"clients\",\"-j\"],text=True,timeout=2)) if shutil.which(\"hyprctl\") else []; mins=[c for c in cs if isinstance(c,dict) and (c.get(\"workspace\") or {}).get(\"name\")==\"special:minimized\"]; print(json.dumps({\"text\":f\"\\udb80\\uddaf {len(mins)} minimized\" if mins else \"\",\"tooltip\":f\"{len(mins)} minimized window(s) — click to toggle (Super+Shift+M)\",\"class\":\"has-minimized\" if mins else \"empty\"}))' 2>/dev/null || printf '{\"text\":\"\",\"class\":\"empty\"}\\n'",
+        "return-type": "json",
+        "interval": 3,
+        "on-click": "hyprctl dispatch togglespecialworkspace minimized"
+    }
+}

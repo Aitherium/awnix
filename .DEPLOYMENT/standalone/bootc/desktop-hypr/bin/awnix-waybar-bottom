@@ -1,0 +1,8 @@
+#!/bin/sh
+# awnix-waybar-bottom -- launch the bottom window taskbar waybar on all monitors.
+set -eu
+cfg="/usr/share/awnix/desktop/waybar-taskbar.jsonc"
+t="${XDG_CONFIG_HOME:-$HOME/.config}/awnix/theme"
+css="$t/waybar-taskbar.css"
+[ -f "$css" ] || css="$t/waybar.css"
+exec /usr/bin/waybar -c "$cfg" -s "$css"

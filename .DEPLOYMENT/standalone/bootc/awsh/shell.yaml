@@ -8,7 +8,7 @@
 #
 # offline: true means awsh never tries a cloud endpoint. Every URL here is loopback.
 offline: true
-inference_mode: raw
+inference_mode: auto
 llm_url: http://127.0.0.1:8199/v1
 identity_url: http://127.0.0.1:8115
 harness_url: http://127.0.0.1:8362

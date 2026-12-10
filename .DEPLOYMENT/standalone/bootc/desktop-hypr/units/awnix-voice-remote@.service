@@ -1,0 +1,13 @@
+[Unit]
+Description=AitherOS Voice & Mesh Remote Control (per-instance %i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/awnix-voice-remote serve --host 0.0.0.0 --port 9448
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

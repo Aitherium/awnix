@@ -1,0 +1,6 @@
+# Managed by awnix-power
+[Match]
+Type=ether
+
+[Link]
+WakeOnLanPolicy=magic

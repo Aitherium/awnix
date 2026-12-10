@@ -1,0 +1,1081 @@
+#!/usr/bin/env python3
+"""
+awnix-desktop-canvas — Interactive Aitherium Dark Glass Desktop Canvas & Live Bead Space (LayerShell.BOTTOM).
+
+Lives directly behind all Hyprland app windows so your desktop is a real interactive workspace:
+  - Full mouse & keyboard interactivity (KeyboardMode.ON_DEMAND, clickable/draggable cards)
+  - 2D Inertia, Elastic Wall-Bounce & Soft Card-Repulsion Physics (fling sticky notes & pins!)
+  - Editable Obsidian Dark Glass Sticky Notes (double-click canvas or `+ Note`)
+  - Freehand Drawing / Ink Mode (Draw toggle, color swatches, Undo, Clear Ink)
+  - Pin Anything (`+ Pin Clip` pins clipboard URL/file/text; `+ Pin Snip` pins latest screenshot)
+  - Optional Live "Bead Space" Agent World View (`Bead Space` toggle):
+      * 4 live Obsidian islands: STATUS BOARD, TO-DOS & DECISIONS, KNOWLEDGE BASE, AGENT FLEET
+      * Real-time animated agent beads with luminous Bezier trails gliding between islands
+        as agents query the Knowledge Base, triage Decisions, and run fleet work.
+  - Full persistence to ~/.config/awnix/desktop-canvas.json
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import math
+import os
+import random
+import subprocess
+import threading
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+except OSError:
+    pass
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as LayerShell  # noqa: E402
+
+STATE_PATH = Path.home() / ".config/awnix/desktop-canvas.json"
+SCREENSHOT_DIRS = [Path.home() / "Screenshots", Path.home() / "Pictures"]
+
+INK_COLORS: List[Tuple[str, str, Tuple[float, float, float]]] = [
+    ("white", "#F1F5F9", (0.95, 0.96, 0.98)),
+    ("ice", "#38BDF8", (0.22, 0.74, 0.97)),
+    ("pink", "#F472B6", (0.96, 0.45, 0.71)),
+    ("amber", "#FBBF24", (0.98, 0.75, 0.14)),
+    ("emerald", "#34D399", (0.20, 0.83, 0.60)),
+    ("slate", "#94A3B8", (0.58, 0.64, 0.72)),
+]
+
+CSS = b"""
+window, .background {
+    background-color: transparent;
+    color: #F1F5F9;
+    font-family: "Inter", "JetBrains Mono", "Symbols Nerd Font Mono", sans-serif;
+}
+.canvas-dock {
+    background: rgba(10, 12, 17, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 10px;
+    padding: 5px 8px;
+}
+.cd-btn {
+    background: rgba(255, 255, 255, 0.035);
+    color: #CBD5E1;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 7px;
+    padding: 5px 9px;
+    font-size: 11px;
+    font-weight: 500;
+    min-height: 0;
+}
+.cd-btn:hover {
+    background: rgba(255, 255, 255, 0.09);
+    border-color: rgba(255, 255, 255, 0.22);
+    color: #FFFFFF;
+}
+.cd-btn.active {
+    background: rgba(56, 189, 248, 0.15);
+    border-color: rgba(56, 189, 248, 0.45);
+    color: #E0F2FE;
+}
+.cd-swatch {
+    min-width: 16px;
+    min-height: 16px;
+    padding: 0;
+    margin: 0 1px;
+    border-radius: 99px;
+    border: 1.5px solid rgba(255, 255, 255, 0.25);
+    background-image: none;
+}
+.cd-swatch:hover { border-color: rgba(255, 255, 255, 0.85); }
+.cd-swatch.active { border: 2px solid #FFFFFF; }
+.sticky-card {
+    background: rgba(11, 13, 18, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 10px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.62);
+}
+.sticky-card.ice     { border-top: 2px solid rgba(56, 189, 248, 0.55); }
+.sticky-card.pink    { border-top: 2px solid rgba(244, 114, 182, 0.55); }
+.sticky-card.amber   { border-top: 2px solid rgba(251, 191, 36, 0.55); }
+.sticky-card.emerald { border-top: 2px solid rgba(52, 211, 153, 0.55); }
+.sticky-hdr {
+    background: rgba(255, 255, 255, 0.035);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 9px 9px 0 0;
+    padding: 4px 8px;
+}
+.sticky-title {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #94A3B8;
+    letter-spacing: 0.06em;
+}
+.sticky-mini {
+    background: transparent;
+    border: none;
+    color: #94A3B8;
+    padding: 1px 5px;
+    min-height: 0;
+    min-width: 0;
+    font-size: 10.5px;
+}
+.sticky-mini:hover { color: #FFFFFF; }
+.sticky-tv, .sticky-tv text, textview.sticky-tv, textview.sticky-tv text {
+    background-color: transparent;
+    background-image: none;
+    color: #E2E8F0;
+    caret-color: #38BDF8;
+    font-size: 12px;
+}
+.sticky-tv selection, textview.sticky-tv text selection {
+    background-color: rgba(56, 189, 248, 0.25);
+    color: #FFFFFF;
+}
+scrolledwindow.sticky-sc, scrolledwindow.sticky-sc viewport {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+}
+.pin-body {
+    padding: 8px 10px;
+    color: #CBD5E1;
+    font-size: 11.5px;
+}
+"""
+
+
+def _load_state() -> Dict[str, Any]:
+    try:
+        if STATE_PATH.is_file():
+            d = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                d.setdefault("strokes", [])
+                d.setdefault("notes", [])
+                d.setdefault("pins", [])
+                d.setdefault("bead_space", True)
+                return d
+    except Exception:
+        pass
+    return {
+        "strokes": [],
+        "bead_space": True,
+        "notes": [
+            {
+                "id": "welcome",
+                "x": 310,
+                "y": 110,
+                "w": 270,
+                "h": 150,
+                "accent": "ice",
+                "title": "AITHER CANVAS",
+                "text": "Double-click canvas to drop a note.\nDrag & fling any card with physics.\nToggle Draw to sketch, or Bead Space for live agents.",
+            }
+        ],
+        "pins": [],
+    }
+
+
+def _save_state(st: Dict[str, Any]) -> None:
+    try:
+        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        STATE_PATH.write_text(json.dumps(st, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _latest_screenshot() -> Optional[Path]:
+    cands: List[Path] = []
+    for d in SCREENSHOT_DIRS:
+        if d.is_dir():
+            for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
+                cands.extend(d.glob(ext))
+    if not cands:
+        return None
+    cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return cands[0]
+
+
+def _read_clipboard() -> str:
+    try:
+        return subprocess.check_output(["wl-paste", "-n"], text=True, stderr=subprocess.DEVNULL, timeout=1.0).strip()
+    except Exception:
+        return ""
+
+
+def _spawn(cmd: List[str]) -> None:
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def _fetch_json(url: str, timeout: float = 1.2) -> Any:
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+
+
+class DesktopCanvasApp(Gtk.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id="com.aitherium.awnix.desktopcanvas")
+        self.state: Dict[str, Any] = _load_state()
+        self.draw_mode: bool = False
+        self.bead_space: bool = bool(self.state.get("bead_space", True))
+        self.ink_idx: int = 0
+        self.active_stroke: Optional[Dict[str, Any]] = None
+        self.note_widgets: Dict[str, Gtk.Widget] = {}
+        self.pin_widgets: Dict[str, Gtk.Widget] = {}
+        # 2D physics bodies: id -> {kind, item, widget, x, y, vx, vy, w, h, dragging}
+        self.bodies: Dict[str, Dict[str, Any]] = {}
+        self._save_timer: int = 0
+        self._canvas_w: int = 1920
+        self._canvas_h: int = 1200
+
+        # Live Bead Space telemetry + animated agent beads
+        self.telemetry: Dict[str, Any] = {
+            "llm_ok": False,
+            "llm_model": "checking…",
+            "decisions_n": 0,
+            "top_decision": "All clear",
+            "kb_label": "Brain · Qdrant · awm",
+            "active_agents": [],
+        }
+        self.beads: List[Dict[str, Any]] = self._init_beads()
+        self._tick_t: float = 0.0
+
+    def _init_beads(self) -> List[Dict[str, Any]]:
+        roster = [
+            ("Aither",   (0.22, 0.74, 0.97), "agents", "kb",     "querying KB"),
+            ("Atlas",    (0.98, 0.75, 0.14), "agents", "status", "monitoring fleet"),
+            ("Demiurge", (0.95, 0.96, 0.98), "agents", "todos",  "building"),
+            ("Lyra",     (0.96, 0.45, 0.71), "agents", "kb",     "indexing notes"),
+            ("Iris",     (0.20, 0.83, 0.60), "agents", "status", "ready"),
+        ]
+        out = []
+        for idx, (name, rgb, src, dst, task) in enumerate(roster):
+            out.append({
+                "name": name,
+                "rgb": rgb,
+                "src": src,
+                "dst": dst,
+                "task": task,
+                "progress": (idx * 0.21) % 1.0,
+                "speed": 0.14 + (idx % 3) * 0.04,
+                "pulse": 0.0,
+                "trail": [],
+            })
+        return out
+
+    def _poll_telemetry_loop(self) -> None:
+        while True:
+            try:
+                llm = _fetch_json("http://127.0.0.1:10000/health", timeout=1.0)
+                decs = _fetch_json("http://127.0.0.1:47931/decisions", timeout=1.0)
+                cog = _fetch_json("http://127.0.0.1:9446/api/cognitive/state", timeout=1.0)
+                if isinstance(llm, dict):
+                    self.telemetry["llm_ok"] = True
+                    self.telemetry["llm_model"] = str(llm.get("model") or "local-llm")[:28]
+                else:
+                    self.telemetry["llm_ok"] = False
+                if isinstance(decs, dict):
+                    items = decs.get("decisions") or decs.get("items") or []
+                    waiting = decs.get("waiting")
+                    self.telemetry["decisions_n"] = int(waiting) if waiting is not None else len(items)
+                    if items and isinstance(items[0], dict):
+                        self.telemetry["top_decision"] = str(items[0].get("title") or items[0].get("summary") or "Decision waiting")[:34]
+                    else:
+                        self.telemetry["top_decision"] = "All clear"
+                if isinstance(cog, dict):
+                    ev = cog.get("recent_events") or cog.get("events") or []
+                    if ev and isinstance(ev[-1], dict):
+                        last_ev = ev[-1]
+                        self.telemetry["kb_label"] = str(last_ev.get("kind") or last_ev.get("summary") or "Brain · Qdrant · awm")[:30]
+            except Exception:
+                pass
+            time.sleep(3.5)
+
+    def _schedule_save(self) -> None:
+        if self._save_timer:
+            GLib.source_remove(self._save_timer)
+        self._save_timer = GLib.timeout_add(450, self._do_save)
+
+    def _do_save(self) -> bool:
+        self._save_timer = 0
+        _save_state(self.state)
+        return False
+
+    def do_activate(self) -> None:
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        win = Gtk.ApplicationWindow(application=self)
+        win.set_title("AitherOS Desktop Canvas")
+        self.win = win
+
+        LayerShell.init_for_window(win)
+        LayerShell.set_namespace(win, "awnix-desktop-canvas")
+        LayerShell.set_layer(win, LayerShell.Layer.BOTTOM)
+        LayerShell.set_exclusive_zone(win, -1)
+        # ON_DEMAND allows typing directly into sticky notes when clicked without stealing focus from apps!
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
+        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(win, edge, True)
+
+        overlay = Gtk.Overlay()
+        self.overlay = overlay
+
+        # 1. DrawingArea: Aitherium Dark Glass architectural dot-grid + Bead Space + persisted ink
+        da = Gtk.DrawingArea()
+        da.set_hexpand(True)
+        da.set_vexpand(True)
+        da.set_draw_func(self._on_draw)
+        self.da = da
+        overlay.set_child(da)
+
+        # Freehand ink drag gesture on the DrawingArea
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self._on_ink_begin)
+        drag.connect("drag-update", self._on_ink_update)
+        drag.connect("drag-end", self._on_ink_end)
+        da.add_controller(drag)
+
+        # Double-click empty canvas -> drop new sticky note right there with a gentle pop impulse!
+        click = Gtk.GestureClick()
+        click.connect("pressed", self._on_canvas_click)
+        da.add_controller(click)
+
+        # 2. Fixed container for draggable, flingable Sticky Notes & Pinned Cards
+        #    ALWAYS keep targetable so note `x` delete buttons & editing NEVER get blocked by Drawing ON!
+        fixed = Gtk.Fixed()
+        fixed.set_hexpand(True)
+        fixed.set_vexpand(True)
+        fixed.set_can_target(True)
+        fixed_drag = Gtk.GestureDrag()
+        fixed_drag.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
+        fixed_drag.connect("drag-begin", self._on_ink_begin)
+        fixed_drag.connect("drag-update", self._on_ink_update)
+        fixed_drag.connect("drag-end", self._on_ink_end)
+        fixed.add_controller(fixed_drag)
+        fixed_click = Gtk.GestureClick()
+        fixed_click.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
+        fixed_click.connect("pressed", self._on_canvas_click)
+        fixed.add_controller(fixed_click)
+        self.fixed = fixed
+        overlay.add_overlay(fixed)
+        overlay.set_measure_overlay(fixed, False)
+
+        for n in list(self.state.get("notes") or []):
+            self._mount_note(n)
+        for p in list(self.state.get("pins") or []):
+            if p.get("kind") in ("link", "text") or Path(p.get("path", "")).is_file():
+                self._mount_pin(p)
+
+        # 3. Bottom-right Obsidian Canvas Dock (above MMO hotbar)
+        dock = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        dock.add_css_class("canvas-dock")
+        dock.set_halign(Gtk.Align.END)
+        dock.set_valign(Gtk.Align.END)
+        dock.set_margin_end(20)
+        dock.set_margin_bottom(72)
+
+        def mk_btn(label: str, cb, extra_cls: str = "") -> Gtk.Button:
+            b = Gtk.Button(label=label)
+            b.add_css_class("cd-btn")
+            if extra_cls:
+                b.add_css_class(extra_cls)
+            b.connect("clicked", lambda *_: cb())
+            dock.append(b)
+            return b
+
+        self.btn_bead = mk_btn("Bead Space: ON" if self.bead_space else "Bead Space: OFF", self._toggle_bead_space, "active" if self.bead_space else "")
+        self.btn_draw = mk_btn("Draw", self._toggle_draw)
+
+        self.swatch_btns: List[Gtk.Button] = []
+        for idx, (cname, chex, _) in enumerate(INK_COLORS):
+            sb = Gtk.Button()
+            sb.add_css_class("cd-swatch")
+            sb.set_tooltip_text(f"Ink: {cname}")
+            sb.set_size_request(16, 16)
+            if idx == self.ink_idx:
+                sb.add_css_class("active")
+            sp = Gtk.CssProvider()
+            sp.load_from_data(f"button.cd-swatch {{ background-color: {chex}; background-image: none; }}".encode())
+            sb.get_style_context().add_provider(sp, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+            sb.connect("clicked", lambda _b, i=idx: self._pick_color(i))
+            dock.append(sb)
+            self.swatch_btns.append(sb)
+
+        mk_btn("+ Note", lambda: self._add_note(random.randint(360, 820), random.randint(120, 360), pop=True))
+        mk_btn("+ Pin Clip", self._pin_clipboard)
+        mk_btn("+ Pin Snip", self._pin_latest_snip)
+        mk_btn("Notes → List", self._archive_notes_to_list)
+        mk_btn("Clear Notes", self._clear_all_notes)
+        mk_btn("Undo", self._undo_stroke)
+        mk_btn("Clear Ink", self._clear_ink)
+
+        overlay.add_overlay(dock)
+        win.set_child(overlay)
+        win.present()
+
+        threading.Thread(target=self._poll_telemetry_loop, daemon=True).start()
+        GLib.timeout_add(33, self._physics_and_bead_tick)
+
+    def _toggle_bead_space(self) -> None:
+        self.bead_space = not self.bead_space
+        self.state["bead_space"] = self.bead_space
+        if self.bead_space:
+            self.btn_bead.add_css_class("active")
+            self.btn_bead.set_label("Bead Space: ON")
+        else:
+            self.btn_bead.remove_css_class("active")
+            self.btn_bead.set_label("Bead Space: OFF")
+        self._schedule_save()
+        self.da.queue_draw()
+
+    def _toggle_draw(self) -> None:
+        self.draw_mode = not self.draw_mode
+        if self.draw_mode:
+            self.btn_draw.add_css_class("active")
+            self.btn_draw.set_label("Drawing ON")
+        else:
+            self.btn_draw.remove_css_class("active")
+            self.btn_draw.set_label("Draw")
+        self.da.queue_draw()
+
+    def _pick_color(self, idx: int) -> None:
+        self.ink_idx = idx
+        if not self.draw_mode:
+            self._toggle_draw()
+        for i, b in enumerate(self.swatch_btns):
+            if i == idx:
+                b.add_css_class("active")
+            else:
+                b.remove_css_class("active")
+
+    def _undo_stroke(self) -> None:
+        strokes = self.state.get("strokes") or []
+        if strokes:
+            strokes.pop()
+            self._schedule_save()
+            self.da.queue_draw()
+
+    def _clear_ink(self) -> None:
+        self.state["strokes"] = []
+        self._schedule_save()
+        self.da.queue_draw()
+
+    def _clear_all_notes(self) -> None:
+        notes = list(self.state.get("notes") or [])
+        for n in notes:
+            nid = str(n.get("id") or "")
+            w = self.note_widgets.pop(nid, None)
+            if w is not None:
+                try:
+                    self.fixed.remove(w)
+                except Exception:
+                    pass
+            self.bodies.pop(f"note:{nid}", None)
+        self.state["notes"] = []
+        self._do_save()
+        self.da.queue_draw()
+
+    def _archive_notes_to_list(self) -> None:
+        notes = list(self.state.get("notes") or [])
+        saved_lines = []
+        ts = time.strftime("%Y-%m-%d %H:%M")
+        for n in notes:
+            txt = str(n.get("text") or "").strip()
+            if txt:
+                saved_lines.append(f"- [{ts}] {txt.replace(chr(10), ' / ')}")
+        if saved_lines:
+            arch = Path.home() / ".local/share/awnix/notes-archive.md"
+            arch.parent.mkdir(parents=True, exist_ok=True)
+            with arch.open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(saved_lines) + "\n")
+            try:
+                subprocess.Popen(
+                    ["notify-send", "-a", "awnix", "Notes Archived", f"Saved {len(saved_lines)} note(s) → ~/.local/share/awnix/notes-archive.md"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                pass
+        self._clear_all_notes()
+
+    def _on_canvas_click(self, gesture: Gtk.GestureClick, n_press: int, x: float, y: float) -> None:
+        if self.draw_mode or n_press != 2:
+            return
+        picked = self.fixed.pick(x, y, Gtk.PickFlags.DEFAULT)
+        if picked is not None and picked is not self.fixed:
+            return
+        # Only spawn a new note when double-clicking empty canvas (not inside an existing note/pin)
+        for b in self.bodies.values():
+            if b["x"] <= x <= (b["x"] + b["w"]) and b["y"] <= y <= (b["y"] + b["h"]):
+                return
+        self._add_note(int(x) - 120, int(y) - 30, pop=True)
+
+    def _on_ink_begin(self, _g: Gtk.GestureDrag, x: float, y: float) -> None:
+        if not self.draw_mode:
+            return
+        picked = self.fixed.pick(x, y, Gtk.PickFlags.DEFAULT)
+        if picked is not None and picked is not self.fixed:
+            return
+        _, _, rgb = INK_COLORS[self.ink_idx]
+        self.active_stroke = {"rgb": list(rgb), "w": 2.8, "pts": [[round(x, 1), round(y, 1)]]}
+        self.state.setdefault("strokes", []).append(self.active_stroke)
+        self.da.queue_draw()
+
+    def _on_ink_update(self, gesture: Gtk.GestureDrag, ox: float, oy: float) -> None:
+        if not self.draw_mode or not self.active_stroke:
+            return
+        ok, sx, sy = gesture.get_start_point()
+        if not ok:
+            return
+        px, py = round(sx + ox, 1), round(sy + oy, 1)
+        pts = self.active_stroke["pts"]
+        if not pts or math.hypot(px - pts[-1][0], py - pts[-1][1]) >= 2.2:
+            pts.append([px, py])
+            self.da.queue_draw()
+
+    def _on_ink_end(self, _g: Gtk.GestureDrag, _ox: float, _oy: float) -> None:
+        if self.active_stroke:
+            self.active_stroke = None
+            self._schedule_save()
+
+    def _island_centers(self, w: int, h: int) -> Dict[str, Tuple[float, float]]:
+        # Keep clear of left rail (~230px), top bar (~64px), and bottom MMO bar (~96px)
+        lx = max(360.0, w * 0.28)
+        rx = min(w - 220.0, w * 0.78)
+        ty = max(170.0, h * 0.25)
+        by = min(h - 210.0, h * 0.72)
+        return {
+            "status": (lx, ty),
+            "todos":  (rx, ty),
+            "kb":     (lx, by),
+            "agents": (rx, by),
+        }
+
+    def _physics_and_bead_tick(self) -> bool:
+        # 1. Step 2D inertia + elastic wall bounce + soft card repulsion for sticky notes & pins
+        min_x, max_x = 240.0, max(600.0, float(self._canvas_w - 30))
+        min_y, max_y = 66.0, max(400.0, float(self._canvas_h - 115))
+        any_moved = False
+        b_list = list(self.bodies.values())
+
+        # Soft pairwise repulsion so cards gently slide apart if dropped overlapping
+        for i in range(len(b_list)):
+            a = b_list[i]
+            for j in range(i + 1, len(b_list)):
+                b = b_list[j]
+                if a["dragging"] and b["dragging"]:
+                    continue
+                ax, ay = a["x"] + a["w"] * 0.5, a["y"] + a["h"] * 0.5
+                bx, by = b["x"] + b["w"] * 0.5, b["y"] + b["h"] * 0.5
+                dx, dy = ax - bx, ay - by
+                ox = (a["w"] + b["w"]) * 0.5 + 10.0 - abs(dx)
+                oy = (a["h"] + b["h"]) * 0.5 + 10.0 - abs(dy)
+                if ox > 0 and oy > 0:
+                    if ox < oy:
+                        push = min(4.0, ox * 0.14) * (1.0 if dx >= 0 else -1.0)
+                        if not a["dragging"]:
+                            a["vx"] += push
+                        if not b["dragging"]:
+                            b["vx"] -= push
+                    else:
+                        push = min(4.0, oy * 0.14) * (1.0 if dy >= 0 else -1.0)
+                        if not a["dragging"]:
+                            a["vy"] += push
+                        if not b["dragging"]:
+                            b["vy"] -= push
+
+        for body in b_list:
+            if body["dragging"]:
+                continue
+            vx, vy = body["vx"], body["vy"]
+            if abs(vx) < 0.18 and abs(vy) < 0.18:
+                body["vx"] = 0.0
+                body["vy"] = 0.0
+                continue
+            nx = body["x"] + vx
+            ny = body["y"] + vy
+            bw, bh = body["w"], body["h"]
+            # Elastic wall bounce
+            if nx < min_x:
+                nx = min_x
+                vx = abs(vx) * 0.62
+            elif nx + bw > max_x:
+                nx = max(min_x, max_x - bw)
+                vx = -abs(vx) * 0.62
+            if ny < min_y:
+                ny = min_y
+                vy = abs(vy) * 0.62
+            elif ny + bh > max_y:
+                ny = max(min_y, max_y - bh)
+                vy = -abs(vy) * 0.62
+            # Smooth fluid damping
+            body["x"], body["y"] = nx, ny
+            body["vx"], body["vy"] = vx * 0.89, vy * 0.89
+            body["item"]["x"] = int(round(nx))
+            body["item"]["y"] = int(round(ny))
+            self.fixed.move(body["widget"], int(round(nx)), int(round(ny)))
+            any_moved = True
+
+        if any_moved:
+            self._schedule_save()
+
+        # 2. Step Bead Space agent trajectories
+        if self.bead_space:
+            self._tick_t += 0.033
+            centers = self._island_centers(self._canvas_w, self._canvas_h)
+            routes = [
+                ("agents", "kb",     "querying KB"),
+                ("kb",     "todos",  "triaging work"),
+                ("todos",  "status", "updating status"),
+                ("status", "agents", "reporting back"),
+                ("agents", "todos",  "executing task"),
+                ("kb",     "status", "verifying health"),
+            ]
+            for bead in self.beads:
+                bead["progress"] += bead["speed"] * 0.033
+                if bead["progress"] >= 1.0:
+                    bead["progress"] = 0.0
+                    bead["pulse"] = 1.0
+                    # Pick next logical hop from current destination
+                    cur_dst = bead["dst"]
+                    cands = [r for r in routes if r[0] == cur_dst] or routes
+                    nxt = random.choice(cands)
+                    bead["src"], bead["dst"], bead["task"] = nxt
+                bead["pulse"] = max(0.0, bead["pulse"] - 0.03)
+                sx, sy = centers[bead["src"]]
+                dx, dy = centers[bead["dst"]]
+                t = bead["progress"]
+                # Smooth ease-in-out quadratic Bezier arc
+                te = t * t * (3.0 - 2.0 * t)
+                mx = (sx + dx) * 0.5 + (dy - sy) * 0.14
+                my = (sy + dy) * 0.5 - (dx - sx) * 0.14
+                px = (1 - te) ** 2 * sx + 2 * (1 - te) * te * mx + te ** 2 * dx
+                py = (1 - te) ** 2 * sy + 2 * (1 - te) * te * my + te ** 2 * dy
+                tr = bead["trail"]
+                tr.append((px, py))
+                if len(tr) > 16:
+                    del tr[:-16]
+            self.da.queue_draw()
+
+        return True
+
+    def _draw_rounded_rect(self, cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
+        cr.new_sub_path()
+        cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+        cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+        cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+        cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+
+    def _draw_bead_space(self, cr: cairo.Context, w: int, h: int) -> None:
+        centers = self._island_centers(w, h)
+        # Connective graph filaments between the 4 islands
+        pairs = [("agents", "kb"), ("kb", "todos"), ("todos", "status"), ("status", "agents"), ("kb", "status"), ("agents", "todos")]
+        cr.set_line_width(1.0)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.05)
+        for a, b in pairs:
+            ax, ay = centers[a]
+            bx, by = centers[b]
+            cr.move_to(ax, ay)
+            cr.line_to(bx, by)
+        cr.stroke()
+
+        # Draw the 4 Obsidian Glass Islands
+        islands = [
+            ("status", "STATUS BOARD",
+             f"LLM: {'ONLINE' if self.telemetry['llm_ok'] else 'STANDBY'} · {self.telemetry['llm_model'][:18]}",
+             (0.20, 0.83, 0.60) if self.telemetry["llm_ok"] else (0.58, 0.64, 0.72)),
+            ("todos", "TO-DOS & DECISIONS",
+             f"{self.telemetry['decisions_n']} waiting · {self.telemetry['top_decision'][:22]}",
+             (0.98, 0.75, 0.14) if self.telemetry["decisions_n"] > 0 else (0.20, 0.83, 0.60)),
+            ("kb", "KNOWLEDGE BASE",
+             self.telemetry["kb_label"][:28],
+             (0.22, 0.74, 0.97)),
+            ("agents", "AGENT FLEET",
+             f"{len(self.beads)} active spirits · live bead mesh",
+             (0.96, 0.45, 0.71)),
+        ]
+        iw, ih = 250.0, 74.0
+        for key, title, subtitle, dot_rgb in islands:
+            cx, cy = centers[key]
+            x0, y0 = cx - iw * 0.5, cy - ih * 0.5
+            self._draw_rounded_rect(cr, x0, y0, iw, ih, 10.0)
+            cr.set_source_rgba(0.05, 0.06, 0.08, 0.82)
+            cr.fill_preserve()
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.10)
+            cr.set_line_width(1.0)
+            cr.stroke()
+
+            # Status dot
+            cr.arc(x0 + 16, y0 + 23, 3.6, 0, math.tau)
+            cr.set_source_rgba(dot_rgb[0], dot_rgb[1], dot_rgb[2], 0.9)
+            cr.fill()
+
+            # Title
+            cr.select_font_face("JetBrains Mono", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(10.5)
+            cr.set_source_rgba(0.94, 0.96, 0.98, 0.86)
+            cr.move_to(x0 + 28, y0 + 27)
+            cr.show_text(title)
+
+            # Live subtitle
+            cr.select_font_face("Inter", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+            cr.set_font_size(11.0)
+            cr.set_source_rgba(0.60, 0.66, 0.76, 0.82)
+            cr.move_to(x0 + 16, y0 + 51)
+            cr.show_text(subtitle)
+
+        # Draw animated Agent Beads + glowing trails
+        for bead in self.beads:
+            tr = bead["trail"]
+            if not tr:
+                continue
+            r, g, b = bead["rgb"]
+            for idx in range(1, len(tr)):
+                alpha = (idx / len(tr)) * 0.35
+                cr.set_source_rgba(r, g, b, alpha)
+                cr.set_line_width(1.4 + (idx / len(tr)) * 1.8)
+                cr.move_to(tr[idx - 1][0], tr[idx - 1][1])
+                cr.line_to(tr[idx][0], tr[idx][1])
+                cr.stroke()
+            bx, by = tr[-1]
+            # Arrival ripple pulse
+            if bead["pulse"] > 0.01:
+                pr = 8.0 + (1.0 - bead["pulse"]) * 22.0
+                cr.arc(bx, by, pr, 0, math.tau)
+                cr.set_source_rgba(r, g, b, bead["pulse"] * 0.45)
+                cr.set_line_width(1.2)
+                cr.stroke()
+            # Bead core + halo
+            cr.arc(bx, by, 9.0, 0, math.tau)
+            cr.set_source_rgba(r, g, b, 0.18)
+            cr.fill()
+            cr.arc(bx, by, 4.2, 0, math.tau)
+            cr.set_source_rgba(r, g, b, 0.96)
+            cr.fill()
+            # Compact agent + live activity label
+            cr.select_font_face("JetBrains Mono", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+            cr.set_font_size(9.5)
+            cr.set_source_rgba(0.88, 0.92, 0.97, 0.76)
+            cr.move_to(bx + 9, by + 3)
+            cr.show_text(f"{bead['name']} · {bead['task']}")
+
+    def _on_draw(self, _da: Gtk.DrawingArea, cr: cairo.Context, w: int, h: int) -> None:
+        self._canvas_w, self._canvas_h = w, h
+
+        # 1. Pure Aitherium Dark Glass matte obsidian base (#07080B)
+        cr.set_source_rgb(0.027, 0.031, 0.043)
+        cr.paint()
+
+        # 2. Architectural dot-grid + subtle monochrome crosshairs
+        step = 32
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.055)
+        for gx in range(step, w, step):
+            for gy in range(step, h, step):
+                cr.rectangle(gx - 0.7, gy - 0.7, 1.4, 1.4)
+        cr.fill()
+
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.028)
+        cr.set_line_width(1.0)
+        for gx in range(step * 4, w, step * 4):
+            cr.move_to(gx + 0.5, 0)
+            cr.line_to(gx + 0.5, h)
+        for gy in range(step * 4, h, step * 4):
+            cr.move_to(0, gy + 0.5)
+            cr.line_to(w, gy + 0.5)
+        cr.stroke()
+
+        # 3. Optional Live Bead Space layer
+        if self.bead_space:
+            self._draw_bead_space(cr, w, h)
+
+        # 4. Subtle watermark
+        cr.select_font_face("JetBrains Mono", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(10.5)
+        cr.set_source_rgba(0.85, 0.90, 0.96, 0.22 if self.draw_mode else 0.14)
+        label = "AITHERIUM CANVAS  ·  INK MODE ACTIVE" if self.draw_mode else "AITHERIUM CANVAS  ·  DOUBLE-CLICK FOR NOTE  ·  FLING CARDS WITH PHYSICS"
+        ext = cr.text_extents(label)
+        cr.move_to(w - ext.width - 26, 80)
+        cr.show_text(label)
+
+        # 5. Freehand ink strokes
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        for st in self.state.get("strokes") or []:
+            pts = st.get("pts") or []
+            if len(pts) < 2:
+                continue
+            r, g, b = st.get("rgb") or [0.95, 0.96, 0.98]
+            lw = float(st.get("w") or 2.8)
+            cr.set_source_rgba(r, g, b, 0.14)
+            cr.set_line_width(lw + 4.0)
+            cr.move_to(pts[0][0], pts[0][1])
+            for px, py in pts[1:]:
+                cr.line_to(px, py)
+            cr.stroke()
+            cr.set_source_rgba(r, g, b, 0.94)
+            cr.set_line_width(lw)
+            cr.move_to(pts[0][0], pts[0][1])
+            for px, py in pts[1:]:
+                cr.line_to(px, py)
+            cr.stroke()
+
+    def _attach_physics_drag(self, bid: str, handle: Gtk.Widget, card: Gtk.Widget, item: Dict[str, Any], w: int, h: int, pop: bool = False) -> None:
+        body = {
+            "item": item,
+            "widget": card,
+            "x": float(item.get("x", 320)),
+            "y": float(item.get("y", 140)),
+            "vx": random.uniform(-6.0, 6.0) if pop else 0.0,
+            "vy": random.uniform(-7.0, -3.0) if pop else 0.0,
+            "w": float(w),
+            "h": float(h),
+            "dragging": False,
+        }
+        self.bodies[bid] = body
+
+        drag = Gtk.GestureDrag()
+        origin = [body["x"], body["y"]]
+        hist: List[Tuple[float, float, float]] = []
+
+        def on_b(_g, _x, _y):
+            body["dragging"] = True
+            body["vx"] = 0.0
+            body["vy"] = 0.0
+            origin[0], origin[1] = body["x"], body["y"]
+            hist.clear()
+            hist.append((time.monotonic(), origin[0], origin[1]))
+
+        def on_u(_g, ox, oy):
+            nx = max(240.0, min(float(self._canvas_w - w - 20), origin[0] + ox))
+            ny = max(66.0, min(float(self._canvas_h - h - 100), origin[1] + oy))
+            body["x"], body["y"] = nx, ny
+            item["x"], item["y"] = int(round(nx)), int(round(ny))
+            self.fixed.move(card, item["x"], item["y"])
+            now = time.monotonic()
+            hist.append((now, nx, ny))
+            if len(hist) > 6:
+                del hist[:-6]
+
+        def on_e(_g, _ox, _oy):
+            body["dragging"] = False
+            if len(hist) >= 2:
+                t0, x0, y0 = hist[0]
+                t1, x1, y1 = hist[-1]
+                dt = max(0.02, t1 - t0)
+                # Convert pointer velocity (px/s) into smooth per-frame (33ms) fling velocity
+                body["vx"] = max(-38.0, min(38.0, (x1 - x0) / dt * 0.033))
+                body["vy"] = max(-38.0, min(38.0, (y1 - y0) / dt * 0.033))
+            self._schedule_save()
+
+        drag.connect("drag-begin", on_b)
+        drag.connect("drag-update", on_u)
+        drag.connect("drag-end", on_e)
+        handle.add_controller(drag)
+
+    def _add_note(self, x: int, y: int, pop: bool = False) -> None:
+        note = {
+            "id": uuid.uuid4().hex[:8],
+            "x": max(250, min(1520, x)),
+            "y": max(70, min(860, y)),
+            "w": 270,
+            "h": 165,
+            "accent": INK_COLORS[self.ink_idx][0],
+            "title": "NOTE",
+            "text": "",
+        }
+        self.state.setdefault("notes", []).append(note)
+        self._mount_note(note, pop=pop)
+        self._schedule_save()
+
+    def _mount_note(self, note: Dict[str, Any], pop: bool = False) -> None:
+        w, h = int(note.get("w", 270)), int(note.get("h", 165))
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        card.add_css_class("sticky-card")
+        acc = note.get("accent") or "ice"
+        if acc in ("ice", "pink", "amber", "emerald"):
+            card.add_css_class(acc)
+        card.set_size_request(w, h)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        hdr.add_css_class("sticky-hdr")
+        drag_zone = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        drag_zone.set_hexpand(True)
+        lbl = Gtk.Label(label=note.get("title") or "NOTE")
+        lbl.add_css_class("sticky-title")
+        lbl.set_halign(Gtk.Align.START)
+        lbl.set_hexpand(True)
+        drag_zone.append(lbl)
+        hdr.append(drag_zone)
+
+        btn_del = Gtk.Button(label="x")
+        btn_del.add_css_class("sticky-mini")
+        btn_del.set_tooltip_text("Delete note")
+        btn_del.connect("clicked", lambda *_: self._delete_note(note["id"]))
+        hdr.append(btn_del)
+        card.append(hdr)
+
+        sc = Gtk.ScrolledWindow()
+        sc.add_css_class("sticky-sc")
+        sc.set_vexpand(True)
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        tv = Gtk.TextView()
+        tv.add_css_class("sticky-tv")
+        tv.set_editable(True)
+        tv.set_cursor_visible(True)
+        tv.set_focusable(True)
+        tv.set_can_focus(True)
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        tv.set_left_margin(10)
+        tv.set_right_margin(10)
+        tv.set_top_margin(8)
+        tv.set_bottom_margin(8)
+        tv_click = Gtk.GestureClick()
+        tv_click.connect("pressed", lambda *_: (self.win.present(), tv.grab_focus()))
+        tv.add_controller(tv_click)
+        buf = tv.get_buffer()
+        buf.set_text(note.get("text") or "")
+        buf.place_cursor(buf.get_end_iter())
+
+        def on_changed(b):
+            note["text"] = b.get_text(b.get_start_iter(), b.get_end_iter(), True)
+            self._schedule_save()
+
+        buf.connect("changed", on_changed)
+        sc.set_child(tv)
+        card.append(sc)
+
+        self.fixed.put(card, int(note["x"]), int(note["y"]))
+        self.note_widgets[note["id"]] = card
+        self._attach_physics_drag(f"note:{note['id']}", drag_zone, card, note, w, h, pop=pop)
+
+    def _delete_note(self, nid: str) -> None:
+        w = self.note_widgets.pop(nid, None)
+        self.bodies.pop(f"note:{nid}", None)
+        if w:
+            self.fixed.remove(w)
+        self.state["notes"] = [n for n in (self.state.get("notes") or []) if n.get("id") != nid]
+        self._schedule_save()
+
+    def _pin_clipboard(self) -> None:
+        txt = _read_clipboard()
+        if not txt:
+            self._add_note(random.randint(420, 920), random.randint(140, 380), pop=True)
+            return
+        is_url = txt.startswith(("http://", "https://"))
+        is_file = Path(txt).exists()
+        pin = {
+            "id": uuid.uuid4().hex[:8],
+            "kind": "link" if (is_url or is_file) else "text",
+            "x": random.randint(460, 1020),
+            "y": random.randint(140, 380),
+            "target": txt,
+            "name": Path(txt).name if is_file else (txt.replace("https://", "").replace("http://", "")[:26]),
+        }
+        self.state.setdefault("pins", []).append(pin)
+        self._mount_pin(pin, pop=True)
+        self._schedule_save()
+
+    def _pin_latest_snip(self) -> None:
+        p = _latest_screenshot()
+        if not p:
+            return
+        pin = {
+            "id": uuid.uuid4().hex[:8],
+            "kind": "image",
+            "x": random.randint(560, 1120),
+            "y": random.randint(140, 360),
+            "path": str(p),
+            "name": p.name,
+        }
+        self.state.setdefault("pins", []).append(pin)
+        self._mount_pin(pin, pop=True)
+        self._schedule_save()
+
+    def _mount_pin(self, pin: Dict[str, Any], pop: bool = False) -> None:
+        kind = pin.get("kind") or "image"
+        w, h = (280, 210) if kind == "image" else (270, 105)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        card.add_css_class("sticky-card")
+        card.add_css_class("ice" if kind == "link" else "pink")
+        card.set_size_request(w, h)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        hdr.add_css_class("sticky-hdr")
+        drag_zone = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        drag_zone.set_hexpand(True)
+        lbl = Gtk.Label(label=f"PIN · {pin.get('name', 'Item')[:22]}")
+        lbl.add_css_class("sticky-title")
+        lbl.set_halign(Gtk.Align.START)
+        lbl.set_hexpand(True)
+        drag_zone.append(lbl)
+        hdr.append(drag_zone)
+
+        if kind == "image":
+            b_open = Gtk.Button(label="Iris")
+            b_open.add_css_class("sticky-mini")
+            b_open.connect("clicked", lambda *_: _spawn(["/home/wzns/.local/bin/awnix-media-director", pin["path"]]))
+            hdr.append(b_open)
+        elif kind == "link":
+            b_open = Gtk.Button(label="Open")
+            b_open.add_css_class("sticky-mini")
+            b_open.connect("clicked", lambda *_: _spawn(["xdg-open", str(pin.get("target") or "")]))
+            hdr.append(b_open)
+
+        b_del = Gtk.Button(label="x")
+        b_del.add_css_class("sticky-mini")
+        b_del.connect("clicked", lambda *_: self._delete_pin(pin["id"]))
+        hdr.append(b_del)
+        card.append(hdr)
+
+        if kind == "image" and pin.get("path") and Path(pin["path"]).is_file():
+            pic = Gtk.Picture.new_for_filename(pin["path"])
+            pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+            pic.set_hexpand(True)
+            pic.set_vexpand(True)
+            pic.set_size_request(276, 174)
+            card.append(pic)
+        else:
+            body_lbl = Gtk.Label(label=str(pin.get("target") or pin.get("name") or "")[:120])
+            body_lbl.add_css_class("pin-body")
+            body_lbl.set_wrap(True)
+            body_lbl.set_xalign(0.0)
+            body_lbl.set_max_width_chars(30)
+            card.append(body_lbl)
+
+        self.fixed.put(card, int(pin["x"]), int(pin["y"]))
+        self.pin_widgets[pin["id"]] = card
+        self._attach_physics_drag(f"pin:{pin['id']}", drag_zone, card, pin, w, h, pop=pop)
+
+    def _delete_pin(self, pid: str) -> None:
+        w = self.pin_widgets.pop(pid, None)
+        self.bodies.pop(f"pin:{pid}", None)
+        if w:
+            self.fixed.remove(w)
+        self.state["pins"] = [p for p in (self.state.get("pins") or []) if p.get("id") != pid]
+        self._schedule_save()
+
+
+def main() -> int:
+    app = DesktopCanvasApp()
+    return app.run(None)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

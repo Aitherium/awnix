@@ -43,6 +43,8 @@ man:
   - man/awnix-seed.json.5.md
   - man/awnix-offline-update.8.md
   - man/awnix-mesh.8.md
+  - man/awnix-enroll.8.md
   - man/awnix-backup.8.md
   - man/awnix-secureboot.8.md
+  - man/awnix-hw.8.md
   - man/awnix-awsh.8.md

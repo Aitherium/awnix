@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Enforce EXACTLY ONE systemd-supervised top system bar (y=0) + ONE Row 2 taskbar (y=30) on every boot.
+set -euo pipefail
+sleep 1.0
+
+# Stop supervised services first, then sweep any stray/orphan waybar instances cleanly
+systemctl --user stop awnix-waybar-top.service awnix-taskbar-top.service 2>/dev/null || true
+pkill -x waybar 2>/dev/null || true
+sleep 0.25
+
+systemctl --user start awnix-waybar-top.service 2>/dev/null || true
+
+# Only start Row 2 taskbar when not in minimal mode
+IS_MIN=$(python3 -c "import json,os; p=os.path.expanduser('~/.config/awnix/desktop.json'); d=json.load(open(p)) if os.path.isfile(p) else {}; print('1' if d.get('layout_mode')=='minimal' else '0')" 2>/dev/null || echo 0)
+if [ "$IS_MIN" != "1" ]; then
+  sleep 0.4
+  systemctl --user start awnix-taskbar-top.service 2>/dev/null || true
+fi

@@ -1,0 +1,393 @@
+{
+  "version": 1,
+  "description": "Single source of truth for AitherOS MMO Hotbar across Linux (awnix-mmo-hotbar) and Windows (awdesk encasing-shell-hotbar).",
+  "left_wing": [
+    {
+      "id": "voice_dictate",
+      "label": "Dictate",
+      "icon": "\uf130",
+      "color": "#FB7185",
+      "tooltip": "1-Click Voice Dictation straight into active cursor",
+      "linux_cmd": "~/.local/bin/awnix-dictate toggle",
+      "win_cmd": "awdesk://dictate/toggle"
+    },
+    {
+      "id": "read_aloud",
+      "label": "Read",
+      "icon": "\uf028",
+      "color": "#38BDF8",
+      "tooltip": "Read highlighted text or screen aloud",
+      "linux_cmd": "~/.local/bin/awnix-read-aloud toggle",
+      "win_cmd": "awdesk://read-aloud/toggle"
+    },
+    {
+      "id": "sys_magnify",
+      "label": "Magnify",
+      "icon": "\uf00e",
+      "color": "#00E5FF",
+      "tooltip": "System Magnifying Glass & Loupe (OCR + Ask AI)",
+      "linux_cmd": "~/.local/bin/awnix-magnify toggle",
+      "win_cmd": "magnify.exe"
+    }
+  ],
+  "layers": {
+    "apps_1": [
+      {
+        "key": "F1",
+        "id": "slot_agy",
+        "label": "AGY",
+        "icon": "\uf0e7",
+        "color": "#FACC15",
+        "match": "antigravity",
+        "linux_cmd": "antigravity",
+        "win_cmd": "https://antigravity.google.com/"
+      },
+      {
+        "key": "F2",
+        "id": "slot_cmdctr",
+        "label": "CmdCtr",
+        "icon": "\uf14e",
+        "color": "#00E5FF",
+        "match": "command center",
+        "linux_cmd": "~/.local/bin/awnix-mission-control",
+        "win_cmd": "https://app.aitherium.com/mission-control"
+      },
+      {
+        "key": "F3",
+        "id": "slot_awsh",
+        "label": "awsh",
+        "icon": "\uf544",
+        "color": "#22D3EE",
+        "match": "awnix-awsh",
+        "linux_cmd": "foot --app-id=awnix-awsh --title=awsh -e awsh",
+        "win_cmd": "wt.exe -w 0 nt --title awsh awsh"
+      },
+      {
+        "key": "F4",
+        "id": "slot_browser",
+        "label": "Browser",
+        "icon": "\uf0ac",
+        "color": "#60A5FA",
+        "match": "chromium-browser",
+        "linux_cmd": "~/.local/bin/awnix-open-browser",
+        "win_cmd": "awdesk://browser/focus-or-open"
+      },
+      {
+        "key": "F5",
+        "id": "slot_strata",
+        "label": "Strata",
+        "icon": "\uf07c",
+        "color": "#38BDF8",
+        "match": "strata",
+        "linux_cmd": "~/.local/bin/awnix-strata-files",
+        "win_cmd": "https://app.aitherium.com/workspace/files"
+      },
+      {
+        "key": "F6",
+        "id": "slot_iris",
+        "label": "Iris",
+        "icon": "\uf008",
+        "color": "#F472B6",
+        "match": "media-director",
+        "linux_cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'",
+        "win_cmd": "https://app.aitherium.com/studio?mode=media"
+      },
+      {
+        "key": "F7",
+        "id": "slot_draw",
+        "label": "Draw",
+        "icon": "\uf303",
+        "color": "#FBBF24",
+        "match": "awnix-kids-draw",
+        "linux_cmd": "~/.local/bin/awnix-kids-draw",
+        "win_cmd": "https://app.aitherium.com/studio?mode=design"
+      },
+      {
+        "key": "F8",
+        "id": "slot_snip",
+        "label": "Snip",
+        "icon": "\uf0c4",
+        "color": "#F87171",
+        "match": "swappy",
+        "linux_cmd": "~/.local/bin/awnix-screenshot region",
+        "win_cmd": "ms-screenclip:"
+      },
+      {
+        "key": "F9",
+        "id": "slot_radial",
+        "label": "Radial",
+        "icon": "\uf192",
+        "color": "#C084FC",
+        "match": "awnix-radial",
+        "linux_cmd": "~/.local/bin/awnix-radial",
+        "win_cmd": "awdesk://radial/toggle"
+      },
+      {
+        "key": "F10",
+        "id": "slot_rolodex",
+        "label": "Rolodex",
+        "icon": "\uf02e",
+        "color": "#00E5FF",
+        "match": "",
+        "linux_cmd": "~/.local/bin/awnix-palette --rolodex",
+        "win_cmd": "awdesk://rolodex/open"
+      }
+    ],
+    "apps_2": [
+      {
+        "key": "F1",
+        "id": "slot_aitherchat",
+        "label": "AitherChat",
+        "icon": "\uf086",
+        "color": "#00E5FF",
+        "match": "",
+        "linux_cmd": "~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats",
+        "win_cmd": "https://app.aitherium.com/workspace/chats"
+      },
+      {
+        "key": "F2",
+        "id": "slot_eusyra",
+        "label": "Eusyra",
+        "icon": "\uf03d",
+        "color": "#F472B6",
+        "match": "",
+        "linux_cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'",
+        "win_cmd": "https://app.aitherium.com/studio?mode=media"
+      },
+      {
+        "key": "F3",
+        "id": "slot_mediaforge",
+        "label": "MediaForge",
+        "icon": "\uf03e",
+        "color": "#FB923C",
+        "match": "",
+        "linux_cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'",
+        "win_cmd": "https://app.aitherium.com/studio?mode=media"
+      },
+      {
+        "key": "F4",
+        "id": "slot_pulse",
+        "label": "Pulse",
+        "icon": "\uf21e",
+        "color": "#FB7185",
+        "match": "",
+        "linux_cmd": "~/.local/bin/awnix-open-app 'https://pulse.aitherium.com/?embed=1&host=os'",
+        "win_cmd": "https://pulse.aitherium.com/"
+      },
+      {
+        "key": "F5",
+        "id": "slot_openaw",
+        "label": "openAW",
+        "icon": "\uf57d",
+        "color": "#38BDF8",
+        "match": "",
+        "linux_cmd": "~/.local/bin/awnix-open-app https://www.openaw.org/",
+        "win_cmd": "https://www.openaw.org/"
+      },
+      {
+        "key": "F6",
+        "id": "slot_artcraft",
+        "label": "Artcraft",
+        "icon": "\uf53f",
+        "color": "#E879F9",
+        "match": "",
+        "linux_cmd": "~/.local/bin/artcraft",
+        "win_cmd": "https://app.aitherium.com/studio?mode=design"
+      },
+      {
+        "key": "F7",
+        "id": "slot_ctrlctr",
+        "label": "CtrlCtr",
+        "icon": "\uf085",
+        "color": "#FACC15",
+        "match": "",
+        "linux_cmd": "~/.local/bin/awnix-settings",
+        "win_cmd": "ms-settings:"
+      },
+      {
+        "key": "F8",
+        "id": "slot_audio",
+        "label": "Audio",
+        "icon": "\uf028",
+        "color": "#34D399",
+        "match": "",
+        "linux_cmd": "pavucontrol",
+        "win_cmd": "ms-settings:sound"
+      },
+      {
+        "key": "F9",
+        "id": "slot_notes",
+        "label": "Notes",
+        "icon": "\uf249",
+        "color": "#FBBF24",
+        "match": "",
+        "linux_cmd": "~/.local/bin/awnix-palette --notes",
+        "win_cmd": "awdesk://notes/open"
+      },
+      {
+        "key": "F10",
+        "id": "slot_clip",
+        "label": "Clip",
+        "icon": "\uf328",
+        "color": "#A3E635",
+        "match": "",
+        "linux_cmd": "~/.local/bin/awnix-palette --clipboard",
+        "win_cmd": "awdesk://clipboard/open"
+      }
+    ]
+  },
+  "right_wing": {
+    "CODE": [
+      {
+        "id": "agent_do",
+        "label": "AgentDo",
+        "icon": "\uf0e7",
+        "color": "#00E5FF",
+        "tooltip": "Context-Aware Computer-Use Agent",
+        "linux_cmd": "~/.local/bin/awnix-agent-do",
+        "win_cmd": "awdesk://agent-do"
+      },
+      {
+        "id": "code_forge",
+        "label": "CodeFix",
+        "icon": "\uf121",
+        "color": "#8B5CF6",
+        "tooltip": "Demiurge Code Forge — AST audit, diff & refactor",
+        "linux_cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/demiurge?embed=1&host=os'",
+        "win_cmd": "https://app.aitherium.com/workspace/agents/demiurge"
+      },
+      {
+        "id": "brain_pillars",
+        "label": "6-Pillars",
+        "icon": "\uf5dc",
+        "color": "#34D399",
+        "tooltip": "6 Pillars Cognitive Spine & Flame Graph",
+        "linux_cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain",
+        "win_cmd": "https://app.aitherium.com/brain"
+      },
+      {
+        "id": "wing-copilot",
+        "label": "Copilot",
+        "icon": "\uf086",
+        "color": "#A78BFA",
+        "tooltip": "Toggle Aither Copilot Rail",
+        "linux_cmd": "~/.local/bin/awnix-shell-mode copilot",
+        "win_cmd": "awdesk://copilot/toggle"
+      }
+    ],
+    "WEB": [
+      {
+        "id": "agent_do",
+        "label": "AgentDo",
+        "icon": "\uf0e7",
+        "color": "#00E5FF",
+        "tooltip": "Context-Aware Computer-Use Agent",
+        "linux_cmd": "~/.local/bin/awnix-agent-do",
+        "win_cmd": "awdesk://agent-do"
+      },
+      {
+        "id": "deep_research",
+        "label": "Research",
+        "icon": "\uf002",
+        "color": "#38BDF8",
+        "tooltip": "Lyra Evidence-Grounded Research Studio",
+        "linux_cmd": "~/.local/bin/awnix-open-app 'https://lyra.aitherium.com/lyra?embed=1&host=os'",
+        "win_cmd": "https://lyra.aitherium.com/lyra"
+      },
+      {
+        "id": "voice_council",
+        "label": "Council",
+        "icon": "\uf0c0",
+        "color": "#00E5FF",
+        "tooltip": "Multi-Spirit Voice Room",
+        "linux_cmd": "~/.local/bin/awnix-mission-control",
+        "win_cmd": "https://app.aitherium.com/mission-control"
+      },
+      {
+        "id": "wing-copilot",
+        "label": "Copilot",
+        "icon": "\uf086",
+        "color": "#A78BFA",
+        "tooltip": "Toggle Aither Copilot Rail",
+        "linux_cmd": "~/.local/bin/awnix-shell-mode copilot",
+        "win_cmd": "awdesk://copilot/toggle"
+      }
+    ],
+    "MEDIA": [
+      {
+        "id": "media_gen",
+        "label": "MediaGen",
+        "icon": "\uf03e",
+        "color": "#EC4899",
+        "tooltip": "Iris Media Studio & SANA Forge",
+        "linux_cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'",
+        "win_cmd": "https://app.aitherium.com/studio?mode=media"
+      },
+      {
+        "id": "slot_draw",
+        "label": "Draw",
+        "icon": "\uf303",
+        "color": "#FBBF24",
+        "tooltip": "Bring My Drawing to Life Studio",
+        "linux_cmd": "~/.local/bin/awnix-kids-draw",
+        "win_cmd": "https://app.aitherium.com/studio?mode=design"
+      },
+      {
+        "id": "strata_files",
+        "label": "Strata",
+        "icon": "\uf07c",
+        "color": "#38BDF8",
+        "tooltip": "AitherStrata Mesh File Manager",
+        "linux_cmd": "~/.local/bin/awnix-strata-files",
+        "win_cmd": "https://app.aitherium.com/workspace/files"
+      },
+      {
+        "id": "screen_ai",
+        "label": "ScreenAI",
+        "icon": "\uf06e",
+        "color": "#60A5FA",
+        "tooltip": "Capture screen region & ask local vision agent",
+        "linux_cmd": "~/.local/bin/awnix-vision region",
+        "win_cmd": "awdesk://vision/region"
+      }
+    ],
+    "OPS": [
+      {
+        "id": "agent_do",
+        "label": "AgentDo",
+        "icon": "\uf0e7",
+        "color": "#00E5FF",
+        "tooltip": "Context-Aware Computer-Use Agent",
+        "linux_cmd": "~/.local/bin/awnix-agent-do",
+        "win_cmd": "awdesk://agent-do"
+      },
+      {
+        "id": "adk_doctor",
+        "label": "Doctor",
+        "icon": "\uf0f0",
+        "color": "#4ADE80",
+        "tooltip": "Run adk doctor + GPU/VRAM/mesh diagnostics",
+        "linux_cmd": "foot --title='AitherOS Doctor' -e bash -lc 'adk doctor; echo \"\"; read -n1 -r -p \"Press any key...\"'",
+        "win_cmd": "wt.exe -w 0 nt --title Doctor adk doctor"
+      },
+      {
+        "id": "brain_pillars",
+        "label": "6-Pillars",
+        "icon": "\uf5dc",
+        "color": "#34D399",
+        "tooltip": "6 Pillars Cognitive Spine",
+        "linux_cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain",
+        "win_cmd": "https://app.aitherium.com/brain"
+      },
+      {
+        "id": "decisions_hub",
+        "label": "Decisions",
+        "icon": "\uf0f3",
+        "color": "#FACC15",
+        "tooltip": "Decision Center (1-click answer & clear)",
+        "linux_cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions",
+        "win_cmd": "https://app.aitherium.com/decide"
+      }
+    ]
+  }
+}

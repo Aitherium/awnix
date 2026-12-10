@@ -1,0 +1,14 @@
+[Unit]
+Description=AitherOS Top Waybar (Aitherium Dark Glass User Config)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/pkill -f "^/usr/bin/waybar -c .*/waybar/config\\.jsonc"
+ExecStartPre=-/usr/bin/pkill -f "^/usr/bin/waybar -c /usr/share/awnix/desktop/waybar\\.jsonc"
+ExecStart=/usr/bin/waybar -c %h/.config/waybar/config.jsonc -s %h/.config/awnix/theme/waybar.css
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=default.target

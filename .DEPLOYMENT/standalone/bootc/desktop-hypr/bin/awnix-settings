@@ -3,6 +3,10 @@
 # console listens on 127.0.0.1 ONLY (/usr/lib/awnix/console.d/desktop.conf), so nothing
 # on the network can reach it. Its sign-in code is root-only: pkexec asks for your
 # password once and the code goes to the clipboard, never to a file.
+#
+# Uses awnix-browser (respecting $BROWSER / lightest installed browser) and falls back
+# cleanly to the terminal Features & Setup TUI when no browser is installed — never
+# hardcoding a single browser.
 set -u
 url=$(/usr/libexec/awnix/awnix-console url 2>/dev/null) || url="https://127.0.0.1:9443/"
 note() { notify-send -a awnix -t 6000 "$@" >/dev/null 2>&1 || true; }
@@ -12,4 +16,7 @@ if code=$(pkexec /usr/libexec/awnix/awnix-console code 2>/dev/null) && [ -n "$co
 else
     note "Settings" "Sign-in code: run  sudo awnix console code"
 fi
-exec firefox --new-window "$url"
+if awnix-browser "$url"; then
+    exit 0
+fi
+exec foot --app-id=awnix-float --title=awnix-features -e awnix-desktop-run "sudo awnix-setup --features"

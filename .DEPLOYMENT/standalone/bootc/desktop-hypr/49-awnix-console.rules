@@ -1,0 +1,10 @@
+/* Allow local active wheel users to launch the awnix Settings console without a password prompt. */
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.freedesktop.policykit.exec" &&
+        action.lookup("program") === "/usr/libexec/awnix/awnix-console" &&
+        subject.isInGroup("wheel") &&
+        subject.local &&
+        subject.active) {
+        return polkit.Result.YES;
+    }
+});

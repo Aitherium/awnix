@@ -1,0 +1,894 @@
+#!/bin/sh
+# awnix-vision -- multimodal screen/webcam capture & OmniVision watcher (Bonsai 2.5 --mmproj).
+#
+#   awnix-vision region [prompt...]
+#   awnix-vision full [prompt...]
+#   awnix-vision webcam [prompt...]
+#   awnix-vision ask <img_path> [prompt...]
+#   awnix-vision watch-start [--source screen|webcam|both] [--every 3] [--prompt ...]
+#   awnix-vision watch-stop
+#   awnix-vision watch-toggle [--source screen|webcam|both] [--every 3] [--prompt ...]
+#   awnix-vision status [--waybar]
+set -u
+
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}/awnix-vision"
+PID_FILE="$RUNTIME_DIR/watch.pid"
+TTS_PID_FILE="$RUNTIME_DIR/tts.pid"
+STATE_FILE="$RUNTIME_DIR/state"
+STATE_JSON="$RUNTIME_DIR/state.json"
+OBS_LOG="${XDG_STATE_HOME:-$HOME/.local/state}/awnix/vision/observations.jsonl"
+MODEL_PORT="${AWNIX_MODEL_PORT:-10000}"
+VISION_URL="${AWVISION_URL:-http://127.0.0.1:$MODEL_PORT}"
+VISION_MODEL="${AWVISION_MODEL:-bonsai-selfhost}"
+CAMERA="${AWNIX_CAMERA:-/dev/video0}"
+
+mkdir -p "$RUNTIME_DIR" "$(dirname "$OBS_LOG")"
+
+note() { notify-send -a awnix -t 6000 "Aither Vision" "$@" >/dev/null 2>&1 || true; }
+
+stop_tts() {
+    if [ -f "$TTS_PID_FILE" ]; then
+        tpid=$(cat "$TTS_PID_FILE" 2>/dev/null || true)
+        rm -f "$TTS_PID_FILE"
+        if [ -n "$tpid" ]; then
+            kill -TERM "-$tpid" >/dev/null 2>&1 || true
+            kill -TERM "$tpid" >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+sanitize_plain_text() {
+    python3 - "$1" <<'PY' 2>/dev/null || printf '%s' "$1"
+import re, sys
+txt = sys.argv[1]
+txt = re.sub(r"```[a-zA-Z0-9_-]*\n?", "", txt).replace("```", "")
+txt = re.sub(r"`([^`]+)`", r"\1", txt)
+txt = re.sub(r"\*\*([^*]+)\*\*", r"\1", txt)
+txt = re.sub(r"__([^_]+)__", r"\1", txt)
+txt = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", txt)
+lines = []
+for ln in txt.splitlines():
+    ln = re.sub(r"^\s{0,3}#{1,6}\s+", "", ln)
+    ln = re.sub(r"^\s*[-*+]\s+", "• ", ln)
+    lines.append(ln.rstrip())
+cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+print(cleaned or txt.strip())
+PY
+}
+
+signal_waybar() {
+    pkill -RTMIN+11 waybar >/dev/null 2>&1 || true
+}
+
+set_state() {
+    st="$1"
+    src="${2:-screen}"
+    detail="${3:-}"
+    printf '%s\n' "$st" > "$STATE_FILE"
+    python3 - "$STATE_JSON" "$st" "$src" "$detail" <<'PY' 2>/dev/null || true
+import json, pathlib, sys, time
+path, st, src, detail = sys.argv[1:5]
+data = {
+    "state": st,
+    "source": src,
+    "detail": detail,
+    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+}
+pathlib.Path(path).write_text(json.dumps(data) + "\n", encoding="utf-8")
+PY
+    signal_waybar
+}
+
+get_state() {
+    if [ -f "$PID_FILE" ]; then
+        pid=$(cat "$PID_FILE" 2>/dev/null || true)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            cur_st=$(cat "$STATE_FILE" 2>/dev/null || true)
+            case "$cur_st" in
+                thinking|error) echo "$cur_st" ;;
+                *)              echo "watching" ;;
+            esac
+            return
+        fi
+        rm -f "$PID_FILE"
+    fi
+    if [ -f "$STATE_FILE" ]; then
+        st=$(cat "$STATE_FILE" 2>/dev/null || echo "ready")
+        [ "$st" = "watching" ] && st="ready"
+        printf '%s\n' "${st:-ready}"
+        return
+    fi
+    echo "ready"
+}
+
+emit_waybar() {
+    st=$(get_state)
+    case "$st" in
+        watching) icon="󰈈"; text="watching"; cls="watching" ;;
+        thinking) icon="󰔟"; text="thinking"; cls="thinking" ;;
+        error)    icon="󰈉"; text="error";    cls="error" ;;
+        *)        icon="󰈈"; text="vision";   cls="ready" ;;
+    esac
+    python3 - "$icon" "$text" "$cls" "$STATE_JSON" <<'PY'
+import json, pathlib, sys
+icon, text, cls, sj = sys.argv[1:5]
+detail = ""
+p = pathlib.Path(sj)
+if p.is_file():
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        detail = str(d.get("detail") or "").strip()
+    except Exception:
+        pass
+tip = "OmniVision — click to toggle continuous watch, right-click or Super+Shift+O for region inspect"
+if detail:
+    tip = f"{tip}\nLast: {detail[:160]}"
+print(json.dumps({"text": f"{icon} {text}", "tooltip": tip, "class": cls}))
+PY
+}
+
+analyze_img() {
+    img="$1"
+    shift || true
+    prompt="${*:-Describe what is visible and highlight anything important concisely.}"
+    if [ ! -f "$img" ] || [ ! -s "$img" ]; then
+        echo "awnix-vision: missing or empty image: $img" >&2
+        return 1
+    fi
+
+    send_img="$img"
+    scaled_tmp=""
+    if python3 -c "import PIL" >/dev/null 2>&1; then
+        scaled_tmp="$RUNTIME_DIR/scaled_$$.png"
+        if python3 - "$img" "$scaled_tmp" <<'PY' 2>/dev/null
+import sys
+from PIL import Image
+src, dst = sys.argv[1], sys.argv[2]
+im = Image.open(src)
+if max(im.size) > 960:
+    im = im.convert("RGB")
+    im.thumbnail((960, 960))
+    im.save(dst, format="PNG")
+    sys.exit(0)
+sys.exit(10)
+PY
+        then
+            [ -s "$scaled_tmp" ] && send_img="$scaled_tmp"
+        else
+            rm -f "$scaled_tmp"
+            scaled_tmp=""
+        fi
+    fi
+
+    if [ -z "${AWNIX_VISION_NO_AWVISION:-}" ] && command -v awvision >/dev/null 2>&1; then
+        out=$(AWVISION_URL="$VISION_URL" AWVISION_MODEL="$VISION_MODEL" \
+            awvision --endpoint "$VISION_URL" --model "$VISION_MODEL" ask "$send_img" "$prompt" 2>/dev/null || true)
+        if [ -n "$out" ]; then
+            [ -n "$scaled_tmp" ] && rm -f "$scaled_tmp"
+            printf '%s\n' "$out"
+            return 0
+        fi
+    fi
+
+    python3 - "$VISION_URL" "$VISION_MODEL" "$send_img" "$prompt" <<'PY'
+import base64
+import json
+import mimetypes
+import pathlib
+import sys
+import urllib.error
+import urllib.request
+
+url, model, img_path, prompt = sys.argv[1:5]
+p = pathlib.Path(img_path)
+if not p.is_file() or p.stat().st_size == 0:
+    print(f"awnix-vision: invalid image {img_path}", file=sys.stderr)
+    sys.exit(1)
+
+mime, _ = mimetypes.guess_type(str(p))
+if not mime or not mime.startswith("image/"):
+    mime = "image/png"
+b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+payload = {
+    "model": model,
+    "messages": [
+        {
+            "role": "system",
+            "content": (
+                "This is an AitherOS / awnix Linux desktop "
+                "(spell Aither/AitherOS, never Aether). "
+                "Answer concisely and accurately in plain text."
+            ),
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+            ],
+        }
+    ],
+    "max_tokens": 768,
+    "temperature": 0.2,
+    "priority": "interactive",
+    "chat_template_kwargs": {"enable_thinking": False},
+}
+endpoint = url.rstrip("/")
+if not endpoint.endswith("/v1/chat/completions"):
+    if endpoint.endswith("/v1"):
+        endpoint = endpoint + "/chat/completions"
+    else:
+        endpoint = endpoint + "/v1/chat/completions"
+req = urllib.request.Request(
+    endpoint,
+    data=json.dumps(payload).encode("utf-8"),
+    headers={
+        "Content-Type": "application/json",
+        "X-Priority": "critical",
+        "X-Caller-Priority": "0",
+    },
+)
+try:
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+    print(f"awnix-vision: inference error ({endpoint}): {exc}", file=sys.stderr)
+    sys.exit(1)
+
+msg = (data.get("choices") or [{}])[0].get("message") or {}
+content = (msg.get("content") or "").strip()
+if not content:
+    print("awnix-vision: empty response from vision model", file=sys.stderr)
+    sys.exit(1)
+print(content)
+PY
+    rc=$?
+    [ -n "$scaled_tmp" ] && rm -f "$scaled_tmp"
+    return $rc
+}
+
+capture_screen() {
+    mode="$1"
+    out_file="$2"
+    if ! command -v grim >/dev/null 2>&1; then
+        echo "awnix-vision: grim is required for screen capture" >&2
+        return 1
+    fi
+    if [ "$mode" = "region" ]; then
+        if ! command -v slurp >/dev/null 2>&1; then
+            echo "awnix-vision: slurp is required for region capture" >&2
+            return 1
+        fi
+        geom=$(slurp 2>/dev/null) || return 2
+        [ -n "$geom" ] || return 2
+        grim -g "$geom" "$out_file"
+    else
+        grim "$out_file"
+    fi
+}
+
+capture_webcam() {
+    out_file="$1"
+    if ! command -v ffmpeg >/dev/null 2>&1; then
+        echo "awnix-vision: ffmpeg is required for webcam capture (install ffmpeg-free)" >&2
+        return 1
+    fi
+    if [ ! -e "$CAMERA" ]; then
+        echo "awnix-vision: camera device not found ($CAMERA)" >&2
+        return 1
+    fi
+    ffmpeg -hide_banner -loglevel error -y -f v4l2 -i "$CAMERA" -frames:v 1 -q:v 4 "$out_file"
+}
+
+cmd_oneshot() {
+    kind="$1"
+    shift || true
+    json_out=0
+    no_ui=0
+    if [ -n "${AWNIX_VISION_NO_UI:-}" ]; then
+        no_ui=1
+    fi
+
+    img=""
+    if [ "$kind" = "ask" ]; then
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --json)  json_out=1; no_ui=1; shift ;;
+                --no-ui) no_ui=1; shift ;;
+                *)       break ;;
+            esac
+        done
+        img="${1:-}"
+        [ -n "$img" ] || { echo "usage: awnix-vision ask <img_path> [--json] [prompt]" >&2; return 2; }
+        shift || true
+    fi
+
+    prompt=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --json)  json_out=1; no_ui=1; shift ;;
+            --no-ui) no_ui=1; shift ;;
+            *)       prompt="${prompt:+$prompt }$1"; shift ;;
+        esac
+    done
+
+    case "$kind" in
+        region|full)
+            tmp="$RUNTIME_DIR/shot_$$.png"
+            trap 'rm -f "$tmp"' EXIT INT TERM
+            set_state "thinking" "$kind"
+            capture_screen "$kind" "$tmp"
+            cap_rc=$?
+            if [ "$cap_rc" -eq 2 ]; then
+                set_state "ready" "$kind" "selection cancelled"
+                return 0
+            elif [ "$cap_rc" -ne 0 ]; then
+                set_state "error" "$kind" "capture failed"
+                return 1
+            fi
+            ;;
+        webcam)
+            tmp="$RUNTIME_DIR/cam_$$.jpg"
+            trap 'rm -f "$tmp"' EXIT INT TERM
+            set_state "thinking" "webcam"
+            if ! capture_webcam "$tmp"; then
+                set_state "error" "webcam" "webcam capture failed"
+                return 1
+            fi
+            ;;
+        ask)
+            if [ ! -f "$img" ] || [ ! -s "$img" ]; then
+                echo "awnix-vision: image not found or empty: $img" >&2
+                return 1
+            fi
+            tmp="$img"
+            set_state "thinking" "file"
+            ;;
+        *)
+            return 2
+            ;;
+    esac
+
+    if reply=$(analyze_img "$tmp" "$prompt"); then
+        reply=$(sanitize_plain_text "$reply")
+        set_state "ready" "$kind" "$reply"
+        if command -v wl-copy >/dev/null 2>&1 && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+            python3 - "$reply" <<'PY' >/dev/null 2>&1 || true
+import subprocess, sys, tempfile
+with tempfile.TemporaryFile() as tf:
+    tf.write(sys.argv[1].encode("utf-8"))
+    tf.seek(0)
+    subprocess.Popen(
+        ["wl-copy"],
+        stdin=tf,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        start_new_session=True,
+    )
+PY
+        fi
+        if [ "$json_out" -eq 1 ]; then
+            python3 - "$kind" "$reply" <<'PY'
+import json, sys
+print(json.dumps({"ok": True, "source": sys.argv[1], "answer": sys.argv[2]}))
+PY
+            return 0
+        fi
+        if [ "$no_ui" -eq 0 ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+            speak_vision_answer "$reply"
+            show_vision_dialog "$kind" "$reply"
+        else
+            note "$reply"
+        fi
+        printf '%s\n' "$reply"
+        return 0
+    fi
+    set_state "error" "$kind" "vision inference unavailable"
+    note "Vision model unavailable on $VISION_URL"
+    return 1
+}
+
+voice_is_enabled() {
+    python3 - <<'PY' 2>/dev/null
+import json, os, pathlib, sys
+sys_p = pathlib.Path(os.environ.get("AWNIX_VOICE_SYSTEM_CONFIG", "/etc/awnix/voice.json"))
+usr_p = pathlib.Path(os.environ.get("AWNIX_VOICE_USER_CONFIG", str(pathlib.Path(os.environ.get("XDG_CONFIG_HOME", pathlib.Path.home() / ".config")) / "awnix" / "voice.json")))
+enabled = True
+for p in (sys_p, usr_p):
+    if p.is_file():
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(d, dict) and "enabled" in d:
+                val = d["enabled"]
+                if isinstance(val, str):
+                    enabled = val.strip().lower() not in ("0", "false", "no", "off")
+                else:
+                    enabled = bool(val)
+        except Exception:
+            pass
+sys.exit(0 if enabled else 1)
+PY
+}
+
+speak_vision_answer() {
+    ans="$1"
+    [ -n "$ans" ] || return 0
+    [ -z "${AWNIX_VISION_NO_TTS:-}" ] || return 0
+    voice_is_enabled || return 0
+    vbin=$(command -v awnix-voice 2>/dev/null || printf '%s' "$HOME/.local/bin/awnix-voice")
+    [ -x "$vbin" ] || return 0
+    stop_tts
+    python3 - "$vbin" "$ans" "$TTS_PID_FILE" <<'PY' >/dev/null 2>&1 || true
+import pathlib, subprocess, sys
+vbin, ans, pid_file = sys.argv[1:4]
+proc = subprocess.Popen(
+    [vbin, "say", ans],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    close_fds=True,
+    start_new_session=True,
+)
+pathlib.Path(pid_file).write_text(f"{proc.pid}\n", encoding="utf-8")
+PY
+}
+
+show_vision_dialog() {
+    src_kind="$1"
+    ans="$2"
+    dpid_file="$RUNTIME_DIR/dialog.pid"
+    if [ -f "$dpid_file" ]; then
+        old_dpid=$(cat "$dpid_file" 2>/dev/null || true)
+        if [ -n "$old_dpid" ] && kill -0 "$old_dpid" 2>/dev/null; then
+            kill "$old_dpid" >/dev/null 2>&1 || true
+        fi
+        rm -f "$dpid_file"
+    fi
+    ans_file="$RUNTIME_DIR/last_answer.txt"
+    printf '%s' "$ans" > "$ans_file"
+    if ! python3 -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk' >/dev/null 2>&1; then
+        note "$ans"
+        return 0
+    fi
+    dialog_py="$RUNTIME_DIR/dialog.py"
+    cat <<'PY' > "$dialog_py"
+import os
+import pathlib
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk
+
+GLib.set_prgname("awnix-vision")
+GLib.set_application_name("Aither Vision")
+
+src_kind = sys.argv[1]
+ans = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace").strip()
+tts_pid_path = pathlib.Path(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else None
+
+
+def _stop_tts() -> None:
+    if tts_pid_path is None or not tts_pid_path.is_file():
+        return
+    try:
+        tpid = int(tts_pid_path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        tts_pid_path.unlink(missing_ok=True)
+        return
+    tts_pid_path.unlink(missing_ok=True)
+    if tpid > 0:
+        try:
+            os.killpg(tpid, signal.SIGTERM)
+        except OSError:
+            try:
+                os.kill(tpid, signal.SIGTERM)
+            except OSError:
+                pass
+
+
+css = """
+window.vision-win { background: transparent; color: #E8F0F8; }
+.v-card { background: rgba(7, 8, 11, 0.96); border: 1px solid #1E2433; border-radius: 12px; padding: 10px 12px; }
+.v-head { background: #0C0E13; border-bottom: 1px solid #1E2433; padding-bottom: 6px; }
+.v-title { font-size: 13px; font-weight: 700; color: #E8F0F8; }
+.v-badge { background: rgba(0,229,255,0.14); color: #00E5FF; border: 1px solid rgba(0,229,255,0.4); border-radius: 6px; padding: 2px 7px; font-size: 10px; font-weight: 700; }
+.v-status { font-size: 11px; color: #8A94B0; }
+scrolledwindow.v-scroll { background: #0C0E13; border: 1px solid #1E2433; border-radius: 8px; padding: 6px; }
+textview.v-text, textview.v-text text { background: #0C0E13; color: #E8F0F8; font-size: 12px; }
+button.v-btn { background: #141824; color: #E8F0F8; border: 1px solid #1E2433; border-radius: 7px; padding: 4px 9px; font-size: 11px; }
+button.v-btn:hover { border-color: #00E5FF; color: #00E5FF; }
+button.v-primary { background: rgba(0,229,255,0.16); color: #00E5FF; border: 1px solid rgba(0,229,255,0.45); border-radius: 7px; padding: 4px 10px; font-size: 11px; font-weight: 700; }
+"""
+
+app = Gtk.Application(
+    application_id="com.aitherium.awnix.vision",
+    flags=Gio.ApplicationFlags.NON_UNIQUE,
+)
+
+def on_activate(gtk_app: Gtk.Application) -> None:
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css.encode("utf-8"))
+    disp = Gdk.Display.get_default()
+    if disp is not None:
+        Gtk.StyleContext.add_provider_for_display(disp, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    win = Gtk.ApplicationWindow(application=gtk_app)
+    win.add_css_class("vision-win")
+    win.set_title("Aither Vision")
+    win.set_decorated(False)
+    win.set_resizable(True)
+    win.set_default_size(440, 280)
+
+    root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    root.add_css_class("v-card")
+
+    handle = Gtk.WindowHandle()
+    head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    head.add_css_class("v-head")
+    title = Gtk.Label(label="◆ Aither Vision", xalign=0.0)
+    title.add_css_class("v-title")
+    title.set_hexpand(True)
+    badge = Gtk.Label(label=src_kind)
+    badge.add_css_class("v-badge")
+
+    status_lbl = Gtk.Label(label="Drag header · Esc closes & stops audio", xalign=0.0)
+    status_lbl.add_css_class("v-status")
+    status_lbl.set_hexpand(True)
+
+    mute_btn = Gtk.Button(label="Mute")
+    mute_btn.add_css_class("v-btn")
+    mute_btn.set_tooltip_text("Stop spoken audio")
+    mute_btn.connect("clicked", lambda _b: (_stop_tts(), status_lbl.set_text("Audio stopped")))
+
+    def _minimize(_b=None) -> None:
+        if shutil.which("hyprctl") and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            res = subprocess.run(
+                [
+                    "hyprctl",
+                    "dispatch",
+                    "movetoworkspacesilent",
+                    "special:minimized,class:^(com\\.aitherium\\.awnix\\.vision|awnix-vision)$",
+                ],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if res.returncode == 0:
+                return
+        win.minimize()
+
+    min_btn = Gtk.Button(label="—")
+    min_btn.add_css_class("v-btn")
+    min_btn.connect("clicked", _minimize)
+
+    close_top = Gtk.Button(label="×")
+    close_top.add_css_class("v-btn")
+    close_top.connect("clicked", lambda _b: win.close())
+    head.append(title)
+    head.append(badge)
+    head.append(mute_btn)
+    head.append(min_btn)
+    head.append(close_top)
+    handle.set_child(head)
+    root.append(handle)
+
+    scroll = Gtk.ScrolledWindow()
+    scroll.add_css_class("v-scroll")
+    scroll.set_vexpand(True)
+    scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    tv = Gtk.TextView()
+    tv.add_css_class("v-text")
+    tv.set_editable(False)
+    tv.set_cursor_visible(False)
+    tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+    tv.set_left_margin(6)
+    tv.set_right_margin(6)
+    tv.set_top_margin(6)
+    tv.set_bottom_margin(6)
+    tv.get_buffer().set_text(ans)
+    scroll.set_child(tv)
+    root.append(scroll)
+
+    def do_copy(_btn=None) -> None:
+        copied = False
+        disp = Gdk.Display.get_default()
+        if disp is not None:
+            try:
+                disp.get_clipboard().set(ans)
+                copied = True
+            except Exception:
+                copied = False
+        wl = shutil.which("wl-copy")
+        if wl:
+            try:
+                with tempfile.TemporaryFile() as tf:
+                    tf.write(ans.encode("utf-8"))
+                    tf.seek(0)
+                    subprocess.Popen(
+                        [wl],
+                        stdin=tf,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        close_fds=True,
+                        start_new_session=True,
+                    )
+                copied = True
+            except Exception:
+                pass
+        status_lbl.set_text("Copied to clipboard" if copied else "Clipboard unavailable")
+
+    def do_save(_btn=None) -> None:
+        cb = shutil.which("awnix-clipboard")
+        if not cb:
+            status_lbl.set_text("awnix-clipboard not available")
+            return
+        ts = time.strftime("%Y-%m-%d %H:%M")
+        subprocess.run(
+            [cb, "notes", "add", "--title", f"Vision ({src_kind}) {ts}", "--body", ans],
+            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        cur_pad = ""
+        try:
+            cur_pad = subprocess.check_output([cb, "notes", "scratchpad"], text=True, timeout=3)
+        except Exception:
+            cur_pad = ""
+        entry = f"## Vision ({ts} · {src_kind})\n{ans}\n"
+        new_pad = (cur_pad.rstrip() + "\n\n" + entry) if cur_pad.strip() else entry
+        subprocess.run(
+            [cb, "notes", "scratchpad", "--set", new_pad],
+            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        status_lbl.set_text("Saved to scratchpad & notes")
+
+    foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    foot.append(status_lbl)
+
+    copy_btn = Gtk.Button(label="Copy")
+    copy_btn.add_css_class("v-btn")
+    copy_btn.connect("clicked", do_copy)
+
+    save_btn = Gtk.Button(label="Save to Scratchpad")
+    save_btn.add_css_class("v-primary")
+    save_btn.connect("clicked", do_save)
+
+    close_btn = Gtk.Button(label="Close")
+    close_btn.add_css_class("v-btn")
+    close_btn.connect("clicked", lambda _b: win.close())
+
+    foot.append(copy_btn)
+    foot.append(save_btn)
+    foot.append(close_btn)
+    root.append(foot)
+
+    kc = Gtk.EventControllerKey()
+    def on_key(_c, keyval, _kc, _st) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            win.close()
+            return True
+        return False
+    kc.connect("key-pressed", on_key)
+    win.add_controller(kc)
+    win.connect("close-request", lambda _w: (_stop_tts(), False)[1])
+
+    win.set_child(root)
+    win.present()
+
+app.connect("activate", on_activate)
+app.run([])
+PY
+    nohup python3 "$dialog_py" "$src_kind" "$ans_file" "$TTS_PID_FILE" </dev/null >/dev/null 2>&1 &
+    echo "$!" > "$dpid_file"
+}
+
+cmd_watch_stop() {
+    if [ -f "$PID_FILE" ]; then
+        pid=$(cat "$PID_FILE" 2>/dev/null || true)
+        rm -f "$PID_FILE"
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" >/dev/null 2>&1 || true
+        fi
+    fi
+    set_state "ready" "none" "OmniVision stopped"
+    note "OmniVision watch stopped."
+}
+
+frame_digest() {
+    python3 - "$1" <<'PY' 2>/dev/null || sha256sum "$1" | awk '{print $1}'
+import hashlib, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+try:
+    from PIL import Image
+    im = Image.open(p).convert("L").resize((16, 16))
+    # Quantize to reduce noise flicker on webcam/clock pixels.
+    bits = bytes((px >> 4) for px in im.getdata())
+    print(hashlib.sha256(bits).hexdigest())
+except Exception:
+    print(hashlib.sha256(p.read_bytes()).hexdigest())
+PY
+}
+
+log_observation() {
+    python3 - "$OBS_LOG" "$1" "$2" <<'PY' 2>/dev/null || true
+import json, pathlib, sys, time
+log_path, src, summary = sys.argv[1:4]
+entry = {
+    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "source": src,
+    "observation": summary,
+}
+p = pathlib.Path(log_path)
+p.parent.mkdir(parents=True, exist_ok=True)
+with p.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(entry) + "\n")
+PY
+}
+
+watch_loop() {
+    src="$1"
+    every="$2"
+    prompt="$3"
+    prev_screen=""
+    prev_cam=""
+    while true; do
+        if [ "$src" = "screen" ] || [ "$src" = "both" ]; then
+            sfile="$RUNTIME_DIR/watch_screen.png"
+            if capture_screen "full" "$sfile" >/dev/null 2>&1 && [ -s "$sfile" ]; then
+                dig=$(frame_digest "$sfile")
+                if [ "$dig" != "$prev_screen" ]; then
+                    set_state "thinking" "screen"
+                    if ans=$(analyze_img "$sfile" "$prompt" 2>/dev/null) && [ -n "$ans" ]; then
+                        prev_screen="$dig"
+                        log_observation "screen" "$ans"
+                        set_state "watching" "screen" "$ans"
+                        note "Screen: $ans"
+                    else
+                        set_state "error" "$src" "vision inference unavailable"
+                    fi
+                fi
+            fi
+        fi
+        if [ "$src" = "webcam" ] || [ "$src" = "both" ]; then
+            cfile="$RUNTIME_DIR/watch_cam.jpg"
+            if capture_webcam "$cfile" >/dev/null 2>&1 && [ -s "$cfile" ]; then
+                dig=$(frame_digest "$cfile")
+                if [ "$dig" != "$prev_cam" ]; then
+                    set_state "thinking" "webcam"
+                    if ans=$(analyze_img "$cfile" "$prompt" 2>/dev/null) && [ -n "$ans" ]; then
+                        prev_cam="$dig"
+                        log_observation "webcam" "$ans"
+                        set_state "watching" "webcam" "$ans"
+                        note "Webcam: $ans"
+                    else
+                        set_state "error" "$src" "vision inference unavailable"
+                    fi
+                fi
+            fi
+        fi
+        sleep "$every"
+    done
+}
+
+cmd_watch_start() {
+    src="screen"
+    every="3"
+    prompt="Briefly note what changed or is notable in one short sentence."
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --source) [ "$#" -ge 2 ] || { echo "awnix-vision: $1 requires a value" >&2; exit 2; }; src="$2"; shift 2 ;;
+            --every)  [ "$#" -ge 2 ] || { echo "awnix-vision: $1 requires a value" >&2; exit 2; }; every="$2"; shift 2 ;;
+            --prompt) [ "$#" -ge 2 ] || { echo "awnix-vision: $1 requires a value" >&2; exit 2; }; prompt="$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    case "$src" in
+        screen|webcam|both) ;;
+        *) echo "awnix-vision: invalid --source '$src' (expected screen|webcam|both)" >&2; exit 2 ;;
+    esac
+    if ! python3 - "$every" <<'PY' 2>/dev/null
+import math, sys
+try:
+    v = float(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+if not math.isfinite(v) or v < 0.1:
+    sys.exit(1)
+PY
+    then
+        echo "awnix-vision: invalid --every '$every' (expected number >= 0.1)" >&2
+        exit 2
+    fi
+    if [ -f "$PID_FILE" ]; then
+        old=$(cat "$PID_FILE" 2>/dev/null || true)
+        [ -n "$old" ] && kill "$old" >/dev/null 2>&1 || true
+        rm -f "$PID_FILE"
+    fi
+    set_state "watching" "$src" "OmniVision watching ($src every ${every}s)"
+    (watch_loop "$src" "$every" "$prompt") </dev/null >/dev/null 2>&1 &
+    echo "$!" > "$PID_FILE"
+    note "OmniVision watching ($src every ${every}s)."
+}
+
+cmd_watch_toggle() {
+    if [ -f "$PID_FILE" ]; then
+        pid=$(cat "$PID_FILE" 2>/dev/null || true)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            cmd_watch_stop
+            return 0
+        fi
+    fi
+    st=$(get_state)
+    if [ "$st" = "watching" ] || [ "$st" = "thinking" ]; then
+        cmd_watch_stop
+    else
+        cmd_watch_start "$@"
+    fi
+}
+
+self_test() {
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/awnix-vision-test-XXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    export XDG_RUNTIME_DIR="$tmp/xdg"
+    export XDG_STATE_HOME="$tmp/state"
+    mkdir -p "$XDG_RUNTIME_DIR" "$XDG_STATE_HOME"
+    RUNTIME_DIR="$XDG_RUNTIME_DIR/awnix-vision"
+    PID_FILE="$RUNTIME_DIR/watch.pid"
+    TTS_PID_FILE="$RUNTIME_DIR/tts.pid"
+    STATE_FILE="$RUNTIME_DIR/state"
+    STATE_JSON="$RUNTIME_DIR/state.json"
+    mkdir -p "$RUNTIME_DIR"
+
+    if analyze_img "$tmp/missing.png" "test" >/dev/null 2>&1; then
+        echo "FAIL: missing image accepted" >&2
+        return 1
+    fi
+    plain=$(sanitize_plain_text "**Hello** \`world\`")
+    [ "$plain" = "Hello world" ] || { echo "FAIL: sanitize_plain_text=$plain" >&2; return 1; }
+    sleep 5 </dev/null >/dev/null 2>&1 &
+    tpid=$!
+    printf '%s\n' "$tpid" > "$TTS_PID_FILE"
+    stop_tts
+    [ ! -f "$TTS_PID_FILE" ] || { echo "FAIL: tts.pid not removed" >&2; return 1; }
+    wb=$(emit_waybar)
+    python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["class"]=="ready" and "text" in d and "tooltip" in d' "$wb"
+    echo "SELF-TEST PASS"
+}
+
+usage() {
+    cat <<'EOF'
+usage: awnix-vision [region|full|webcam|ask <img_path> [prompt]|watch-start|watch-stop|watch-toggle|status [--waybar]|--list-verbs|--self-test]
+EOF
+}
+
+case "${1:-status}" in
+    region|full|webcam|ask)
+        cmd_oneshot "$@" ;;
+    watch-start)
+        shift; cmd_watch_start "$@" ;;
+    watch-stop)
+        cmd_watch_stop ;;
+    watch-toggle)
+        shift; cmd_watch_toggle "$@" ;;
+    watch)
+        shift; cmd_watch_toggle "$@" ;;
+    status)
+        [ "${2:-}" = "--waybar" ] && emit_waybar || get_state ;;
+    --waybar)
+        emit_waybar ;;
+    --list-verbs)
+        printf 'region\nfull\nwebcam\nask\nwatch-start\nwatch-stop\nwatch-toggle\nstatus\n--self-test\n' ;;
+    --self-test)
+        self_test ;;
+    --help|-h)
+        usage ;;
+    *)
+        usage >&2
+        exit 2 ;;
+esac

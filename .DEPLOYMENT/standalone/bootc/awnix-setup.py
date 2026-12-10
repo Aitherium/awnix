@@ -48,6 +48,7 @@ except ImportError as _e:  # pragma: no cover - image assembly error
 
 VERBS = [
     "--tty",
+    "--features",
     "--status",
     "--apply-seed",
     "--link",
@@ -839,6 +840,27 @@ def self_test() -> int:  # noqa: C901 - one linear list of assertions
             isinstance(val, dict) and val.get("password") == "",
             "base tty: a key-only admin is still allowed off the airgap profile",
         )
+        # Roles & Features grouping + role:<id> expansion
+        (tmp / "components.lock.json").write_text(
+            json.dumps(
+                {
+                    "components": [
+                        {"id": "awboot", "kind": "wheel", "available": True},
+                        {"id": "awgit", "kind": "wheel", "available": True},
+                        {"id": "awpool", "kind": "wheel", "available": True},
+                        {"id": "awdesk", "kind": "wheel", "available": False},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        rmenu = core.role_menu()
+        rids = {r["id"] for r in rmenu}
+        chk({"fleet", "coding", "inference"}.issubset(rids) and "workstation" not in rids,
+            "features: role_menu exposes only roles with available bricks")
+        resolved, bad = core.expand_roles_and_components(["role:fleet", "awgit", "awpool"])
+        chk(resolved == ["awboot", "awgit", "awpool"] and not bad,
+            "features: expand_roles_and_components resolves role tokens + individual bricks")
     finally:
         core.RUN, core.FETCH, core.GET_JSON, core.which = real_run, real_fetch, real_get, real_which
         os.environ.clear()
@@ -853,6 +875,11 @@ def main(argv: list[str] | None = None) -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument("--tty", action="store_true")
+    ap.add_argument(
+        "--features",
+        action="store_true",
+        help="add/remove optional Roles & Features bricks (works anytime after first boot)",
+    )
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--apply-seed", nargs="?", const="", default=None, metavar="PATH")
@@ -878,6 +905,9 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_validate(a.validate_steps, not a.no_path_check)
     if a.status:
         return cmd_status(a.json)
+    if a.features:
+        from awnix_setup import tty  # noqa: E402
+        return tty.run_features_tui(as_json=a.json)
     if a.link:
         return cmd_link(a.json)
     if a.apply_seed is not None:

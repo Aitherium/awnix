@@ -5,14 +5,49 @@
     "position": "top",
     "height": 30,
     "spacing": 4,
-    "modules-left": ["custom/menu", "hyprland/workspaces"],
+    "modules-left": ["custom/menu", "custom/files", "custom/terminal", "hyprland/workspaces"],
     "modules-center": ["clock"],
-    "modules-right": ["custom/agent", "custom/awsh", "custom/theme", "pulseaudio", "bluetooth", "network", "battery", "tray"],
+    "modules-right": ["custom/vision", "custom/voice", "custom/posture", "custom/agent", "custom/awsh", "custom/clipboard", "custom/theme", "pulseaudio", "bluetooth", "network", "battery", "tray"],
 
     "custom/menu": {
-        "format": "awnix",
-        "tooltip-format": "Every key and action (Super+/)",
-        "on-click": "awnix-keys menu"
+        "format": "\uf30a awnix",
+        "tooltip-format": "Command palette (Alt+Space) \u00b7 Right-click: Radial menu (Ctrl+Alt+Q)",
+        "on-click": "awnix-palette",
+        "on-click-right": "awnix-palette --radial"
+    },
+    "custom/files": {
+        "format": "\udb80\ude4b files",
+        "tooltip-format": "Files (Thunar \u2014 Super+E)",
+        "on-click": "thunar"
+    },
+    "custom/terminal": {
+        "format": "\udb80\udd8d term",
+        "tooltip-format": "Terminal \u2014 Left: bash (Super+Enter) | Right: pwsh (Super+Shift+Enter)",
+        "on-click": "foot",
+        "on-click-right": "foot --app-id=awnix-pwsh --title=pwsh -e pwsh"
+    },
+    "custom/vision": {
+        "exec": "sh -c 'if command -v awnix-vision >/dev/null 2>&1; then awnix-vision status --waybar || printf \"{\\\"text\\\":\\\"\\\",\\\"class\\\":\\\"hidden\\\"}\\n\"; else printf \"{\\\"text\\\":\\\"\udb80\ude08 vision\\\",\\\"tooltip\\\":\\\"Vision & OmniVision (Left: region | Right: OmniVision watch | Middle: full)\\\",\\\"class\\\":\\\"ready\\\"}\\n\"; fi'",
+        "return-type": "json",
+        "interval": 5,
+        "signal": 11,
+        "on-click": "awnix-vision region",
+        "on-click-right": "awnix-vision watch-toggle",
+        "on-click-middle": "awnix-vision full"
+    },
+    "custom/voice": {
+        "exec": "awnix-voice status --waybar",
+        "return-type": "json",
+        "interval": 10,
+        "signal": 10,
+        "on-click": "awnix-voice toggle"
+    },
+    "custom/posture": {
+        "exec": "awnix-posture status --waybar",
+        "return-type": "json",
+        "interval": 15,
+        "signal": 9,
+        "on-click": "awnix-posture pick"
     },
     "custom/agent": {
         "exec": "awnix-agent-status --waybar",
@@ -25,9 +60,15 @@
         "tooltip-format": "Ask the agent -- local model (Super+A)",
         "on-click": "awnix-keys run awsh"
     },
+    "custom/clipboard": {
+        "format": "\uf0ea clip",
+        "tooltip-format": "Clipboard history & scratchpad notes (Left: Super+V | Right: Notes)",
+        "on-click": "awnix-palette --clipboard",
+        "on-click-right": "awnix-palette --notes"
+    },
     "custom/theme": {
         "format": "\uf53f",
-        "tooltip-format": "Theme: click to pick, right-click for the next (Super+T / Super+Shift+T)",
+        "tooltip-format": "Theme: pick or cycle (Super+T / Super+Shift+T)",
         "on-click": "awnix-theme pick",
         "on-click-right": "awnix-theme next"
     },
@@ -42,6 +83,7 @@
     "pulseaudio": {
         "format": "\uf028 {volume}%",
         "format-muted": "\uf6a9 muted",
+        "tooltip-format": "Sound settings (Super+F7)",
         "on-click": "pavucontrol",
         "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"
     },
@@ -49,13 +91,14 @@
         "format": "\uf293",
         "format-disabled": "",
         "format-connected": "\uf293 {num_connections}",
+        "tooltip-format": "Bluetooth devices (Super+F6)",
         "on-click": "blueman-manager"
     },
     "network": {
         "format-wifi": "\uf1eb {essid}",
         "format-ethernet": "\uf6ff wired",
         "format-disconnected": "offline",
-        "tooltip-format": "{ifname} {ipaddr}",
+        "tooltip-format": "{ifname} {ipaddr} (Super+F5)",
         "on-click": "nm-connection-editor"
     },
     "battery": {

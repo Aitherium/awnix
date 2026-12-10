@@ -1,0 +1,144 @@
+#!/bin/sh
+# awnix-idle-suspend -- AC-power & active-SSH idle-suspend guard for swayidle.
+#
+# Prevents plugged-in laptops (AC mains online) or machines with an active SSH /
+# remote-control session from suspending on idle timeout (F59).
+#
+#   awnix-idle-suspend              suspend only if on battery AND no active SSH session
+#   awnix-idle-suspend --check      exit 0 if suspend is allowed, exit 1 if inhibited
+#   awnix-idle-suspend --self-test  run headless AC/battery/SSH guard tests
+set -u
+
+PSU_DIR="${AWNIX_POWER_SUPPLY_DIR:-/sys/class/power_supply}"
+
+on_ac_power_active() {
+    if [ -d "$PSU_DIR" ]; then
+        for d in "$PSU_DIR"/*; do
+            [ -d "$d" ] || continue
+            ptype=""
+            [ -r "$d/type" ] && ptype=$(cat "$d/type" 2>/dev/null || true)
+            case "$ptype" in
+                Mains|USB|USB_PD|USB_C)
+                    online=""
+                    [ -r "$d/online" ] && online=$(cat "$d/online" 2>/dev/null || true)
+                    if [ "$online" = "1" ]; then
+                        return 0
+                    fi
+                    ;;
+            esac
+        done
+    fi
+    if [ "${AWNIX_IDLE_NO_SYS_PROBE:-0}" != "1" ]; then
+        if command -v on_ac_power >/dev/null 2>&1; then
+            if on_ac_power >/dev/null 2>&1; then
+                return 0
+            fi
+        fi
+        if command -v upower >/dev/null 2>&1; then
+            for dev in $(upower -e 2>/dev/null | grep -iE 'line_power|ACAD|AC'); do
+                if upower -i "$dev" 2>/dev/null | grep -qiE 'online:\s*yes'; then
+                    return 0
+                fi
+            done
+        fi
+    fi
+    return 1
+}
+
+ssh_session_active() {
+    if [ "${AWNIX_SSH_ACTIVE:-}" = "1" ]; then
+        return 0
+    fi
+    if [ "${AWNIX_SSH_ACTIVE:-}" = "0" ]; then
+        return 1
+    fi
+    if [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_TTY:-}" ]; then
+        return 0
+    fi
+    if [ "${AWNIX_IDLE_NO_SYS_PROBE:-0}" != "1" ]; then
+        if command -v pgrep >/dev/null 2>&1; then
+            if pgrep -x "sshd-session" >/dev/null 2>&1; then
+                return 0
+            fi
+        fi
+        if command -v ss >/dev/null 2>&1; then
+            if ss -tnH state established '( sport = :22 )' 2>/dev/null | grep -q '.'; then
+                return 0
+            fi
+        fi
+        if command -v who >/dev/null 2>&1; then
+            if who 2>/dev/null | grep -qE '\([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\)|\(.*:.*\)'; then
+                return 0
+            fi
+        fi
+    fi
+    return 1
+}
+
+can_suspend() {
+    if on_ac_power_active; then
+        return 1
+    fi
+    if ssh_session_active; then
+        return 1
+    fi
+    return 0
+}
+
+self_test() {
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/awnix-idle-test-XXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+
+    # 1. AC mains online -> suspend inhibited
+    mkdir -p "$tmp/psu_ac/ACAD"
+    printf 'Mains\n' > "$tmp/psu_ac/ACAD/type"
+    printf '1\n' > "$tmp/psu_ac/ACAD/online"
+    if AWNIX_POWER_SUPPLY_DIR="$tmp/psu_ac" AWNIX_IDLE_NO_SYS_PROBE=1 AWNIX_SSH_ACTIVE=0 \
+        "$0" --check >/dev/null 2>&1; then
+        echo "FAIL: AC online allowed suspend" >&2
+        return 1
+    fi
+
+    # 2. Battery only + no SSH -> suspend allowed
+    mkdir -p "$tmp/psu_bat/ACAD" "$tmp/psu_bat/BAT0"
+    printf 'Mains\n' > "$tmp/psu_bat/ACAD/type"
+    printf '0\n' > "$tmp/psu_bat/ACAD/online"
+    printf 'Battery\n' > "$tmp/psu_bat/BAT0/type"
+    if ! AWNIX_POWER_SUPPLY_DIR="$tmp/psu_bat" AWNIX_IDLE_NO_SYS_PROBE=1 AWNIX_SSH_ACTIVE=0 \
+        "$0" --check >/dev/null 2>&1; then
+        echo "FAIL: battery without SSH blocked suspend" >&2
+        return 1
+    fi
+
+    # 3. Battery + active SSH -> suspend inhibited
+    if AWNIX_POWER_SUPPLY_DIR="$tmp/psu_bat" AWNIX_IDLE_NO_SYS_PROBE=1 AWNIX_SSH_ACTIVE=1 \
+        "$0" --check >/dev/null 2>&1; then
+        echo "FAIL: active SSH allowed suspend" >&2
+        return 1
+    fi
+
+    echo "awnix-idle-suspend self-test: PASS"
+    return 0
+}
+
+case "${1:-}" in
+    --self-test)
+        self_test
+        ;;
+    --check)
+        can_suspend
+        ;;
+    --help|-h)
+        printf 'usage: awnix-idle-suspend [--check|--self-test]\n'
+        ;;
+    "")
+        if can_suspend; then
+            exec systemctl suspend
+        fi
+        exit 0
+        ;;
+    *)
+        printf 'usage: awnix-idle-suspend [--check|--self-test]\n' >&2
+        exit 2
+        ;;
+esac

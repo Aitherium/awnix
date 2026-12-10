@@ -4,6 +4,8 @@
 # then run Hyprland on the vendor config. A broken theme never blocks the login: the
 # session still starts with Hyprland's defaults, and the error is in the journal.
 set -u
+export PATH="/usr/local/bin:/usr/bin:/bin${PATH:+:$PATH}"
+export EDITOR="${EDITOR:-nvim}" VISUAL="${VISUAL:-nvim}"
 cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
 mkdir -p "$cfg/hypr"
 if [ ! -e "$cfg/hypr/awnix-user.conf" ]; then

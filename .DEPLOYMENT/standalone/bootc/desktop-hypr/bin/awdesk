@@ -1,0 +1,28 @@
+#!/bin/sh
+# awdesk -- launch native Linux AitherDesktop (/opt/awdesk) with per-user awnix ports.
+set -u
+
+if [ -r /etc/profile.d/awnix-user-ports.sh ]; then
+    set +u
+    . /etc/profile.d/awnix-user-ports.sh
+    set -u
+fi
+
+export AWDESK_NO_UPDATE=1
+
+desk_bin=""
+for cand in /opt/awdesk/desk /opt/awdesk/AppRun; do
+    if [ -x "$cand" ]; then
+        desk_bin="$cand"
+        break
+    fi
+done
+
+if [ -z "$desk_bin" ]; then
+    echo "awdesk: /opt/awdesk/desk is not installed" >&2
+    exit 1
+fi
+
+# Default to XWayland (x11) so orb-window global positioning and cursor tracking work
+# under Hyprland; override with AWDESK_OZONE_PLATFORM=wayland if desired.
+exec "$desk_bin" --ozone-platform="${AWDESK_OZONE_PLATFORM:-x11}" "$@"

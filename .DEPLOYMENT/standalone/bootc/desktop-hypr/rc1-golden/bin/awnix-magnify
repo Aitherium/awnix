@@ -1,0 +1,862 @@
+#!/usr/bin/env python3
+"""awnix-magnify — Onyx & AitherOS System Magnifying Glass, Loupe & Accessibility Utility.
+
+Hardware-accelerated Hyprland compositor zoom + floating cursor-following Cairo Loupe
+with a non-focus-stealing Aitherium Obsidian HUD pill (GTK4 LayerShell, KeyboardMode.NONE)
+and built-in accessibility / agentic computer-use actions:
+  - Full-Screen GPU Zoom (120fps `cursor:zoom_factor`, 1.25x..6.0x) — click & type normally while zoomed
+  - Cursor Loupe Mode — localized circular magnifying glass following the pointer (click-through)
+  - Read — OCR the zoomed region around cursor and narrate aloud
+  - Copy — OCR the zoomed region straight to Wayland clipboard (wl-copy)
+  - Ask AI — Send the magnified region to Aither Vision / Agent to explain or act on it
+
+CLI:
+  awnix-magnify                 # toggle (2.0x on + HUD, or reset 1.0x & close)
+  awnix-magnify toggle          # same
+  awnix-magnify in              # step zoom up (+HUD)
+  awnix-magnify out             # step zoom down (closes at 1.0x)
+  awnix-magnify set <factor>    # jump directly to zoom factor (e.g. 2.5)
+  awnix-magnify reset           # reset zoom to 1.0x and close HUD/loupe
+  awnix-magnify loupe           # toggle floating cursor-following magnifying glass lens
+  awnix-magnify status          # print JSON status {active, zoom, mode}
+  awnix-magnify --self-test     # verify compositor & tool dependencies
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import math
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+SOCK_PATH = RUNTIME_DIR / "awnix-magnify.sock"
+PID_FILE = RUNTIME_DIR / "awnix-magnify.pid"
+STATE_FILE = RUNTIME_DIR / "awnix-magnify.state.json"
+
+ZOOM_STEPS: List[float] = [1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 6.0]
+CYCLE_STEPS: List[float] = [1.5, 2.0, 3.0, 4.0]
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", str(RUNTIME_DIR))
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr_dir = RUNTIME_DIR / "hypr"
+        if hypr_dir.is_dir():
+            sigs = sorted(
+                (p.name for p in hypr_dir.iterdir() if p.is_dir()),
+                key=lambda n: (hypr_dir / n).stat().st_mtime,
+                reverse=True,
+            )
+            if sigs:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = sigs[0]
+    if not env.get("WAYLAND_DISPLAY"):
+        for cand in ("wayland-1", "wayland-0"):
+            if (RUNTIME_DIR / cand).exists():
+                env["WAYLAND_DISPLAY"] = cand
+                break
+    return env
+
+
+def _hyprctl(*args: str, timeout: float = 1.5) -> str:
+    try:
+        r = subprocess.run(
+            ["hyprctl", *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=_hypr_env(),
+        )
+        return (r.stdout or "").strip()
+    except Exception:
+        return ""
+
+
+def _set_compositor_zoom(factor: float) -> float:
+    clamped = max(1.0, min(8.0, round(float(factor), 2)))
+    _hyprctl("keyword", "cursor:zoom_factor", f"{clamped:.2f}")
+    return clamped
+
+
+def _get_cursor_pos() -> Tuple[int, int]:
+    raw = _hyprctl("cursorpos", timeout=0.4)
+    if "," in raw:
+        try:
+            xs, ys = raw.split(",", 1)
+            return int(xs.strip()), int(ys.strip())
+        except Exception:
+            pass
+    return 960, 540
+
+
+def _get_active_monitor() -> Dict[str, Any]:
+    try:
+        mons = json.loads(_hyprctl("monitors", "-j", timeout=0.8) or "[]")
+        if isinstance(mons, list):
+            for m in mons:
+                if m.get("focused"):
+                    return m
+            if mons:
+                return mons[0]
+    except Exception:
+        pass
+    return {"name": "", "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0}
+
+
+def _write_state(active: bool, zoom: float, mode: str) -> None:
+    try:
+        payload = {
+            "active": bool(active),
+            "zoom": round(float(zoom), 2),
+            "mode": mode,
+            "updated": time.time(),
+        }
+        STATE_FILE.write_text(json.dumps(payload), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _read_state() -> Dict[str, Any]:
+    try:
+        if STATE_FILE.is_file():
+            d = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {"active": False, "zoom": 1.0, "mode": "zoom"}
+
+
+def _osd(title: str, body: str = "") -> None:
+    try:
+        subprocess.Popen(
+            ["notify-send", "-a", "AitherOS Magnify", "-t", "2200", title, body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=_hypr_env(),
+        )
+    except Exception:
+        pass
+
+
+def _capture_cursor_region(radius_x: int = 240, radius_y: int = 135) -> Optional[Path]:
+    """Capture a crisp PNG around the current cursor position for OCR or Vision."""
+    if not shutil.which("grim"):
+        return None
+    cx, cy = _get_cursor_pos()
+    mon = _get_active_monitor()
+    scale = float(mon.get("scale") or 1.0)
+    mx = int(mon.get("x") or 0)
+    my = int(mon.get("y") or 0)
+    mw = max(320, int(round(float(mon.get("width") or 1920) / max(0.5, scale))))
+    mh = max(240, int(round(float(mon.get("height") or 1080) / max(0.5, scale))))
+
+    w = min(mw, radius_x * 2)
+    h = min(mh, radius_y * 2)
+    x = max(mx, min(mx + mw - w, cx - w // 2))
+    y = max(my, min(my + mh - h, cy - h // 2))
+
+    tmp = Path(tempfile.gettempdir()) / f"awnix-magnify-cap-{os.getpid()}.png"
+    try:
+        r = subprocess.run(
+            ["grim", "-g", f"{x},{y} {w}x{h}", str(tmp)],
+            capture_output=True,
+            timeout=2.5,
+            env=_hypr_env(),
+        )
+        if r.returncode == 0 and tmp.is_file():
+            return tmp
+    except Exception:
+        pass
+    return None
+
+
+def _ocr_image(img_path: Path) -> str:
+    if not shutil.which("tesseract"):
+        return ""
+    try:
+        r = subprocess.run(
+            ["tesseract", str(img_path), "stdout", "--psm", "6"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        return " ".join((r.stdout or "").split()).strip()
+    except Exception:
+        return ""
+
+
+def _action_copy_ocr() -> None:
+    def _worker() -> None:
+        img = _capture_cursor_region(280, 160)
+        if not img:
+            _osd("Magnify OCR", "grim capture unavailable")
+            return
+        text = _ocr_image(img)
+        img.unlink(missing_ok=True)
+        if not text:
+            _osd("Magnify OCR", "No readable text found under lens")
+            return
+        if shutil.which("wl-copy"):
+            subprocess.run(["wl-copy"], input=text.encode("utf-8"), timeout=1.5, env=_hypr_env())
+        _osd("Copied Under Lens", text[:140])
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _action_read_ocr() -> None:
+    def _worker() -> None:
+        img = _capture_cursor_region(300, 180)
+        if not img:
+            _osd("Magnify Read", "grim capture unavailable")
+            return
+        text = _ocr_image(img)
+        img.unlink(missing_ok=True)
+        if not text:
+            _osd("Magnify Read", "No readable text found under lens")
+            return
+        _osd("Reading Aloud", text[:140])
+        # Try local Mission Control / Fairy TTS endpoint first, then fallback to espeak-ng/spd-say
+        spoken = False
+        try:
+            import urllib.request
+
+            req = urllib.request.Request(
+                "http://127.0.0.1:9446/api/tts/speak",
+                data=json.dumps({"text": text[:600], "voice": "chatterbox:aither"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                if 200 <= resp.status < 300:
+                    spoken = True
+        except Exception:
+            pass
+        if not spoken:
+            for cmd in (
+                ["spd-say", "-r", "10", text[:500]],
+                ["espeak-ng", text[:500]],
+                ["espeak", text[:500]],
+            ):
+                if shutil.which(cmd[0]):
+                    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    break
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _action_ask_ai() -> None:
+    def _worker() -> None:
+        vision_bin = Path.home() / ".local/bin/awnix-vision"
+        agent_do = Path.home() / ".local/bin/awnix-agent-do"
+        if vision_bin.is_file():
+            subprocess.Popen(
+                [str(vision_bin), "region"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=_hypr_env(),
+            )
+        elif agent_do.is_file():
+            subprocess.Popen(
+                [str(agent_do)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=_hypr_env(),
+            )
+        else:
+            _osd("Ask AI", "awnix-vision not found")
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _step_zoom(current: float, direction: int) -> float:
+    if direction > 0:
+        for z in ZOOM_STEPS:
+            if z > current + 0.05:
+                return z
+        return ZOOM_STEPS[-1]
+    for z in reversed(ZOOM_STEPS):
+        if z < current - 0.05:
+            return z
+    return 1.0
+
+
+def _next_cycle_zoom(current: float) -> float:
+    for z in CYCLE_STEPS:
+        if z > current + 0.05:
+            return z
+    return CYCLE_STEPS[0]
+
+
+def _send_ipc(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(1.5)
+        s.connect(str(SOCK_PATH))
+        s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        data = s.recv(4096).decode("utf-8", errors="replace").strip()
+        s.close()
+        return json.loads(data) if data else {"ok": True}
+    except Exception:
+        return None
+
+
+CSS = b"""
+window, .background {
+    background-color: transparent;
+    background: none;
+}
+.mag-pill {
+    background-color: rgba(7, 8, 11, 0.94);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    border-radius: 12px;
+    padding: 4px 8px;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.72);
+}
+.mag-brand {
+    color: #00E5FF;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.8px;
+    padding: 0 6px 0 4px;
+}
+.mag-sep {
+    background-color: rgba(148, 163, 184, 0.22);
+    min-width: 1px;
+    margin: 4px 3px;
+}
+button.mag-btn {
+    background-color: rgba(17, 21, 30, 0.92);
+    color: #E2E8F0;
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    border-radius: 8px;
+    padding: 4px 9px;
+    min-height: 28px;
+    min-width: 28px;
+    font-family: "Inter", "Sans", sans-serif;
+    font-size: 11px;
+    font-weight: 600;
+}
+button.mag-btn:hover {
+    background-color: rgba(30, 41, 59, 0.96);
+    border-color: rgba(0, 229, 255, 0.65);
+    color: #FFFFFF;
+}
+button.mag-btn.active {
+    background-color: rgba(0, 229, 255, 0.16);
+    border-color: #00E5FF;
+    color: #00E5FF;
+}
+button.mag-btn.zoom-readout {
+    font-family: "JetBrains Mono", monospace;
+    color: #00E5FF;
+    min-width: 52px;
+}
+button.mag-btn.ai-btn {
+    border-color: rgba(167, 139, 250, 0.45);
+    color: #C4B5FD;
+}
+button.mag-btn.ai-btn:hover {
+    background-color: rgba(139, 92, 246, 0.22);
+    border-color: #A78BFA;
+    color: #FFFFFF;
+}
+button.mag-btn.close-btn {
+    color: #94A3B8;
+}
+button.mag-btn.close-btn:hover {
+    background-color: rgba(244, 63, 94, 0.22);
+    border-color: #FB7185;
+    color: #FFE4E6;
+}
+"""
+
+
+def _parse_ppm_p6(data: bytes) -> Optional[Tuple[int, int, bytes]]:
+    """Fast binary PPM (P6) parser for zero-compression grim loupe frames."""
+    if not data.startswith(b"P6"):
+        return None
+    i = 2
+    n = len(data)
+    tokens: List[bytes] = []
+    while len(tokens) < 3 and i < n:
+        while i < n and data[i] in b" \t\r\n":
+            i += 1
+        if i < n and data[i] == ord("#"):
+            while i < n and data[i] != ord("\n"):
+                i += 1
+            continue
+        start = i
+        while i < n and data[i] not in b" \t\r\n":
+            i += 1
+        if i > start:
+            tokens.append(data[start:i])
+    if len(tokens) < 3:
+        return None
+    try:
+        w, h, maxval = int(tokens[0]), int(tokens[1]), int(tokens[2])
+    except ValueError:
+        return None
+    if maxval != 255 or w <= 0 or h <= 0:
+        return None
+    if i < n and data[i] in b" \t\r\n":
+        i += 1
+    rgb = data[i : i + w * h * 3]
+    if len(rgb) < w * h * 3:
+        return None
+    return w, h, rgb
+
+
+def _run_daemon(initial_zoom: float = 2.0, initial_mode: str = "zoom") -> int:
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        try:
+            ctypes.CDLL("libgtk4-layer-shell.so", mode=ctypes.RTLD_GLOBAL)
+        except OSError:
+            pass
+
+    import cairo
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk, Gtk4LayerShell as ls
+
+    if PID_FILE.is_file():
+        try:
+            old_pid = int(PID_FILE.read_text().strip())
+            if old_pid != os.getpid():
+                os.kill(old_pid, signal.SIGTERM)
+                time.sleep(0.12)
+        except Exception:
+            pass
+    PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    SOCK_PATH.unlink(missing_ok=True)
+
+    state: Dict[str, Any] = {
+        "zoom": max(1.25, float(initial_zoom)),
+        "mode": initial_mode if initial_mode in ("zoom", "loupe") else "zoom",
+        "loupe_size": 260,
+        "loupe_surf": None,
+        "loupe_cx": 960,
+        "loupe_cy": 540,
+        "running": True,
+    }
+
+    def _cleanup() -> None:
+        state["running"] = False
+        _set_compositor_zoom(1.0)
+        _write_state(False, 1.0, "zoom")
+        if PID_FILE.is_file() and PID_FILE.read_text().strip() == str(os.getpid()):
+            PID_FILE.unlink(missing_ok=True)
+        SOCK_PATH.unlink(missing_ok=True)
+
+    def _on_signal(_sig: int, _frame: Any) -> None:
+        _cleanup()
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.magnify.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a: Gtk.Application) -> None:
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 100
+        )
+
+        # 1. Floating Non-Focus-Stealing Obsidian HUD Control Pill (bottom-center above MMO Hotbar)
+        hud = Gtk.ApplicationWindow(application=a)
+        hud.set_title("AitherOS Magnify HUD")
+        hud.set_decorated(False)
+        ls.init_for_window(hud)
+        ls.set_namespace(hud, "awnix-magnify-hud")
+        ls.set_layer(hud, ls.Layer.OVERLAY)
+        ls.set_anchor(hud, ls.Edge.BOTTOM, True)
+        ls.set_margin(hud, ls.Edge.BOTTOM, 66)
+        ls.set_exclusive_zone(hud, -1)
+        ls.set_keyboard_mode(hud, ls.KeyboardMode.NONE)
+
+        pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        pill.add_css_class("mag-pill")
+
+        brand = Gtk.Label(label="MAGNIFY")
+        brand.add_css_class("mag-brand")
+        pill.append(brand)
+
+        btn_out = Gtk.Button(label="−")
+        btn_out.add_css_class("mag-btn")
+        btn_out.set_tooltip_text("Zoom Out (Super + -)")
+
+        btn_zoom = Gtk.Button(label=f"{state['zoom']:.1f}×")
+        btn_zoom.add_css_class("mag-btn")
+        btn_zoom.add_css_class("zoom-readout")
+        btn_zoom.set_tooltip_text("Cycle zoom level (1.5× / 2× / 3× / 4×)")
+
+        btn_in = Gtk.Button(label="+")
+        btn_in.add_css_class("mag-btn")
+        btn_in.set_tooltip_text("Zoom In (Super + =)")
+
+        btn_reset = Gtk.Button(label="1×")
+        btn_reset.add_css_class("mag-btn")
+        btn_reset.set_tooltip_text("Reset zoom to 1.0× and close (Super + 0)")
+
+        btn_loupe = Gtk.Button(label="Loupe")
+        btn_loupe.add_css_class("mag-btn")
+        btn_loupe.set_tooltip_text("Toggle floating cursor-following magnifying glass lens")
+
+        btn_read = Gtk.Button(label="Read")
+        btn_read.add_css_class("mag-btn")
+        btn_read.set_tooltip_text("OCR area under cursor and read aloud")
+
+        btn_copy = Gtk.Button(label="Copy")
+        btn_copy.add_css_class("mag-btn")
+        btn_copy.set_tooltip_text("OCR area under cursor to clipboard")
+
+        btn_ai = Gtk.Button(label="Ask AI")
+        btn_ai.add_css_class("mag-btn")
+        btn_ai.add_css_class("ai-btn")
+        btn_ai.set_tooltip_text("Send magnified region to Aither Vision")
+
+        btn_close = Gtk.Button(label="×")
+        btn_close.add_css_class("mag-btn")
+        btn_close.add_css_class("close-btn")
+        btn_close.set_tooltip_text("Close Magnify and reset zoom")
+
+        def _sep() -> Gtk.Box:
+            s = Gtk.Box()
+            s.add_css_class("mag-sep")
+            return s
+
+        for w in (btn_out, btn_zoom, btn_in, btn_reset, _sep(), btn_loupe, _sep(), btn_read, btn_copy, btn_ai, _sep(), btn_close):
+            pill.append(w)
+
+        hud.set_child(pill)
+
+        # 2. Optional Click-Through Cursor Loupe Window (LayerShell OVERLAY, empty input region)
+        loupe_win = Gtk.ApplicationWindow(application=a)
+        loupe_win.set_title("AitherOS Magnify Loupe")
+        loupe_win.set_decorated(False)
+        ls.init_for_window(loupe_win)
+        ls.set_namespace(loupe_win, "awnix-magnify-loupe")
+        ls.set_layer(loupe_win, ls.Layer.OVERLAY)
+        ls.set_anchor(loupe_win, ls.Edge.TOP, True)
+        ls.set_anchor(loupe_win, ls.Edge.LEFT, True)
+        ls.set_exclusive_zone(loupe_win, -1)
+        ls.set_keyboard_mode(loupe_win, ls.KeyboardMode.NONE)
+        lsize = int(state["loupe_size"])
+        loupe_win.set_default_size(lsize, lsize)
+        loupe_win.set_size_request(lsize, lsize)
+
+        loupe_area = Gtk.DrawingArea()
+        loupe_area.set_size_request(lsize, lsize)
+        loupe_area.set_can_target(False)
+
+        def _draw_loupe(_area: Gtk.DrawingArea, cr: cairo.Context, w: int, h: int) -> None:
+            cr.set_operator(cairo.OPERATOR_SOURCE)
+            cr.set_source_rgba(0, 0, 0, 0)
+            cr.paint()
+            cr.set_operator(cairo.OPERATOR_OVER)
+
+            r = min(w, h) / 2.0 - 4.0
+            cx_l, cy_l = w / 2.0, h / 2.0
+
+            # Clip to circular lens
+            cr.save()
+            cr.arc(cx_l, cy_l, r, 0, math.tau)
+            cr.clip()
+
+            cr.set_source_rgba(0.03, 0.04, 0.06, 0.96)
+            cr.paint()
+
+            surf = state.get("loupe_surf")
+            if surf is not None:
+                sw = surf.get_width()
+                sh = surf.get_height()
+                if sw > 0 and sh > 0:
+                    cr.save()
+                    cr.scale(w / float(sw), h / float(sh))
+                    cr.set_source_surface(surf, 0, 0)
+                    cr.get_source().set_filter(cairo.FILTER_BILINEAR)
+                    cr.paint()
+                    cr.restore()
+
+            # Subtle precision crosshair at lens center
+            cr.set_source_rgba(0.0, 0.90, 1.0, 0.45)
+            cr.set_line_width(1.0)
+            cr.move_to(cx_l - 10, cy_l)
+            cr.line_to(cx_l + 10, cy_l)
+            cr.move_to(cx_l, cy_l - 10)
+            cr.line_to(cx_l, cy_l + 10)
+            cr.stroke()
+            cr.restore()
+
+            # Crisp Obsidian + Cyan bezel ring
+            cr.arc(cx_l, cy_l, r, 0, math.tau)
+            cr.set_source_rgba(0.0, 0.90, 1.0, 0.85)
+            cr.set_line_width(2.0)
+            cr.stroke()
+
+            cr.arc(cx_l, cy_l, r + 2.0, 0, math.tau)
+            cr.set_source_rgba(0.03, 0.04, 0.06, 0.90)
+            cr.set_line_width(2.0)
+            cr.stroke()
+
+        loupe_area.set_draw_func(_draw_loupe)
+        loupe_win.set_child(loupe_area)
+
+        def _make_loupe_clickthrough() -> bool:
+            surf = loupe_win.get_surface()
+            if surf is not None:
+                surf.set_input_region(cairo.Region())
+                return False
+            return True
+
+        def _apply_mode() -> None:
+            z = float(state["zoom"])
+            mode = str(state["mode"])
+            btn_zoom.set_label(f"{z:.2g}×")
+            if mode == "loupe":
+                _set_compositor_zoom(1.0)
+                btn_loupe.add_css_class("active")
+                loupe_win.set_visible(True)
+                GLib.idle_add(_make_loupe_clickthrough)
+            else:
+                loupe_win.set_visible(False)
+                btn_loupe.remove_css_class("active")
+                _set_compositor_zoom(z)
+            _write_state(True, z, mode)
+
+        def _quit_clean() -> None:
+            _cleanup()
+            a.quit()
+
+        def _set_zoom(new_z: float) -> None:
+            if new_z <= 1.02:
+                _quit_clean()
+                return
+            state["zoom"] = max(1.25, min(6.0, round(float(new_z), 2)))
+            _apply_mode()
+
+        btn_out.connect("clicked", lambda *_: _set_zoom(_step_zoom(state["zoom"], -1)))
+        btn_in.connect("clicked", lambda *_: _set_zoom(_step_zoom(state["zoom"], +1)))
+        btn_zoom.connect("clicked", lambda *_: _set_zoom(_next_cycle_zoom(state["zoom"])))
+        btn_reset.connect("clicked", lambda *_: _quit_clean())
+        btn_close.connect("clicked", lambda *_: _quit_clean())
+        btn_read.connect("clicked", lambda *_: _action_read_ocr())
+        btn_copy.connect("clicked", lambda *_: _action_copy_ocr())
+        btn_ai.connect("clicked", lambda *_: _action_ask_ai())
+
+        def _toggle_loupe(*_args: Any) -> None:
+            state["mode"] = "zoom" if state["mode"] == "loupe" else "loupe"
+            _apply_mode()
+
+        btn_loupe.connect("clicked", _toggle_loupe)
+
+        # Background loupe frame grabber (runs only when mode == "loupe")
+        def _loupe_worker() -> None:
+            has_grim = bool(shutil.which("grim"))
+            while state["running"]:
+                if state["mode"] != "loupe" or not has_grim:
+                    time.sleep(0.18)
+                    continue
+                try:
+                    cx, cy = _get_cursor_pos()
+                    mon = _get_active_monitor()
+                    scale = float(mon.get("scale") or 1.0)
+                    mx = int(mon.get("x") or 0)
+                    my = int(mon.get("y") or 0)
+                    mw = max(320, int(round(float(mon.get("width") or 1920) / max(0.5, scale))))
+                    mh = max(240, int(round(float(mon.get("height") or 1080) / max(0.5, scale))))
+
+                    z = max(1.25, float(state["zoom"]))
+                    cap_w = max(48, int(round(lsize / z)))
+                    cap_h = max(48, int(round(lsize / z)))
+                    gx = max(mx, min(mx + mw - cap_w, cx - cap_w // 2))
+                    gy = max(my, min(my + mh - cap_h, cy - cap_h // 2))
+
+                    # Position loupe offset slightly so it doesn't capture itself
+                    lx = cx - mx + 26
+                    ly = cy - my - lsize - 18
+                    if lx + lsize > mw - 12:
+                        lx = max(12, cx - mx - lsize - 26)
+                    if ly < 12:
+                        ly = min(mh - lsize - 80, cy - my + 26)
+
+                    r = subprocess.run(
+                        ["grim", "-g", f"{gx},{gy} {cap_w}x{cap_h}", "-t", "ppm", "-"],
+                        capture_output=True,
+                        timeout=0.5,
+                        env=_hypr_env(),
+                    )
+                    if r.returncode == 0 and r.stdout:
+                        parsed = _parse_ppm_p6(r.stdout)
+                        if parsed:
+                            pw, ph, rgb = parsed
+                            # Convert RGB24 -> Cairo ARGB32 (BGRA little-endian)
+                            buf = bytearray(pw * ph * 4)
+                            buf[0::4] = rgb[2::3]
+                            buf[1::4] = rgb[1::3]
+                            buf[2::4] = rgb[0::3]
+                            buf[3::4] = b"\xff" * (pw * ph)
+                            surf = cairo.ImageSurface.create_for_data(buf, cairo.FORMAT_ARGB32, pw, ph, pw * 4)
+
+                            def _ui_update(s=surf, x=int(lx), y=int(ly)) -> bool:
+                                state["loupe_surf"] = s
+                                ls.set_margin(loupe_win, ls.Edge.LEFT, max(0, x))
+                                ls.set_margin(loupe_win, ls.Edge.TOP, max(0, y))
+                                loupe_area.queue_draw()
+                                return False
+
+                            GLib.idle_add(_ui_update)
+                except Exception:
+                    pass
+                time.sleep(0.055)
+
+        threading.Thread(target=_loupe_worker, daemon=True).start()
+
+        # IPC server for instant CLI / keybind / hotbar control
+        def _handle_ipc(cmd: Dict[str, Any]) -> Dict[str, Any]:
+            act = str(cmd.get("action") or "status").lower()
+            if act in ("toggle", "reset", "off", "close"):
+                _quit_clean()
+                return {"ok": True, "active": False, "zoom": 1.0, "mode": "zoom"}
+            if act == "in":
+                _set_zoom(_step_zoom(state["zoom"], +1))
+            elif act == "out":
+                _set_zoom(_step_zoom(state["zoom"], -1))
+            elif act == "set":
+                try:
+                    _set_zoom(float(cmd.get("value") or 2.0))
+                except ValueError:
+                    pass
+            elif act == "loupe":
+                _toggle_loupe()
+            elif act == "read":
+                _action_read_ocr()
+            elif act == "copy":
+                _action_copy_ocr()
+            return {"ok": True, "active": True, "zoom": state["zoom"], "mode": state["mode"]}
+
+        def _ipc_server() -> None:
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(SOCK_PATH))
+            srv.listen(6)
+            while state["running"]:
+                try:
+                    conn, _ = srv.accept()
+                    raw = conn.recv(2048).decode("utf-8", errors="replace").strip()
+                    cmd = json.loads(raw) if raw else {"action": "status"}
+                    done = threading.Event()
+                    box: Dict[str, Any] = {}
+
+                    def _on_main() -> bool:
+                        box["res"] = _handle_ipc(cmd)
+                        done.set()
+                        return False
+
+                    GLib.idle_add(_on_main)
+                    done.wait(timeout=1.2)
+                    conn.sendall((json.dumps(box.get("res", {"ok": True})) + "\n").encode("utf-8"))
+                    conn.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_ipc_server, daemon=True).start()
+
+        _apply_mode()
+        hud.present()
+        if state["mode"] == "loupe":
+            loupe_win.present()
+            GLib.timeout_add(80, _make_loupe_clickthrough)
+
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    finally:
+        _cleanup()
+    return 0
+
+
+def _self_test() -> int:
+    opt = _hyprctl("getoption", "cursor:zoom_factor")
+    info = {
+        "ok": True,
+        "hypr_zoom_option": bool(opt),
+        "grim": bool(shutil.which("grim")),
+        "tesseract": bool(shutil.which("tesseract")),
+        "wl_copy": bool(shutil.which("wl-copy")),
+        "state": _read_state(),
+    }
+    print(json.dumps(info))
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    act = (argv[1] if len(argv) > 1 else "toggle").strip().lower()
+    if act == "--self-test":
+        return _self_test()
+    if act == "status":
+        res = _send_ipc({"action": "status"})
+        if res is None:
+            st = _read_state()
+            st["active"] = False
+            st["zoom"] = 1.0
+            print(json.dumps(st))
+        else:
+            print(json.dumps(res))
+        return 0
+
+    # If daemon is already running, route via IPC
+    payload: Dict[str, Any] = {"action": act}
+    if len(argv) > 2:
+        payload["value"] = argv[2]
+    res = _send_ipc(payload)
+    if res is not None:
+        print(json.dumps(res))
+        return 0
+
+    # No daemon running yet
+    if act in ("reset", "off", "close", "out"):
+        _set_compositor_zoom(1.0)
+        _write_state(False, 1.0, "zoom")
+        print(json.dumps({"ok": True, "active": False, "zoom": 1.0, "mode": "zoom"}))
+        return 0
+
+    if act == "loupe":
+        return _run_daemon(initial_zoom=2.0, initial_mode="loupe")
+    if act == "set" and len(argv) > 2:
+        try:
+            z = float(argv[2])
+        except ValueError:
+            z = 2.0
+        if z <= 1.02:
+            _set_compositor_zoom(1.0)
+            _write_state(False, 1.0, "zoom")
+            return 0
+        return _run_daemon(initial_zoom=z, initial_mode="zoom")
+    if act == "in":
+        return _run_daemon(initial_zoom=1.5, initial_mode="zoom")
+    return _run_daemon(initial_zoom=2.0, initial_mode="zoom")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

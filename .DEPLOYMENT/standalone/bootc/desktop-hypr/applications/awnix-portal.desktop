@@ -2,8 +2,8 @@
 Type=Application
 Name=Aitherium portal
 GenericName=Aitherium (web)
-Comment=Opens aitherium.com in Firefox -- a hosted link, nothing of it is on this machine
-Exec=firefox --new-window https://aitherium.com
+Comment=Opens aitherium.com in your configured browser -- a hosted link, nothing of it is on this machine
+Exec=awnix-browser https://aitherium.com
 Icon=web-browser
 Categories=Network;WebBrowser;
 Keywords=aitherium;portal;account;web;

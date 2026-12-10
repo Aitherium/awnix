@@ -1,0 +1,15 @@
+[Unit]
+Description=AitherOS Adaptive Executive Assistant Daemon (aither-execd)
+After=graphical-session.target awnix-contextd.service
+Wants=awnix-contextd.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/awnix-execd --serve
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+Environment=AWNIX_CONTEXTD_URL=http://127.0.0.1:9447
+
+[Install]
+WantedBy=default.target

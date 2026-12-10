@@ -66,6 +66,11 @@ ENV_KEYS: Tuple[Tuple[str, str], ...] = (
     ("AITHER_MCP_URL", "mcp_url"),
     ("AITHER_IDENTITY_URL", "identity_url"),
     ("AITHER_HARNESS_URL", "harness_url"),
+    ("ADK_DAEMON_URL", "adk_daemon_url"),
+    ("AITHER_ADK_URL", "aither_adk_url"),
+    ("AWNIX_AGENT_PORT", "awnix_agent_port"),
+    ("AWNIX_HARNESS_PORT", "awnix_harness_port"),
+    ("AWNIX_MODEL_PORT", "awnix_model_port"),
 )
 
 #: Keys whose value is a URL awsh (or the agent it starts) would dial.
@@ -180,6 +185,70 @@ def url_port(url: str, default: int) -> int:
         return default
 
 
+def _valid_port(raw: Optional[str]) -> Optional[int]:
+    try:
+        p = int((raw or "").strip())
+        return p if 1 <= p <= 65535 else None
+    except ValueError:
+        return None
+
+
+def _resolve_llm_url(values: Dict[str, str]) -> str:
+    explicit = (values.get("llm_url") or "").strip().rstrip("/")
+    if explicit:
+        return explicit
+    port = _valid_port(values.get("awnix_model_port"))
+    if port is not None:
+        return "http://127.0.0.1:%d/v1" % port
+    return DEFAULT_LLM_URL
+
+
+def _resolve_harness_url(values: Dict[str, str]) -> str:
+    explicit = (values.get("harness_url") or "").strip().rstrip("/")
+    if explicit:
+        return explicit
+    port = _valid_port(values.get("awnix_harness_port"))
+    if port is not None:
+        return "http://127.0.0.1:%d" % port
+    return DEFAULT_HARNESS_URL
+
+
+def _read_daemon_json_url(home: Path) -> Optional[str]:
+    try:
+        data = json.loads((home / ".aither" / "daemon.json").read_text(encoding="utf-8"))
+        url = str((data or {}).get("url") or "").strip().rstrip("/")
+        if url and is_loopback_url(url):
+            return url
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def _resolve_agent_url(
+    values: Dict[str, str],
+    home: Path,
+    listeners: Optional[List[Tuple[str, int]]] = None,
+) -> str:
+    for key in ("adk_daemon_url", "aither_adk_url"):
+        val = (values.get(key) or "").strip().rstrip("/")
+        if val:
+            return val
+    api_val = (values.get("api_url") or "").strip().rstrip("/")
+    if api_val and is_loopback_url(api_val):
+        return api_val
+    port = _valid_port(values.get("awnix_agent_port"))
+    if port is not None:
+        return "http://127.0.0.1:%d" % port
+    published = _read_daemon_json_url(home)
+    if published:
+        if listeners is None:
+            return published
+        pub_port = url_port(published, 9001)
+        if _bind_of(listeners, pub_port):
+            return published
+    return DEFAULT_AGENT_URL
+
+
 # ---------------------------------------------------------------------------
 # probes (injectable so the doctor itself is pure)
 # ---------------------------------------------------------------------------
@@ -279,7 +348,7 @@ def run_doctor(cfg: dict,
            "every configured url is loopback" if not bad else
            "non-loopback url(s) configured: " + "; ".join(bad))
 
-    llm_url = (values.get("llm_url") or DEFAULT_LLM_URL).rstrip("/")
+    llm_url = _resolve_llm_url(values)
     model = None
     if not is_loopback_url(llm_url):
         _check(checks, "local-llm", False, "llm_url %s is not loopback; not dialed" % llm_url)
@@ -298,7 +367,7 @@ def run_doctor(cfg: dict,
             else:
                 _check(checks, "local-llm", False, "%s/models lists no model" % llm_url)
 
-    harness_url = (values.get("harness_url") or DEFAULT_HARNESS_URL).rstrip("/")
+    harness_url = _resolve_harness_url(values)
     hport = url_port(harness_url, 8362)
     binds = _bind_of(listeners, hport)
     harness_bind = None
@@ -322,7 +391,9 @@ def run_doctor(cfg: dict,
     else:
         _check(checks, "harness-health", False, "harness_url %s is not loopback" % harness_url)
 
-    agent_binds = _bind_of(listeners, url_port(DEFAULT_AGENT_URL, 9001))
+    agent_url = _resolve_agent_url(values, home, listeners)
+    aport = url_port(agent_url, 9001)
+    agent_binds = _bind_of(listeners, aport)
     agent_bind = ",".join(agent_binds) if agent_binds else None
     if agent_binds:
         loop = all(is_loopback_host(b.rsplit(":", 1)[0]) for b in agent_binds)
@@ -331,7 +402,7 @@ def run_doctor(cfg: dict,
                "agent bound %s: not loopback-only" % agent_bind)
     else:
         _check(checks, "agent-bind", None,
-               "agent daemon :9001 not listening (advisory)", required=False)
+               "agent daemon :%d not listening (advisory)" % aport, required=False)
 
     token = home / ".aither" / "harness_token"
     if not token.is_file():
@@ -383,6 +454,26 @@ def _write_private(path: Path, text: str, exclusive: bool) -> bool:
     return True
 
 
+def _is_signed_in(home: Path) -> bool:
+    try:
+        doc = json.loads((home / ".aither" / "config.json").read_text(encoding="utf-8"))
+        return isinstance(doc, dict) and bool(str(doc.get("api_key") or "").strip())
+    except (OSError, ValueError):
+        return False
+
+
+def _is_airgap(home: Path) -> bool:
+    if (os.environ.get("AWNIX_POSTURE") or "").strip().lower() == "airgap":
+        return True
+    for cand in (home / ".config" / "awnix" / "posture", Path("/etc/awnix/posture")):
+        try:
+            if cand.is_file() and cand.read_text(encoding="utf-8").strip().lower() == "airgap":
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def first_run(cfg: dict, home: Optional[Path] = None) -> dict:
     home = _home() if home is None else home
     adir = home / ".aither"
@@ -394,7 +485,7 @@ def first_run(cfg: dict, home: Optional[Path] = None) -> dict:
     minted = False
     if not token.exists():
         minted = _write_private(token, secrets.token_urlsafe(32) + "\n", exclusive=True)
-    llm_url = (cfg["values"].get("llm_url") or DEFAULT_LLM_URL).rstrip("/")
+    llm_url = _resolve_llm_url(cfg["values"])
     offline = is_offline(cfg["values"])
     env_lines = ["# written by awnix awsh first-run from the awsh config layers; do not edit"]
     refused = None
@@ -407,7 +498,9 @@ def first_run(cfg: dict, home: Optional[Path] = None) -> dict:
     else:
         env_lines += ["AITHER_LLM_BASE_URL=%s" % llm_url,
                       "AITHER_LOCAL_LLM_URL=%s" % re.sub(r"/v1$", "", llm_url)]
-    if offline:
+    if _is_signed_in(home) and not _is_airgap(home):
+        env_lines.append("AITHER_OFFLINE=0")
+    elif offline:
         env_lines.append("AITHER_OFFLINE=1")
     env_file = adir / "awsh-agent.env"
     new_text = "\n".join(env_lines) + "\n"
@@ -442,9 +535,9 @@ def status(cfg: dict, home: Optional[Path] = None) -> dict:
     return {
         "schema": 1,
         "offline": is_offline(v),
-        "llm_url": v.get("llm_url") or DEFAULT_LLM_URL,
-        "harness_url": v.get("harness_url") or DEFAULT_HARNESS_URL,
-        "api_url": v.get("api_url") or DEFAULT_AGENT_URL,
+        "llm_url": _resolve_llm_url(v),
+        "harness_url": _resolve_harness_url(v),
+        "api_url": _resolve_agent_url(v, home),
         "token_present": (home / ".aither" / "harness_token").is_file(),
         "units": {u: unit_state(u) for u in ("awsh-harness.service", "awsh-agent.service")},
     }
@@ -552,6 +645,27 @@ def self_test() -> int:
             failures.append("tcp v4 decode wrong")
         if _decode_v6("00000000000000000000000001000000") != "::1":
             failures.append("tcp v6 decode wrong")
+
+        # F10: per-user awnix port env vars & ~/.aither/daemon.json resolution
+        per_user_cfg = load_layers(
+            root, home,
+            {"AWNIX_MODEL_PORT": str(port), "AWNIX_HARNESS_PORT": str(port), "AWNIX_AGENT_PORT": "10001"},
+        )
+        per_user_doc = run_doctor(per_user_cfg, listeners=[("127.0.0.1", port), ("127.0.0.1", 10001)], home=home)
+        if per_user_doc["verdict"] != "pass" or per_user_doc["agent_bind"] != "127.0.0.1:10001":
+            failures.append("AWNIX_AGENT_PORT=10001 not honored by run_doctor: %s" % json.dumps(per_user_doc))
+        per_user_st = status(per_user_cfg, home=home)
+        if per_user_st["api_url"] != "http://127.0.0.1:10001" or per_user_st["llm_url"] != "http://127.0.0.1:%d/v1" % port:
+            failures.append("per-user ports not reflected in status(): %r" % per_user_st)
+
+        (home / ".aither/daemon.json").write_text(json.dumps({"url": "http://127.0.0.1:10001"}), encoding="utf-8")
+        djson_cfg = load_layers(root, home, {})
+        djson_doc = run_doctor(djson_cfg, listeners=[("127.0.0.1", port), ("127.0.0.1", 10001)], home=home)
+        if djson_doc["agent_bind"] != "127.0.0.1:10001":
+            failures.append("daemon.json :10001 not picked up by run_doctor: %s" % json.dumps(djson_doc))
+        if status(djson_cfg, home=home)["api_url"] != "http://127.0.0.1:10001":
+            failures.append("daemon.json :10001 not picked up by status()")
+        (home / ".aither/daemon.json").unlink()
     finally:
         srv.shutdown()
         srv.server_close()

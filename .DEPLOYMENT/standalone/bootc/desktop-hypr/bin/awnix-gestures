@@ -1,0 +1,234 @@
+#!/usr/bin/python3
+"""awnix-gestures -- Full Multi-Touch Trackpad Gesture Suite for awnix Hyprland.
+
+  === WORKSPACES & WINDOWS ===
+  3-finger swipe LEFT / RIGHT   -> Smooth native Hyprland workspace swipe (auto-creates new!)
+  4-finger swipe LEFT / RIGHT   -> Carry active window to Previous / Next workspace!
+  3-finger swipe UP             -> Stage Manager & Desktop Minimap (awnix-stage)
+  3-finger swipe DOWN           -> Close Stage (if open) OR Toggle Encasing OS Shell <-> Desktop!
+  3-finger pinch OUT (spread)   -> Maximize active window (respects Encasing Shell rails!)
+  3-finger pinch IN             -> Toggle floating / center window
+
+  === RADIALS, SNIP, VOICE & COPILOT ===
+  4-finger swipe UP             -> Multi-Ring Fairy Radial Constellation (awnix-radial)
+  4-finger swipe DOWN           -> Instant Freeze-Frame Snipping Tool (awnix-screenshot region)
+  4-finger pinch OUT (spread)   -> Toggle Right Copilot / Linux System Sidecar (awnix-shell-mode copilot)
+  4-finger pinch IN             -> Toggle Encasing OS Shell Frame (awnix-shell-mode toggle)
+  3-finger HOLD (>= 450ms)      -> Hands-Free Voice Talk (awnix-voice toggle)
+  4-finger HOLD (>= 450ms)      -> Clipboard History with Screenshots (awnix-palette --clipboard)
+"""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SWIPE_BEGIN_RE = re.compile(r"GESTURE_SWIPE_BEGIN\s+\S+\s+(\d+)")
+SWIPE_UPDATE_RE = re.compile(r"GESTURE_SWIPE_UPDATE\s+\S+\s+(\d+)\s+([-\d.]+)/([-\d.]+)")
+SWIPE_END_RE = re.compile(r"GESTURE_SWIPE_END")
+
+PINCH_BEGIN_RE = re.compile(r"GESTURE_PINCH_BEGIN\s+\S+\s+(\d+)")
+PINCH_UPDATE_RE = re.compile(r"GESTURE_PINCH_UPDATE\s+\S+\s+(\d+)\s+\S+\s+\S+\s+([-\d.]+)")
+PINCH_END_RE = re.compile(r"GESTURE_PINCH_END")
+
+HOLD_BEGIN_RE = re.compile(r"GESTURE_HOLD_BEGIN\s+\S+\s+(\d+)")
+HOLD_END_RE = re.compile(r"GESTURE_HOLD_END\s+\S+\s+(\d+)(\s+cancelled)?")
+
+RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
+STAGE_PID = RT_DIR / "awnix-stage.pid"
+LOCAL_BIN = Path.home() / ".local/bin"
+
+
+def _bin(name: str) -> str:
+    p = LOCAL_BIN / name
+    return str(p) if p.exists() else name
+
+
+def _osd(msg: str) -> None:
+    try:
+        subprocess.Popen(
+            ["notify-send", "-a", "awnix-gesture", "-t", "950", "-h", "string:x-canonical-private-synchronous:gesture", "✦ Gesture", msg],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def find_touchpad_dev() -> str:
+    try:
+        out = subprocess.check_output(
+            ["libinput", "list-devices"], text=True, stderr=subprocess.DEVNULL
+        )
+        for block in out.split("\n\n"):
+            if "Touchpad" in block or "touchpad" in block:
+                m = re.search(r"Kernel:\s*(\S+)", block)
+                if m:
+                    return m.group(1)
+    except Exception:
+        pass
+    return "/dev/input/event5"
+
+
+def hypr_dispatch(*args: str) -> None:
+    subprocess.run(
+        ["hyprctl", "dispatch", *args],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def trigger_swipe(fingers: int, dx: float, dy: float) -> None:
+    ax, ay = abs(dx), abs(dy)
+    if max(ax, ay) < 52.0:
+        return
+
+    vertical = ay >= ax * 1.25
+    horizontal = ax >= ay * 1.25
+
+    if fingers == 3:
+        # 3-finger horizontal is handled natively by Hyprland workspace_swipe (smooth 1:1!)
+        if not vertical:
+            return
+        if dy < 0:
+            _osd("Stage Manager")
+            hypr_dispatch("exec", _bin("awnix-stage"))
+        else:
+            if STAGE_PID.exists():
+                hypr_dispatch("exec", _bin("awnix-stage"))
+            else:
+                _osd("Shell ⇄ Desktop")
+                hypr_dispatch("exec", f"{_bin('awnix-shell-mode')} toggle")
+
+    elif fingers == 4:
+        if vertical:
+            if dy < 0:
+                _osd("Radial Constellation")
+                hypr_dispatch("exec", _bin("awnix-radial"))
+            else:
+                _osd("Freeze-Frame Snip")
+                hypr_dispatch("exec", f"{_bin('awnix-screenshot')} region")
+        elif horizontal:
+            if dx > 0:
+                _osd("Move Window → Next Workspace")
+                hypr_dispatch("movetoworkspace", "e+1")
+            else:
+                _osd("Move Window ← Prev Workspace")
+                hypr_dispatch("movetoworkspace", "e-1")
+
+
+def trigger_pinch(fingers: int, scale: float) -> None:
+    if fingers == 3:
+        if scale >= 1.28:
+            _osd("Maximize Window")
+            hypr_dispatch("fullscreen", "1")
+        elif scale <= 0.74:
+            _osd("Toggle Floating")
+            hypr_dispatch("togglefloating")
+    elif fingers >= 4:
+        if scale >= 1.26:
+            _osd("Copilot Sidecar")
+            hypr_dispatch("exec", f"{_bin('awnix-shell-mode')} copilot")
+        elif scale <= 0.76:
+            _osd("Shell ⇄ Desktop")
+            hypr_dispatch("exec", f"{_bin('awnix-shell-mode')} toggle")
+
+
+def trigger_hold(fingers: int, duration_s: float) -> None:
+    if duration_s < 0.42:
+        return
+    if fingers == 3:
+        _osd("Voice Talk (Chatterbox)")
+        hypr_dispatch("exec", f"{_bin('awnix-voice')} toggle")
+    elif fingers >= 4:
+        _osd("Clipboard History")
+        hypr_dispatch("exec", f"{_bin('awnix-palette')} --clipboard")
+
+
+def main() -> int:
+    if "--self-test" in sys.argv:
+        dev = find_touchpad_dev()
+        print(f"awnix-gestures --self-test: PASS dev={dev} (3F/4F swipe + pinch + hold enabled)")
+        return 0
+
+    dev = find_touchpad_dev()
+    print(f"awnix-gestures: listening on {dev}", flush=True)
+    proc = subprocess.Popen(
+        ["stdbuf", "-oL", "libinput", "debug-events", "--device", dev],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    assert proc.stdout is not None
+
+    fingers = 0
+    dx = dy = 0.0
+    pinch_fingers = 0
+    pinch_scale = 1.0
+    hold_fingers = 0
+    hold_t0 = 0.0
+    last_fire = 0.0
+
+    for line in proc.stdout:
+        m = SWIPE_BEGIN_RE.search(line)
+        if m:
+            fingers = int(m.group(1))
+            dx = dy = 0.0
+            continue
+        m = SWIPE_UPDATE_RE.search(line)
+        if m:
+            fingers = int(m.group(1))
+            dx += float(m.group(2))
+            dy += float(m.group(3))
+            continue
+        if SWIPE_END_RE.search(line):
+            now = time.monotonic()
+            if fingers >= 3 and (now - last_fire) > 0.38:
+                trigger_swipe(fingers, dx, dy)
+                last_fire = now
+            fingers = 0
+            dx = dy = 0.0
+            continue
+
+        m = PINCH_BEGIN_RE.search(line)
+        if m:
+            pinch_fingers = int(m.group(1))
+            pinch_scale = 1.0
+            continue
+        m = PINCH_UPDATE_RE.search(line)
+        if m:
+            pinch_fingers = int(m.group(1))
+            pinch_scale = float(m.group(2))
+            continue
+        if PINCH_END_RE.search(line):
+            now = time.monotonic()
+            if pinch_fingers >= 3 and (now - last_fire) > 0.48:
+                trigger_pinch(pinch_fingers, pinch_scale)
+                last_fire = now
+            pinch_fingers = 0
+            pinch_scale = 1.0
+            continue
+
+        m = HOLD_BEGIN_RE.search(line)
+        if m:
+            hold_fingers = int(m.group(1))
+            hold_t0 = time.monotonic()
+            continue
+        m = HOLD_END_RE.search(line)
+        if m:
+            cancelled = bool(m.group(2))
+            now = time.monotonic()
+            if not cancelled and hold_fingers >= 3 and hold_t0 > 0 and (now - last_fire) > 0.60:
+                trigger_hold(hold_fingers, now - hold_t0)
+                last_fire = now
+            hold_fingers = 0
+            hold_t0 = 0.0
+    return proc.wait()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

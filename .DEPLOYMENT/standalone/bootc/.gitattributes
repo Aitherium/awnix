@@ -29,9 +29,14 @@ docs/man/awnix-renewal.8.md text eol=lf
 awnix-backup.tmpfiles.conf text eol=lf
 backup.d/*.json text eol=lf
 docs/man/awnix-backup.8.md text eol=lf
-# Every awnix-mesh* file ships into the image (a unit, a zone, a dispatcher hook, the CLI).
-# A CRLF checkout of any of them is a unit or hook that cannot parse or start on the box.
+# Every awnix-mesh* / awnix-enroll* / awnix-reconcile* / beacon / NM hairpin file ships
+# into the image (units, zones, dispatcher hooks, CLIs). A CRLF checkout of any of them
+# is a unit or hook that cannot parse or start on the box.
 awnix-mesh* text eol=lf
+awnix-enroll* text eol=lf
+awnix-reconcile* text eol=lf
+aither-beacon-refresh.* text eol=lf
+95-aither-hs-lan text eol=lf
 # awnix wheelhouse files ship into images byte-for-byte: a CRLF pip.conf or lock
 # breaks configparser/pip parsing on the box and test_shipped_scripts_have_no_cr
 # on an autocrlf=true Windows checkout.

@@ -1,0 +1,13 @@
+[Unit]
+Description=awnix Top Open-Windows Taskbar (Waybar Row 2)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/pkill -f "^/usr/bin/waybar -c .*/waybar-taskbar-top\\.jsonc"
+ExecStart=/usr/bin/waybar -c %h/.config/waybar/waybar-taskbar-top.jsonc -s %h/.config/waybar/waybar-taskbar-top.css
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

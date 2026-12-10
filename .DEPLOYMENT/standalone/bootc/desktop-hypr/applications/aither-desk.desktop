@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=AitherDesktop
+GenericName=Desktop companion
+Comment=Native AitherDesktop companion with fairies, quick menu, and decision cards
+Exec=/usr/bin/awdesk %U
+Icon=aither-desk
+Terminal=false
+Categories=Utility;Network;
+MimeType=x-scheme-handler/desk;
+StartupWMClass=Desk
+StartupNotify=true

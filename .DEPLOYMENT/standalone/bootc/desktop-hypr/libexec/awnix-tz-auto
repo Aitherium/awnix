@@ -1,0 +1,112 @@
+#!/usr/bin/python3.11
+"""Automatic non-blocking timezone detection on first online boot."""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+ZONEINFO_DIR = Path("/usr/share/zoneinfo")
+STATE_DIR = Path("/var/lib/awnix")
+DONE_FILE = STATE_DIR / "tz-auto.done"
+FALLBACK_FILE = STATE_DIR / "tz-auto.fallback"
+TZ_RE = re.compile(r"^[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+){0,2}$")
+DEFAULT_FALLBACK = os.environ.get("AWNIX_TZ_FALLBACK", "America/Los_Angeles")
+
+
+def is_valid_tz(tz: str, zoneinfo: Path = ZONEINFO_DIR) -> bool:
+    s = (tz or "").strip()
+    if not s or ".." in s or not TZ_RE.match(s):
+        return False
+    try:
+        p = (zoneinfo / s).resolve()
+        p.relative_to(zoneinfo.resolve())
+        return p.is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def current_timezone() -> str:
+    try:
+        r = subprocess.run(
+            ["timedatectl", "show", "-p", "Timezone", "--value"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except Exception:
+        pass
+    try:
+        target = os.readlink("/etc/localtime")
+        marker = "/usr/share/zoneinfo/"
+        if marker in target:
+            return target.split(marker, 1)[1]
+    except OSError:
+        pass
+    return ""
+
+
+def set_timezone(tz: str) -> bool:
+    try:
+        r = subprocess.run(
+            ["timedatectl", "set-timezone", tz],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def detect_ip_timezone(timeout_s: float = 3.0) -> str:
+    req = urllib.request.Request(
+        "https://ipapi.co/timezone/",
+        headers={"User-Agent": "awnix-tz-auto/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            tz = resp.read(128).decode("utf-8", errors="ignore").strip()
+            if is_valid_tz(tz):
+                return tz
+    except Exception:
+        pass
+    return ""
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = argv if argv is not None else sys.argv[1:]
+    if "--self-test" in args:
+        assert is_valid_tz("America/Los_Angeles") or not ZONEINFO_DIR.exists()
+        assert not is_valid_tz("../Etc/UTC")
+        assert not is_valid_tz("Not/A/Valid/Zone/Path")
+        assert not is_valid_tz("")
+        return 0
+
+    if DONE_FILE.exists():
+        return 0
+
+    cur = current_timezone()
+    if cur and cur not in ("UTC", "Etc/UTC") and not FALLBACK_FILE.exists():
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        DONE_FILE.write_text(cur + "\n", encoding="utf-8")
+        return 0
+
+    detected = detect_ip_timezone(timeout_s=3.0)
+    if detected:
+        if set_timezone(detected):
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            DONE_FILE.write_text(detected + "\n", encoding="utf-8")
+            FALLBACK_FILE.unlink(missing_ok=True)
+        return 0
+
+    if (not cur or cur in ("UTC", "Etc/UTC")) and is_valid_tz(DEFAULT_FALLBACK):
+        if set_timezone(DEFAULT_FALLBACK):
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            FALLBACK_FILE.write_text(DEFAULT_FALLBACK + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shlex
 import shutil
@@ -278,6 +279,12 @@ def _fuzzel(lines: List[str], prompt: str) -> str:
 
 
 def menu(entries: List[Dict[str, Any]]) -> int:
+    if (
+        os.environ.get("WAYLAND_DISPLAY")
+        and os.environ.get("AWNIX_KEYS_FUZZEL") != "1"
+        and shutil.which("awnix-palette")
+    ):
+        return subprocess.run(["awnix-palette"], check=False).returncode
     choice = _fuzzel(menu_lines(entries), "keys > ")
     m = re.search(r"#([A-Za-z0-9_-]+)$", choice)
     if not m:

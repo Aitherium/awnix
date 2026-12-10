@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "version": "5.0.0",
+  "source_sha256": "353c0267319e05fffe20c73021edb7a9dbd91338f0eab6667394bfed72bce273",
+  "files": 328,
+  "inputs": [
+    "AitherOS/apps/awconnect-next/src",
+    "AitherOS/apps/awconnect-next/public",
+    "AitherOS/apps/awconnect-next/package.json",
+    "AitherOS/apps/awconnect-next/package-lock.json"
+  ]
+}

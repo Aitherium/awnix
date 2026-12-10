@@ -1,0 +1,791 @@
+#!/bin/sh
+# awnix-posture -- mesh-aware model posture switcher (Win+F8 / :9443 Settings).
+#
+# Postures:
+#   dual-spirit  Protected host 5090 (:8092) + Aither on DGX Spark (:8095) or local (:10000)
+#   fleet-multi  Hot Bonsai 2.5 on local/5090 + multi-specialist Spark suite
+#   heavy-moe    DeepSeek-V4-Flash across unified memory + local CUDA RPC (:50054)
+#   creator      Media/image/video/voice headroom + lightweight Bonsai 2.5
+#   quiet        Park local background inference (never stops protected :8092)
+set -u
+
+STATE_FILE="${AWPOOL_STATE_FILE:-$HOME/.config/aither/active-posture.json}"
+ROUTER_ENV="${AWPOOL_ROUTER_ENV:-$HOME/.config/aither/router-posture.env}"
+POSTURES_FILE="${AWPOOL_POSTURES_FILE:-$HOME/.config/aither/postures.json}"
+MESH_STATUS_FILE="${AWNIX_MESH_STATUS_FILE:-/var/lib/awnix/mesh/status.json}"
+PROTECTED_EP="127.0.0.1:8092"
+
+note() { notify-send -a awnix -t 5000 "Model Posture" "$@" >/dev/null 2>&1 || true; }
+
+current_name() {
+    python3 - "$STATE_FILE" <<'PY' 2>/dev/null || echo "local"
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+if p.is_file():
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if d.get("posture"):
+            print(d["posture"])
+            sys.exit(0)
+    except Exception:
+        pass
+print("local")
+PY
+}
+
+emit_waybar() {
+    cur=$(current_name)
+    case "$cur" in
+        dual-spirit) icon="󰚀"; cls="dual" ;;
+        quiet)       icon="󰤄"; cls="quiet" ;;
+        heavy-moe)   icon="󰧑"; cls="heavy" ;;
+        creator)     icon="󰏘"; cls="creator" ;;
+        fleet-multi) icon="󱐋"; cls="multi" ;;
+        *)           icon="󰧑"; cls="local" ;;
+    esac
+    printf '{"text":"%s %s","tooltip":"Model posture: %s (Win/Cmd+F8 or click to switch; protected %s)","class":"%s"}\n' \
+        "$icon" "$cur" "$cur" "$PROTECTED_EP" "$cls"
+}
+
+list_postures() {
+    as_json=0
+    [ "${1:-}" = "--json" ] && as_json=1
+    python3 - "$POSTURES_FILE" "$as_json" <<'PY' 2>/dev/null || printf 'dual-spirit\nfleet-multi\nheavy-moe\ncreator\nquiet\n'
+import json, pathlib, sys
+defaults = [
+    {"id": "dual-spirit", "label": "Dual Spirit", "summary": "Host 5090 (:8092 protected) + Aither on Spark/local"},
+    {"id": "fleet-multi", "label": "Fleet Multi", "summary": "Hot Bonsai 2.5 + multi-specialist Spark suite"},
+    {"id": "heavy-moe", "label": "Heavy MoE", "summary": "DeepSeek-V4-Flash across Spark + RPC (:50054)"},
+    {"id": "creator", "label": "Creator", "summary": "Media/image/voice headroom + lightweight Bonsai"},
+    {"id": "quiet", "label": "Quiet", "summary": "Park local model service (leaves :8092 protected)"},
+]
+p = pathlib.Path(sys.argv[1])
+as_json = sys.argv[2] == "1"
+names = [d["id"] for d in defaults]
+extra_meta = {d["id"]: d for d in defaults}
+if p.is_file():
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        items = d.get("postures") if isinstance(d, dict) else d
+        parsed = []
+        if isinstance(items, dict):
+            parsed = [str(k).strip() for k in items.keys() if str(k).strip()]
+        elif isinstance(items, list):
+            parsed = [str(x.get("id") if isinstance(x, dict) else x).strip() for x in items]
+            parsed = [n for n in parsed if n]
+        for n in parsed:
+            if n not in extra_meta:
+                names.append(n)
+                extra_meta[n] = {"id": n, "label": n, "summary": "Configured posture"}
+    except Exception:
+        pass
+if as_json:
+    print(json.dumps({"postures": [extra_meta[n] for n in names], "protected_endpoints": ["127.0.0.1:8092"]}, indent=2))
+else:
+    for n in names:
+        print(n)
+PY
+}
+
+probe_devices() {
+    skip_gpus=0
+    [ "${1:-}" = "--no-gpus" ] && skip_gpus=1
+    python3 - "$MESH_STATUS_FILE" "$skip_gpus" <<'PY'
+import json
+import os
+import pathlib
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+t0 = time.monotonic()
+mesh_file = pathlib.Path(sys.argv[1])
+skip_gpus = len(sys.argv) > 2 and sys.argv[2] == "1"
+local_port = int(os.environ.get("AWNIX_MODEL_PORT", "10000"))
+
+def _run_nvidia_smi() -> str:
+    nv = shutil.which("nvidia-smi")
+    if not nv:
+        return ""
+    try:
+        proc = subprocess.Popen(
+            [nv, "--query-gpu=name,memory.total,pci.bus_id", "--format=csv,noheader,nounits"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        return ""
+    chunks: list[bytes] = []
+
+    def _reader() -> None:
+        try:
+            if proc.stdout is not None:
+                chunks.append(proc.stdout.read())
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    t.join(timeout=1.0)
+    if t.is_alive():
+        try:
+            proc.send_signal(signal.Signals(9))
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=0.2)
+        except Exception:
+            pass
+        return ""
+    try:
+        rc = proc.wait(timeout=0.2)
+    except Exception:
+        return ""
+    if rc != 0:
+        return ""
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+def detect_local_gpus() -> list[dict]:
+    gpus: list[dict] = []
+    out = _run_nvidia_smi()
+    if out:
+        for ln in out.splitlines():
+            parts = [p.strip() for p in ln.split(",")]
+            if parts and parts[0]:
+                gpus.append({
+                    "kind": "nvidia",
+                    "name": parts[0],
+                    "vram_mb": int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None,
+                    "bus_id": parts[2] if len(parts) > 2 else "",
+                })
+    drm = pathlib.Path("/sys/class/drm")
+    if drm.is_dir():
+        for card in sorted(drm.glob("card[0-9]*/device")):
+            try:
+                vendor = (card / "vendor").read_text(encoding="utf-8").strip().lower()
+                dev = (card / "device").read_text(encoding="utf-8").strip().lower()
+                if vendor == "0x1002":
+                    gpus.append({"kind": "amd", "name": f"AMD GPU ({dev})", "vendor": vendor, "device": dev})
+                elif vendor == "0x10de" and not any(g.get("kind") == "nvidia" for g in gpus):
+                    gpus.append({"kind": "nvidia", "name": f"NVIDIA GPU ({dev})", "vendor": vendor, "device": dev})
+            except OSError:
+                pass
+    return gpus
+
+def probe_http_models(host: str, port: int, role: str, *, protected: bool = False) -> dict:
+    url = f"http://{host}:{port}/v1/models"
+    rec: dict = {"host": host, "port": port, "role": role, "online": False, "protected": protected, "models": []}
+    try:
+        with urllib.request.urlopen(url, timeout=0.9) as resp:
+            if resp.status == 200:
+                rec["online"] = True
+                data = json.loads(resp.read().decode("utf-8"))
+                rec["models"] = [str(m.get("id")) for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
+    except Exception:
+        # Try fast TCP check as fallback signal.
+        try:
+            with socket.create_connection((host, port), timeout=0.6):
+                rec["online"] = True
+        except OSError:
+            pass
+    return rec
+
+def probe_tcp(host: str, port: int, role: str) -> dict:
+    ok = False
+    try:
+        with socket.create_connection((host, port), timeout=0.6):
+            ok = True
+    except OSError:
+        pass
+    return {"host": host, "port": port, "role": role, "online": ok, "protected": False}
+
+mesh_peers: list[dict] = []
+if mesh_file.is_file():
+    try:
+        md = json.loads(mesh_file.read_text(encoding="utf-8"))
+        for p in md.get("peers") or []:
+            if isinstance(p, dict):
+                mesh_peers.append(p)
+    except Exception:
+        pass
+
+cfg_dir = pathlib.Path(os.environ.get("XDG_CONFIG_HOME", pathlib.Path.home() / ".config")) / "aither"
+for fname in ("voice-peers.json", "peers.json"):
+    fp = cfg_dir / fname
+    if fp.is_file():
+        try:
+            pd = json.loads(fp.read_text(encoding="utf-8"))
+            if isinstance(pd, dict):
+                for k, v in pd.items():
+                    if isinstance(v, dict):
+                        mesh_peers.append({"name": k, **v})
+        except Exception:
+            pass
+
+targets: list[tuple[str, str, int, str, bool]] = [
+    ("http", "127.0.0.1", local_port, "local-model", False),
+    ("http", "127.0.0.1", 8092, "host-5090-spirit", True),
+]
+spark_host = os.environ.get("AWNIX_SPARK_HOST", "192.168.1.112")
+spark_bonsai_port = int(os.environ.get("AWNIX_SPARK_BONSAI_PORT", "8095"))
+spark_gemma_port = int(os.environ.get("AWNIX_SPARK_GEMMA_PORT", "8124"))
+spark_deepseek_port = int(os.environ.get("AWNIX_SPARK_DEEPSEEK_PORT", "8114"))
+if os.environ.get("AWNIX_POSTURE_NO_LAN") != "1":
+    targets += [
+        ("http", spark_host, spark_bonsai_port, "dgx-spark-bonsai", False),
+        ("http", spark_host, spark_gemma_port, "dgx-spark-gemma", False),
+        ("http", spark_host, spark_deepseek_port, "dgx-spark-deepseek", False),
+        ("tcp", spark_host, 9448, "dgx-spark-remote", False),
+        ("http", "192.168.1.121", 8092, "lan-5090-spirit", True),
+        ("http", "192.168.1.121", 8090, "lan-5090-bonsai", False),
+    ]
+
+seen_targets = {(h, p) for _, h, p, _, _ in targets}
+for peer in mesh_peers:
+    if not isinstance(peer, dict):
+        continue
+    url_raw = str(peer.get("url") or "").strip()
+    parsed_url = urllib.parse.urlparse(url_raw) if url_raw else None
+    host = str(
+        peer.get("host")
+        or peer.get("ip")
+        or peer.get("mesh_ip")
+        or peer.get("address")
+        or (parsed_url.hostname if parsed_url else "")
+        or ""
+    ).strip()
+    if not host:
+        continue
+    pname = str(peer.get("name") or peer.get("id") or host).strip()
+    explicit_port = peer.get("llm_port") or peer.get("model_port") or peer.get("port") or (parsed_url.port if parsed_url else None)
+    if explicit_port is not None:
+        try:
+            pnum = int(explicit_port)
+        except (TypeError, ValueError):
+            pnum = 0
+        if pnum > 0 and (host, pnum) not in seen_targets:
+            seen_targets.add((host, pnum))
+            kind = str(peer.get("proto") or "http")
+            if kind not in ("http", "tcp"):
+                kind = "http"
+            role = str(peer.get("role") or f"mesh-{pname}")
+            prot = (host == "127.0.0.1" and pnum == 8092)
+            targets.append((kind, host, pnum, role, prot))
+    else:
+        for pnum, role_suf, kind in (
+            (8095, "bonsai", "http"),
+            (8114, "deepseek", "http"),
+            (9448, "remote", "tcp"),
+        ):
+            if (host, pnum) not in seen_targets:
+                seen_targets.add((host, pnum))
+                targets.append((kind, host, pnum, f"mesh-{pname}-{role_suf}", False))
+
+endpoints: list[dict] = []
+results_lock = threading.Lock()
+threads: list[threading.Thread] = []
+
+def _worker(kind: str, host: str, port: int, role: str, prot: bool) -> None:
+    try:
+        if kind == "http":
+            res = probe_http_models(host, port, role, protected=prot)
+        else:
+            res = probe_tcp(host, port, role)
+        with results_lock:
+            endpoints.append(res)
+    except Exception:
+        pass
+
+for kind, host, port, role, prot in targets:
+    th = threading.Thread(target=_worker, args=(kind, host, port, role, prot), daemon=True)
+    th.start()
+    threads.append(th)
+
+deadline = time.monotonic() + 1.25
+for th in threads:
+    rem = deadline - time.monotonic()
+    if rem > 0:
+        th.join(timeout=rem)
+
+payload = {
+    "ok": True,
+    "probe_ms": int((time.monotonic() - t0) * 1000),
+    "gpus": [] if skip_gpus else detect_local_gpus(),
+    "endpoints": endpoints,
+    "mesh_peers": mesh_peers,
+    "protected_endpoints": ["127.0.0.1:8092"],
+}
+print(json.dumps(payload, indent=2))
+PY
+}
+
+status_json() {
+    cur=$(current_name)
+    python3 - "$cur" "$STATE_FILE" "$ROUTER_ENV" <<'PY'
+import json, pathlib, sys
+cur, sf, re_file = sys.argv[1:4]
+state = {}
+p = pathlib.Path(sf)
+if p.is_file():
+    try:
+        state = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+print(json.dumps({
+    "ok": True,
+    "posture": cur,
+    "state_file": sf,
+    "router_env": re_file,
+    "protected_endpoints": ["127.0.0.1:8092"],
+    "state": state,
+}, indent=2))
+PY
+}
+
+apply_posture() {
+    name="${1:-}"
+    as_json=0
+    [ "${2:-}" = "--json" ] && as_json=1
+    [ -z "$name" ] && { echo "usage: awnix-posture apply <posture> [--json]" >&2; exit 2; }
+    if ! list_postures | grep -Fxq -- "$name"; then
+        echo "awnix-posture: unknown posture '$name' (available: $(list_postures | tr '\n' ' '))" >&2
+        exit 2
+    fi
+
+    # Never stop, alter, or park protected host endpoint 127.0.0.1:8092.
+    awpool_ok=0
+    if command -v awpool >/dev/null 2>&1; then
+        if awpool posture apply "$name" --state-file "$STATE_FILE" --router-env "$ROUTER_ENV" >/dev/null 2>&1 || \
+           awpool posture apply "$name" --local-only --state-file "$STATE_FILE" --router-env "$ROUTER_ENV" >/dev/null 2>&1; then
+            if [ -s "$STATE_FILE" ] && [ -s "$ROUTER_ENV" ] && grep -q "AWPOOL_POSTURE=" "$ROUTER_ENV"; then
+                awpool_ok=1
+            fi
+        fi
+    fi
+
+    if [ "$awpool_ok" -eq 1 ]; then
+        python3 - "$STATE_FILE" "$ROUTER_ENV" <<'PY'
+import json, pathlib, sys
+sp = pathlib.Path(sys.argv[1])
+rp = pathlib.Path(sys.argv[2])
+try:
+    sd = json.loads(sp.read_text(encoding="utf-8"))
+except Exception:
+    sd = {}
+if isinstance(sd, dict):
+    pe = list(sd.get("protected_endpoints") or [])
+    if "127.0.0.1:8092" not in pe:
+        pe.append("127.0.0.1:8092")
+        sd["protected_endpoints"] = pe
+        sp.write_text(json.dumps(sd, indent=2) + "\n", encoding="utf-8")
+rtxt = rp.read_text(encoding="utf-8")
+if "AWNIX_PROTECTED_ENDPOINTS=" not in rtxt:
+    if rtxt and not rtxt.endswith("\n"):
+        rtxt += "\n"
+    rtxt += "AWNIX_PROTECTED_ENDPOINTS=http://127.0.0.1:8092/v1\n"
+    rp.write_text(rtxt, encoding="utf-8")
+PY
+    else
+        if command -v systemctl >/dev/null 2>&1; then
+            case "$name" in
+                quiet)
+                    systemctl --user stop awnix-model.service >/dev/null 2>&1 || true
+                    ;;
+                dual-spirit|fleet-multi|creator|heavy-moe)
+                    if [ -s "$HOME/.local/share/awnix/models/current.gguf" ]; then
+                        systemctl --user start awnix-model.service >/dev/null 2>&1 || true
+                    fi
+                    ;;
+            esac
+        fi
+
+        devices_json=$(probe_devices --no-gpus 2>/dev/null || echo '{"endpoints":[]}')
+        python3 - "$name" "$STATE_FILE" "$ROUTER_ENV" "${AWNIX_MODEL_PORT:-10000}" "$devices_json" <<'PY'
+import json, pathlib, sys, time
+name, sf, rf, model_port, dev_raw = sys.argv[1:6]
+state_path = pathlib.Path(sf)
+router_path = pathlib.Path(rf)
+state_path.parent.mkdir(parents=True, exist_ok=True)
+router_path.parent.mkdir(parents=True, exist_ok=True)
+
+try:
+    dev = json.loads(dev_raw)
+except Exception:
+    dev = {}
+eps = [
+    e for e in (dev.get("endpoints") or [])
+    if isinstance(e, dict) and e.get("online") and not e.get("protected")
+    and not (str(e.get("host")) == "127.0.0.1" and int(e.get("port") or 0) == 8092)
+]
+
+def _url(e: dict) -> str:
+    return f"http://{e['host']}:{e['port']}/v1"
+
+local_ep = next((e for e in eps if e.get("host") == "127.0.0.1" and str(e.get("port")) == str(model_port)), None)
+deepseek_ep = next((e for e in eps if int(e.get("port") or 0) == 8114 or "deepseek" in str(e.get("role", "")).lower()), None)
+spark_bonsai_ep = next((e for e in eps if int(e.get("port") or 0) == 8095 or "bonsai" in str(e.get("role", "")).lower()), None)
+remote_http_ep = next((e for e in eps if e.get("host") != "127.0.0.1" and int(e.get("port") or 0) != 9448), None)
+
+local_fallback = f"http://127.0.0.1:{model_port}/v1"
+if name == "quiet":
+    llm_url = ""
+elif name == "heavy-moe":
+    if deepseek_ep:
+        llm_url = _url(deepseek_ep)
+    elif spark_bonsai_ep:
+        llm_url = _url(spark_bonsai_ep)
+    elif remote_http_ep:
+        llm_url = _url(remote_http_ep)
+    else:
+        llm_url = local_fallback
+elif name == "dual-spirit":
+    if local_ep:
+        llm_url = _url(local_ep)
+    elif spark_bonsai_ep:
+        llm_url = _url(spark_bonsai_ep)
+    elif remote_http_ep:
+        llm_url = _url(remote_http_ep)
+    else:
+        llm_url = local_fallback
+elif name == "fleet-multi":
+    if local_ep:
+        llm_url = _url(local_ep)
+    elif spark_bonsai_ep:
+        llm_url = _url(spark_bonsai_ep)
+    elif remote_http_ep:
+        llm_url = _url(remote_http_ep)
+    else:
+        llm_url = local_fallback
+else:  # creator / custom postures
+    if local_ep:
+        llm_url = _url(local_ep)
+    elif remote_http_ep:
+        llm_url = _url(remote_http_ep)
+    else:
+        llm_url = local_fallback
+
+state_data = {
+    "posture": name,
+    "llm_url": llm_url,
+    "applied_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "protected_endpoints": ["127.0.0.1:8092"],
+}
+state_path.write_text(json.dumps(state_data, indent=2) + "\n", encoding="utf-8")
+
+rpc_enabled = "1" if name == "heavy-moe" else "0"
+router_lines = [
+    f"AWPOOL_POSTURE={name}",
+    f"AITHER_LLM_URL={llm_url}",
+    f"AWNIX_RPC_POOL_ACTIVE={rpc_enabled}",
+    "AWNIX_PROTECTED_ENDPOINTS=http://127.0.0.1:8092/v1",
+]
+router_path.write_text("\n".join(router_lines) + "\n", encoding="utf-8")
+PY
+    fi
+
+    note "Switched to $name (protected $PROTECTED_EP)"
+    pkill -RTMIN+9 waybar >/dev/null 2>&1 || true
+    if [ "$as_json" -eq 1 ]; then
+        status_json
+    else
+        echo "posture: $name"
+    fi
+}
+
+pick_posture_gtk() {
+    cur="$1"
+    postures_json=$(list_postures --json 2>/dev/null || echo '{"postures":[]}')
+    python3 - "$0" "$cur" "$postures_json" <<'PY'
+import json
+import subprocess
+import sys
+import threading
+
+self_bin, cur, raw_postures = sys.argv[1:4]
+try:
+    postures = json.loads(raw_postures).get("postures") or []
+except Exception:
+    postures = []
+if not postures:
+    sys.exit(10)
+
+try:
+    import gi
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, GLib, Gtk
+except Exception:
+    sys.exit(10)
+
+css = """
+window.posture-win { background: rgba(7, 8, 11, 0.96); color: #E8F0F8; }
+.p-card { background: #0C0E13; border: 1px solid #1E2433; border-radius: 12px; padding: 14px; }
+.p-title { font-size: 16px; font-weight: 700; color: #E8F0F8; }
+.p-sub { font-size: 12px; color: #8A94B0; }
+.p-badge { background: rgba(0,229,255,0.14); color: #00E5FF; border: 1px solid rgba(0,229,255,0.4); border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: 700; }
+.p-prot { background: rgba(74,222,128,0.12); color: #4ADE80; border: 1px solid rgba(74,222,128,0.35); border-radius: 6px; padding: 3px 8px; font-size: 11px; }
+row.p-row { padding: 10px 12px; margin: 3px 0; border-radius: 8px; border: 1px solid #1E2433; background: #141824; }
+row.p-row:selected { border-color: #00E5FF; background: rgba(0, 229, 255, 0.16); }
+.p-id { font-size: 14px; font-weight: 700; color: #E8F0F8; }
+.p-desc { font-size: 12px; color: #8A94B0; }
+button.p-btn { background: #141824; color: #E8F0F8; border: 1px solid #1E2433; border-radius: 8px; padding: 6px 12px; font-size: 12px; }
+button.p-btn:hover { border-color: #00E5FF; color: #00E5FF; }
+"""
+
+picked = [None]
+app = Gtk.Application(application_id="com.aitherium.awnix.posture")
+
+def on_activate(gtk_app: Gtk.Application) -> None:
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css.encode("utf-8"))
+    disp = Gdk.Display.get_default()
+    if disp is not None:
+        Gtk.StyleContext.add_provider_for_display(disp, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    win = Gtk.ApplicationWindow(application=gtk_app)
+    win.add_css_class("posture-win")
+    win.set_title("Model Posture")
+    win.set_default_size(680, 480)
+    win.set_resizable(False)
+
+    root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    root.add_css_class("p-card")
+    root.set_margin_top(12)
+    root.set_margin_bottom(12)
+    root.set_margin_start(12)
+    root.set_margin_end(12)
+
+    head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    title = Gtk.Label(label="Mesh Model Posture", xalign=0.0)
+    title.add_css_class("p-title")
+    title.set_hexpand(True)
+    badge = Gtk.Label(label=f"Active: {cur}")
+    badge.add_css_class("p-badge")
+    prot = Gtk.Label(label=":8092 protected")
+    prot.add_css_class("p-prot")
+    close_btn = Gtk.Button(label="Esc")
+    close_btn.add_css_class("p-btn")
+    close_btn.connect("clicked", lambda _b: win.close())
+    head.append(title)
+    head.append(badge)
+    head.append(prot)
+    head.append(close_btn)
+    root.append(head)
+
+    dev_lbl = Gtk.Label(label="Probing local GPUs & AitherMesh nodes...", xalign=0.0)
+    dev_lbl.add_css_class("p-sub")
+    dev_lbl.set_wrap(True)
+    root.append(dev_lbl)
+
+    lb = Gtk.ListBox()
+    lb.set_selection_mode(Gtk.SelectionMode.SINGLE)
+    lb.set_vexpand(True)
+    cur_idx = 0
+    for idx, p in enumerate(postures):
+        pid = str(p.get("id") or "")
+        lbl_txt = str(p.get("label") or pid)
+        summ = str(p.get("summary") or "")
+        row = Gtk.ListBoxRow()
+        row.add_css_class("p-row")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        tag = "  (active)" if pid == cur else ""
+        t = Gtk.Label(label=f"[{idx + 1}] {lbl_txt} ({pid}){tag}", xalign=0.0)
+        t.add_css_class("p-id")
+        d = Gtk.Label(label=summ, xalign=0.0)
+        d.add_css_class("p-desc")
+        d.set_wrap(True)
+        box.append(t)
+        box.append(d)
+        row.set_child(box)
+        lb.append(row)
+        if pid == cur:
+            cur_idx = idx
+    sel_row = lb.get_row_at_index(cur_idx)
+    if sel_row is not None:
+        lb.select_row(sel_row)
+    root.append(lb)
+
+    foot = Gtk.Label(label="Click or Enter/1-5 to apply · j/k or ↑↓ to move · Esc to cancel", xalign=0.0)
+    foot.add_css_class("p-sub")
+    root.append(foot)
+
+    def choose_idx(i: int) -> None:
+        if 0 <= i < len(postures):
+            picked[0] = str(postures[i]["id"])
+            win.close()
+
+    lb.connect("row-activated", lambda _l, r: choose_idx(r.get_index()))
+
+    kc = Gtk.EventControllerKey()
+    def on_key(_c, keyval, _kc, _st) -> bool:
+        kn = Gdk.keyval_name(keyval) or ""
+        if keyval == Gdk.KEY_Escape:
+            win.close()
+            return True
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            r = lb.get_selected_row()
+            if r is not None:
+                choose_idx(r.get_index())
+            return True
+        if kn in ("j", "Down"):
+            r = lb.get_selected_row()
+            ni = ((r.get_index() if r else -1) + 1) % len(postures)
+            nr = lb.get_row_at_index(ni)
+            if nr is not None:
+                lb.select_row(nr)
+            return True
+        if kn in ("k", "Up"):
+            r = lb.get_selected_row()
+            ni = ((r.get_index() if r else 0) - 1) % len(postures)
+            nr = lb.get_row_at_index(ni)
+            if nr is not None:
+                lb.select_row(nr)
+            return True
+        if kn in ("1", "2", "3", "4", "5", "6", "7", "8", "9"):
+            n = int(kn) - 1
+            if 0 <= n < len(postures):
+                choose_idx(n)
+                return True
+        return False
+
+    kc.connect("key-pressed", on_key)
+    win.add_controller(kc)
+
+    def probe_bg() -> None:
+        try:
+            out = subprocess.check_output([self_bin, "devices"], text=True, timeout=4)
+            d = json.loads(out)
+            gpus = [g.get("name") for g in (d.get("gpus") or []) if isinstance(g, dict) and g.get("name")]
+            online = [f"{e.get('role')} ({e.get('host')}:{e.get('port')})" for e in (d.get("endpoints") or []) if isinstance(e, dict) and e.get("online")]
+            msg = "GPUs: " + (", ".join(gpus) if gpus else "none") + " · Live endpoints: " + (", ".join(online[:5]) if online else "local only")
+        except Exception:
+            msg = "GPUs/mesh: local probe ready"
+        GLib.idle_add(lambda: (dev_lbl.set_text(msg), False)[1])
+
+    threading.Thread(target=probe_bg, daemon=True).start()
+    win.set_child(root)
+    win.present()
+
+app.connect("activate", on_activate)
+app.run([])
+if picked[0]:
+    print(picked[0])
+PY
+}
+
+pick_posture() {
+    cur=$(current_name)
+    menu=$(cat <<EOF
+dual-spirit  — Dual Spirit (host :8092 protected + Aither on Spark/local)
+fleet-multi  — Multi-specialist fleet (Bonsai 2.5 + Spark specialists)
+heavy-moe    — DeepSeek-V4-Flash across unified memory + CUDA RPC (:50054)
+creator      — Media / image / voice headroom + lightweight Bonsai 2.5
+quiet        — Park local model service (leaves :8092 protected)
+EOF
+)
+    if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        choice=$(pick_posture_gtk "$cur" 2>/dev/null)
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+            [ -z "${choice:-}" ] && exit 0
+            apply_posture "$choice"
+            return $?
+        fi
+    fi
+    if command -v fuzzel >/dev/null 2>&1 && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        choice=$(printf '%s\n' "$menu" | fuzzel --dmenu --width=78 --lines=6 --prompt="Posture [$cur]: " | awk '{print $1}')
+    else
+        printf 'Current posture: %s\n%s\nPick posture: ' "$cur" "$menu"
+        read -r choice
+    fi
+    [ -z "${choice:-}" ] && exit 0
+    apply_posture "$choice"
+}
+
+self_test() {
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/awnix-posture-test-XXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    STATE_FILE="$tmp/active-posture.json"
+    ROUTER_ENV="$tmp/router-posture.env"
+    POSTURES_FILE="$tmp/none.json"
+    export AWPOOL_STATE_FILE="$STATE_FILE"
+    export AWPOOL_ROUTER_ENV="$ROUTER_ENV"
+    export AWPOOL_POSTURES_FILE="$POSTURES_FILE"
+    export AWNIX_POSTURE_NO_LAN=1
+
+    names=$(list_postures)
+    for req in dual-spirit fleet-multi heavy-moe creator quiet; do
+        printf '%s\n' "$names" | grep -Fxq -- "$req" || { echo "FAIL: missing $req" >&2; return 1; }
+    done
+    apply_posture "dual-spirit" --json >/dev/null
+    [ "$(current_name)" = "dual-spirit" ] || { echo "FAIL: state not dual-spirit" >&2; return 1; }
+    grep -q "127.0.0.1:8092" "$AWPOOL_STATE_FILE" || { echo "FAIL: missing protected endpoint" >&2; return 1; }
+    grep -q "AWPOOL_POSTURE=dual-spirit" "$AWPOOL_ROUTER_ENV" || { echo "FAIL: missing router env" >&2; return 1; }
+    dev=$(probe_devices)
+    python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] and "127.0.0.1:8092" in d["protected_endpoints"]' "$dev"
+
+    # Mock hanging nvidia-smi must never stall apply_posture or probe_devices past ~1.5s
+    mkdir -p "$tmp/bin"
+    cat > "$tmp/bin/nvidia-smi" <<'MOCK'
+#!/bin/sh
+trap '' TERM
+sleep 60
+MOCK
+    chmod 0755 "$tmp/bin/nvidia-smi"
+    PATH="$tmp/bin:$PATH" probe_devices >/dev/null
+    PATH="$tmp/bin:$PATH" apply_posture "creator" --json >/dev/null
+    echo "SELF-TEST PASS"
+}
+
+usage() {
+    cat <<'EOF'
+usage: awnix-posture [status [--waybar|--json] | list [--json] | devices [--json] | pick | apply <name> [--json] | --list-verbs | --self-test]
+EOF
+}
+
+case "${1:-status}" in
+    status)
+        if [ "${2:-}" = "--waybar" ]; then
+            emit_waybar
+        elif [ "${2:-}" = "--json" ]; then
+            status_json
+        else
+            current_name
+        fi
+        ;;
+    --waybar)
+        emit_waybar
+        ;;
+    list)
+        list_postures "${2:-}"
+        ;;
+    devices)
+        probe_devices
+        ;;
+    pick)
+        pick_posture
+        ;;
+    apply)
+        apply_posture "${2:-}" "${3:-}"
+        ;;
+    --list-verbs)
+        printf 'status\nlist\ndevices\npick\napply\n--self-test\n'
+        ;;
+    --self-test)
+        self_test
+        ;;
+    --help|-h)
+        usage
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

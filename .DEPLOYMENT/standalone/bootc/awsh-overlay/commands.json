@@ -1,0 +1,373 @@
+{
+  "commands": [
+    {
+      "name": "artifacts",
+      "category": "core",
+      "description": "List all artifacts produced in this session",
+      "aliases": []
+    },
+    {
+      "name": "backend",
+      "category": "shell",
+      "description": "Switch which LLM backend drives a Claude Code session (list|use|status)",
+      "aliases": []
+    },
+    {
+      "name": "backups",
+      "category": "core",
+      "description": "Backups: state | verify | run | restore set_id=\u2026 target_dir=/tmp/\u2026",
+      "aliases": [
+        "backup"
+      ]
+    },
+    {
+      "name": "briefs",
+      "category": "shell",
+      "description": "List and read executive briefs (session closing summaries)",
+      "aliases": [
+        "b"
+      ]
+    },
+    {
+      "name": "calendar",
+      "category": "core",
+      "description": "Manage calendar events",
+      "aliases": [
+        "cal"
+      ]
+    },
+    {
+      "name": "cd",
+      "category": "core",
+      "description": "Change working directory (set project path)",
+      "aliases": []
+    },
+    {
+      "name": "claude",
+      "category": "core",
+      "description": "Hand a task to a scoped Claude Code subagent (adk runner)",
+      "aliases": []
+    },
+    {
+      "name": "command",
+      "category": "core",
+      "description": "Send text to the awdesk Command agent and print its reply",
+      "aliases": [
+        "do"
+      ]
+    },
+    {
+      "name": "compose",
+      "category": "agents",
+      "description": "Compose a new custom agent interactively",
+      "aliases": [
+        "agent-new"
+      ]
+    },
+    {
+      "name": "compute",
+      "category": "ops",
+      "description": "Manage federated compute fabric (discover/backends/nodes/scale/status)",
+      "aliases": [
+        "fabric"
+      ]
+    },
+    {
+      "name": "desk",
+      "category": "core",
+      "description": "Control the awdesk desktop overlay (avatar, tray, decision cards)",
+      "aliases": [
+        "persona"
+      ]
+    },
+    {
+      "name": "dev",
+      "category": "core",
+      "description": "Manage dev environments (sandbox + AI agent)",
+      "aliases": []
+    },
+    {
+      "name": "devices",
+      "category": "core",
+      "description": "",
+      "aliases": []
+    },
+    {
+      "name": "dm",
+      "category": "core",
+      "description": "Relay direct messages: /dm lists them, /dm <nick> reads one, /dm <nick> <text> sends",
+      "aliases": []
+    },
+    {
+      "name": "docker",
+      "category": "ops",
+      "description": "Manage Docker containers (up/down/status/build/restart/logs/ps/recover)",
+      "aliases": [
+        "dc"
+      ]
+    },
+    {
+      "name": "escalate",
+      "category": "core",
+      "description": "Manage escalation proposals and config",
+      "aliases": []
+    },
+    {
+      "name": "feedback",
+      "category": "core",
+      "description": "Submit feedback on your agent experience",
+      "aliases": []
+    },
+    {
+      "name": "fleet",
+      "category": "ops",
+      "description": "Fleet sleep | wake | critical | status (fleet_verbs.py), or refresh (rebuild + rolling recreate)",
+      "aliases": []
+    },
+    {
+      "name": "get",
+      "category": "core",
+      "description": "Download an artifact by number or \"all\" (from /artifacts list)",
+      "aliases": []
+    },
+    {
+      "name": "gpu",
+      "category": "core",
+      "description": "",
+      "aliases": [
+        "gaming"
+      ]
+    },
+    {
+      "name": "ide",
+      "category": "core",
+      "description": "Open ForgeIDE in browser (optionally for a sandbox session)",
+      "aliases": []
+    },
+    {
+      "name": "imagine",
+      "category": "core",
+      "description": "",
+      "aliases": [
+        "draw",
+        "gen",
+        "generate"
+      ]
+    },
+    {
+      "name": "ingest",
+      "category": "core",
+      "description": "Universal ingestion \u2014 ingest a URL or file into any agent",
+      "aliases": []
+    },
+    {
+      "name": "install",
+      "category": "core",
+      "description": "Full AitherOS sovereign install \u2014 auth, Docker, pull, boot, extensions",
+      "aliases": []
+    },
+    {
+      "name": "lockbox",
+      "category": "security",
+      "description": "Manage private prompts stored in Strata lockbox",
+      "aliases": [
+        "lb"
+      ]
+    },
+    {
+      "name": "mail",
+      "category": "core",
+      "description": "Manage email inbox and sending",
+      "aliases": [
+        "email"
+      ]
+    },
+    {
+      "name": "monitor",
+      "category": "agents",
+      "description": "Show real-time agent performance metrics",
+      "aliases": [
+        "mon"
+      ]
+    },
+    {
+      "name": "notebook",
+      "category": "agents",
+      "description": "Create, run, or list agent notebooks",
+      "aliases": [
+        "nb"
+      ]
+    },
+    {
+      "name": "obsidian",
+      "category": "core",
+      "description": "Install or link the AitherOS Obsidian plugin into a vault",
+      "aliases": []
+    },
+    {
+      "name": "onboard",
+      "category": "core",
+      "description": "Unified onboarding for codebases, repos, and knowledge directories",
+      "aliases": []
+    },
+    {
+      "name": "ops",
+      "category": "core",
+      "description": "Platform ops: aither ops <noun> <verb> [k=v] (dry run unless --apply)",
+      "aliases": []
+    },
+    {
+      "name": "pool",
+      "category": "core",
+      "description": "LLM pool management \u2014 check status or reset stuck slots",
+      "aliases": []
+    },
+    {
+      "name": "posture",
+      "category": "core",
+      "description": "House posture + wake groups: /posture [shop|after|game|dark|auto] | wake|sleep <group>",
+      "aliases": [
+        "house"
+      ]
+    },
+    {
+      "name": "preview",
+      "category": "core",
+      "description": "List sandbox sessions or open one in ForgeIDE preview",
+      "aliases": []
+    },
+    {
+      "name": "products",
+      "category": "ops",
+      "description": "Manage standalone product instances",
+      "aliases": [
+        "prod"
+      ]
+    },
+    {
+      "name": "publish",
+      "category": "core",
+      "description": "Publish content via Vera (blog, social)",
+      "aliases": []
+    },
+    {
+      "name": "rc",
+      "category": "core",
+      "description": "",
+      "aliases": []
+    },
+    {
+      "name": "relay",
+      "category": "core",
+      "description": "Relay chat: read or send in a channel; /relay #channel in a shell joins live",
+      "aliases": []
+    },
+    {
+      "name": "report-bug",
+      "category": "core",
+      "description": "Report a bug with structured details",
+      "aliases": [
+        "bug"
+      ]
+    },
+    {
+      "name": "research",
+      "category": "core",
+      "description": "Launch a research task via Lyra (Forge dispatch)",
+      "aliases": []
+    },
+    {
+      "name": "resume",
+      "category": "shell",
+      "description": "Reopen the coding sessions you had open, on a backend you choose",
+      "aliases": [
+        "resume-all"
+      ]
+    },
+    {
+      "name": "sandbox",
+      "category": "core",
+      "description": "Manage sandbox sessions (list, create, stop, exec)",
+      "aliases": []
+    },
+    {
+      "name": "scaffold",
+      "category": "products",
+      "description": "Scaffold a new product and deploy it to a subdomain (init, deploy, list)",
+      "aliases": []
+    },
+    {
+      "name": "scope",
+      "category": "core",
+      "description": "AitherScope \u2014 codebase visualization and analysis",
+      "aliases": []
+    },
+    {
+      "name": "secret",
+      "category": "core",
+      "description": "The vault: AitherSecrets (machine), Lockbox (personal/workspace), Proton Pass",
+      "aliases": [
+        "secrets",
+        "vault"
+      ]
+    },
+    {
+      "name": "sessions",
+      "category": "shell",
+      "description": "List or inspect saved session traces",
+      "aliases": []
+    },
+    {
+      "name": "solve",
+      "category": "core",
+      "description": "Run the reasoning loop once (adk solve)",
+      "aliases": []
+    },
+    {
+      "name": "spend",
+      "category": "ops",
+      "description": "Cloud LLM spend: totals, per provider/model, top callers, DeepSeek balance",
+      "aliases": []
+    },
+    {
+      "name": "storage",
+      "category": "core",
+      "description": "Storage: nodes, inventory, diff, proposals, ledger, policy, find, dupes, tree, share",
+      "aliases": []
+    },
+    {
+      "name": "support",
+      "category": "core",
+      "description": "Open support page or show support options",
+      "aliases": []
+    },
+    {
+      "name": "tool-scope",
+      "category": "security",
+      "description": "View or modify workspace tool scoping",
+      "aliases": []
+    },
+    {
+      "name": "v4",
+      "category": "core",
+      "description": "",
+      "aliases": [
+        "elevate"
+      ]
+    },
+    {
+      "name": "will",
+      "category": "core",
+      "description": "Manage Will policies (autonomous behavior directives)",
+      "aliases": []
+    },
+    {
+      "name": "workspace",
+      "category": "core",
+      "description": "Manage workspaces and project contexts",
+      "aliases": []
+    }
+  ],
+  "_generated": "DO NOT EDIT BY HAND. Regenerate with: python AitherOS/dev/tools/check_shell_command_roster.py --write",
+  "_why": "Offline fallback roster: exactly the built-in handlers in src/commands.ts. Genesis and MCP commands are discovered at runtime by loadDynamicCommands(); listing them here would advertise availability that does not exist offline."
+}

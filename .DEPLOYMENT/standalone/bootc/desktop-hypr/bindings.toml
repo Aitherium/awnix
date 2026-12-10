@@ -29,21 +29,65 @@ keys = "SUPER, A"
 cmd = "foot --app-id=awnix-awsh --title=awsh -e awsh"
 
 [[entry]]
+id = "voice"
+desc = "Talk to Aither (local voice STT/TTS -- hands-free OS & agent control)"
+group = "AI"
+keys = "ALT, V"
+cmd = "awnix-voice toggle"
+
+[[entry]]
+id = "voice-phone"
+desc = "Pair phone as wireless voice mic/remote over Wi-Fi (QR code)"
+group = "AI"
+keys = "SUPER SHIFT, V"
+cmd = "foot --app-id=awnix-float --title=awnix-voice-phone -e awnix-desktop-run 'awnix-voice-remote --qr; echo; read -r -p \"Press Enter to close \" _'"
+
+[[entry]]
 id = "model"
 desc = "Choose the local model"
 group = "AI"
+keys = "SUPER, F3"
 cmd = "foot --app-id=awnix-float --title=awnix-model -e awnix-desktop-firstrun --force"
+
+[[entry]]
+id = "posture"
+desc = "Switch fleet model posture (fleet-multi / heavy-moe / creator / quiet)"
+group = "AI"
+keys = "SUPER, F8"
+cmd = "awnix-posture pick"
+
+[[entry]]
+id = "vision"
+desc = "Vision: capture screen region and ask local Bonsai 2.5"
+group = "AI"
+keys = "ALT SHIFT, V"
+cmd = "awnix-vision region"
+
+[[entry]]
+id = "vision-full"
+desc = "Vision: inspect full screen (local Bonsai 2.5)"
+group = "AI"
+cmd = "awnix-vision full"
+
+[[entry]]
+id = "omnivision-toggle"
+desc = "OmniVision: toggle continuous screen & webcam awareness"
+group = "AI"
+keys = "ALT, O"
+cmd = "awnix-vision watch-toggle"
 
 [[entry]]
 id = "agent-status"
 desc = "Agent and harness daemons: are they up (this machine only)"
 group = "AI"
+keys = "SUPER, F1"
 cmd = "foot --app-id=awnix-float --title=awnix-agent -e awnix-desktop-run 'awnix-agent-status; echo; awnix awsh doctor'"
 
 [[entry]]
 id = "wakes"
 desc = "Scheduled wakes (awrise: what ran, what is due)"
 group = "AI"
+keys = "SUPER, F2"
 cmd = "foot --app-id=awnix-float --title=awrise -e awnix-desktop-run 'awrise status; echo; awrise list; echo; echo add a job with: awrise add --help; exec bash'"
 
 # ── account and hosted surfaces (all optional: this machine works offline) ──────
@@ -51,6 +95,7 @@ cmd = "foot --app-id=awnix-float --title=awrise -e awnix-desktop-run 'awrise sta
 id = "signin"
 desc = "Sign in to an Aitherium account (optional)"
 group = "Account"
+keys = "SUPER, F4"
 cmd = "foot --app-id=awnix-float --title=awnix-signin -e awnix-desktop-run 'awnix-signin login'"
 
 [[entry]]
@@ -63,17 +108,17 @@ cmd = "foot --app-id=awnix-float --title=awnix-signin -e awnix-desktop-run 'awni
 # `link` for awnix-hypr; check_awnix_desktop.py AWDK015 holds the URLs to that file).
 [[entry]]
 id = "living-desktop"
-desc = "Living Desktop (opens desktop.aitherium.com in Firefox)"
+desc = "Living Desktop (opens aitherium.com/os)"
 group = "Account"
 keys = "SUPER SHIFT, D"
-cmd = "firefox --new-window https://desktop.aitherium.com"
+cmd = "awnix-browser https://aitherium.com/os/"
 
 [[entry]]
 id = "portal"
-desc = "Aitherium portal (opens aitherium.com in Firefox)"
+desc = "Aitherium portal (opens aitherium.com)"
 group = "Account"
 keys = "SUPER SHIFT, P"
-cmd = "firefox --new-window https://aitherium.com"
+cmd = "awnix-browser https://aitherium.com"
 
 # ── the core ────────────────────────────────────────────────────────────────────
 [[entry]]
@@ -84,6 +129,28 @@ keys = "SUPER, slash"
 cmd = "awnix-keys menu"
 
 [[entry]]
+id = "command-palette"
+desc = "Command palette (Obsidian searchable launcher & quick controls)"
+group = "Core"
+keys = "ALT, space"
+cmd = "awnix-palette"
+
+[[entry]]
+id = "radial-menu"
+desc = "Radial quick ring (Files, Terminal, Vision, Voice, Settings)"
+group = "Core"
+keys = "CTRL ALT, Q"
+cmd = "awnix-palette --radial"
+
+[[entry]]
+id = "window-cycle"
+desc = "Cycle to next window"
+group = "Windows"
+keys = "ALT, Tab"
+dispatch = "cyclenext"
+cmd = ""
+
+[[entry]]
 id = "launcher"
 desc = "Launch an application"
 group = "Core"
@@ -92,17 +159,31 @@ cmd = "awnix-launch"
 
 [[entry]]
 id = "terminal"
-desc = "Terminal"
+desc = "Terminal (bash)"
 group = "Core"
 keys = "SUPER, Return"
 cmd = "foot"
 
 [[entry]]
+id = "terminal-pwsh"
+desc = "Terminal (PowerShell 7 pwsh)"
+group = "Core"
+keys = "SUPER SHIFT, Return"
+cmd = "foot --app-id=awnix-pwsh --title=pwsh -e pwsh"
+
+[[entry]]
+id = "files"
+desc = "Files (Thunar file manager)"
+group = "Core"
+keys = "SUPER, E"
+cmd = "thunar"
+
+[[entry]]
 id = "browser"
-desc = "Web browser"
+desc = "Web browser (configured or lightest installed)"
 group = "Core"
 keys = "SUPER, B"
-cmd = "firefox"
+cmd = "awnix-browser"
 
 [[entry]]
 id = "editor"
@@ -122,7 +203,7 @@ cmd = "awnix-settings"
 id = "lock"
 desc = "Lock the screen"
 group = "Core"
-keys = "SUPER, L"
+keys = "SUPER ALT, L"
 cmd = "awnix-lock"
 
 [[entry]]
@@ -131,6 +212,21 @@ desc = "Power: lock, log out, suspend, reboot, shut down"
 group = "Core"
 keys = "SUPER, Escape"
 cmd = "awnix-keys power"
+
+[[entry]]
+id = "logout-hyprland"
+desc = "Log out of Hyprland back to login screen"
+group = "Core"
+keys = "SUPER SHIFT, E"
+dispatch = "exit"
+cmd = ""
+
+[[entry]]
+id = "drop-to-tty"
+desc = "Drop to text console on tty2 (type 'gui' or Ctrl+Alt+F1 to return)"
+group = "Core"
+keys = "SUPER SHIFT, C"
+cmd = "sudo -n chvt 2"
 
 # ── themes ──────────────────────────────────────────────────────────────────────
 [[entry]]
@@ -158,15 +254,28 @@ cmd = "foot --app-id=awnix-float --title=awnix-update -e awnix-desktop-run 'sudo
 
 [[entry]]
 id = "component"
-desc = "Install a component (awnix component)"
+desc = "Roles & Features — add or remove optional aw* bricks"
 group = "System"
-cmd = "foot --app-id=awnix-float --title=awnix-component -e awnix-desktop-run 'awnix component list; echo; echo install with: sudo awnix component install ID; exec bash'"
+keys = "SUPER, F9"
+cmd = "foot --app-id=awnix-float --title=awnix-features -e awnix-desktop-run 'sudo awnix-setup --features; echo; exec bash'"
 
 [[entry]]
 id = "toolbox"
 desc = "Dev container (distrobox enter)"
 group = "System"
 cmd = "foot -e distrobox enter"
+
+[[entry]]
+id = "scroll-toggle"
+desc = "Toggle touchpad scroll direction (Traditional / Natural)"
+group = "System"
+cmd = "awnix-scroll toggle"
+
+[[entry]]
+id = "display"
+desc = "Display & UI scale (resolution, refresh, HiDPI scaling)"
+group = "System"
+cmd = "awnix-display"
 
 # ── screenshots ─────────────────────────────────────────────────────────────────
 [[entry]]
@@ -177,6 +286,13 @@ keys = ", Print"
 cmd = "awnix-screenshot region"
 
 [[entry]]
+id = "screenshot-region-super"
+desc = "Screenshot a region (Super+Shift+S)"
+group = "Capture"
+keys = "SUPER SHIFT, S"
+cmd = "awnix-screenshot region"
+
+[[entry]]
 id = "screenshot-full"
 desc = "Screenshot the whole screen"
 group = "Capture"
@@ -184,10 +300,24 @@ keys = "SHIFT, Print"
 cmd = "awnix-screenshot full"
 
 [[entry]]
+id = "screenshot-full-super"
+desc = "Screenshot the whole screen (Super+Ctrl+S)"
+group = "Capture"
+keys = "SUPER CTRL, S"
+cmd = "awnix-screenshot full"
+
+[[entry]]
 id = "screenshot-edit"
 desc = "Screenshot a region and annotate it (swappy)"
 group = "Capture"
 keys = "SUPER, Print"
+cmd = "awnix-screenshot edit"
+
+[[entry]]
+id = "screenshot-edit-super"
+desc = "Screenshot a region and annotate (Super+Alt+S)"
+group = "Capture"
+keys = "SUPER ALT, S"
 cmd = "awnix-screenshot edit"
 
 [[entry]]
@@ -210,9 +340,39 @@ cmd = ""
 id = "float"
 desc = "Float / tile the window"
 group = "Windows"
-keys = "SUPER, V"
+keys = "SUPER, G"
 dispatch = "togglefloating"
 cmd = ""
+
+[[entry]]
+id = "clipboard"
+desc = "Clipboard history & scratchpad notes"
+group = "Utilities"
+keys = "SUPER, V"
+cmd = "awnix-palette --clipboard"
+
+[[entry]]
+id = "notes"
+desc = "Persistent scratchpad & quick notes"
+group = "Utilities"
+keys = "SUPER SHIFT, N"
+cmd = "awnix-palette --notes"
+
+[[entry]]
+id = "minimize"
+desc = "Minimize window"
+group = "Windows"
+keys = "SUPER, M"
+dispatch = "movetoworkspacesilent"
+cmd = "special:minimized"
+
+[[entry]]
+id = "restore-minimized"
+desc = "Show / restore minimized windows"
+group = "Windows"
+keys = "SUPER SHIFT, M"
+dispatch = "togglespecialworkspace"
+cmd = "minimized"
 
 [[entry]]
 id = "fullscreen"
@@ -226,9 +386,109 @@ cmd = "0"
 id = "split"
 desc = "Toggle split direction"
 group = "Windows"
-keys = "SUPER, J"
+keys = "SUPER ALT, J"
 dispatch = "togglesplit"
 cmd = ""
+
+[[entry]]
+id = "focus-vim-left"
+desc = "Vim focus left"
+group = "Windows"
+keys = "SUPER, H"
+dispatch = "movefocus"
+cmd = "l"
+
+[[entry]]
+id = "focus-vim-down"
+desc = "Vim focus down"
+group = "Windows"
+keys = "SUPER, J"
+dispatch = "movefocus"
+cmd = "d"
+
+[[entry]]
+id = "focus-vim-up"
+desc = "Vim focus up"
+group = "Windows"
+keys = "SUPER, K"
+dispatch = "movefocus"
+cmd = "u"
+
+[[entry]]
+id = "focus-vim-right"
+desc = "Vim focus right"
+group = "Windows"
+keys = "SUPER, L"
+dispatch = "movefocus"
+cmd = "r"
+
+[[entry]]
+id = "move-vim-left"
+desc = "Vim move window left"
+group = "Windows"
+keys = "SUPER SHIFT, H"
+dispatch = "movewindow"
+cmd = "l"
+
+[[entry]]
+id = "move-vim-down"
+desc = "Vim move window down"
+group = "Windows"
+keys = "SUPER SHIFT, J"
+dispatch = "movewindow"
+cmd = "d"
+
+[[entry]]
+id = "move-vim-up"
+desc = "Vim move window up"
+group = "Windows"
+keys = "SUPER SHIFT, K"
+dispatch = "movewindow"
+cmd = "u"
+
+[[entry]]
+id = "move-vim-right"
+desc = "Vim move window right"
+group = "Windows"
+keys = "SUPER SHIFT, L"
+dispatch = "movewindow"
+cmd = "r"
+
+[[entry]]
+id = "resize-vim-left"
+desc = "Vim resize window left"
+group = "Windows"
+keys = "SUPER CTRL, H"
+dispatch = "resizeactive"
+cmd = "-40 0"
+flags = "e"
+
+[[entry]]
+id = "resize-vim-down"
+desc = "Vim resize window down"
+group = "Windows"
+keys = "SUPER CTRL, J"
+dispatch = "resizeactive"
+cmd = "0 40"
+flags = "e"
+
+[[entry]]
+id = "resize-vim-up"
+desc = "Vim resize window up"
+group = "Windows"
+keys = "SUPER CTRL, K"
+dispatch = "resizeactive"
+cmd = "0 -40"
+flags = "e"
+
+[[entry]]
+id = "resize-vim-right"
+desc = "Vim resize window right"
+group = "Windows"
+keys = "SUPER CTRL, L"
+dispatch = "resizeactive"
+cmd = "40 0"
+flags = "e"
 
 [[entry]]
 id = "focus-left"
@@ -343,7 +603,7 @@ cmd = "scratch"
 id = "to-scratchpad"
 desc = "Send window to the scratchpad"
 group = "Workspaces"
-keys = "SUPER SHIFT, S"
+keys = "SUPER SHIFT, minus"
 dispatch = "movetoworkspace"
 cmd = "special:scratch"
 
@@ -413,13 +673,22 @@ cmd = "playerctl previous"
 flags = "l"
 
 [[entry]]
-id = "audio"
-desc = "Sound settings"
-group = "Media"
-cmd = "pavucontrol"
+id = "network"
+desc = "Network & Wi-Fi connections"
+group = "System"
+keys = "SUPER, F5"
+cmd = "nm-connection-editor"
 
 [[entry]]
 id = "bluetooth"
 desc = "Bluetooth devices"
 group = "Media"
+keys = "SUPER, F6"
 cmd = "blueman-manager"
+
+[[entry]]
+id = "audio"
+desc = "Sound settings"
+group = "Media"
+keys = "SUPER, F7"
+cmd = "pavucontrol"

@@ -1,0 +1,44 @@
+/* AitherOS DarkGlass — unified awkit CSS token sheet for awdesk Windows/Linux shells.
+ * Matches AitherOS/apps/packages/awkit/src/awkit-vars.css; every surface, border,
+ * glow, and progress bar derives from --bg-base / --bg-surface / --accent-primary / --accent-secondary
+ * so changing colors at runtime recolors every window instantly. */
+:root {
+  --bg-deep: #06070a;
+  --bg-base: #090b10;
+  --bg-surface: #0e1118;
+  --bg-elevated: #141925;
+  --bg-overlay: #1a2130;
+  --border-subtle: rgba(232, 237, 245, 0.10);
+  --border-default: rgba(232, 237, 245, 0.16);
+  --text-primary: #e8edf5;
+  --text-secondary: #b8c6db;
+  --text-muted: #7c88a6;
+  --accent-primary: #00E5FF;
+  --accent-secondary: #8B5CF6;
+  --accent-success: #22c55e;
+  --accent-warn: #f59e0b;
+  --accent-danger: #ef4444;
+
+  --dg-glass-bg: color-mix(in srgb, var(--bg-base) 90%, transparent);
+  --dg-glass-surface: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+  --dg-accent-soft: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+  --dg-accent-hover: color-mix(in srgb, var(--accent-primary) 24%, transparent);
+  --dg-accent-border: color-mix(in srgb, var(--accent-primary) 44%, transparent);
+  --dg-gradient: linear-gradient(90deg, var(--accent-primary), var(--accent-secondary));
+  --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Consolas", monospace;
+}
+
+.dg-swatches {
+  display: flex; align-items: center; gap: 5px;
+}
+.dg-swatch {
+  width: 14px; height: 14px; border-radius: 50%; cursor: pointer;
+  border: 1.5px solid rgba(255, 255, 255, 0.25); padding: 0;
+  transition: transform 90ms ease, border-color 90ms ease;
+}
+.dg-swatch:hover { transform: scale(1.18); border-color: #fff; }
+.dg-color-pick {
+  width: 18px; height: 18px; border: 1px solid var(--border-default);
+  border-radius: 5px; background: transparent; padding: 0; cursor: pointer;
+}

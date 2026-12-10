@@ -1,0 +1,13 @@
+[Unit]
+Description=AitherOS Click-Through Particle Materialize/Dematerialize Window FX Daemon
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/awnix-window-fx
+Restart=always
+RestartSec=2
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

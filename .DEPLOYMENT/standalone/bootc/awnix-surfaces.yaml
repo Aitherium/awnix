@@ -32,7 +32,10 @@
     "www.aitherium.com",
     "desktop.aitherium.com",
     "docs.aitherium.com",
-    "api.aitherium.com"
+    "api.aitherium.com",
+    "openaw.org",
+    "www.openaw.org",
+    "aionyn.com"
   ],
   "surface_catalog": {
     "console": {
@@ -64,7 +67,7 @@
     "living_desktop": {
       "label": "Living Desktop",
       "licence": "BUSL-1.1",
-      "url": "https://desktop.aitherium.com",
+      "url": "https://aitherium.com/os/",
       "description": "The hosted Living Desktop.",
       "baked_proof": [
         "__never_baked_in_v1__"
@@ -115,7 +118,12 @@
     "awnix-console": "awnix-console.py",
     "awnix-mesh": "awnix-mesh.py",
     "awnix-renewal": "awnix-renewal.py",
-    "awnix-offline-update": "awnix-offline-update.py"
+    "awnix-offline-update": "awnix-offline-update.py",
+    "awnix-scroll": "desktop-hypr/bin/awnix-scroll",
+    "awnix-timezone": "desktop-hypr/libexec/awnix-timezone",
+    "awnix-voice-ctl": "desktop-hypr/libexec/awnix-voice-ctl",
+    "awnix-posture": "desktop-hypr/bin/awnix-posture",
+    "awnix-display": "desktop-hypr/bin/awnix-display"
   },
   "image_containerfiles": {
     "localhost/awnix-base:latest": "Containerfile.awnix",
@@ -125,7 +133,8 @@
     "localhost/awnix-ai-full:latest": "Containerfile.awnix-ai-full",
     "localhost/aitheros-bootc-base:latest": "Containerfile.base",
     "localhost/aitheros-bootc-desktop:latest": "Containerfile.desktop",
-    "localhost/aitheros-bootc-gpu:latest": "Containerfile.gpu-nvidia"
+    "localhost/aitheros-bootc-gpu:latest": "Containerfile.gpu-nvidia",
+    "localhost/awnix-gpu:latest": "Containerfile.gpu-nvidia"
   },
   "variants": {
     "awnix": {
@@ -219,6 +228,36 @@
       }
     },
     "awnix-ai-full": {
+      "console": {
+        "bind": "auto",
+        "profile": "awnix",
+        "brand": "awnix"
+      },
+      "surfaces": {
+        "console": {
+          "delivery": "baked"
+        },
+        "awsh": {
+          "delivery": "baked"
+        },
+        "awdesk": {
+          "delivery": "image-private"
+        },
+        "living_desktop": {
+          "delivery": "link"
+        },
+        "aol": {
+          "delivery": "link"
+        },
+        "veil": {
+          "delivery": "link"
+        },
+        "gargbot_ui": {
+          "delivery": "absent"
+        }
+      }
+    },
+    "awnix-ai-offline": {
       "console": {
         "bind": "auto",
         "profile": "awnix",
@@ -343,6 +382,66 @@
       }
     },
     "awnix-hypr": {
+      "console": {
+        "bind": "127.0.0.1",
+        "profile": "awnix",
+        "brand": "awnix"
+      },
+      "surfaces": {
+        "console": {
+          "delivery": "baked"
+        },
+        "awsh": {
+          "delivery": "baked"
+        },
+        "awdesk": {
+          "delivery": "absent"
+        },
+        "living_desktop": {
+          "delivery": "link"
+        },
+        "aol": {
+          "delivery": "link"
+        },
+        "veil": {
+          "delivery": "link"
+        },
+        "gargbot_ui": {
+          "delivery": "absent"
+        }
+      }
+    },
+    "awnix-hypr-gpu": {
+      "console": {
+        "bind": "127.0.0.1",
+        "profile": "awnix",
+        "brand": "awnix"
+      },
+      "surfaces": {
+        "console": {
+          "delivery": "baked"
+        },
+        "awsh": {
+          "delivery": "baked"
+        },
+        "awdesk": {
+          "delivery": "absent"
+        },
+        "living_desktop": {
+          "delivery": "link"
+        },
+        "aol": {
+          "delivery": "link"
+        },
+        "veil": {
+          "delivery": "link"
+        },
+        "gargbot_ui": {
+          "delivery": "absent"
+        }
+      }
+    },
+    "maya-inkling-appliance": {
       "console": {
         "bind": "127.0.0.1",
         "profile": "awnix",

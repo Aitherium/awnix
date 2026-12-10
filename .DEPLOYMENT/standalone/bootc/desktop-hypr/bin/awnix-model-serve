@@ -1,17 +1,10 @@
 #!/bin/sh
-# awnix-model-serve -- serve the local model the first login chose, on this machine only.
+# awnix-model-serve -- serve the local model on 127.0.0.1 only.
 #
-# awnix-desktop-firstrun downloads a GGUF and links it as
-# ~/.local/share/awnix/models/current.gguf. This is what makes that file the model awsh
-# answers from: the PrismML llama-server the image bakes (/opt/bonsai/bin) serves it at
-# 127.0.0.1:8199, and awsh's vendor config (/usr/lib/awsh/shell.yaml) dials
-# http://127.0.0.1:8199/v1. awnix-model.service runs this for every user who has a model.
-#
-# --host 127.0.0.1 on purpose: 0.0.0.0 would publish an unauthenticated inference
-# server to the network. --reasoning-budget 2048 is not optional: Bonsai's chat template
-# opens a <think> block every turn and the engine default never closes it, so the answer
-# comes back empty (serve-awnix-bonsai.sh records the measurement). The arguments are
-# that script's proven fallback set; AWNIX_CTX widens the window.
+# Prefers Aither Zeal (awzeal-serve + libawzeal_cuda.so) when an NVIDIA GPU is active
+# and awzeal is installed (unless AWNIX_MODEL_ENGINE=llama-server), falling back cleanly
+# to PrismML llama-server (CUDA -> Vulkan) for non-NVIDIA / iGPU hardware.
+# Automatically forwards --mmproj when a multimodal projector GGUF is present.
 #
 # Exit: 2 when there is nothing to serve or the image carries no server.
 set -u
@@ -21,10 +14,104 @@ if [ ! -s "$gguf" ]; then
     echo "awnix-model-serve: no model chosen yet ($gguf); run awnix-desktop-firstrun --force" >&2
     exit 2
 fi
-bin=$(find /opt/bonsai/bin -name llama-server -type f 2>/dev/null | head -1)
+
+models_dir="$(dirname "$gguf")"
+mmproj=""
+for mc in \
+    "${AWNIX_MMPROJ:-}" \
+    "$models_dir/current-mmproj.gguf" \
+    "$models_dir/current.mmproj.gguf" \
+    "$models_dir/Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf"
+do
+    if [ -n "$mc" ] && [ -s "$mc" ]; then
+        mmproj="$mc"
+        break
+    fi
+done
+
+has_nvidia=0
+_nv_smi() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout -k 1 2 nvidia-smi "$@"
+    else
+        nvidia-smi "$@"
+    fi
+}
+if [ -e /dev/nvidiactl ] || [ -e /dev/nvidia0 ]; then
+    has_nvidia=1
+elif command -v nvidia-smi >/dev/null 2>&1 && _nv_smi -L >/dev/null 2>&1; then
+    has_nvidia=1
+fi
+
+awzeal_bin="${AWNIX_AWZEAL_BIN:-/usr/bin/awzeal-serve}"
+cuda_lib="${AWNIX_AWZEAL_CUDA_LIB:-/opt/awzeal/out-bonsai/libawzeal_cuda.so}"
+
+if [ "${AWNIX_MODEL_ENGINE:-}" != "llama-server" ] && [ "$has_nvidia" -eq 1 ] && [ -x "$awzeal_bin" ]; then
+    if [ -n "${AWNIX_AWZEAL_BIN:-}" ] || [ -f "$cuda_lib" ]; then
+        state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/awnix/awzeal"
+        mkdir -p "$state_dir/edits" "$state_dir/worldmodel"
+        export AWZEAL_MMPROJ_Q8_RESIDENT="${AWZEAL_MMPROJ_Q8_RESIDENT:-1}"
+        export AWZEAL_MAX_SLOTS="${AWZEAL_MAX_SLOTS:-1}"
+
+        ctx="${AWNIX_CTX:-}"
+        if [ -z "$ctx" ]; then
+            vram_mb=""
+            if command -v nvidia-smi >/dev/null 2>&1; then
+                vram_mb=$(_nv_smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -dc '0-9')
+            fi
+            if [ -n "$vram_mb" ] && [ "$vram_mb" -le 9000 ] 2>/dev/null; then
+                ctx=8192
+            else
+                ctx=16384
+            fi
+        fi
+
+        set -- \
+            --model "$gguf" \
+            --alias bonsai-selfhost \
+            --extra-aliases "bonsai2.5-27b,bonsai2-27b,bonsai2-27b-5090" \
+            --host 127.0.0.1 \
+            --port "$port" \
+            --ctx "$ctx" \
+            --slots "${AWZEAL_MAX_SLOTS:-1}" \
+            --edits-dir "$state_dir/edits" \
+            --world-model-dir "$state_dir/worldmodel"
+        if [ -f "$cuda_lib" ]; then
+            set -- "$@" --cuda-lib "$cuda_lib"
+        fi
+        if [ -n "$mmproj" ]; then
+            set -- "$@" --mmproj "$mmproj"
+        fi
+        exec "$awzeal_bin" "$@"
+    fi
+fi
+
+bin=""
+for cand in "${AWNIX_LLAMA_SERVER:-}" /opt/bonsai/cuda/llama-server /usr/local/bin/llama-server-cuda; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+        bin="$cand"
+        break
+    fi
+done
+if [ -z "$bin" ]; then
+    bonsai_dir="${AWNIX_BONSAI_DIR:-/opt/bonsai/bin}"
+    if [ -d "$bonsai_dir" ]; then
+        bin=$(find "$bonsai_dir" -name llama-server -type f 2>/dev/null | head -1)
+    fi
+fi
 if [ -z "$bin" ] || [ ! -x "$bin" ]; then
     echo "awnix-model-serve: llama-server is missing under /opt/bonsai/bin" >&2
     exit 2
 fi
-exec "$bin" --model "$gguf" --host 127.0.0.1 --port "$port" \
-    --ctx-size "${AWNIX_CTX:-16384}" --reasoning-budget 2048 --alias bonsai-selfhost
+
+set -- \
+    --model "$gguf" \
+    --host 127.0.0.1 \
+    --port "$port" \
+    --ctx-size "${AWNIX_CTX:-16384}" \
+    --reasoning-budget 2048 \
+    --alias bonsai-selfhost
+if [ -n "$mmproj" ]; then
+    set -- "$@" --mmproj "$mmproj"
+fi
+exec "$bin" "$@"

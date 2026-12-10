@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# media-hub-gpu-lease — RTX 5070 VRAM arbiter for Framework Laptop 16 (awnix0)
+#
+# Policy (approved):
+#   acquire: Cleanly stops `awnix-model.service` (freeing ~7.7 GiB VRAM held by
+#            Ternary-Bonsai-2.5-27B on the RTX 5070), updates inference routing
+#            hint to DGX/5090 over AitherMesh, and records the active lease in
+#            ~/.aither/media-hub-gpu-lease.json.
+#   release: Clears the lease and restores `awnix-model.service` if `awnix0` is
+#            offline (tailscale0 down / mesh unreachable) or if --restore-local
+#            is passed.
+#   status:  Prints JSON summary of current lease, awnix-model state, and VRAM.
+
+set -euo pipefail
+
+AITHER_HOME="${AITHER_HOME:-$HOME/.aither}"
+LEASE_FILE="$AITHER_HOME/media-hub-gpu-lease.json"
+MODEL_UNIT="${AITHER_MODEL_UNIT:-awnix-model.service}"
+MESH_INFERENCE_TARGET="${AITHER_MESH_INFERENCE_TARGET:-dgx}"
+MEDIA_POSTURE="${AITHER_MEDIA_POSTURE:-media-orchestrator-4b}"
+POSTURE_BIN="${AWZEAL_POSTURE_BIN:-$(dirname "$0")/awzeal-model-posture.sh}"
+if [[ ! -x "$POSTURE_BIN" ]] && command -v awzeal-model-posture >/dev/null 2>&1; then
+  POSTURE_BIN="$(command -v awzeal-model-posture)"
+fi
+
+DRY_RUN=0
+RESTORE_LOCAL=0
+ACTION="${1:-status}"
+shift || true
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run)        DRY_RUN=1; shift ;;
+    --restore-local)  RESTORE_LOCAL=1; shift ;;
+    -h|--help)
+      echo "Usage: media-hub-gpu-lease <acquire|release|status> [--dry-run] [--restore-local]"
+      exit 0
+      ;;
+    *) echo "Unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+model_active() {
+  if command -v systemctl >/dev/null 2>&1; then
+    [[ "$(systemctl --user is-active "$MODEL_UNIT" 2>/dev/null || true)" == "active" ]]
+  else
+    return 1
+  fi
+}
+
+vram_snapshot() {
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 || echo "0, 0"
+  else
+    echo "0, 0"
+  fi
+}
+
+mesh_online() {
+  [[ -e /sys/class/net/tailscale0 ]]
+}
+
+write_lease_json() {
+  local state="$1"
+  local yielded="$2"
+  local ts
+  ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  mkdir -p "$AITHER_HOME"
+  local tmp="${LEASE_FILE}.tmp.$$"
+  cat > "$tmp" <<EOF
+{
+  "state": "${state}",
+  "owner": "media-hub",
+  "yielded_unit": "${MODEL_UNIT}",
+  "yielded_local_model": ${yielded},
+  "inference_route": "${MESH_INFERENCE_TARGET}",
+  "updated_at": "${ts}"
+}
+EOF
+  mv "$tmp" "$LEASE_FILE"
+}
+
+case "$ACTION" in
+  acquire)
+    was_active="false"
+    if model_active; then
+      was_active="true"
+    fi
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "[dry-run] switch posture -> ${MEDIA_POSTURE} (awzeal-core bonsai2-4b on CPU, 0 MiB RTX 5070 VRAM)"
+      echo "[dry-run] write lease active -> ${LEASE_FILE} (inference_route=${MESH_INFERENCE_TARGET}, yielded=${was_active})"
+    else
+      if [[ -x "$POSTURE_BIN" ]]; then
+        "$POSTURE_BIN" set "$MEDIA_POSTURE"
+      elif [[ "$was_active" == "true" ]]; then
+        systemctl --user --no-block stop "$MODEL_UNIT" || true
+      fi
+      write_lease_json "active" "$was_active"
+      echo "media-hub-gpu-lease: acquired (posture=${MEDIA_POSTURE}, yielded=${was_active}, heavy_route=${MESH_INFERENCE_TARGET})"
+    fi
+    ;;
+
+  release)
+    should_restore=0
+    if [[ "$RESTORE_LOCAL" -eq 1 ]]; then
+      should_restore=1
+    elif ! mesh_online; then
+      should_restore=1
+    fi
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "[dry-run] write lease released -> ${LEASE_FILE}"
+      if [[ "$should_restore" -eq 1 ]]; then
+        echo "[dry-run] switch posture -> full-27b (offline/requested restore)"
+      else
+        echo "[dry-run] mesh online — keeping ${MEDIA_POSTURE} + heavy route ${MESH_INFERENCE_TARGET}"
+      fi
+    else
+      write_lease_json "released" "false"
+      if [[ "$should_restore" -eq 1 ]]; then
+        if [[ -x "$POSTURE_BIN" ]]; then
+          "$POSTURE_BIN" set full-27b
+        else
+          systemctl --user --no-block start "$MODEL_UNIT" || true
+        fi
+        echo "media-hub-gpu-lease: released and restored full-27b"
+      else
+        echo "media-hub-gpu-lease: released (mesh online; keeping ${MEDIA_POSTURE})"
+      fi
+    fi
+    ;;
+
+  status)
+    m_state="inactive"
+    model_active && m_state="active"
+    vram="$(vram_snapshot)"
+    vram_used="$(echo "$vram" | awk -F',' '{gsub(/ /,"",$1); print $1+0}')"
+    vram_total="$(echo "$vram" | awk -F',' '{gsub(/ /,"",$2); print $2+0}')"
+    lease_state="none"
+    if [[ -f "$LEASE_FILE" ]]; then
+      lease_state="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('state','none'))" "$LEASE_FILE" 2>/dev/null || echo "none")"
+    fi
+    m_online="false"
+    mesh_online && m_online="true"
+    cat <<EOF
+{
+  "lease_state": "${lease_state}",
+  "model_unit": "${MODEL_UNIT}",
+  "model_state": "${m_state}",
+  "mesh_online": ${m_online},
+  "vram_used_mib": ${vram_used},
+  "vram_total_mib": ${vram_total}
+}
+EOF
+    ;;
+
+  *)
+    echo "Unknown action: ${ACTION} (expected acquire|release|status)" >&2
+    exit 2
+    ;;
+esac

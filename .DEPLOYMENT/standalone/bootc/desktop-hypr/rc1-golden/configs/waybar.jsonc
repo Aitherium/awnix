@@ -1,0 +1,158 @@
+{
+    "layer": "top",
+    "position": "top",
+    "height": 30,
+    "spacing": 1,
+    "modules-left": [
+        "custom/menu",
+        "custom/files",
+        "custom/terminal",
+        "custom/awsh",
+        "hyprland/workspaces"
+    ],
+    "modules-center": [
+        "clock"
+    ],
+    "modules-right": [
+        "custom/layout",
+        "custom/recording",
+        "custom/vision",
+        "custom/voice",
+        "pulseaudio",
+        "custom/posture",
+        "custom/agent",
+        "bluetooth",
+        "network",
+        "battery",
+        "custom/user",
+        "custom/theme",
+        "tray"
+    ],
+    "custom/layout": {
+        "exec": "python3 -c \"import json,os; p=os.path.expanduser('~/.config/awnix/desktop.json'); d=json.load(open(p)) if os.path.isfile(p) else {}; m=d.get('modules',{}); is_min=(d.get('layout_mode')=='minimal') or (d.get('layout_mode') is None and not m.get('left_rail',True) and not m.get('mmo_hotbar',True)); print(json.dumps({'text':'✦ Exit Minimal','class':'minimal','tooltip':'Minimal Mode active — Click to return to Full Desktop'} if is_min else {'text':'◫','class':'desktop','tooltip':'Full Desktop — Click to enter Minimal Mode'}))\" 2>/dev/null || echo '{\"text\":\"◫\",\"class\":\"desktop\",\"tooltip\":\"Toggle Minimal / Full Desktop\"}'",
+        "return-type": "json",
+        "interval": 3,
+        "signal": 11,
+        "on-click": "$HOME/.local/bin/aither-desktop toggle-layout"
+    },
+    "custom/menu": {
+        "format": "",
+        "tooltip-format": "Aither Launcher (Super+Space) · Right-click: Radial",
+        "on-click": "$HOME/.local/bin/awnix-palette",
+        "on-click-right": "$HOME/.local/bin/awnix-radial"
+    },
+    "custom/files": {
+        "format": "󰉋",
+        "tooltip-format": "Files (AitherStrata — Super+E)",
+        "on-click": "$HOME/.local/bin/awnix-strata-files"
+    },
+    "custom/terminal": {
+        "format": "󰆍",
+        "tooltip-format": "Terminal — Left: bash | Right: pwsh",
+        "on-click": "foot",
+        "on-click-right": "foot --app-id=awnix-pwsh --title=pwsh -e pwsh"
+    },
+    "custom/vision": {
+        "format": "󰈈",
+        "tooltip-format": "Vision & Region Snip (Left: Snip | Right: Watch | Middle: Full)",
+        "on-click": "$HOME/.local/bin/awnix-screenshot region",
+        "on-click-right": "awnix-vision watch-toggle",
+        "on-click-middle": "awnix-vision full"
+    },
+    "custom/voice": {
+        "exec": "wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null | grep -q MUTED && echo '{\"text\":\"\",\"class\":\"muted\",\"tooltip\":\"Mic MUTED — Left: Voice Dictate | Right: Unmute\"}' || echo '{\"text\":\"\",\"class\":\"ready\",\"tooltip\":\"Mic LIVE — Left: Voice Dictate | Right: Mute\"}'",
+        "return-type": "json",
+        "interval": 3,
+        "signal": 10,
+        "on-click": "$HOME/.local/bin/awnix-dictate toggle",
+        "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+10 waybar"
+    },
+    "custom/posture": {
+        "exec": "awnix-posture status --waybar | python3 -c \"import json,sys; d=json.load(sys.stdin); d['text']=(d.get('text','').split() or ['󰚀'])[0]; print(json.dumps(d))\" 2>/dev/null || echo '{\"text\":\"󰚀\",\"tooltip\":\"Model Posture\",\"class\":\"dual\"}'",
+        "return-type": "json",
+        "interval": 15,
+        "signal": 9,
+        "on-click": "$HOME/.local/bin/awnix-shell-mode posture"
+    },
+    "custom/agent": {
+        "exec": "awnix-agent-status --waybar | python3 -c \"import json,sys; d=json.load(sys.stdin); d['text']=(d.get('text','').split() or ['󰚩'])[0]; print(json.dumps(d))\" 2>/dev/null || echo '{\"text\":\"󰚩\",\"tooltip\":\"Local Agent Stack\",\"class\":\"online\"}'",
+        "return-type": "json",
+        "interval": 10,
+        "on-click": "$HOME/.local/bin/awnix-shell-mode agent"
+    },
+    "custom/awsh": {
+        "format": "",
+        "tooltip-format": "Ask the agent (Super+A)",
+        "on-click": "awnix-keys run awsh"
+    },
+    "custom/theme": {
+        "format": "",
+        "tooltip-format": "Theme — Left: Pull-down | Right: Next theme",
+        "on-click": "$HOME/.local/bin/awnix-shell-mode theme",
+        "on-click-right": "awnix-theme next"
+    },
+    "hyprland/workspaces": {
+        "format": "{id}",
+        "on-click": "activate",
+        "on-scroll-up": "hyprctl dispatch workspace e-1",
+        "on-scroll-down": "hyprctl dispatch workspace e+1"
+    },
+    "clock": {
+        "format": "{:%a %d %b  %H:%M}",
+        "tooltip": false,
+        "on-click": "chromium-browser --ozone-platform=wayland --app=http://127.0.0.1:9446/calendar --window-size=340,390"
+    },
+    "pulseaudio": {
+        "format": " {volume}%",
+        "format-muted": "",
+        "tooltip-format": "Sound & Devices — Left: Pull-down | Right: Mute",
+        "on-click": "$HOME/.local/bin/awnix-shell-mode audio",
+        "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"
+    },
+    "bluetooth": {
+        "format": "",
+        "format-disabled": "",
+        "format-connected": " {num_connections}",
+        "tooltip-format": "Bluetooth devices (Super+F6)",
+        "on-click": "$HOME/.local/bin/awnix-shell-mode bluetooth"
+    },
+    "network": {
+        "format-wifi": "",
+        "format-ethernet": "",
+        "format-disconnected": "󰖪",
+        "tooltip-format": "{essid} · {ifname} {ipaddr}",
+        "on-click": "$HOME/.local/bin/awnix-shell-mode wifi"
+    },
+    "battery": {
+        "states": {
+            "warning": 25,
+            "critical": 10
+        },
+        "format": "{icon} {capacity}%",
+        "format-charging": " {capacity}%",
+        "format-icons": [
+            "",
+            "",
+            "",
+            "",
+            ""
+        ],
+        "tooltip-format": "{capacity}% · {timeTo} — Left: Power & WoL Settings | Right: Power Menu",
+        "on-click": "\"$HOME/.local/bin/awnix-power\" settings",
+        "on-click-right": "\"$HOME/.local/bin/awnix-power\" menu"
+    },
+    "tray": {
+        "spacing": 8
+    },
+    "custom/user": {
+        "format": "",
+        "tooltip-format": "User Hub (Profile · Settings · Telemetry · Command)",
+        "on-click": "$HOME/.local/bin/awnix-shell-mode user-hub"
+    },
+    "custom/recording": {
+        "exec": "pgrep -x wf-recorder >/dev/null && echo '{\"text\":\"● REC\",\"class\":\"rec\",\"tooltip\":\"Recording active — click to stop\"}' || echo '{\"text\":\"\",\"class\":\"idle\"}'",
+        "return-type": "json",
+        "interval": 2,
+        "on-click": "pkill -INT wf-recorder || true"
+    }
+}

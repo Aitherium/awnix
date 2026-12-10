@@ -6,7 +6,7 @@
 # base (Ollama, Cockpit, a 272-port firewall, an `aither` service account) —
 # awnix is the opposite by design: "No services. No agent. No account."
 # (AitherOS/config/ecosystem.yaml, awnix entry). Capabilities go in the base
-# (the 32 aw* tools below); the AGENT layers on top separately (three
+# (the 30 aw* tools below); the AGENT layers on top separately (three
 # lines in a Dockerfile — see the agent-runner layer this base is built for).
 # Putting the agent in the base instead would mean swapping agents loses
 # every guarantee the base provides.
@@ -91,7 +91,7 @@ RUN dnf install -y --setopt=install_weak_deps=False \
     && dnf clean all
 
 # CentOS Stream 9's DEFAULT `python3` is 3.9.25 (kept old on purpose — it's
-# the system python dnf/yum depend on, never touch it). All 32 aw* tools
+# the system python dnf/yum depend on, never touch it). All 30 aw* tools
 # declare `requires-python >= 3.10` (measured live 2026-08-20: pip on 3.9
 # reports "Could not find a version that satisfies the requirement awgit
 # (from versions: none)" even though the PyPI index answers fine — every
@@ -251,8 +251,8 @@ RUN python3.11 -m pip install --no-cache-dir \
 #
 # `git` is installed above, so a git+https target resolves without another layer.
 RUN python3.11 -m pip install --no-cache-dir \
-        "git+https://github.com/Aitherium/awrecover.git@v1.0.0" \
-        "git+https://github.com/Aitherium/awseal.git@v1.0.0"
+        "git+https://github.com/Aitherium/awrecover.git@4010faccffc9bbf3fb3320db666b29addf2f30f4" \
+        "git+https://github.com/Aitherium/awseal.git@3e1736af5640e75e376a78457e60daeede8bff86"
 
 # awpermit, added 2026-10-27: the PERMISSIONS brick, and the one an agentic Linux
 # is least defensible without -- an Ed25519 permit with a scope and a spend cap that
@@ -296,7 +296,7 @@ RUN python3.11 -m pip install --no-cache-dir \
 RUN python3.11 -m pip install --no-cache-dir \
         "git+https://github.com/Aitherium/awvoice.git@e1930853d4387731d69c42508e4872b9cabaf5d8" \
         "git+https://github.com/Aitherium/awvision.git@87a4ab1d524b367a0949e53d45a0c3858da90998" \
-        "git+https://github.com/Aitherium/awscreen.git@v1.2.1" \
+        "git+https://github.com/Aitherium/awscreen.git@80af5acb160644c6dd08f145a48a077988c99086" \
         "git+https://github.com/Aitherium/awrise.git@9638f0c2120bcf21c38e4d2e463574a7d6beed8e" \
         "git+https://github.com/Aitherium/awwall.git@f0eb998fcc754ef5d2afb1e59d5a9d21b84c994b" \
         "git+https://github.com/Aitherium/awbrain.git@c4aaf918ff6a6befedc84fe296f0b78f6fca5921"
@@ -364,16 +364,14 @@ RUN python3.11 -m pip install --no-cache-dir \
 
 RUN python3.11 -m pip install --no-cache-dir \
         "git+https://github.com/Aitherium/awnet.git@c34fbcbf74f2718fbe124227c073ef224e268f99" \
-        "git+https://github.com/Aitherium/awtunnel.git@v1.0.0" \
-        "git+https://github.com/Aitherium/awpack.git@v1.0.0" \
-        "git+https://github.com/Aitherium/awrepl.git@v1.0.0"
+        "git+https://github.com/Aitherium/awtunnel.git@be66e2576a58b4c9fda42e612a3c3fc6785521d9"
 
 # Pinned, same as awnix-full: the BUSL-1.1 text this image ships
-# (licenses/LICENSE.BUSL-1.1.awsh) is the one the @aitherium/awsh package carries, and an
+# (licenses/LICENSE.BUSL-1.1.awsh) is the one the 1.19.0 package carries, and an
 # unpinned install could ship a later release under a text nobody compared (D-2742).
 # `rm -f` the bins first so a re-run cannot die on npm EEXIST; assert all three resolve.
 RUN rm -f /usr/local/bin/aither /usr/local/bin/aither-shell /usr/local/bin/awsh \
-    && npm install -g @aitherium/awsh@2.0.1 \
+    && npm install -g @aitherium/awsh@1.19.0 \
     && command -v aither && command -v aither-shell && command -v awsh
 
 # ── proof: every brick the base installs actually IMPORTS, and awdk can see them ────
@@ -389,7 +387,7 @@ RUN rm -f /usr/local/bin/aither /usr/local/bin/aither-shell /usr/local/bin/awsh 
 RUN for m in awask awrtifact awkno awfind awfocus awmine awtoll awflow awdecide \
         awstorage awdit awgit awgraph awrelay awm awshare awrecover awseal awpermit \
         awvoice awvision awscreen awrise awwall awbrain adk awbrowse awnode awnet \
-        awtunnel awpack awrepl; do python3.11 -c "import $m" || exit 1; done
+        awtunnel; do python3.11 -c "import $m" || exit 1; done
 
 # And prove the RUNTIME can read the composed-harness index and enumerate the parts --
 # the thing that turns "30 distributions are importable" into "awdk can FIND them".
@@ -487,7 +485,7 @@ RUN chmod 0755 /etc/greenboot/check/required.d/10-awnix-core.sh \
 # man-db + groff-base so `man awnix` works on an offline box. BEFORE the identity block
 # below: a later dnf transaction can revert /usr/lib/os-release (Containerfile.aitheros
 # records that it happened once).
-RUN dnf install -y --setopt=install_weak_deps=False man-db groff-base \
+RUN dnf install -y --setopt=install_weak_deps=False man-db groff-base avahi openssl \
     && dnf clean all
 
 # cosign verifies every digest `awnix update check` stages. Installed from the pinned,
@@ -540,6 +538,12 @@ COPY awnix-endpoints.env /usr/lib/awnix/endpoints.env
 # containers/image trust + sigstore-attachment config.
 COPY awnix-update.conf /etc/awnix/update.conf
 COPY awnix-update.service awnix-update.timer /usr/lib/systemd/system/
+COPY awpack-sync.sh /usr/libexec/awnix/awpack-sync
+COPY awpack-sync.service awpack-sync.timer awpack-sync-wake.service /usr/lib/systemd/system/
+COPY awpack-sync.nm-dispatcher /usr/lib/NetworkManager/dispatcher.d/90-awpack-sync
+COPY awpack.default.yaml /etc/aither/awpack.yaml
+COPY awpack.default.yaml /usr/share/awnix/awpack.default.yaml
+COPY ota-wheels.txt /usr/share/awnix/ota-wheels.txt
 COPY awnix-signers.conf /usr/share/awnix/signers.conf
 COPY containers-policy.json /etc/containers/policy.json
 COPY registries.d-aitherium.yaml /etc/containers/registries.d/aitherium.yaml
@@ -630,8 +634,13 @@ RUN set -eu; \
         /usr/lib/systemd/system/aither-license.timer /usr/lib/systemd/system/aither-license.path \
         /usr/lib/systemd/system/awnix-console.service /usr/lib/systemd/system/awnix-update.service \
         /usr/lib/systemd/system/awnix-update.timer /usr/lib/systemd/system/awnix-component-sync.service \
+        /usr/libexec/awnix/awpack-sync /usr/lib/systemd/system/awpack-sync.service /usr/lib/systemd/system/awpack-sync.timer \
+        /usr/lib/systemd/system/awpack-sync-wake.service /usr/lib/NetworkManager/dispatcher.d/90-awpack-sync \
+        /etc/aither/awpack.yaml \
         /usr/lib/tmpfiles.d/aither-license.conf /usr/lib/tmpfiles.d/awnix-components.conf \
         /etc/containers/policy.json /etc/containers/registries.d/aitherium.yaml; \
+    chmod 0755 /usr/lib/NetworkManager/dispatcher.d/90-awpack-sync; \
+    chmod 0644 /etc/aither/awpack.yaml /usr/share/awnix/awpack.default.yaml /usr/share/awnix/ota-wheels.txt; \
     for f in /usr/bin/aitheros /usr/libexec/awnix/awnix-console /usr/libexec/awnix/awnix-component \
              /usr/libexec/awnix/awnix-endpoints /usr/bin/awnix-setup; do \
         head -1 "$f" | grep -qx '#!/usr/bin/python3.11' \
@@ -651,6 +660,8 @@ RUN set -eu; \
     /usr/libexec/awnix/awnix-doctor --self-test >/dev/null; \
     /usr/libexec/awnix/awnix-update --self-test >/dev/null; \
     /usr/libexec/awnix/awnix-component --self-test >/dev/null; \
+    /usr/libexec/awnix/awpack-sync --self-test >/dev/null; \
+    /usr/lib/NetworkManager/dispatcher.d/90-awpack-sync --self-test >/dev/null; \
     /usr/libexec/awnix/awnix-endpoints --self-test >/dev/null; \
     /usr/bin/awnix-setup --self-test >/dev/null; \
     /usr/bin/awnix-setup --validate-steps /usr/share/awnix-setup/steps.d; \
@@ -660,7 +671,7 @@ RUN set -eu; \
         printf '%s\n' "$verbs" | grep -qx "$v" \
             || { echo "FATAL: awnix verb $v is not offered by the dispatcher" >&2; exit 1; }; \
     done; \
-    systemctl enable aither-license.timer aither-license.path awnix-console.service awnix-update.timer awnix-component-sync.service; \
+    systemctl enable aither-license.timer aither-license.path awnix-console.service awnix-update.timer awnix-component-sync.service awpack-sync.timer awpack-sync-wake.service; \
     systemctl mask bootc-fetch-apply-updates.timer; \
     podman image trust show >/dev/null; \
     test -s /usr/share/awnix-console/index.html; \
@@ -831,6 +842,53 @@ RUN python3.11 -m pip install --no-cache-dir pyyaml \
     && /usr/bin/awspec validate --layer /usr/share/awspec/base.yaml \
     && systemctl enable awspec-render.service
 
+# Zero-touch workspace enrollment + LAN presence beacon + roaming-safe Headscale LAN hairpin:
+#   * `awnix enroll` signs the box in (RFC 8628, the flow `awnix-setup --link` runs), asks
+#     Genesis /v1/device-enroll/manifest which workspace it belongs to, joins that workspace's
+#     AitherMesh, persists DEFAULT_LANE from the box's own hardware, enables the _aither._tcp
+#     Avahi beacon (best-effort), and reconciles desired state every 15 minutes.
+#   * `avahi` + `aither-beacon-refresh.timer` keep `/etc/avahi/services/aither-beacon.service`
+#     current once enrollment writes it (ConditionPathExists keeps unenrolled/airgap boxes quiet).
+#   * `95-aither-hs-lan` pins the LAN hairpin host in /etc/hosts ONLY after verifying the real
+#     TLS certificate within 2s when /etc/awnix/lan-hairpin.conf is configured, and strips the
+#     pin automatically off-LAN.
+# Proven by its own RUN: CR-stripped, python3.11 shebang asserted, self-tests run, dispatcher checked.
+COPY awnix-enroll.py /usr/libexec/awnix/awnix-enroll
+COPY awnix-enroll.service awnix-reconcile.service awnix-reconcile.timer /usr/lib/systemd/system/
+COPY aither-beacon-refresh.service aither-beacon-refresh.timer /usr/lib/systemd/system/
+COPY awnix-enroll.tmpfiles.conf /usr/lib/tmpfiles.d/awnix-enroll.conf
+COPY 95-aither-hs-lan /usr/lib/NetworkManager/dispatcher.d/95-aither-hs-lan
+RUN set -eu; \
+    sed -i 's/\r$//' /usr/libexec/awnix/awnix-enroll \
+        /usr/lib/systemd/system/awnix-enroll.service \
+        /usr/lib/systemd/system/awnix-reconcile.service \
+        /usr/lib/systemd/system/awnix-reconcile.timer \
+        /usr/lib/systemd/system/aither-beacon-refresh.service \
+        /usr/lib/systemd/system/aither-beacon-refresh.timer \
+        /usr/lib/tmpfiles.d/awnix-enroll.conf \
+        /usr/lib/NetworkManager/dispatcher.d/95-aither-hs-lan; \
+    chmod 0755 /usr/libexec/awnix/awnix-enroll \
+        /usr/lib/NetworkManager/dispatcher.d/95-aither-hs-lan; \
+    head -1 /usr/libexec/awnix/awnix-enroll | grep -qx '#!/usr/bin/python3.11' \
+        || { echo "FATAL: awnix-enroll does not start with #!/usr/bin/python3.11" >&2; exit 1; }; \
+    /usr/libexec/awnix/awnix-enroll --self-test >/dev/null; \
+    /usr/lib/NetworkManager/dispatcher.d/95-aither-hs-lan --self-test >/dev/null; \
+    awnix --list-verbs | grep -qx enroll \
+        || { echo "FATAL: awnix verb enroll is not offered by the dispatcher" >&2; exit 1; }; \
+    systemctl enable awnix-enroll.service awnix-reconcile.timer aither-beacon-refresh.timer
+
+# Bake awpack (repo-verb OTA manager) and awpatch (Ed25519 security-patch CLI)
+# from SHA-256-verified wheels (ota-wheels.txt) and assert /etc/aither/awpack.yaml
+# carries the production awpack-v1 Ed25519 trust root. Placed after pyyaml (above)
+# and before gen-image-notices.sh (below) so runtime imports and notices cover both.
+RUN set -eu; \
+    python3.11 -m pip install --no-cache-dir --no-deps --require-hashes \
+        -r /usr/share/awnix/ota-wheels.txt; \
+    python3.11 -c "import awpack, awpatch, yaml; cfg = yaml.safe_load(open('/etc/aither/awpack.yaml', encoding='utf-8')); assert cfg['schema_version'] == 1; assert cfg['repos'][0]['public_key'] == 'd2649c65671a234c7c8b5d0cc043cfbfb9b3e01ad051b5eecd976e7fc6525c00'"; \
+    command -v awpack >/dev/null && command -v awpatch >/dev/null; \
+    awpatch --help >/dev/null; \
+    test -L /etc/systemd/system/suspend.target.wants/awpack-sync-wake.service
+
 # Third-party notices, generated from what THIS image actually installed (rpm + pip), in the
 # last layer so nothing installed after it is missed (SSC004). A leaf that installs more
 # regenerates them in its own last layer.
@@ -846,6 +904,6 @@ RUN sed -i 's/\r$//' /tmp/notices/gen-image-notices.sh \
     && rm -rf /tmp/notices
 
 LABEL com.aitheros.layer="awnix-base" \
-      com.aitheros.description="awnix — immutable Linux + the 32 aw* tools, no services/agent/account" \
+      com.aitheros.description="awnix — immutable Linux + the 30 aw* tools, no services/agent/account" \
       org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1" \
       com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, each licensed by Aitherium, LLC with the Additional Use Grant that you may not use the Licensed Work for a Commercial Hosted Service. The Apache-2.0 text and both BUSL-1.1 texts ship in /usr/share/licenses/awnix/."

@@ -1,0 +1,1060 @@
+#!/usr/bin/python3
+"""awnix-display -- HiDPI auto-scaling, resolution/refresh & UI scale control (F53).
+
+Subcommands:
+  awnix-display                 open Obsidian GTK4 Display & UI Scale dialog
+  awnix-display dialog          open Obsidian GTK4 Display & UI Scale dialog
+  awnix-display get [--json]    show current monitor, mode, UI scale & text scale
+  awnix-display monitors [--json]
+  awnix-display set [--monitor NAME] [--mode WxH@R] [--scale F] [--text-scale F]
+  awnix-display auto-scale [--json]
+  awnix-display --list-verbs
+  awnix-display --self-test
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence
+
+BEGIN_MARK = "# BEGIN AWNIX DISPLAY"
+END_MARK = "# END AWNIX DISPLAY"
+VERBS = ("get", "set", "auto-scale", "monitors", "dialog")
+
+MONITOR_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+MODE_RE = re.compile(r"^(?:preferred|\d{3,5}x\d{3,5}(?:@\d+(?:\.\d+)?)?)$")
+BLOCK_RE = re.compile(
+    rf"(?ms)^[ \t]*{re.escape(BEGIN_MARK)}\n.*?^[ \t]*{re.escape(END_MARK)}\n?"
+)
+
+OBSIDIAN = {
+    "deep": "#07080B",
+    "surface": "#0C0E13",
+    "elevated": "#141824",
+    "border": "#1E2433",
+    "accent": "#00E5FF",
+    "fg": "#E8F0F8",
+    "muted": "#8A94B0",
+    "warn": "#F59E0B",
+    "good": "#4ADE80",
+}
+
+
+def user_conf_path(home: Optional[Path] = None) -> Path:
+    if home is not None:
+        return home / ".config" / "hypr" / "awnix-user.conf"
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / "hypr" / "awnix-user.conf"
+
+
+def strip_managed_block(text: str) -> str:
+    return BLOCK_RE.sub("", text)
+
+
+def has_manual_monitor_override(text: str) -> bool:
+    """Return True if awnix-user.conf defines `monitor =` outside managed markers."""
+    outside = strip_managed_block(text)
+    for raw in outside.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if re.match(r"(?i)^monitor\s*=", line):
+            return True
+    return False
+
+
+def compute_auto_scale(width: int) -> float:
+    """Map eDP internal panel width to a sensible default HiDPI scale."""
+    w = int(width)
+    if w >= 3200:
+        return 2.0
+    if w >= 2400:
+        return 1.5
+    if w >= 1920:
+        return 1.25
+    return 1.0
+
+
+def format_scale(scale: float) -> str:
+    val = round(float(scale), 2)
+    text = f"{val:.2f}".rstrip("0").rstrip(".")
+    return text or "1"
+
+
+def validate_monitor_name(name: str) -> str:
+    mon = (name or "").strip()
+    if not mon or not MONITOR_RE.match(mon):
+        raise ValueError(f"invalid monitor name: {name!r}")
+    return mon
+
+
+def validate_mode(mode: str) -> str:
+    m = (mode or "").strip()
+    if not m or not MODE_RE.match(m):
+        raise ValueError(f"invalid display mode: {mode!r}")
+    return m
+
+
+def validate_scale(raw: float, lo: float = 0.75, hi: float = 3.0) -> float:
+    val = float(raw)
+    if not math.isfinite(val) or not (lo <= val <= hi):
+        raise ValueError(f"scale {raw!r} must be between {lo} and {hi}")
+    return round(val, 2)
+
+
+def format_monitor_spec(monitor: str, mode: str, scale: float) -> str:
+    mon = validate_monitor_name(monitor)
+    md = validate_mode(mode)
+    sc = format_scale(validate_scale(scale))
+    return f"{mon},{md},auto,{sc}"
+
+
+def render_display_block(specs: Sequence[str]) -> str:
+    lines = [BEGIN_MARK]
+    for spec in specs:
+        lines.append(f"monitor = {spec}")
+    lines.append(END_MARK)
+    return "\n".join(lines) + "\n"
+
+
+def update_display_conf_text(existing: str, specs: Sequence[str]) -> str:
+    block = render_display_block(specs)
+    if BLOCK_RE.search(existing):
+        return BLOCK_RE.sub(block, existing, count=1)
+    sep = "" if not existing or existing.endswith("\n") else "\n"
+    return existing + sep + block
+
+
+def parse_managed_monitors(text: str) -> List[Dict[str, str]]:
+    m = BLOCK_RE.search(text)
+    if not m:
+        return []
+    out: List[Dict[str, str]] = []
+    for raw in m.group(0).splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not re.match(r"(?i)^monitor\s*=", line):
+            continue
+        rhs = line.split("=", 1)[1].strip()
+        parts = [p.strip() for p in rhs.split(",")]
+        if len(parts) >= 4:
+            out.append({
+                "monitor": parts[0],
+                "mode": parts[1],
+                "position": parts[2],
+                "scale": parts[3],
+            })
+    return out
+
+
+def discover_hyprland_signature() -> str:
+    """Return active HYPRLAND_INSTANCE_SIGNATURE, scanning $XDG_RUNTIME_DIR/hypr/*/.socket.sock."""
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "").strip()
+    if sig:
+        return sig
+    rt_raw = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if not rt_raw and hasattr(os, "getuid"):
+        cand = Path(f"/run/user/{os.getuid()}")
+        if cand.is_dir():
+            rt_raw = str(cand)
+    if not rt_raw:
+        return ""
+    hypr_dir = Path(rt_raw) / "hypr"
+    if not hypr_dir.is_dir():
+        return ""
+    try:
+        candidates = [
+            (d, d / ".socket.sock")
+            for d in hypr_dir.iterdir()
+            if d.is_dir() and (d / ".socket.sock").exists()
+        ]
+        if candidates:
+            candidates.sort(key=lambda item: item[1].stat().st_mtime, reverse=True)
+            return candidates[0][0].name
+    except OSError:
+        return ""
+    return ""
+
+
+def _hypr_env() -> tuple[Dict[str, str], str]:
+    env = dict(os.environ)
+    sig = discover_hyprland_signature()
+    if sig:
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = sig
+    return env, sig
+
+
+def _atomic_update_conf(path: Path, transform: Callable[[str], str]) -> None:
+    """Safely update awnix-user.conf with advisory flock + atomic temp-rename."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f".{path.name}.lock")
+    try:
+        import fcntl  # noqa: PLC0415
+    except ImportError:
+        fcntl = None  # type: ignore[assignment]
+
+    def _do_write() -> None:
+        existing = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+        updated = transform(existing)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(updated)
+            os.replace(tmp_name, path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+
+    if fcntl is not None:
+        with lock_path.open("a+", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                _do_write()
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+    else:
+        _do_write()
+
+
+def query_monitors(raw_json: Optional[str] = None) -> List[Dict[str, Any]]:
+    raw = raw_json
+    if raw is None:
+        env_raw = os.environ.get("AWNIX_HYPRCTL_MONITORS_JSON", "").strip()
+        if env_raw:
+            raw = env_raw
+        elif shutil.which("hyprctl"):
+            env, sig = _hypr_env()
+            if sig:
+                try:
+                    proc = subprocess.run(
+                        ["hyprctl", "monitors", "-j"],
+                        capture_output=True,
+                        text=True,
+                        timeout=4,
+                        env=env,
+                        check=False,
+                    )
+                    if proc.returncode == 0:
+                        raw = proc.stdout
+                except (OSError, subprocess.TimeoutExpired):
+                    raw = None
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for mon in parsed:
+        if not isinstance(mon, dict) or not mon.get("name"):
+            continue
+        w = int(mon.get("width") or 0)
+        h = int(mon.get("height") or 0)
+        hz = float(mon.get("refreshRate") or 60.0)
+        sc = float(mon.get("scale") or 1.0)
+        modes_raw = mon.get("availableModes") or []
+        modes = [str(x).strip() for x in modes_raw if str(x).strip()]
+        cur_mode = f"{w}x{h}@{hz:.2f}".rstrip("0").rstrip(".") if w and h else "preferred"
+        out.append({
+            "name": str(mon["name"]),
+            "description": str(mon.get("description") or ""),
+            "width": w,
+            "height": h,
+            "refreshRate": round(hz, 2),
+            "scale": round(sc, 2),
+            "focused": bool(mon.get("focused")),
+            "currentMode": cur_mode,
+            "availableModes": modes,
+        })
+    return out
+
+
+def get_text_scale() -> float:
+    if shutil.which("gsettings"):
+        try:
+            proc = subprocess.run(
+                ["gsettings", "get", "org.gnome.desktop.interface", "text-scaling-factor"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                val = float(proc.stdout.strip())
+                if math.isfinite(val) and 0.5 <= val <= 3.0:
+                    return round(val, 2)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    return 1.0
+
+
+def set_text_scale(scale: float) -> bool:
+    val = validate_scale(scale, lo=0.75, hi=2.5)
+    if shutil.which("gsettings"):
+        try:
+            proc = subprocess.run(
+                [
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.interface",
+                    "text-scaling-factor",
+                    format_scale(val),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            return proc.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return False
+
+
+def apply_hypr_monitor(spec: str) -> bool:
+    if shutil.which("hyprctl"):
+        env, sig = _hypr_env()
+        if sig:
+            try:
+                proc = subprocess.run(
+                    ["hyprctl", "keyword", "monitor", spec],
+                    capture_output=True,
+                    text=True,
+                    timeout=4,
+                    env=env,
+                    check=False,
+                )
+                return proc.returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+    return False
+
+
+def get_state(
+    conf: Optional[Path] = None,
+    *,
+    monitors_json: Optional[str] = None,
+) -> Dict[str, Any]:
+    p = conf or user_conf_path()
+    conf_text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+    monitors = query_monitors(monitors_json)
+    managed = parse_managed_monitors(conf_text)
+    selected = next((m for m in monitors if m.get("focused")), monitors[0] if monitors else None)
+    if selected is not None:
+        mon_name = selected["name"]
+        mode = selected["currentMode"]
+        scale = float(selected["scale"])
+        avail = selected["availableModes"]
+    elif managed:
+        mon_name = managed[0]["monitor"]
+        mode = managed[0]["mode"]
+        try:
+            scale = float(managed[0]["scale"])
+        except ValueError:
+            scale = 1.0
+        avail = []
+    else:
+        mon_name = "eDP-1"
+        mode = "preferred"
+        scale = 1.0
+        avail = []
+    return {
+        "ok": True,
+        "monitor": mon_name,
+        "mode": mode,
+        "scale": round(scale, 2),
+        "text_scale": get_text_scale(),
+        "monitors": monitors,
+        "available_modes": avail,
+        "has_manual_override": has_manual_monitor_override(conf_text),
+        "config": str(p),
+    }
+
+
+def set_display(
+    *,
+    monitor: Optional[str] = None,
+    mode: Optional[str] = None,
+    scale: Optional[float] = None,
+    text_scale: Optional[float] = None,
+    conf: Optional[Path] = None,
+    apply_live: bool = True,
+    persist: bool = True,
+    monitors_json: Optional[str] = None,
+) -> Dict[str, Any]:
+    cur = get_state(conf, monitors_json=monitors_json)
+    mon = validate_monitor_name(monitor or cur["monitor"] or "eDP-1")
+    md = validate_mode(mode or cur["mode"] or "preferred")
+    sc = validate_scale(scale if scale is not None else cur["scale"])
+    spec = format_monitor_spec(mon, md, sc)
+
+    live_applied = False
+    if apply_live:
+        live_applied = apply_hypr_monitor(spec)
+
+    text_applied = False
+    tsc = cur["text_scale"]
+    if text_scale is not None:
+        tsc = validate_scale(text_scale, lo=0.75, hi=2.5)
+        if apply_live:
+            text_applied = set_text_scale(tsc)
+
+    p = conf or user_conf_path()
+    if persist:
+        def _apply_spec(existing: str) -> str:
+            managed = {row["monitor"]: format_monitor_spec(
+                row["monitor"], row["mode"], float(row["scale"])
+            ) for row in parse_managed_monitors(existing)}
+            managed[mon] = spec
+            specs = [managed[k] for k in sorted(managed)]
+            return update_display_conf_text(existing, specs)
+
+        _atomic_update_conf(p, _apply_spec)
+
+    return {
+        "ok": True,
+        "monitor": mon,
+        "mode": md,
+        "scale": sc,
+        "text_scale": tsc,
+        "spec": spec,
+        "live_applied": live_applied,
+        "text_applied": text_applied,
+        "persisted": persist,
+        "config": str(p),
+    }
+
+
+def auto_scale(
+    conf: Optional[Path] = None,
+    *,
+    monitors_json: Optional[str] = None,
+    apply_live: bool = True,
+) -> Dict[str, Any]:
+    p = conf or user_conf_path()
+    existing = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+    if has_manual_monitor_override(existing):
+        return {
+            "ok": True,
+            "applied": False,
+            "reason": "manual_override",
+            "config": str(p),
+            "specs": [],
+        }
+
+    monitors = query_monitors(monitors_json)
+    edp = [m for m in monitors if m["name"].startswith("eDP-") and m["width"] > 0]
+    if not edp:
+        return {
+            "ok": True,
+            "applied": False,
+            "reason": "no_edp_monitor",
+            "config": str(p),
+            "specs": [],
+        }
+
+    specs: List[str] = []
+    chosen: List[Dict[str, Any]] = []
+    for m in edp:
+        sc = compute_auto_scale(int(m["width"]))
+        spec = format_monitor_spec(m["name"], "preferred", sc)
+        specs.append(spec)
+        live_ok = apply_hypr_monitor(spec) if apply_live else False
+        chosen.append({"monitor": m["name"], "width": m["width"], "scale": sc, "live": live_ok})
+
+    _atomic_update_conf(p, lambda cur_txt: update_display_conf_text(cur_txt, specs))
+    return {
+        "ok": True,
+        "applied": True,
+        "reason": "auto_scaled",
+        "config": str(p),
+        "specs": specs,
+        "monitors": chosen,
+    }
+
+
+class KeepRevertController:
+    """12-second Keep/Revert safety state machine for resolution changes."""
+
+    def __init__(
+        self,
+        *,
+        previous_spec: str,
+        pending_spec: str,
+        timeout_s: int = 12,
+        on_revert: Optional[Callable[[str], None]] = None,
+        on_keep: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self.previous_spec = previous_spec
+        self.pending_spec = pending_spec
+        self.remaining_s = max(1, int(timeout_s))
+        self.on_revert = on_revert
+        self.on_keep = on_keep
+        self.status = "pending"
+
+    def tick(self) -> str:
+        if self.status != "pending":
+            return self.status
+        self.remaining_s -= 1
+        if self.remaining_s <= 0:
+            self.revert()
+        return self.status
+
+    def keep(self) -> str:
+        if self.status == "pending":
+            self.status = "kept"
+            if self.on_keep is not None:
+                self.on_keep(self.pending_spec)
+        return self.status
+
+    def revert(self) -> str:
+        if self.status == "pending":
+            self.status = "reverted"
+            if self.on_revert is not None:
+                self.on_revert(self.previous_spec)
+        return self.status
+
+
+def normalize_mode_token(mode_str: str) -> str:
+    """Convert hyprctl availableModes entry like '2560x1600@165.00Hz' to '2560x1600@165.00'."""
+    s = (mode_str or "").strip()
+    if s.lower().endswith("hz"):
+        s = s[:-2].strip()
+    if s == "preferred" or MODE_RE.match(s):
+        return s
+    return "preferred"
+
+
+def _run_gtk() -> int:
+    try:
+        import gi  # type: ignore[import-not-found]
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk, Gio, GLib, Gtk  # type: ignore[import-not-found]
+    except Exception as exc:
+        print(f"awnix-display: GTK4 unavailable: {exc}", file=sys.stderr)
+        return 1
+
+    GLib.set_prgname("awnix-display")
+    GLib.set_application_name("Display & UI Scale")
+
+    css = f"""
+    window.awnix-display-win {{
+        background: transparent;
+    }}
+    .disp-card {{
+        background-color: rgba(7, 8, 11, 0.96);
+        border: 1px solid {OBSIDIAN['border']};
+        border-radius: 14px;
+        color: {OBSIDIAN['fg']};
+    }}
+    .disp-titlebar {{
+        background-color: {OBSIDIAN['surface']};
+        border-bottom: 1px solid {OBSIDIAN['border']};
+        border-top-left-radius: 14px;
+        border-top-right-radius: 14px;
+        padding: 8px 14px;
+    }}
+    .disp-title {{
+        color: {OBSIDIAN['fg']};
+        font-size: 13px;
+        font-weight: 700;
+    }}
+    .disp-sub {{
+        color: {OBSIDIAN['muted']};
+        font-size: 12px;
+    }}
+    .disp-body {{
+        padding: 14px 16px;
+    }}
+    .disp-btn {{
+        background-color: {OBSIDIAN['elevated']};
+        color: {OBSIDIAN['fg']};
+        border: 1px solid {OBSIDIAN['border']};
+        border-radius: 8px;
+        padding: 6px 12px;
+        font-size: 12px;
+        font-weight: 600;
+    }}
+    .disp-btn:hover {{
+        border-color: {OBSIDIAN['accent']};
+        color: {OBSIDIAN['accent']};
+    }}
+    .disp-primary {{
+        background-color: rgba(0, 229, 255, 0.16);
+        color: {OBSIDIAN['accent']};
+        border: 1px solid rgba(0, 229, 255, 0.5);
+        border-radius: 8px;
+        padding: 6px 14px;
+        font-size: 12px;
+        font-weight: 700;
+    }}
+    .disp-banner {{
+        background-color: rgba(245, 158, 11, 0.14);
+        border: 1px solid rgba(245, 158, 11, 0.5);
+        border-radius: 10px;
+        padding: 10px 12px;
+        color: {OBSIDIAN['fg']};
+    }}
+    """
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css.encode("utf-8"))
+    disp = Gdk.Display.get_default()
+    if disp is not None:
+        Gtk.StyleContext.add_provider_for_display(
+            disp, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+    app = Gtk.Application(
+        application_id="com.aitherium.awnix.display",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def on_activate(gtk_app: Gtk.Application) -> None:
+        state = get_state()
+        monitors = state["monitors"] or [
+            {
+                "name": state["monitor"],
+                "currentMode": state["mode"],
+                "scale": state["scale"],
+                "availableModes": [],
+            }
+        ]
+
+        win = Gtk.ApplicationWindow(application=gtk_app)
+        win.add_css_class("awnix-display-win")
+        win.set_title("Display & UI Scale")
+        win.set_decorated(False)
+        win.set_resizable(True)
+        win.set_default_size(560, 440)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        outer.add_css_class("disp-card")
+
+        handle = Gtk.WindowHandle()
+        tbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tbar.add_css_class("disp-titlebar")
+        tlbl = Gtk.Label(label="◆ Display & UI Scale", xalign=0.0)
+        tlbl.add_css_class("disp-title")
+        tlbl.set_hexpand(True)
+        cbtn = Gtk.Button(label="×")
+        cbtn.add_css_class("disp-btn")
+        cbtn.connect("clicked", lambda _b: win.close())
+        tbar.append(tlbl)
+        tbar.append(cbtn)
+        handle.set_child(tbar)
+        outer.append(handle)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        body.add_css_class("disp-body")
+
+        mon_names = [str(m["name"]) for m in monitors]
+        mon_drop = Gtk.DropDown.new_from_strings(mon_names)
+        cur_mon_idx = mon_names.index(state["monitor"]) if state["monitor"] in mon_names else 0
+        mon_drop.set_selected(cur_mon_idx)
+
+        mode_drop = Gtk.DropDown.new_from_strings(["preferred"])
+        mode_items: List[str] = ["preferred"]
+
+        def refresh_modes_for(idx: int) -> None:
+            nonlocal mode_items
+            m = monitors[idx] if 0 <= idx < len(monitors) else monitors[0]
+            raw_modes = ["preferred"]
+            cur_m = normalize_mode_token(str(m.get("currentMode") or "preferred"))
+            if cur_m not in raw_modes:
+                raw_modes.append(cur_m)
+            for am in m.get("availableModes") or []:
+                tok = normalize_mode_token(str(am))
+                if tok not in raw_modes:
+                    raw_modes.append(tok)
+            mode_items = raw_modes
+            model = Gtk.StringList.new(raw_modes)
+            mode_drop.set_model(model)
+            sel_i = raw_modes.index(cur_m) if cur_m in raw_modes else 0
+            mode_drop.set_selected(sel_i)
+
+        refresh_modes_for(cur_mon_idx)
+        mon_drop.connect(
+            "notify::selected",
+            lambda dd, _ps: refresh_modes_for(int(dd.get_selected())),
+        )
+
+        scale_adj = Gtk.Adjustment(
+            value=float(state["scale"]),
+            lower=0.75,
+            upper=3.0,
+            step_increment=0.05,
+            page_increment=0.25,
+        )
+        scale_spin = Gtk.SpinButton(adjustment=scale_adj, climb_rate=0.05, digits=2)
+
+        text_adj = Gtk.Adjustment(
+            value=float(state["text_scale"]),
+            lower=0.75,
+            upper=2.5,
+            step_increment=0.05,
+            page_increment=0.1,
+        )
+        text_spin = Gtk.SpinButton(adjustment=text_adj, climb_rate=0.05, digits=2)
+
+        def row_box(label_txt: str, widget: Any) -> Gtk.Box:
+            rb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            lbl = Gtk.Label(label=label_txt, xalign=0.0)
+            lbl.set_size_request(160, -1)
+            widget.set_hexpand(True)
+            rb.append(lbl)
+            rb.append(widget)
+            return rb
+
+        body.append(row_box("Monitor", mon_drop))
+        body.append(row_box("Resolution & Refresh", mode_drop))
+
+        preset_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for pct, val in (
+            ("100%", 1.0),
+            ("125%", 1.25),
+            ("150%", 1.5),
+            ("175%", 1.75),
+            ("200%", 2.0),
+        ):
+            pb = Gtk.Button(label=pct)
+            pb.add_css_class("disp-btn")
+            pb.connect("clicked", lambda _b, v=val: scale_spin.set_value(v))
+            preset_row.append(pb)
+        body.append(row_box("UI Scale Presets", preset_row))
+        body.append(row_box("Fine UI Scale", scale_spin))
+        body.append(row_box("Text Scale", text_spin))
+
+        status_lbl = Gtk.Label(
+            label=f"Config: {state['config']}",
+            xalign=0.0,
+        )
+        status_lbl.add_css_class("disp-sub")
+        status_lbl.set_wrap(True)
+        body.append(status_lbl)
+
+        banner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        banner.add_css_class("disp-banner")
+        banner.set_visible(False)
+        banner_lbl = Gtk.Label(label="", xalign=0.0)
+        banner_lbl.set_hexpand(True)
+        keep_btn = Gtk.Button(label="Keep Changes")
+        keep_btn.add_css_class("disp-primary")
+        revert_btn = Gtk.Button(label="Revert Now")
+        revert_btn.add_css_class("disp-btn")
+        banner.append(banner_lbl)
+        banner.append(keep_btn)
+        banner.append(revert_btn)
+        body.append(banner)
+
+        active_ctrl: List[Optional[KeepRevertController]] = [None]
+        timer_id: List[int] = [0]
+
+        def stop_countdown() -> None:
+            if timer_id[0]:
+                GLib.source_remove(timer_id[0])
+                timer_id[0] = 0
+            banner.set_visible(False)
+            active_ctrl[0] = None
+
+        keep_btn.connect(
+            "clicked",
+            lambda _b: (active_ctrl[0].keep() if active_ctrl[0] else None, stop_countdown()),
+        )
+        revert_btn.connect(
+            "clicked",
+            lambda _b: (active_ctrl[0].revert() if active_ctrl[0] else None, stop_countdown()),
+        )
+
+        def on_apply(_btn: Any = None) -> None:
+            stop_countdown()
+            mi = int(mon_drop.get_selected())
+            mobj = monitors[mi] if 0 <= mi < len(monitors) else monitors[0]
+            mon_name = str(mobj["name"])
+            md_idx = int(mode_drop.get_selected())
+            new_mode = mode_items[md_idx] if 0 <= md_idx < len(mode_items) else "preferred"
+            new_scale = round(float(scale_spin.get_value()), 2)
+            new_tscale = round(float(text_spin.get_value()), 2)
+
+            prev_mode = normalize_mode_token(str(mobj.get("currentMode") or "preferred"))
+            prev_scale = float(mobj.get("scale") or 1.0)
+            prev_spec = format_monitor_spec(mon_name, prev_mode, prev_scale)
+
+            mode_changed = new_mode != prev_mode
+            if mode_changed:
+                res = set_display(
+                    monitor=mon_name,
+                    mode=new_mode,
+                    scale=new_scale,
+                    text_scale=new_tscale,
+                    persist=False,
+                )
+                ctrl = KeepRevertController(
+                    previous_spec=prev_spec,
+                    pending_spec=res["spec"],
+                    timeout_s=12,
+                    on_keep=lambda _sp: (
+                        set_display(
+                            monitor=mon_name,
+                            mode=new_mode,
+                            scale=new_scale,
+                            text_scale=new_tscale,
+                            persist=True,
+                        ),
+                        status_lbl.set_text(f"Saved {res['spec']} (text {new_tscale}x)"),
+                    ),
+                    on_revert=lambda sp: (
+                        apply_hypr_monitor(sp),
+                        status_lbl.set_text(f"Reverted display to {sp}"),
+                    ),
+                )
+                active_ctrl[0] = ctrl
+                banner_lbl.set_text(
+                    f"Keep {new_mode} @ {format_scale(new_scale)}x? Reverting in 12s..."
+                )
+                banner.set_visible(True)
+
+                def _tick() -> bool:
+                    c = active_ctrl[0]
+                    if c is None or c.status != "pending":
+                        timer_id[0] = 0
+                        return False
+                    st = c.tick()
+                    if st == "pending":
+                        banner_lbl.set_text(
+                            f"Keep {new_mode}? Reverting in {c.remaining_s}s..."
+                        )
+                        return True
+                    banner.set_visible(False)
+                    active_ctrl[0] = None
+                    timer_id[0] = 0
+                    return False
+
+                timer_id[0] = GLib.timeout_add_seconds(1, _tick)
+            else:
+                res = set_display(
+                    monitor=mon_name,
+                    mode=new_mode,
+                    scale=new_scale,
+                    text_scale=new_tscale,
+                    persist=True,
+                )
+                status_lbl.set_text(f"Applied {res['spec']} (text {new_tscale}x)")
+
+        foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        auto_btn = Gtk.Button(label="Auto HiDPI")
+        auto_btn.add_css_class("disp-btn")
+        auto_btn.connect(
+            "clicked",
+            lambda _b: (
+                set_display(
+                    monitor=mon_names[int(mon_drop.get_selected())],
+                    mode="preferred",
+                    scale=compute_auto_scale(
+                        int(monitors[int(mon_drop.get_selected())].get("width") or 2560)
+                    ),
+                    persist=True,
+                ),
+                status_lbl.set_text("Applied HiDPI auto-scale"),
+            ),
+        )
+        apply_btn = Gtk.Button(label="Apply")
+        apply_btn.add_css_class("disp-primary")
+        apply_btn.connect("clicked", on_apply)
+        close_btn = Gtk.Button(label="Close")
+        close_btn.add_css_class("disp-btn")
+        close_btn.connect("clicked", lambda _b: win.close())
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        foot.append(auto_btn)
+        foot.append(spacer)
+        foot.append(apply_btn)
+        foot.append(close_btn)
+        body.append(foot)
+
+        kc = Gtk.EventControllerKey()
+
+        def on_key(_c: Any, keyval: int, _kc: int, _st: int) -> bool:
+            if keyval == Gdk.KEY_Escape:
+                if active_ctrl[0] is not None:
+                    active_ctrl[0].revert()
+                    stop_countdown()
+                else:
+                    win.close()
+                return True
+            return False
+
+        kc.connect("key-pressed", on_key)
+        win.add_controller(kc)
+
+        outer.append(body)
+        win.set_child(outer)
+        win.present()
+
+    app.connect("activate", on_activate)
+    return app.run([])
+
+
+def self_test() -> int:
+    # 1. HiDPI width -> scale mapping
+    assert compute_auto_scale(3840) == 2.0
+    assert compute_auto_scale(3200) == 2.0
+    assert compute_auto_scale(2560) == 1.5
+    assert compute_auto_scale(2400) == 1.5
+    assert compute_auto_scale(1920) == 1.25
+    assert compute_auto_scale(1280) == 1.0
+
+    # 2. Validation & formatting
+    assert format_monitor_spec("eDP-1", "2560x1600@165", 1.5) == "eDP-1,2560x1600@165,auto,1.5"
+    assert normalize_mode_token("2560x1600@165.00Hz") == "2560x1600@165.00"
+
+    sample_mons = json.dumps([
+        {
+            "name": "eDP-1",
+            "description": "BOE Panel",
+            "width": 2560,
+            "height": 1600,
+            "refreshRate": 165.0,
+            "scale": 1.0,
+            "focused": True,
+            "availableModes": ["2560x1600@165.00Hz", "1920x1200@60.00Hz"],
+        }
+    ])
+
+    with tempfile.TemporaryDirectory(prefix="awnix-display-test-") as td:
+        conf = Path(td) / "awnix-user.conf"
+        # Manual monitor= outside managed block MUST be preserved & skip auto-scale
+        manual_txt = "# user custom\nmonitor = eDP-1, 2560x1600@165, auto, 1.50\n"
+        conf.write_text(manual_txt, encoding="utf-8")
+        assert has_manual_monitor_override(manual_txt) is True
+        res_skip = auto_scale(conf, monitors_json=sample_mons, apply_live=False)
+        assert res_skip["applied"] is False and res_skip["reason"] == "manual_override"
+        assert conf.read_text(encoding="utf-8") == manual_txt
+
+        # Without manual monitor=, auto_scale writes managed block & preserves user binds
+        base_txt = "# user binds\nbind = SUPER, Z, exec, foot\n"
+        conf.write_text(base_txt, encoding="utf-8")
+        assert has_manual_monitor_override(base_txt) is False
+        res_auto = auto_scale(conf, monitors_json=sample_mons, apply_live=False)
+        assert res_auto["applied"] is True
+        assert res_auto["specs"] == ["eDP-1,preferred,auto,1.5"]
+        written = conf.read_text(encoding="utf-8")
+        assert "bind = SUPER, Z, exec, foot" in written
+        assert has_manual_monitor_override(written) is False
+
+        # Re-running set_display updates managed block idempotently
+        res_set = set_display(
+            monitor="eDP-1",
+            mode="1920x1200@60.00",
+            scale=1.25,
+            conf=conf,
+            apply_live=False,
+            monitors_json=sample_mons,
+        )
+        assert res_set["spec"] == "eDP-1,1920x1200@60.00,auto,1.25"
+        assert conf.read_text(encoding="utf-8").count(BEGIN_MARK) == 1
+
+    # 3. 12s Keep/Revert safety countdown
+    reverted: List[str] = []
+    ctrl = KeepRevertController(
+        previous_spec="eDP-1,2560x1600@165,auto,1.5",
+        pending_spec="eDP-1,1920x1200@60,auto,1.25",
+        timeout_s=12,
+        on_revert=reverted.append,
+    )
+    for _ in range(11):
+        assert ctrl.tick() == "pending"
+    assert ctrl.tick() == "reverted"
+    assert reverted == ["eDP-1,2560x1600@165,auto,1.5"]
+
+    kept: List[str] = []
+    ctrl2 = KeepRevertController(
+        previous_spec="eDP-1,2560x1600@165,auto,1.5",
+        pending_spec="eDP-1,1920x1200@60,auto,1.25",
+        timeout_s=12,
+        on_keep=kept.append,
+    )
+    assert ctrl2.keep() == "kept"
+    assert kept == ["eDP-1,1920x1200@60,auto,1.25"]
+
+    print("awnix-display self-test: PASS")
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="awnix-display")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--list-verbs", action="store_true")
+    sub = ap.add_subparsers(dest="verb")
+
+    p_get = sub.add_parser("get")
+    p_get.add_argument("--json", action="store_true")
+
+    p_mon = sub.add_parser("monitors")
+    p_mon.add_argument("--json", action="store_true")
+
+    p_auto = sub.add_parser("auto-scale")
+    p_auto.add_argument("--json", action="store_true")
+    p_auto.add_argument("--no-live", action="store_true")
+
+    p_set = sub.add_parser("set")
+    p_set.add_argument("--monitor", default=None)
+    p_set.add_argument("--mode", default=None)
+    p_set.add_argument("--scale", type=float, default=None)
+    p_set.add_argument("--text-scale", type=float, default=None)
+    p_set.add_argument("--apply-only", action="store_true")
+    p_set.add_argument("--no-live", action="store_true")
+    p_set.add_argument("--json", action="store_true")
+
+    sub.add_parser("dialog")
+
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return self_test()
+    if args.list_verbs:
+        print("\n".join(VERBS))
+        return 0
+    if args.verb == "get":
+        st = get_state()
+        print(json.dumps(st, indent=2) if args.json else f"{st['monitor']} {st['mode']} {st['scale']}")
+        return 0
+    if args.verb == "monitors":
+        mons = query_monitors()
+        print(json.dumps({"monitors": mons}, indent=2) if args.json else "\n".join(m["name"] for m in mons))
+        return 0
+    if args.verb == "auto-scale":
+        res = auto_scale(apply_live=not args.no_live)
+        print(json.dumps(res, indent=2) if args.json else str(res.get("reason")))
+        return 0
+    if args.verb == "set":
+        try:
+            res = set_display(
+                monitor=args.monitor,
+                mode=args.mode,
+                scale=args.scale,
+                text_scale=args.text_scale,
+                apply_live=not args.no_live,
+                persist=not args.apply_only,
+            )
+        except ValueError as exc:
+            print(f"awnix-display: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(res, indent=2) if args.json else res["spec"])
+        return 0
+    if args.verb in (None, "dialog"):
+        return _run_gtk()
+    ap.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

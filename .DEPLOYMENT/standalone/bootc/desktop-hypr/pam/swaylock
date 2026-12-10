@@ -1,0 +1,10 @@
+#%PAM-1.0
+# awnix-hypr: verify password first so typing password + Enter unlocks
+# immediately without blocking on pam_fprintd.so; empty/wrong password
+# falls through to fail-soft fprintd (5s timeout) and system-auth.
+auth        sufficient   pam_unix.so nullok try_first_pass
+-auth       sufficient   pam_fprintd.so timeout=5
+auth        include      system-auth
+account     include      system-auth
+password    include      system-auth
+session     include      system-auth

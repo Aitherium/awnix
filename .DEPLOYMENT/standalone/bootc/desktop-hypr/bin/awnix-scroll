@@ -1,0 +1,179 @@
+#!/usr/bin/python3.11
+"""awnix-scroll -- get, set, or toggle touchpad scroll direction (traditional vs natural).
+
+Persists the user's choice in a managed block inside ~/.config/hypr/awnix-user.conf and
+applies it immediately to the live Hyprland session via `hyprctl keyword`.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Optional
+
+BEGIN_MARK = "# BEGIN AWNIX SCROLL"
+END_MARK = "# END AWNIX SCROLL"
+VERBS = ("get", "set", "toggle")
+
+
+def user_conf_path(home: Optional[Path] = None) -> Path:
+    if home is not None:
+        return home / ".config" / "hypr" / "awnix-user.conf"
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "hypr" / "awnix-user.conf"
+
+
+def parse_scroll_mode(text: str) -> Optional[str]:
+    block = re.search(
+        rf"{re.escape(BEGIN_MARK)}.*?{re.escape(END_MARK)}",
+        text,
+        flags=re.S,
+    )
+    target = block.group(0) if block else text
+    matches = re.findall(r"(?im)^\s*natural_scroll\s*=\s*(true|false|yes|no|1|0)\s*$", target)
+    if not matches:
+        return None
+    val = matches[-1].lower()
+    return "natural" if val in ("true", "yes", "1") else "traditional"
+
+
+def get_mode(conf: Optional[Path] = None) -> str:
+    p = conf or user_conf_path()
+    if p.is_file():
+        mode = parse_scroll_mode(p.read_text(encoding="utf-8", errors="replace"))
+        if mode is not None:
+            return mode
+    if shutil.which("hyprctl") and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        try:
+            r = subprocess.run(
+                ["hyprctl", "getoption", "input:touchpad:natural_scroll", "-j"],
+                capture_output=True, text=True, timeout=3, check=False,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                data = json.loads(r.stdout)
+                if "int" in data:
+                    return "natural" if int(data["int"]) else "traditional"
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    return "traditional"
+
+
+def render_block(mode: str) -> str:
+    nat = "true" if mode == "natural" else "false"
+    return (
+        f"{BEGIN_MARK}\n"
+        "input {\n"
+        "    touchpad {\n"
+        f"        natural_scroll = {nat}\n"
+        "    }\n"
+        "}\n"
+        f"{END_MARK}\n"
+    )
+
+
+def update_conf_text(existing: str, mode: str) -> str:
+    block = render_block(mode)
+    pattern = re.compile(
+        rf"(?ms)^[ \t]*{re.escape(BEGIN_MARK)}\n.*?^[ \t]*{re.escape(END_MARK)}\n?"
+    )
+    if pattern.search(existing):
+        return pattern.sub(block, existing, count=1)
+    sep = "" if not existing or existing.endswith("\n") else "\n"
+    return existing + sep + block
+
+
+def set_mode(mode: str, conf: Optional[Path] = None, *, apply_live: bool = True) -> dict:
+    if mode not in ("traditional", "natural"):
+        raise ValueError(f"invalid scroll mode: {mode!r} (expected traditional or natural)")
+    p = conf or user_conf_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    existing = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+    p.write_text(update_conf_text(existing, mode), encoding="utf-8")
+    nat = "true" if mode == "natural" else "false"
+    live_applied = False
+    if apply_live and shutil.which("hyprctl") and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        r = subprocess.run(
+            ["hyprctl", "keyword", "input:touchpad:natural_scroll", nat],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        live_applied = r.returncode == 0
+    if apply_live and shutil.which("notify-send") and os.environ.get("WAYLAND_DISPLAY"):
+        label = "Traditional (fingers up = page up)" if mode == "traditional" else "Natural"
+        subprocess.run(
+            ["notify-send", "-a", "awnix", "-t", "3000", "Touchpad Scroll", label],
+            check=False, capture_output=True, timeout=3,
+        )
+    return {
+        "ok": True,
+        "mode": mode,
+        "natural_scroll": mode == "natural",
+        "live_applied": live_applied,
+        "config": str(p),
+    }
+
+
+def self_test() -> int:
+    with tempfile.TemporaryDirectory(prefix="awnix-scroll-test-") as td:
+        conf = Path(td) / "awnix-user.conf"
+        conf.write_text("# user custom\nbind = SUPER, Z, exec, foot\n", encoding="utf-8")
+        assert get_mode(conf) == "traditional"
+        res1 = set_mode("natural", conf, apply_live=False)
+        assert res1["mode"] == "natural" and res1["natural_scroll"] is True
+        assert get_mode(conf) == "natural"
+        text = conf.read_text(encoding="utf-8")
+        assert "# user custom" in text and "bind = SUPER, Z, exec, foot" in text
+        res2 = set_mode("traditional", conf, apply_live=False)
+        assert res2["mode"] == "traditional" and res2["natural_scroll"] is False
+        assert get_mode(conf) == "traditional"
+        assert conf.read_text(encoding="utf-8").count(BEGIN_MARK) == 1
+    print("awnix-scroll self-test: PASS")
+    return 0
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="awnix-scroll")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--list-verbs", action="store_true")
+    sub = ap.add_subparsers(dest="verb")
+    g = sub.add_parser("get")
+    g.add_argument("--json", action="store_true")
+    s = sub.add_parser("set")
+    s.add_argument("mode", choices=("traditional", "natural"))
+    s.add_argument("--json", action="store_true")
+    t = sub.add_parser("toggle")
+    t.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return self_test()
+    if args.list_verbs:
+        print("\n".join(VERBS))
+        return 0
+    if args.verb in (None, "get"):
+        mode = get_mode()
+        if getattr(args, "json", False):
+            print(json.dumps({"mode": mode, "natural_scroll": mode == "natural"}))
+        else:
+            print(mode)
+        return 0
+    if args.verb == "set":
+        res = set_mode(args.mode)
+        print(json.dumps(res) if args.json else res["mode"])
+        return 0
+    if args.verb == "toggle":
+        nxt = "natural" if get_mode() == "traditional" else "traditional"
+        res = set_mode(nxt)
+        print(json.dumps(res) if args.json else res["mode"])
+        return 0
+    ap.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

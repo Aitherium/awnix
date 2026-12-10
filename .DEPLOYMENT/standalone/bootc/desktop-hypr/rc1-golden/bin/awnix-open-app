@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# awnix-open-app — Standalone chromeless desktop app-window launcher for AitherOS apps.
+# 1. If a matching app window already exists (including minimized in special:hotbar /
+#    special:minimized or on another workspace), pulls it onto the active workspace and
+#    focuses it immediately instead of leaving it invisible in the background.
+# 2. Otherwise launches Chromium --app=<url> (rewriting aitherium.com URLs through
+#    adk awconnect handoff-url when available) AND rescues the new window out of
+#    special:hotbar if Chromium IPC spawns it on a hidden workspace.
+set -euo pipefail
+URL="${1:-https://app.aitherium.com/workspace/chats}"
+RAW_URL="$URL"
+HINT="${2:-}"
+
+SLUG=$(printf '%s' "$RAW_URL" | sed -E 's|^https?://||; s|[^a-zA-Z0-9]+|-|g; s|^-+||; s|-+$||' | cut -c1-40)
+[ -z "$SLUG" ] && SLUG="webapp"
+
+# Helper: compute the deterministic Chromium Wayland app_id for --app=<url>
+# e.g. http://127.0.0.1:9446/chat -> chrome-127.0.0.1__chat-default
+#      https://app.aitherium.com/workspace/chats -> chrome-app.aitherium.com__workspace_chats-default
+if command -v hyprctl >/dev/null 2>&1; then
+    RECALL_INFO="$(python3 - "$RAW_URL" "$SLUG" "$HINT" <<'PY' 2>/dev/null || true
+import json, subprocess, sys
+from urllib.parse import urlsplit
+
+raw_url, slug, hint = sys.argv[1], sys.argv[2].lower(), sys.argv[3].lower()
+sp = urlsplit(raw_url)
+host = (sp.hostname or "").lower()
+path_slug = sp.path.strip("/").replace("/", "_").lower()
+expected_classes = {
+    f"chrome-{host}__{path_slug}-default",
+    f"awnix-app-{slug}",
+}
+if not path_slug:
+    expected_classes.add(f"chrome-{host}__-default")
+    expected_classes.add(f"chrome-{host}__index.html-default")
+
+try:
+    cs = json.loads(subprocess.check_output(["hyprctl", "clients", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "[]")
+except Exception:
+    cs = []
+try:
+    aw = json.loads(subprocess.check_output(["hyprctl", "activeworkspace", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "{}")
+    active_ws = max(1, int(aw.get("id") or 1))
+except Exception:
+    active_ws = 1
+
+def matches(c):
+    cls = str(c.get("class") or "").lower()
+    if cls in expected_classes:
+        return True
+    # Match same host+path prefix even when Chromium adds query/profile suffixes
+    if host and path_slug and cls.startswith(f"chrome-{host}__{path_slug}"):
+        return True
+    if hint and hint in cls:
+        return True
+    return False
+
+for c in cs:
+    if matches(c):
+        addr = str(c.get("address") or "")
+        ws_id = int((c.get("workspace") or {}).get("id") or 0)
+        ws_name = str((c.get("workspace") or {}).get("name") or "")
+        if addr:
+            print(f"{addr}|{active_ws}|{ws_id}|{ws_name}")
+            break
+PY
+)"
+    if [ -n "$RECALL_INFO" ]; then
+        IFS='|' read -r ADDR ACTIVE_WS WS_ID WS_NAME <<< "$RECALL_INFO"
+        if [ "$WS_ID" != "$ACTIVE_WS" ] || [[ "$WS_NAME" == special:* ]]; then
+            hyprctl --batch "dispatch movetoworkspacesilent ${ACTIVE_WS},address:${ADDR}; dispatch focuswindow address:${ADDR}; dispatch alterzorder top,address:${ADDR}" >/dev/null 2>&1 || true
+        else
+            hyprctl --batch "dispatch focuswindow address:${ADDR}; dispatch alterzorder top,address:${ADDR}" >/dev/null 2>&1 || true
+        fi
+        exit 0
+    fi
+fi
+
+case "$URL" in
+    https://aitherium.com|https://aitherium.com/*|https://*.aitherium.com|https://*.aitherium.com/*)
+        if command -v adk >/dev/null 2>&1; then
+            REWRITTEN=$(adk awconnect handoff-url --url "$URL" --timeout 1.5 2>/dev/null || true)
+            if [ -n "$REWRITTEN" ]; then
+                URL="$REWRITTEN"
+            fi
+        fi
+        ;;
+esac
+
+ACTIVE_WS=1
+if command -v hyprctl >/dev/null 2>&1; then
+    ACTIVE_WS="$(hyprctl activeworkspace -j 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(max(1, int(d.get("id") or 1)))' 2>/dev/null || echo 1)"
+fi
+
+chromium-browser \
+    --ozone-platform=wayland \
+    --disable-pinch \
+    --class="awnix-app-${SLUG}" \
+    --app="$URL" \
+    --window-size=1320,860 >/dev/null 2>&1 &
+
+# Rescue newly spawned Chromium --app window if Chromium IPC routed it onto special:hotbar
+if command -v hyprctl >/dev/null 2>&1; then
+    python3 - "$RAW_URL" "$SLUG" "$ACTIVE_WS" <<'PY' >/dev/null 2>&1 &
+import json, subprocess, sys, time
+from urllib.parse import urlsplit
+
+raw_url, slug, target_ws = sys.argv[1], sys.argv[2].lower(), int(sys.argv[3])
+sp = urlsplit(raw_url)
+host = (sp.hostname or "").lower()
+path_slug = sp.path.strip("/").replace("/", "_").lower()
+expected = {f"chrome-{host}__{path_slug}-default", f"awnix-app-{slug}"}
+if not path_slug:
+    expected.add(f"chrome-{host}__-default")
+
+for _ in range(30):
+    time.sleep(0.12)
+    try:
+        cs = json.loads(subprocess.check_output(["hyprctl", "clients", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "[]")
+    except Exception:
+        continue
+    for c in cs:
+        cls = str(c.get("class") or "").lower()
+        if cls in expected or (host and path_slug and cls.startswith(f"chrome-{host}__{path_slug}")):
+            addr = str(c.get("address") or "")
+            ws_name = str((c.get("workspace") or {}).get("name") or "")
+            ws_id = int((c.get("workspace") or {}).get("id") or 0)
+            if addr and (ws_name.startswith("special:") or ws_id != target_ws):
+                subprocess.run(
+                    ["hyprctl", "--batch", f"dispatch movetoworkspacesilent {target_ws},address:{addr}; dispatch focuswindow address:{addr}; dispatch alterzorder top,address:{addr}"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+            sys.exit(0)
+PY
+fi
+exit 0

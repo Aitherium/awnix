@@ -408,6 +408,16 @@ def unit_env(svc: Dict[str, List[str]]) -> Dict[str, str]:
     return env
 
 
+def unit_unset_env(svc: Dict[str, List[str]]) -> List[str]:
+    names: List[str] = []
+    for val in svc.get("UnsetEnvironment", []):
+        for item in shlex.split(val):
+            key, _, _ = item.partition("=")
+            if key:
+                names.append(key)
+    return names
+
+
 def unit_env_files(svc: Dict[str, List[str]], home: Path) -> Dict[str, str]:
     """KEY=VALUE lines of every EnvironmentFile= that exists ('-' = optional), in order."""
     env: Dict[str, str] = {}
@@ -500,6 +510,8 @@ def build_proof(unit_dir: Optional[Path] = None, wait_s: float = 120.0,
                 failures.append("%s: %d ExecStart lines" % (unit, len(starts)))
                 continue
             env = {**os.environ, **port_env, **unit_env(svc), "HOME": str(home)}
+            for key in unit_unset_env(svc):
+                env.pop(key, None)
             skip = None
             for cond in svc.get("ExecCondition", []):
                 argv, _ = unit_argv(cond, home, env)
@@ -667,6 +679,11 @@ def self_test() -> int:
         chk(unit_argv(svc["ExecStart"][0], home, {"P": "10001"})[0] == ["/bin/z", "--port",
                                                                          "10001"],
             "${VAR} expands like systemd")
+        (home / "u.service.d" / "30.conf").write_text(
+            "[Service]\nUnsetEnvironment=A C\n", encoding="utf-8"
+        )
+        svc_u = unit_service("u.service", home)
+        chk(unit_unset_env(svc_u) == ["A", "C"], "UnsetEnvironment= parses drop-in var names")
         pn = home / "net"
         pn.mkdir()
         (pn / "tcp").write_text(

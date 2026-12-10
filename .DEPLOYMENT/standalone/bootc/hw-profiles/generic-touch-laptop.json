@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "id": "generic-touch-laptop",
+  "name": "Generic Touchscreen / 2-in-1 Laptop",
+  "description": "Baseline I2C/SPI/Intel-THC/USB touchscreen drivers, keyboard backlight uaccess rules, and USB touchscreen autosuspend exemptions for laptops.",
+  "priority": 10,
+  "match": {
+    "dmi_vendor_regex": "",
+    "dmi_product_regex": "",
+    "usb_vendors": ["04f3", "27c6", "056a", "2808", "2386"],
+    "usb_ids": [],
+    "i2c_prefixes": ["ELAN", "GDIX", "WCOM", "FTS", "SYNA", "ATML", "MSSL"],
+    "require_any": true
+  },
+  "copr_repos": [],
+  "rpms": [
+    "iio-sensor-proxy",
+    "libwacom",
+    "libwacom-data",
+    "usbutils",
+    "i2c-tools",
+    "linux-firmware"
+  ],
+  "kernel_modules": [
+    "i2c_hid",
+    "i2c_hid_acpi",
+    "hid_multitouch",
+    "hid_elan",
+    "elants_i2c",
+    "goodix_ts",
+    "hid_goodix_spi",
+    "wacom",
+    "wacom_i2c",
+    "intel_thc",
+    "intel_quicki2c",
+    "intel_quickspi"
+  ],
+  "dracut_add_drivers": [
+    "i2c_hid",
+    "i2c_hid_acpi",
+    "hid_multitouch",
+    "intel_thc",
+    "intel_quicki2c",
+    "intel_quickspi",
+    "elants_i2c",
+    "goodix_ts",
+    "wacom"
+  ],
+  "modprobe_options": [],
+  "udev_rules": [
+    "# Managed by awnix hw (profile: generic-touch-laptop)",
+    "ACTION==\"add|change\", SUBSYSTEM==\"leds\", KERNEL==\"*kbd_backlight*\", RUN+=\"/bin/chgrp video /sys%p/brightness\", RUN+=\"/bin/chmod g+w /sys%p/brightness\", TAG+=\"uaccess\"",
+    "ACTION==\"add|change\", SUBSYSTEM==\"usb\", ATTR{idVendor}==\"04f3\", TEST==\"power/control\", ATTR{power/control}=\"on\"",
+    "ACTION==\"add|change\", SUBSYSTEM==\"usb\", ATTR{idVendor}==\"27c6\", TEST==\"power/control\", ATTR{power/control}=\"on\"",
+    "ACTION==\"add|change\", SUBSYSTEM==\"usb\", ATTR{idVendor}==\"056a\", TEST==\"power/control\", ATTR{power/control}=\"on\"",
+    "ACTION==\"add|change\", SUBSYSTEM==\"usb\", ATTR{idVendor}==\"2808\", TEST==\"power/control\", ATTR{power/control}=\"on\"",
+    "ACTION==\"add|change\", SUBSYSTEM==\"usb\", ATTR{idVendor}==\"2386\", TEST==\"power/control\", ATTR{power/control}=\"on\"",
+    "ACTION==\"add|change\", SUBSYSTEM==\"input\", ENV{ID_INPUT_TOUCHSCREEN}==\"1\", TEST==\"../../power/control\", ATTR{../../power/control}=\"on\"",
+    "ACTION==\"add|change\", SUBSYSTEM==\"input\", ENV{ID_INPUT_TABLET}==\"1\", TEST==\"../../power/control\", ATTR{../../power/control}=\"on\""
+  ],
+  "usb_no_autosuspend_vendors": [
+    "04f3",
+    "27c6",
+    "056a",
+    "2808",
+    "2386"
+  ],
+  "systemd_enable": [
+    "iio-sensor-proxy.service"
+  ],
+  "hyprland_conf": [
+    "# Managed by awnix hw (profile: generic-touch-laptop)",
+    "input {",
+    "    touchdevice {",
+    "        enabled = true",
+    "    }",
+    "}"
+  ],
+  "kbd_backlight": {
+    "prefer_asusctl": false,
+    "step_small_max_threshold": 10,
+    "default_wake_level": 1
+  },
+  "notes": [
+    "Covers common ELAN, Goodix, Wacom, FocalTech, Raydium, Synaptics, and Intel THC touchscreens."
+  ]
+}

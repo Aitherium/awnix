@@ -1,0 +1,17 @@
+[Unit]
+Description=Aither Remote Control (adk rc -> a30.link)
+After=awsh-harness.service network-online.target
+Wants=network-online.target
+ConditionPathExists=%h/.aither/auth.json
+ConditionEnvironment=AWNIX_HARNESS_PORT
+
+[Service]
+Type=simple
+Environment=PYTHONUSERBASE=/nonexistent
+ExecStart=/usr/bin/awnix-rc
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

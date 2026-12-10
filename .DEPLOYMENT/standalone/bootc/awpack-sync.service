@@ -1,0 +1,16 @@
+[Unit]
+Description=AitherOS awpack: sync subscribed repositories and apply endpoint update policy
+After=network-online.target aither-license.service
+Wants=network-online.target
+ConditionPathExists=/usr/libexec/awnix/awpack-sync
+
+[Service]
+Type=oneshot
+# Invoke via /usr/bin/bash so SELinux enforcing hosts (e.g. bootc / dgx-spark) never hit
+# 203/EXEC when /usr/libexec/awnix/awpack-sync lacks a bin_t exec transition label.
+ExecStart=/usr/bin/bash /usr/libexec/awnix/awpack-sync sync
+# Exit 2 is offline / could not judge — never mark the unit failed on an offline endpoint.
+SuccessExitStatus=2
+TimeoutStartSec=15min
+Nice=10
+IOSchedulingClass=idle

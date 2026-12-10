@@ -1,0 +1,58 @@
+# awnix theme: GargBot. Garg Engineering Obsidian & Signature Teal (#5EC9CC).
+# One file per theme; `awnix-theme set gargbot` renders every surface from it.
+# Every key below is used by a template -- check_awnix_desktop.py fails if one is missing.
+name = "GargBot"
+
+[colors]
+bg = "#0b0b0c"
+bg_alt = "#070809"
+surface = "#121519"
+overlay = "#1a2026"
+fg = "#f1f5f9"
+fg_dim = "#cbd5e1"
+muted = "#8a99a8"
+accent = "#5ec9cc"
+accent_alt = "#3a9ea1"
+good = "#22c55e"
+warn = "#f59e0b"
+urgent = "#ef4444"
+
+[ansi]
+black = "#0b0b0c"
+red = "#ef4444"
+green = "#22c55e"
+yellow = "#f59e0b"
+blue = "#38bdf8"
+magenta = "#94a3b8"
+cyan = "#5ec9cc"
+white = "#cbd5e1"
+bright_black = "#475569"
+bright_red = "#f87171"
+bright_green = "#4ade80"
+bright_yellow = "#fbbf24"
+bright_blue = "#7dd3fc"
+bright_magenta = "#cbd5e1"
+bright_cyan = "#7fe0e3"
+bright_white = "#ffffff"
+
+[font]
+mono = "JetBrains Mono"
+ui = "Inter"
+size = 11
+
+[shape]
+rounding = 8
+gaps_in = 5
+gaps_out = 10
+border = 2
+inactive_opacity = 0.94
+
+[gtk]
+theme = "Adwaita-dark"
+icons = "Papirus"
+prefer_dark = true
+
+[wallpaper]
+top = "#070809"
+bottom = "#121519"
+glow = "#5ec9cc"

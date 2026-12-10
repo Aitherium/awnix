@@ -20,6 +20,7 @@ ConditionEnvironment=AWNIX_HUB_PORT
 
 [Service]
 Type=simple
+Environment=PYTHONUSERBASE=/nonexistent
 Environment=AITHER_OFFLINE=1
 Environment=PYTHONUNBUFFERED=1
 ExecCondition=/usr/lib/awnix/components/awnode/current/bin/python -c "import awnode.hub"

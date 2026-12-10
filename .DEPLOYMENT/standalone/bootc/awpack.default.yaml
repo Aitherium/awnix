@@ -1,0 +1,29 @@
+# Default awpack OTA convergence policy baked into awnix bootc images.
+# Operators or site overlays may override /etc/aither/awpack.yaml (or per-user
+# ~/.config/aither/awpack.yaml) without modifying the immutable OS tree.
+schema_version: 1
+profile: awnix-default
+default_channel: stable
+auto_apply: stage
+repos:
+  - id: aitherium-official
+    url: https://github.com/Aitherium/aitherkvcache/releases/download/awpack-v1/repo-index.json
+    public_key: "d2649c65671a234c7c8b5d0cc043cfbfb9b3e01ad051b5eecd976e7fc6525c00"
+    enabled: true
+    priority: 100
+subscriptions:
+  include:
+    - "*"
+  exclude: []
+  overrides:
+    "ui:aitheros-ui":
+      auto_apply: apply
+    "toolpack:awpatch.live-rules":
+      auto_apply: apply
+    "kind:brick":
+      auto_apply: stage
+    "kind:toolpack":
+      auto_apply: stage
+    "kind:skillpack":
+      auto_apply: stage
+holds: {}

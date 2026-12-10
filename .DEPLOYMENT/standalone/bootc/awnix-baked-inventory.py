@@ -142,12 +142,19 @@ def _emit(rows: list[dict], variant: str, out: str) -> None:
         "",
         "components:",
     ]
+    # Every scalar QUOTED. A bare `@` cannot start a YAML token, so the npm brick's
+    # name (`@aitherium/awsh`) made the whole file unparseable for PyYAML, and
+    # `awnix component list` died on every image that bakes awsh -- the lane's
+    # "Component CLI self-test" step, red on every build-awnix-iso run since
+    # 2026-11-27. json.dumps yields a double-quoted scalar valid in YAML, and
+    # awnix-component's flat fallback parser (_scalar) strips the same quotes.
+    q = json.dumps
     for r in rows:
-        provides = ", ".join(r["provides"])
-        lines.append(f"  - id: {r['id']}")
-        lines.append(f"    name: {r['name']}")
-        lines.append(f"    version: {r['version']}")
-        lines.append(f"    source: {r['source']}")
+        provides = ", ".join(q(str(p)) for p in r["provides"])
+        lines.append(f"  - id: {q(str(r['id']))}")
+        lines.append(f"    name: {q(str(r['name']))}")
+        lines.append(f"    version: {q(str(r['version']))}")
+        lines.append(f"    source: {q(str(r['source']))}")
         lines.append(f"    provides: [{provides}]")
     d = os.path.dirname(out)
     if d:

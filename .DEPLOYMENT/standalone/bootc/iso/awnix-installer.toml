@@ -17,6 +17,11 @@
 # @@AWNIX_IMAGE_REF@@ and @@AWNIX_ISO_TAG@@ are rendered by build-awnix-iso.sh into a temp
 # copy; left unrendered they are recorded as-is in /etc/awnix/install.json.
 
+[customizations.kernel]
+# Blacklist nouveau on hybrid AMD/NVIDIA laptops so missing GSP firmware (-2)
+# does not stall early GPU init during install or first boot.
+append = "modprobe.blacklist=nouveau"
+
 [customizations.installer.modules]
 enable = ["org.fedoraproject.Anaconda.Modules.Users"]
 
@@ -80,6 +85,22 @@ if dev:
             shutil.copy("/run/awnix-seed/" + f, COPY + "/" + f)
             os.chmod(COPY + "/" + f, 0o600)
     open(COPY + "/device", "w").write(dev)
+if not isinstance(seed, dict):
+    try:
+        cmdline = open("/proc/cmdline").read()
+    except Exception:
+        cmdline = ""
+    m_seed = re.search(r"(?:^|\s)awnix\.seed=(\S+)", cmdline)
+    if m_seed:
+        seed_url = m_seed.group(1)
+        try:
+            raw = urllib.request.urlopen(seed_url, timeout=15).read().decode("utf-8")
+            seed = json.loads(raw)
+            os.makedirs(COPY, exist_ok=True)
+            open(COPY + "/awnix-seed.json", "w").write(raw)
+            os.chmod(COPY + "/awnix-seed.json", 0o600)
+        except Exception as e:
+            print("awnix-seed: HTTP fetch failed (%s): %s" % (seed_url, e))
 
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 KEY_RE = re.compile(r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-[a-z0-9@.-]+) [A-Za-z0-9+/=]+( [^\n\"]*)?$")
@@ -127,8 +148,31 @@ if isinstance(seed, dict) and seed.get("schema") == 1 and "PRIVATE KEY" not in j
                 "reqpart --add-boot\n"
                 "part / --grow --fstype=xfs --ondisk=%s\n" % (target, target, target))
             open(COPY + "/disk", "w").write("/dev/" + target)
+    tz = str(seed.get("timezone") or "").strip()
+    if tz and ".." not in tz and re.match(r"^[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+){0,2}$", tz):
+        os.makedirs(COPY, exist_ok=True)
+        open(COPY + "/timezone", "w").write(tz)
 if dev:
     subprocess.run(["umount", "/run/awnix-seed"], timeout=30)
+elif not isinstance(seed, dict):
+    banner = (
+        "\n"
+        "=====================================================================\n"
+        "  awnix Interactive Install (no AWNIX_SEED / GARGBOT_SEED USB found)\n"
+        "  No disk will be wiped automatically. Anaconda will say 'Kickstart\n"
+        "  insufficient' -- that is expected in interactive mode.\n"
+        "  In the menu below:\n"
+        "    1) Pick Installation Destination (select disk -> c -> c)\n"
+        "    2) Pick User Creation (create admin user + password -> c)\n"
+        "    3) Press 'b' to begin installation\n"
+        "=====================================================================\n"
+    )
+    for tty in ("/dev/tty1", "/dev/console"):
+        try:
+            with open(tty, "w") as out_tty:
+                out_tty.write(banner)
+        except Exception:
+            pass
 %end
 
 %include /tmp/awnix-storage.ks
@@ -176,6 +220,10 @@ if [ -n "$ADMIN" ]; then
     # reachable and not administrable (the ec2-user convention).
     printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$ADMIN" > "$ETC/sudoers.d/90-awnix-admin"
     chmod 0440 "$ETC/sudoers.d/90-awnix-admin"
+fi
+TZ="$(cat $C/timezone 2>/dev/null || true)"
+if [ -n "$TZ" ] && { [ -f "/mnt/sysroot/usr/share/zoneinfo/$TZ" ] || [ -f "/usr/share/zoneinfo/$TZ" ]; }; then
+    ln -sfn "../usr/share/zoneinfo/$TZ" "$ETC/localtime"
 fi
 REF="@@AWNIX_IMAGE_REF@@"
 SEED_USED=false; [ -f "$C/awnix-seed.json" ] && SEED_USED=true

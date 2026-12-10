@@ -1,0 +1,66 @@
+{
+  "name": "@aitherium/awsh",
+  "version": "2.0.1",
+  "description": "awsh 2.0 — your agent cockpit & terminal with live multi-protocol avatars (Kitty/Sixel/iTerm2/24-bit half-block). Paired with awdk 4.0.",
+  "license": "BUSL-1.1",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Aitherium/awsh.git"
+  },
+  "bin": {
+    "awsh": "dist/main.js",
+    "aither": "dist/main.js",
+    "aither-shell": "dist/main.js"
+  },
+  "files": [
+    "dist/**/*.js",
+    "dist/**/*.d.ts",
+    "dist/**/*.js.map",
+    "assets-bundled/**/*.png",
+    "commands.json",
+    "package.json",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "dev": "tsx src/main.ts",
+    "sync-version": "node scripts/sync-version.mjs",
+    "version:check": "node scripts/sync-version.mjs --check",
+    "build:avatars": "node scripts/build-bundled-avatars.mjs",
+    "prepack": "node scripts/build-bundled-avatars.mjs && npm run build",
+    "build": "node scripts/sync-version.mjs --check && node scripts/check-spinner-import.mjs && tsc",
+    "build:standalone": "bun build --compile src/main.ts --outfile dist/aither-shell",
+    "start": "node dist/main.js",
+    "test": "node --import tsx --test \"test/**/*.test.ts\"",
+    "test:tui": "node --import tsx --test test/timeline.test.ts test/controller.test.ts test/wide-chars.test.ts test/verdict-model.test.ts",
+    "tui:replay": "tsx scripts/tui-replay.ts"
+  },
+  "dependencies": {
+    "@inquirer/prompts": "^8.3.2",
+    "chalk": "^5.4.0",
+    "marked": "^15.0.0",
+    "cli-highlight": "^2.1.11",
+    "marked-terminal": "^7.3.0",
+    "neo-blessed": "^0.2.0",
+    "ora": "^8.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0"
+  },
+  "engines": {
+    "node": ">=20.12.0"
+  },
+  "homepage": "https://aitherium.github.io/awsh/",
+  "keywords": [
+    "awsh",
+    "awshell",
+    "aitherium",
+    "agent",
+    "shell",
+    "cli",
+    "omnibox"
+  ]
+}

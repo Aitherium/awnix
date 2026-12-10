@@ -1,0 +1,13 @@
+[Unit]
+Description=AitherOS Persistent awcopilot Right-Rail Handle & Auto-Minimize Daemon
+After=graphical-session.target awnix-window-fx.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/awnix-shell-mode --right-handle
+Restart=always
+RestartSec=2
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,1369 @@
+#!/usr/bin/env python3
+"""awnix-dictate — 1-Click Local Voice-to-Cursor Dictation for Hyprland (awnix).
+
+Dictate straight into ANY focused window (Antigravity, Chromium, awsh, foot, Discord,
+password-free chat inputs) using local PipeWire recording + local Whisper STT (:10004)
+and clipboard-preserving Hyprland `sendshortcut` injection — ZERO keyboard required.
+
+Features:
+  - Captures active window address & class BEFORE starting (works cleanly from Waybar,
+    MMO Hotbar, or 3F-Hold because LayerShell surfaces never steal focus).
+  - Non-focus-stealing GTK4 LayerShell Obsidian status pill above the bottom bar with
+    live mic level bar, elapsed timer, 1-click Stop & Type, and Continuous mode toggle.
+  - Natural spoken commands:
+      * "... press enter" / "... hit enter" / "... send it"  -> types text + sends Return
+      * "press enter" / "send it" / "submit"                 -> sends Return
+      * "new line"                                           -> sends Shift+Return (or newline)
+      * "undo that" / "ctrl z"                               -> sends Ctrl+Z
+      * "backspace" / "delete word"                          -> sends BackSpace / Ctrl+BackSpace
+      * "clear line"                                         -> Ctrl+A then BackSpace
+      * Inline "comma", "period", "question mark", "exclamation mark"
+  - Preserves your previous clipboard (restores original clipboard 350ms after paste).
+  - Filters Whisper silence hallucinations ("Thank you.", "[BLANK_AUDIO]", etc.).
+
+CLI:
+  awnix-dictate toggle [--context|--no-context]      # start dictation (or stop & type if recording)
+  awnix-dictate continuous [--context|--no-context]  # hands-free multi-sentence dictation
+  awnix-dictate --context-default on|off|status      # persist default system-context auto-correct
+  awnix-dictate stop                                 # stop active recording and inject now
+  awnix-dictate status --waybar                      # Waybar JSON status pill
+  awnix-dictate --self-test                          # run offline voice-command, context & STT checks
+"""
+from __future__ import annotations
+
+import array
+import ctypes
+import difflib
+import io
+import json
+import math
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+import wave
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+PID_FILE = RT_DIR / "awnix-dictate.pid"
+STATE_FILE = RT_DIR / "awnix-dictate.state.json"
+CONFIG_FILE = Path.home() / ".config/awnix/dictate.json"
+LAST_DICTATION_FILE = Path.home() / ".cache/awnix/last-dictation.txt"
+DICTATE_LOG_FILE = Path.home() / ".cache/awnix/dictate.log"
+TRANSCRIBE_WATCHDOG_S = max(35.0, float(os.environ.get("AWNIX_DICTATE_WATCHDOG_S", "75.0")))
+STT_URL = f"http://127.0.0.1:{os.environ.get('AWNIX_STT_PORT', '10004')}/v1/audio/transcriptions"
+DESK_BRIDGE_URL = os.environ.get("AWDESK_BRIDGE_URL", "http://127.0.0.1:47931").rstrip("/")
+AWZEAL_URL = os.environ.get(
+    "AWNIX_DICTATE_LLM_URL",
+    f"http://127.0.0.1:{os.environ.get('AWNIX_MODEL_PORT', '10000')}/v1/chat/completions",
+)
+AWZEAL_MODEL = os.environ.get("AWNIX_DICTATE_MODEL", "Ternary-Bonsai-2.5-27B-PTQ1_0")
+AI_ASSIST_ENABLED = os.environ.get("AWNIX_DICTATE_AI", "1") != "0"
+
+CANONICAL_CONTEXT_TERMS: List[str] = [
+    "Aither", "AitherOS", "Aitherium", "AitherZero", "AitherMesh",
+    "awnix", "awzeal", "awzeal-nitrous", "awdesk", "awcopilot",
+    "awsh", "awgit", "awrise", "Onyx Zero", "DGX Spark",
+    "Chatterbox", "Kimodo", "Bonsai", "Eusyra", "Media Forge",
+    "Hyprland", "Waybar", "Antigravity",
+]
+
+# Canonical AitherOS lexicon corrections applied deterministically (zero latency) before/after AI polish
+LEXICON_FIXES: List[Tuple[re.Pattern, str]] = [
+    (re.compile(r"\b(?:ausil|auzel|aw\s*zeal|a\s*zeal|ozil|osel)\b", re.I), "awzeal"),
+    (re.compile(r"(?<!awzeal-)\b(?:awzeal[\s-]+nitrous|ausil[\s-]+nitrous|nitrous)\b", re.I), "awzeal-nitrous"),
+    (re.compile(r"\b(?:aether\s*os|ether\s*os)\b", re.I), "AitherOS"),
+    (re.compile(r"\b(?:aether\s*zero)\b", re.I), "AitherZero"),
+    (re.compile(r"\b(?:aether\s*mesh|ether\s*mesh)\b", re.I), "AitherMesh"),
+    (re.compile(r"\b(?:aetherium|eigh-?therium)\b", re.I), "Aitherium"),
+    (re.compile(r"\b(?:aether)\b", re.I), "Aither"),
+    (re.compile(r"\b(?:on\s*nix|awn\s*ix|aw\s*nix|onix)\b", re.I), "awnix"),
+    (re.compile(r"\b(?:onyx\s*zero|on\s*x\s*zero|on\s*x0)\b", re.I), "Onyx Zero"),
+    (re.compile(r"\b(?:dgx\s*spark|d\s*g\s*x\s*spark)\b", re.I), "DGX Spark"),
+    (re.compile(r"\b(?:aw\s*desk)\b", re.I), "awdesk"),
+    (re.compile(r"\b(?:aw\s*copilot|aw\s*co-?pilot)\b", re.I), "awcopilot"),
+    (re.compile(r"\b(?:aw\s*git)\b", re.I), "awgit"),
+    (re.compile(r"\b(?:aw\s*rise)\b", re.I), "awrise"),
+    (re.compile(r"\b(?:aw\s*sh)\b", re.I), "awsh"),
+    (re.compile(r"\b(?:komodo)\b", re.I), "Kimodo"),
+    (re.compile(r"\b(?:eusira|usira|yousira|yusira)\b", re.I), "Eusyra"),
+    (re.compile(r"\b(?:chaterbox|chatter\s*box)\b", re.I), "Chatterbox"),
+    (re.compile(r"\b(?:hyperland|hyper\s*land)\b", re.I), "Hyprland"),
+    (re.compile(r"\b(?:way\s*bar)\b", re.I), "Waybar"),
+    (re.compile(r"\b(?:like\s*and)\b", re.I), "and"),
+]
+
+_COMMON_STOPWORDS = {
+    "about", "after", "again", "against", "although", "always", "another", "around",
+    "because", "before", "being", "between", "could", "doing", "during", "every",
+    "first", "found", "great", "having", "house", "insert", "inserted", "little",
+    "might", "never", "other", "pause", "people", "place", "point", "pretty",
+    "really", "right", "should", "since", "small", "something", "start", "still",
+    "system", "their", "there", "these", "thing", "think", "those", "through",
+    "today", "under", "using", "voice", "where", "which", "while", "world", "would",
+    "write", "wrong", "years", "button", "status", "window", "screen", "checks",
+    "please", "thanks", "working", "pretty", "actually", "properly", "option",
+    "enable", "default", "context", "terms", "speech", "dictation", "ellipsis",
+}
+
+SAMPLE_RATE = 16000
+FRAME_MS = 20
+FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000
+FRAME_BYTES = FRAME_SAMPLES * 2
+SILENCE_STOP_S = max(1.5, float(os.environ.get("AWNIX_DICTATE_SILENCE_S", "2.6")))
+SILENCE_STOP_FRAMES = int(round(SILENCE_STOP_S * 1000.0 / FRAME_MS))
+MAX_IDLE_WAIT_S = max(10.0, float(os.environ.get("AWNIX_DICTATE_MAX_IDLE_S", "30.0")))
+MAX_SPEECH_S = max(30.0, float(os.environ.get("AWNIX_DICTATE_MAX_SPEECH_S", "180.0")))
+MAX_SPEECH_FRAMES = int(round(MAX_SPEECH_S * 1000.0 / FRAME_MS))
+PIPE_STALL_TIMEOUT_S = max(2.0, float(os.environ.get("AWNIX_DICTATE_PIPE_STALL_S", "3.5")))
+
+HALLUCINATIONS = {
+    "thank you", "thank you.", "thanks.", "thanks for watching.", "thanks for watching!",
+    "you", "you.", "bye.", "bye", "bye-bye.", "okay.", "ok.", "uh", "um", "hmm",
+    "...", ".", ",", "subtitles by the amara.org community", "mbc news",
+}
+
+TERM_CLASSES = ("foot", "kitty", "alacritty", "wezterm", "konsole", "ghostty", "awnix-awsh", "xterm")
+
+PILL_CSS = b"""
+window, .background {
+    background-color: transparent;
+}
+.dictate-pill {
+    background: linear-gradient(180deg, rgba(11, 15, 26, 0.96) 0%, rgba(7, 10, 18, 0.98) 100%);
+    border: 1.5px solid #00E5FF;
+    border-radius: 999px;
+    padding: 7px 14px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.72);
+}
+.dictate-pill.listening {
+    border-color: #FB7185;
+}
+.dictate-pill.transcribing {
+    border-color: #FACC15;
+}
+.dictate-pill.done {
+    border-color: #4ADE80;
+}
+.dp-dot {
+    font-size: 12px;
+    font-weight: 800;
+}
+.dp-txt {
+    font-family: "Inter", "JetBrains Mono", sans-serif;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #F1F5F9;
+}
+.dp-sub {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10.5px;
+    color: #94A3B8;
+}
+button.dp-btn {
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    border-radius: 999px;
+    padding: 3px 10px;
+    color: #E2E8F0;
+    font-family: "Inter", sans-serif;
+    font-size: 11px;
+    font-weight: 700;
+    min-height: 22px;
+}
+button.dp-btn:hover {
+    background: rgba(0, 229, 255, 0.22);
+    border-color: #00E5FF;
+    color: #FFFFFF;
+}
+button.dp-btn.stop {
+    background: rgba(251, 113, 133, 0.22);
+    border-color: #FB7185;
+    color: #FFE4E6;
+}
+button.dp-btn.ctx-on {
+    background: rgba(0, 229, 255, 0.16);
+    border-color: rgba(0, 229, 255, 0.65);
+    color: #CFFAFE;
+}
+progressbar.dp-lvl trough {
+    background: rgba(148, 163, 184, 0.18);
+    border-radius: 99px;
+    min-height: 5px;
+    min-width: 54px;
+}
+progressbar.dp-lvl progress {
+    background: #00E5FF;
+    border-radius: 99px;
+    min-height: 5px;
+}
+"""
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    env["XDG_RUNTIME_DIR"] = rt
+    env.setdefault("WAYLAND_DISPLAY", "wayland-1")
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hdir = Path(rt) / "hypr"
+        if hdir.is_dir():
+            cands = sorted(hdir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+            if cands:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
+    return env
+
+
+def _hyprctl(*args: str, timeout: float = 1.5) -> str:
+    try:
+        return subprocess.check_output(
+            ["hyprctl", *args], env=_hypr_env(), text=True, stderr=subprocess.DEVNULL, timeout=timeout
+        )
+    except Exception:
+        return ""
+
+
+def _signal_waybar() -> None:
+    try:
+        subprocess.Popen(["pkill", "-RTMIN+12", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def _write_state(phase: str, detail: str = "") -> None:
+    try:
+        STATE_FILE.write_text(json.dumps({"phase": phase, "detail": detail, "ts": time.time()}), encoding="utf-8")
+    except Exception:
+        pass
+    _signal_waybar()
+
+
+def _load_dictate_config(config_path: Path = CONFIG_FILE) -> Dict[str, Any]:
+    cfg: Dict[str, Any] = {"context_autocorrect": True}
+    try:
+        if config_path.is_file():
+            raw = json.loads(config_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg.update(raw)
+    except Exception:
+        pass
+    return cfg
+
+
+def _save_dictate_config(cfg: Dict[str, Any], config_path: Path = CONFIG_FILE) -> None:
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = config_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, config_path)
+
+
+def _resolve_context_enabled(
+    cli_override: Optional[bool] = None,
+    *,
+    config_path: Path = CONFIG_FILE,
+    env: Optional[Dict[str, str]] = None,
+) -> bool:
+    if cli_override is not None:
+        return bool(cli_override)
+    env_map = os.environ if env is None else env
+    raw_env = str(env_map.get("AWNIX_DICTATE_CONTEXT_AUTOCORRECT") or "").strip().lower()
+    if raw_env in ("1", "true", "yes", "on"):
+        return True
+    if raw_env in ("0", "false", "no", "off"):
+        return False
+    return bool(_load_dictate_config(config_path).get("context_autocorrect", True))
+
+
+def _active_window_info(timeout: float = 0.08) -> Tuple[str, str, str]:
+    try:
+        aw = json.loads(_hyprctl("activewindow", "-j", timeout=timeout) or "{}")
+        return str(aw.get("address") or ""), str(aw.get("class") or ""), str(aw.get("title") or "")
+    except Exception:
+        return "", "", ""
+
+
+def _active_window() -> Tuple[str, str]:
+    addr, cls, _ = _active_window_info(timeout=1.5)
+    return addr, cls
+
+
+def _extract_context_terms_from_text(text: str) -> List[str]:
+    found: List[str] = []
+    if not text:
+        return found
+    for tok in re.findall(r"[A-Za-z][A-Za-z0-9_.-]{2,36}", text):
+        clean = tok.strip(".-_")
+        if len(clean) < 3:
+            continue
+        low = clean.lower()
+        if low in _COMMON_STOPWORDS:
+            continue
+        # Keep technical identifiers: CamelCase, hyphen/underscore names, ALLCAPS acronyms, or capitalized proper nouns
+        is_tech = (
+            ("-" in clean or "_" in clean)
+            or (any(c.isupper() for c in clean[1:]) and any(c.islower() for c in clean))
+            or (clean.isupper() and len(clean) >= 2)
+            or (clean[0].isupper() and len(clean) >= 4)
+        )
+        if is_tech:
+            found.append(clean)
+    return found
+
+
+def _harvest_system_context(
+    target_class: str = "",
+    target_title: str = "",
+    *,
+    timeout_s: float = 0.14,
+    probe_desk: bool = True,
+) -> Dict[str, Any]:
+    """Fast bounded (<150ms, fail-soft) harvest of active window, local repos/services, and canonical lexicon."""
+    t0 = time.monotonic()
+    terms: List[str] = list(CANONICAL_CONTEXT_TERMS)
+    seen = {t.lower() for t in terms}
+
+    def _add(item: str) -> None:
+        s = str(item or "").strip()
+        if not s or len(s) < 3 or len(s) > 40:
+            return
+        k = s.lower()
+        if k not in seen and k not in _COMMON_STOPWORDS:
+            seen.add(k)
+            terms.append(s)
+
+    win_cls = target_class
+    win_title = target_title
+    if not win_cls and not win_title:
+        _, win_cls, win_title = _active_window_info(timeout=min(0.06, timeout_s))
+
+    for t in _extract_context_terms_from_text(win_title):
+        _add(t)
+    for t in _extract_context_terms_from_text(win_cls):
+        _add(t)
+
+    # Local git repos & systemd user services (fast stat/readdir, zero subprocesses)
+    home = Path.home()
+    for base in (home / "teamwork_projects", home):
+        if (time.monotonic() - t0) >= timeout_s * 0.65:
+            break
+        try:
+            if base.is_dir():
+                for child in sorted(base.iterdir()):
+                    if child.name.startswith("."):
+                        continue
+                    if child.is_dir() and (base.name == "teamwork_projects" or (child / ".git").exists()):
+                        _add(child.name)
+        except Exception:
+            pass
+
+    try:
+        u_dir = home / ".config/systemd/user"
+        if u_dir.is_dir() and (time.monotonic() - t0) < timeout_s * 0.75:
+            for p in sorted(u_dir.glob("*.service")):
+                _add(p.stem)
+    except Exception:
+        pass
+
+    # Optional active browser/desk context from awdesk bridge (:47931), strictly bounded
+    rem = timeout_s - (time.monotonic() - t0)
+    if probe_desk and DESK_BRIDGE_URL and rem > 0.03:
+        try:
+            req = urllib.request.Request(f"{DESK_BRIDGE_URL}/health", method="GET")
+            with urllib.request.urlopen(req, timeout=min(0.09, rem)) as resp:
+                obj = json.loads(resp.read(8192).decode("utf-8", errors="ignore"))
+            if isinstance(obj, dict):
+                for key in ("activeTitle", "title", "app", "project", "workspace"):
+                    val = obj.get(key)
+                    if isinstance(val, str):
+                        for t in _extract_context_terms_from_text(val):
+                            _add(t)
+        except Exception:
+            pass
+
+    # Build concise Whisper initial_prompt (<=240 chars) prioritizing active window + canonical lexicon
+    prompt_terms = terms[:28]
+    prompt_parts: List[str] = []
+    if win_title:
+        prompt_parts.append(f"Context: {win_title[:64]}.")
+    prompt_parts.append("Terms: " + ", ".join(prompt_terms) + ".")
+    prompt = " ".join(prompt_parts)[:240]
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    return {
+        "window_class": win_cls,
+        "window_title": win_title,
+        "terms": terms[:48],
+        "prompt": prompt,
+        "elapsed_ms": elapsed_ms,
+    }
+
+
+def _context_autocorrect_terms(text: str, context_terms: Optional[List[str]] = None) -> str:
+    """Deterministic lexicon + high-precision fuzzy term snap against harvested system context."""
+    s = _apply_lexicon(text)
+    if not s or not context_terms:
+        return s
+    # Only fuzzy-snap distinctive technical/project terms (len >= 5) that are not common English words
+    candidates = [t for t in context_terms if len(t) >= 5 and t.lower() not in _COMMON_STOPWORDS]
+    if not candidates:
+        return s
+    single_cands = [t for t in candidates if " " not in t]
+    multi_cands = [t for t in candidates if " " in t]
+
+    # 1) Exact/near-exact bigram match for multi-word context terms (e.g. "onyx zero" -> "Onyx Zero")
+    for mc in multi_cands:
+        pat = re.compile(r"\b" + re.escape(mc) + r"\b", re.I)
+        s = pat.sub(mc, s)
+
+    # 2) Single-token fuzzy snap (strict threshold >= 0.84, same leading char or hyphenated match)
+    if single_cands:
+        cand_lows = [(c, c.lower()) for c in single_cands]
+        def _repl(m: re.Match) -> str:
+            tok = m.group(0)
+            tl = tok.lower()
+            if len(tl) < 5 or tl in _COMMON_STOPWORDS:
+                return tok
+            for c, cl in cand_lows:
+                if tl == cl:
+                    return c
+            best_c = ""
+            best_r = 0.0
+            for c, cl in cand_lows:
+                if abs(len(tl) - len(cl)) > 3:
+                    continue
+                if tl[0] != cl[0] and tl[:2] != cl[:2]:
+                    continue
+                r = difflib.SequenceMatcher(None, tl, cl).ratio()
+                if r > best_r:
+                    best_r = r
+                    best_c = c
+            if best_r >= 0.84 and best_c:
+                return best_c
+            return tok
+        s = re.sub(r"\b[A-Za-z][A-Za-z0-9_-]{4,36}\b", _repl, s)
+    return s
+
+
+def _send_shortcut(mods: str, key: str, target_addr: str = "") -> None:
+    target = f"address:{target_addr}" if target_addr else "activewindow"
+    _hyprctl("dispatch", "sendshortcut", f"{mods}, {key}, {target}")
+
+
+def _log_dictate(msg: str) -> None:
+    try:
+        DICTATE_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(DICTATE_LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] {msg}\n")
+    except Exception:
+        pass
+
+
+def _inject_text(text: str, target_addr: str = "", target_class: str = "") -> None:
+    if not text:
+        return
+    env = _hypr_env()
+    prev_clip: Optional[bytes] = None
+    prev_mime: str = "text/plain;charset=utf-8"
+    try:
+        mimes = subprocess.check_output(["wl-paste", "--list-types"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.4).splitlines()
+        if any("text/plain" in m for m in mimes):
+            prev_clip = subprocess.check_output(["wl-paste", "-n", "--type", "text/plain"], env=env, stderr=subprocess.DEVNULL, timeout=0.6)
+            prev_mime = "text/plain;charset=utf-8"
+        elif "image/png" in mimes:
+            prev_clip = subprocess.check_output(["wl-paste", "--type", "image/png"], env=env, stderr=subprocess.DEVNULL, timeout=0.6)
+            prev_mime = "image/png"
+    except Exception:
+        prev_clip = None
+
+    try:
+        p = subprocess.Popen(
+            ["wl-copy", "--type", "text/plain;charset=utf-8"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=env,
+        )
+        p.communicate(text.encode("utf-8"), timeout=1.5)
+    except Exception as exc:
+        _log_dictate(f"wl-copy error: {exc}")
+        return
+
+    if target_addr:
+        _hyprctl("dispatch", "focuswindow", f"address:{target_addr}", timeout=1.0)
+    time.sleep(0.08)
+
+    is_term = any(k in (target_class or "").lower() for k in TERM_CLASSES)
+    mods = "CTRL SHIFT" if is_term else "CTRL"
+    _send_shortcut(mods, "v", target_addr)
+
+    if prev_clip is not None:
+        def _restore() -> None:
+            time.sleep(0.85)
+            try:
+                rp = subprocess.Popen(
+                    ["wl-copy", "--type", prev_mime],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    env=env,
+                )
+                rp.communicate(prev_clip, timeout=1.5)
+            except Exception:
+                pass
+        threading.Thread(target=_restore, daemon=True).start()
+
+
+def _apply_lexicon(text: str) -> str:
+    s = text
+    for pat, repl in LEXICON_FIXES:
+        s = pat.sub(repl, s)
+    # Fix accidentally fused words like "likeAnd" or missing spaces after punctuation
+    s = re.sub(r"([.!?])([A-Za-z])", r"\1 \2", s)
+    s = re.sub(r"\b(um|uh|er)\b[,\s]*", "", s, flags=re.I)
+    s = re.sub(r"\s{2,}", " ", s).strip()
+    return s
+
+
+def ai_polish_text(text: str, *, context: Optional[Dict[str, Any]] = None) -> str:
+    """Fast real-time term-only auto-correct using active system context (<800ms, fail-soft)."""
+    ctx_terms = list((context or {}).get("terms") or CANONICAL_CONTEXT_TERMS)
+    cleaned = _context_autocorrect_terms(text, ctx_terms)
+    if not AI_ASSIST_ENABLED or len(cleaned) < 8:
+        return cleaned
+    win_title = str((context or {}).get("window_title") or "").strip()[:80]
+    term_str = ", ".join(ctx_terms[:28])
+    ctx_line = f"Active window: {win_title}. " if win_title else ""
+    sys_prompt = (
+        "You are a fast real-time speech-to-text term auto-corrector. "
+        f"{ctx_line}"
+        f"Known environment terms: {term_str}. "
+        "Correct ONLY misheard technical terms, proper nouns, punctuation, and spacing. "
+        "NEVER rewrite prose, NEVER paraphrase, NEVER add or remove meaning. "
+        "Output ONLY the corrected text — zero commentary, zero quotes, zero markdown."
+    )
+    payload = {
+        "model": AWZEAL_MODEL,
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": cleaned},
+        ],
+        "max_tokens": min(260, max(48, len(cleaned) // 2 + 40)),
+        "temperature": 0.05,
+        "reasoning_budget": 0,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "priority": "interactive",
+    }
+    req = urllib.request.Request(
+        AWZEAL_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "X-Priority": "critical",
+            "X-Caller-Priority": "0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=0.75) as r:
+            d = json.loads(r.read().decode("utf-8", errors="replace"))
+        out = str((((d.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
+        out = re.sub(r"<think>.*?</think>", "", out, flags=re.DOTALL).strip().strip('"')
+        # Guard against hallucinated expansion: accept only if length stays close to original
+        if out and len(out) <= max(len(cleaned) * 1.35 + 20, 56):
+            return _context_autocorrect_terms(out, ctx_terms)
+    except Exception:
+        pass
+    return cleaned
+
+
+def _ai_edit_existing(existing: str, instruction: str) -> str:
+    """Ask local awzeal to apply a spoken edit command to the active text field."""
+    if not existing.strip():
+        return existing
+    payload = {
+        "model": AWZEAL_MODEL,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Apply the user's voice edit instruction to the existing text. "
+                    "Return ONLY the updated text with zero commentary, quotes, or markdown."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"EXISTING TEXT:\n{existing}\n\nVOICE EDIT INSTRUCTION:\n{instruction}",
+            },
+        ],
+        "max_tokens": min(400, max(80, len(existing) // 2 + 120)),
+        "temperature": 0.1,
+        "reasoning_budget": 0,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "priority": "interactive",
+    }
+    req = urllib.request.Request(
+        AWZEAL_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-Priority": "critical", "X-Caller-Priority": "0"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=3.0) as r:
+            d = json.loads(r.read().decode("utf-8", errors="replace"))
+        out = str((((d.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
+        out = re.sub(r"<think>.*?</think>", "", out, flags=re.DOTALL).strip()
+        if out:
+            return _apply_lexicon(out)
+    except Exception:
+        pass
+    return existing
+
+
+def parse_dictation(
+    raw: str,
+    *,
+    use_ai: bool = False,
+    context_enabled: bool = True,
+    context: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Parse raw STT transcript into typed text, voice edit command, or key action."""
+    s = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", (raw or "")).strip()
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s:
+        return {"kind": "empty", "text": "", "press_enter": False}
+    low_clean = s.lower().strip(" .,!?")
+    if low_clean in HALLUCINATIONS or len(low_clean) < 1:
+        return {"kind": "empty", "text": "", "press_enter": False}
+
+    # Voice-driven editing commands!
+    # 1) "Hey, select all (that text) and replace it with <new text>"
+    m_rep_all = re.match(
+        r"^(?:hey\s*,?\s*|aither\s*,?\s*)?(?:select\s+all(?:\s+(?:that|the)\s+text)?\s*(?:and\s+)?(?:replace\s+(?:it\s+)?with|change\s+(?:it\s+)?to)|replace\s+(?:all|everything)\s+with)\s+(.+)$",
+        s,
+        flags=re.I,
+    )
+    if m_rep_all:
+        new_txt = m_rep_all.group(1).strip()
+        if use_ai:
+            new_txt = ai_polish_text(new_txt)
+        else:
+            new_txt = _apply_lexicon(new_txt)
+        return {"kind": "replace_all", "text": new_txt, "press_enter": False}
+
+    # 2) "select all" / "select all that text"
+    if re.match(r"^(?:hey\s*,?\s*)?select\s+all(?:\s+(?:that|the)\s+text)?$", low_clean):
+        return {"kind": "key", "mods": "CTRL", "key": "a", "label": "✓ Selected all"}
+
+    # 3) "replace <old> with <new>" or "change <old> to <new>"
+    m_sub = re.match(
+        r"^(?:hey\s*,?\s*)?(?:replace|change)\s+(.+?)\s+(?:with|to)\s+(.+)$",
+        s,
+        flags=re.I,
+    )
+    if m_sub and len(m_sub.group(1).strip()) >= 2:
+        return {
+            "kind": "edit_field",
+            "old": m_sub.group(1).strip(" \"'"),
+            "new": _apply_lexicon(m_sub.group(2).strip(" \"'")),
+            "instruction": s,
+        }
+
+    # 4) "delete last sentence"
+    if low_clean in ("delete last sentence", "remove last sentence", "delete the last sentence"):
+        return {"kind": "delete_last_sentence", "label": "⌫ Deleted last sentence"}
+
+    # Standalone voice-control commands
+    if low_clean in ("press enter", "hit enter", "enter", "send it", "send that", "submit"):
+        return {"kind": "key", "mods": "", "key": "Return", "label": "⏎ Enter"}
+    if low_clean in ("new line", "newline", "next line"):
+        return {"kind": "key", "mods": "SHIFT", "key": "Return", "label": "↵ New line"}
+    if low_clean in ("undo", "undo that", "control z", "ctrl z"):
+        return {"kind": "key", "mods": "CTRL", "key": "z", "label": "↶ Undo"}
+    if low_clean in ("backspace", "delete last", "scratch that"):
+        return {"kind": "key", "mods": "", "key": "BackSpace", "label": "⌫ Backspace"}
+    if low_clean in ("delete word", "remove word"):
+        return {"kind": "key", "mods": "CTRL", "key": "BackSpace", "label": "⌫ Word"}
+    if low_clean in ("clear line", "clear all", "delete all", "clear everything"):
+        return {"kind": "clear_all", "label": "✕ Cleared"}
+    if low_clean in ("escape", "press escape", "cancel"):
+        return {"kind": "key", "mods": "", "key": "Escape", "label": "⎋ Esc"}
+    if low_clean in ("tab", "press tab"):
+        return {"kind": "key", "mods": "", "key": "Tab", "label": "⇥ Tab"}
+    if low_clean in ("copy that", "copy all"):
+        return {"kind": "key", "mods": "CTRL", "key": "c", "label": "✓ Copied"}
+
+    # Trailing send/enter trigger ("fix the button press enter" -> types "fix the button" + Enter)
+    press_enter = False
+    m_end = re.search(r"[\s,.;:-]*(?:press enter|hit enter|send it|send that)\s*[.!?]*$", s, flags=re.I)
+    if m_end and m_end.start() > 0:
+        s = s[:m_end.start()].strip(" ,")
+        press_enter = True
+
+    # Spoken inline punctuation replacements
+    s = re.sub(r"\s*\bnew line\b\s*", "\n", s, flags=re.I)
+    s = re.sub(r"\s+\bcomma\b", ",", s, flags=re.I)
+    s = re.sub(r"\s+\bperiod\b", ".", s, flags=re.I)
+    s = re.sub(r"\s+\bquestion mark\b", "?", s, flags=re.I)
+    s = re.sub(r"\s+\bexclamation (?:mark|point)\b", "!", s, flags=re.I)
+    s = re.sub(r"\s+([,.?!])", r"\1", s)
+    if context_enabled:
+        ctx_terms = list((context or {}).get("terms") or CANONICAL_CONTEXT_TERMS)
+        s = ai_polish_text(s, context=context) if use_ai else _context_autocorrect_terms(s, ctx_terms)
+    if not s:
+        if press_enter:
+            return {"kind": "key", "mods": "", "key": "Return", "label": "⏎ Enter"}
+        return {"kind": "empty", "text": "", "press_enter": False}
+    return {"kind": "text", "text": s, "press_enter": press_enter}
+
+
+def _frame_rms(pcm: bytes) -> float:
+    arr = array.array("h")
+    arr.frombytes(pcm)
+    if not arr:
+        return 0.0
+    return math.sqrt(sum(x * x for x in arr) / len(arr))
+
+
+def _save_last_dictation(text: str, path: Path = LAST_DICTATION_FILE) -> None:
+    """Persist every transcribed dictation atomically so a long message is never lost."""
+    clean = (text or "").strip()
+    if not clean:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(clean + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _stt_timeout_for_duration(duration_s: float) -> float:
+    return max(45.0, float(duration_s) * 1.5 + 20.0)
+
+
+def _transcribe_frames(frames: List[bytes], *, prompt: str = "") -> str:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(b"".join(frames))
+    wav_bytes = buf.getvalue()
+    duration_s = len(frames) * (FRAME_MS / 1000.0)
+    stt_timeout = _stt_timeout_for_duration(duration_s)
+    boundary = "----AwnixDictateBoundary"
+    tail_parts = [
+        f"\r\n--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="model"\r\n\r\nwhisper-local\r\n'
+    ]
+    if prompt:
+        tail_parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="prompt"\r\n\r\n{prompt[:400]}\r\n'
+        )
+    tail_parts.append(f"--{boundary}--\r\n")
+    body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="dictate.wav"\r\n'
+        f"Content-Type: audio/wav\r\n\r\n"
+    ).encode("utf-8") + wav_bytes + "".join(tail_parts).encode("utf-8")
+    req = urllib.request.Request(
+        STT_URL,
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=stt_timeout) as r:
+            d = json.loads(r.read().decode("utf-8", errors="replace"))
+        return str(d.get("text") or "").strip()
+    except Exception:
+        return ""
+
+
+LAST_INJECT_FILE = RT_DIR / "awnix-dictate.last.json"
+
+
+def _maybe_prepend_space(text: str, target_addr: str) -> str:
+    """When dictating consecutive sentences into the same window, insert a clean leading space."""
+    if not text or text[0] in (" ", "\n", ".", ",", "?", "!", ";", ":"):
+        return text
+    try:
+        if LAST_INJECT_FILE.is_file():
+            prev = json.loads(LAST_INJECT_FILE.read_text(encoding="utf-8"))
+            if (
+                prev.get("addr") == target_addr
+                and (time.time() - float(prev.get("ts") or 0)) < 120.0
+                and not prev.get("ended_enter")
+                and str(prev.get("tail") or "") not in ("", " ", "\n")
+            ):
+                return " " + text
+    except Exception:
+        pass
+    return text
+
+
+def _record_inject(target_addr: str, text: str, ended_enter: bool) -> None:
+    try:
+        LAST_INJECT_FILE.write_text(
+            json.dumps({
+                "addr": target_addr,
+                "ts": time.time(),
+                "ended_enter": bool(ended_enter),
+                "tail": text[-1:] if text else "",
+            }),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def _read_focused_field(target_addr: str) -> str:
+    """Copy the current text field non-destructively so voice-edit commands can modify it."""
+    env = _hypr_env()
+    if target_addr:
+        _hyprctl("dispatch", "focuswindow", f"address:{target_addr}")
+        time.sleep(0.04)
+    _send_shortcut("CTRL", "a", target_addr)
+    time.sleep(0.05)
+    _send_shortcut("CTRL", "c", target_addr)
+    time.sleep(0.09)
+    try:
+        return subprocess.check_output(["wl-paste", "-n"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.8)
+    except Exception:
+        return ""
+
+
+def _execute_parsed(parsed: Dict[str, Any], target_addr: str, target_class: str) -> str:
+    kind = parsed.get("kind")
+    if kind == "key":
+        key = str(parsed.get("key") or "Return")
+        _send_shortcut(str(parsed.get("mods") or ""), key, target_addr)
+        if key == "Return":
+            _record_inject(target_addr, "", True)
+        return str(parsed.get("label") or key)
+    if kind == "clear_all":
+        _send_shortcut("CTRL", "a", target_addr)
+        time.sleep(0.04)
+        _send_shortcut("", "BackSpace", target_addr)
+        _record_inject(target_addr, "", True)
+        return "✕ Cleared"
+    if kind == "replace_all":
+        new_txt = str(parsed.get("text") or "")
+        _send_shortcut("CTRL", "a", target_addr)
+        time.sleep(0.05)
+        _inject_text(new_txt, target_addr, target_class)
+        _record_inject(target_addr, new_txt, False)
+        return f"⇄ Replaced: {new_txt[:46]}"
+    if kind == "edit_field":
+        existing = _read_focused_field(target_addr)
+        old_s = str(parsed.get("old") or "")
+        new_s = str(parsed.get("new") or "")
+        if existing and old_s and re.search(re.escape(old_s), existing, flags=re.I):
+            updated = re.sub(re.escape(old_s), new_s, existing, count=1, flags=re.I)
+        elif existing:
+            updated = _ai_edit_existing(existing, str(parsed.get("instruction") or f"replace {old_s} with {new_s}"))
+        else:
+            updated = new_s
+        _send_shortcut("CTRL", "a", target_addr)
+        time.sleep(0.04)
+        _inject_text(updated, target_addr, target_class)
+        _record_inject(target_addr, updated, False)
+        return f"✎ Edited: {old_s[:18]} → {new_s[:24]}"
+    if kind == "delete_last_sentence":
+        existing = _read_focused_field(target_addr).rstrip()
+        if existing:
+            trimmed = re.sub(r"(?:^|[.!?]\s+)[^.!?]+[.!?]*$", "", existing).rstrip()
+            if trimmed == existing:
+                trimmed = ""
+            _send_shortcut("CTRL", "a", target_addr)
+            time.sleep(0.04)
+            if trimmed:
+                _inject_text(trimmed, target_addr, target_class)
+            else:
+                _send_shortcut("", "BackSpace", target_addr)
+            _record_inject(target_addr, trimmed, not bool(trimmed))
+        return "⌫ Deleted last sentence"
+    if kind == "text":
+        raw_txt = str(parsed.get("text") or "")
+        _save_last_dictation(raw_txt)
+        txt = _maybe_prepend_space(raw_txt, target_addr)
+        _inject_text(txt, target_addr, target_class)
+        _record_inject(target_addr, txt, bool(parsed.get("press_enter")))
+        if parsed.get("press_enter"):
+            time.sleep(0.08)
+            _send_shortcut("", "Return", target_addr)
+            return f"✓ {raw_txt[:48]} ⏎"
+        return f"✓ {raw_txt[:54]}"
+    return ""
+
+
+def _run_dictate_ui(continuous: bool = False, context_override: Optional[bool] = None) -> int:
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        try:
+            ctypes.CDLL("libgtk4-layer-shell.so", mode=ctypes.RTLD_GLOBAL)
+        except OSError:
+            pass
+    import gi
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as ls
+    except Exception:
+        ls = None
+
+    _init_addr, _init_cls, _init_title = _active_window_info(timeout=0.5)
+    target_ctx = {"addr": _init_addr, "cls": _init_cls, "title": _init_title}
+    PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    _write_state("listening", "speak now")
+
+    stop_ev = threading.Event()
+    finish_now_ev = threading.Event()
+    cont_flag = {"on": bool(continuous)}
+    ctx_flag = {"on": _resolve_context_enabled(context_override)}
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.dictate.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a):
+        prov = Gtk.CssProvider()
+        prov.load_from_data(PILL_CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 120
+        )
+
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("Aither Voice Dictation")
+        win.set_decorated(False)
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(win)
+            ls.set_namespace(win, "awnix-dictate")
+            ls.set_layer(win, ls.Layer.OVERLAY)
+            # Anchor TOP-CENTER cleanly below the dual top bars so it NEVER covers
+            # bottom chat inputs, awnix-touch-keys, or the top-right Aither speech bubble!
+            ls.set_anchor(win, ls.Edge.TOP, True)
+            ls.set_margin(win, ls.Edge.TOP, 74)
+            ls.set_exclusive_zone(win, 0)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
+
+        pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        pill.add_css_class("dictate-pill")
+        pill.add_css_class("listening")
+
+        dot = Gtk.Label()
+        dot.add_css_class("dp-dot")
+        dot.set_markup("<span foreground='#FB7185'>●</span>")
+        txt = Gtk.Label(label="Listening — speak to type…")
+        txt.add_css_class("dp-txt")
+        lvl = Gtk.ProgressBar()
+        lvl.add_css_class("dp-lvl")
+        lvl.set_valign(Gtk.Align.CENTER)
+        lvl.set_fraction(0.08)
+
+        active_proc: Dict[str, Any] = {"proc": None}
+        transcribe_started_at: Dict[str, float] = {"ts": 0.0}
+
+        def _stop_active_proc() -> None:
+            p = active_proc.get("proc")
+            if p is not None:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+
+        def _trigger_finish_now(*_) -> bool:
+            finish_now_ev.set()
+            if transcribe_started_at["ts"] == 0.0:
+                transcribe_started_at["ts"] = time.monotonic()
+            _stop_active_proc()
+            _set_ui("transcribing", "Stopping capture & transcribing…", 0.35)
+            return True
+
+        def _watchdog_tick() -> bool:
+            t_st = transcribe_started_at["ts"]
+            if t_st > 0.0 and (time.monotonic() - t_st) > TRANSCRIBE_WATCHDOG_S:
+                _log_dictate(f"watchdog fired after {TRANSCRIBE_WATCHDOG_S}s in transcribing phase; forcing clean exit")
+                cont_flag["on"] = False
+                stop_ev.set()
+                finish_now_ev.set()
+                _stop_active_proc()
+                a.quit()
+                return False
+            return True
+
+        GLib.timeout_add(1000, _watchdog_tick)
+
+        btn_send = Gtk.Button(label="✓ Type Now")
+        btn_send.add_css_class("dp-btn")
+        btn_send.connect("clicked", _trigger_finish_now)
+
+        btn_cont = Gtk.Button(label="∞ Loop: ON" if cont_flag["on"] else "∞ Loop")
+        btn_cont.add_css_class("dp-btn")
+        def _tog_cont(*_):
+            cont_flag["on"] = not cont_flag["on"]
+            btn_cont.set_label("∞ Loop: ON" if cont_flag["on"] else "∞ Loop")
+        btn_cont.connect("clicked", _tog_cont)
+
+        btn_ctx = Gtk.Button(label="Context: ON" if ctx_flag["on"] else "Context: OFF")
+        btn_ctx.add_css_class("dp-btn")
+        if ctx_flag["on"]:
+            btn_ctx.add_css_class("ctx-on")
+        btn_ctx.set_tooltip_text("Tap system context to auto-correct technical terms (default: awnix-dictate --context-default on|off)")
+        def _tog_ctx(*_):
+            ctx_flag["on"] = not ctx_flag["on"]
+            btn_ctx.set_label("Context: ON" if ctx_flag["on"] else "Context: OFF")
+            if ctx_flag["on"]:
+                btn_ctx.add_css_class("ctx-on")
+            else:
+                btn_ctx.remove_css_class("ctx-on")
+        btn_ctx.connect("clicked", _tog_ctx)
+
+        btn_stop = Gtk.Button(label="✕")
+        btn_stop.add_css_class("dp-btn")
+        btn_stop.add_css_class("stop")
+        def _cancel(*_):
+            cont_flag["on"] = False
+            stop_ev.set()
+            finish_now_ev.set()
+            _stop_active_proc()
+            a.quit()
+        btn_stop.connect("clicked", _cancel)
+
+        pill.append(dot)
+        pill.append(txt)
+        pill.append(lvl)
+        pill.append(btn_send)
+        pill.append(btn_cont)
+        pill.append(btn_ctx)
+        pill.append(btn_stop)
+        win.set_child(pill)
+        win.present()
+
+        def _set_ui(phase: str, msg: str, frac: Optional[float] = None) -> None:
+            def _do():
+                for c in ("listening", "transcribing", "done"):
+                    pill.remove_css_class(c)
+                if phase in ("listening", "transcribing", "done"):
+                    pill.add_css_class(phase)
+                col = {"listening": "#FB7185", "transcribing": "#FACC15", "done": "#4ADE80"}.get(phase, "#00E5FF")
+                dot.set_markup(f"<span foreground='{col}'>●</span>")
+                txt.set_text(msg)
+                if frac is not None:
+                    lvl.set_fraction(max(0.03, min(1.0, frac)))
+                return False
+            GLib.idle_add(_do)
+
+        def _worker() -> None:
+            try:
+                while not stop_ev.is_set():
+                    finish_now_ev.clear()
+                    transcribe_started_at["ts"] = 0.0
+                    _write_state("listening", "speak now")
+                    _set_ui("listening", "Listening — speak to type…", 0.08)
+
+                    proc = subprocess.Popen(
+                        ["pw-record", "--rate", str(SAMPLE_RATE), "--channels", "1", "--format", "s16", "-"],
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    )
+                    active_proc["proc"] = proc
+                    assert proc.stdout is not None
+                    fd = proc.stdout.fileno()
+                    raw_buf = bytearray()
+                    frames: List[bytes] = []
+                    calib: List[float] = []
+                    pre_buf: List[bytes] = []
+                    speaking = False
+                    hot = 0
+                    silent = 0
+                    thresh = 420.0
+                    t0 = time.monotonic()
+                    last_audio_ts = t0
+                    try:
+                        while not stop_ev.is_set() and not finish_now_ev.is_set():
+                            now_m = time.monotonic()
+                            if not speaking and (now_m - t0) >= MAX_IDLE_WAIT_S:
+                                break
+                            if speaking and (now_m - last_audio_ts) >= PIPE_STALL_TIMEOUT_S:
+                                _log_dictate(f"pipe stall detected after {PIPE_STALL_TIMEOUT_S}s ({len(frames)} frames captured)")
+                                break
+                            try:
+                                ready, _, _ = select.select([fd], [], [], 0.25)
+                            except (OSError, ValueError):
+                                break
+                            if not ready:
+                                continue
+                            try:
+                                data = os.read(fd, FRAME_BYTES * 8)
+                            except OSError:
+                                break
+                            if not data:
+                                break
+                            last_audio_ts = time.monotonic()
+                            raw_buf.extend(data)
+                            while len(raw_buf) >= FRAME_BYTES:
+                                chunk = bytes(raw_buf[:FRAME_BYTES])
+                                del raw_buf[:FRAME_BYTES]
+                                rms = _frame_rms(chunk)
+                                if len(calib) < 12:
+                                    calib.append(rms)
+                                    pre_buf.append(chunk)
+                                    if len(calib) == 12:
+                                        floor = sorted(calib)[len(calib) // 2]
+                                        thresh = max(380.0, min(2200.0, floor * 2.5 + 150.0))
+                                    continue
+                                norm_lvl = min(1.0, rms / max(1200.0, thresh * 3.0))
+                                if not speaking:
+                                    pre_buf.append(chunk)
+                                    if len(pre_buf) > 15:
+                                        pre_buf.pop(0)
+                                    if rms >= thresh:
+                                        hot += 1
+                                        if hot >= 3:
+                                            speaking = True
+                                            frames = list(pre_buf)
+                                            silent = 0
+                                            _set_ui("listening", "Recording voice…", max(0.3, norm_lvl))
+                                    else:
+                                        hot = 0
+                                else:
+                                    frames.append(chunk)
+                                    if len(frames) % 5 == 0:
+                                        _set_ui("listening", f"Recording ({len(frames)*0.02:.1f}s)…", max(0.15, norm_lvl))
+                                    if rms < thresh * 0.72:
+                                        silent += 1
+                                    else:
+                                        silent = 0
+                                    if silent >= SILENCE_STOP_FRAMES or len(frames) >= MAX_SPEECH_FRAMES:
+                                        finish_now_ev.set()
+                                        break
+                    finally:
+                        active_proc["proc"] = None
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                        try:
+                            proc.wait(timeout=0.5)
+                        except Exception:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=0.5)
+                            except Exception:
+                                pass
+                        try:
+                            proc.stdout.close()
+                        except Exception:
+                            pass
+
+                    if stop_ev.is_set():
+                        break
+                    # If user clicked "Type Now" before VAD tripped, transcribe pre_buf if non-empty
+                    if not speaking and finish_now_ev.is_set() and pre_buf:
+                        frames = list(pre_buf)
+                    if len(frames) < 12:
+                        if not cont_flag["on"]:
+                            _set_ui("done", "No speech detected", 0.05)
+                            time.sleep(0.9)
+                            break
+                        continue
+
+                    transcribe_started_at["ts"] = time.monotonic()
+                    ctx_on = bool(ctx_flag["on"])
+                    ctx_data = _harvest_system_context(target_ctx["cls"], target_ctx["title"]) if ctx_on else None
+                    _write_state("transcribing", "whisper + context" if ctx_on else "whisper")
+                    _set_ui("transcribing", "Transcribing + context auto-correct…" if ctx_on else "Transcribing…", 0.55)
+                    raw = _transcribe_frames(frames, prompt=(ctx_data or {}).get("prompt", "") if ctx_on else "")
+                    _log_dictate(f"stt_done frames={len(frames)} chars={len(raw)}")
+                    parsed = parse_dictation(raw, use_ai=ctx_on, context_enabled=ctx_on, context=ctx_data)
+                    cur_addr, cur_cls, cur_title = _active_window_info(timeout=0.3)
+                    use_addr = cur_addr or target_ctx["addr"]
+                    use_cls = cur_cls or target_ctx["cls"]
+                    if cur_addr:
+                        target_ctx["addr"] = cur_addr
+                    if cur_title:
+                        target_ctx["title"] = cur_title
+                    if cur_cls:
+                        target_ctx["cls"] = cur_cls
+                    summary = _execute_parsed(parsed, use_addr, use_cls)
+                    transcribe_started_at["ts"] = 0.0
+                    if summary:
+                        _write_state("done", summary)
+                        _set_ui("done", summary, 1.0)
+                        time.sleep(1.4 if not cont_flag["on"] else 0.7)
+                    else:
+                        _set_ui("done", "Heard silence — skipped", 0.1)
+                        time.sleep(0.9)
+
+                    if not cont_flag["on"]:
+                        break
+            except Exception as exc:
+                _log_dictate(f"worker_error: {type(exc).__name__}: {exc}")
+                _set_ui("done", f"Dictation error: {exc}"[:56], 0.1)
+                time.sleep(1.2)
+            finally:
+                _stop_active_proc()
+                GLib.idle_add(a.quit)
+
+        try:
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, _trigger_finish_now)
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: (_cancel(), False)[1])
+        except Exception:
+            signal.signal(signal.SIGUSR1, lambda *_: (finish_now_ev.set(), _stop_active_proc()))
+            signal.signal(signal.SIGTERM, lambda *_: (stop_ev.set(), finish_now_ev.set(), _stop_active_proc()))
+        threading.Thread(target=_worker, daemon=True, name="dictate-rec").start()
+
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    finally:
+        _write_state("idle", "")
+        try:
+            if PID_FILE.is_file() and PID_FILE.read_text().strip() == str(os.getpid()):
+                PID_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return 0
+
+
+def _waybar_status() -> int:
+    phase = "idle"
+    try:
+        if PID_FILE.is_file():
+            pid = int(PID_FILE.read_text().strip() or "0")
+            if pid > 1:
+                os.kill(pid, 0)
+                st = json.loads(STATE_FILE.read_text(encoding="utf-8")) if STATE_FILE.is_file() else {}
+                phase = str(st.get("phase") or "listening")
+    except Exception:
+        phase = "idle"
+    if phase == "listening":
+        print(json.dumps({"text": "\uf130 REC", "class": "listening", "tooltip": "Dictating into active window — click to stop & type"}))
+    elif phase == "transcribing":
+        print(json.dumps({"text": "\uf110 STT", "class": "thinking", "tooltip": "Transcribing speech locally…"}))
+    else:
+        print(json.dumps({"text": "\uf130 dictate", "class": "ready", "tooltip": "Voice Dictation into focused window (Left: single · Right: continuous loop)"}))
+    return 0
+
+
+def _self_test() -> int:
+    assert parse_dictation("hello world")["text"] == "hello world"
+    r1 = parse_dictation("check the logs press enter")
+    assert r1["kind"] == "text" and r1["text"] == "check the logs" and r1["press_enter"] is True
+    r2 = parse_dictation("what is the status question mark")
+    assert r2["text"] == "what is the status?"
+    r3 = parse_dictation("send it")
+    assert r3["kind"] == "key" and r3["key"] == "Return"
+    r4 = parse_dictation("undo that")
+    assert r4["kind"] == "key" and r4["mods"] == "CTRL" and r4["key"] == "z"
+    r5 = parse_dictation("Thank you.")
+    assert r5["kind"] == "empty"
+    r6 = parse_dictation("using Ausil Nitrous on AetherOS from scratch.I love it")
+    assert "awzeal-nitrous" in r6["text"] and "AitherOS" in r6["text"] and "scratch. I" in r6["text"], r6
+    r7 = parse_dictation("Hey, select all that text and replace it with ship it live")
+    assert r7["kind"] == "replace_all" and r7["text"] == "ship it live", r7
+    r8 = parse_dictation("replace broken with fixed")
+    assert r8["kind"] == "edit_field" and r8["old"] == "broken" and r8["new"] == "fixed", r8
+    r9 = parse_dictation("select all that text")
+    assert r9["kind"] == "key" and r9["mods"] == "CTRL" and r9["key"] == "a", r9
+    r10 = parse_dictation("delete last sentence")
+    assert r10["kind"] == "delete_last_sentence", r10
+    assert SILENCE_STOP_S >= 2.5 and SILENCE_STOP_FRAMES >= 125, (SILENCE_STOP_S, SILENCE_STOP_FRAMES)
+    assert MAX_SPEECH_S >= 180.0 and MAX_SPEECH_FRAMES >= 9000, (MAX_SPEECH_S, MAX_SPEECH_FRAMES)
+    assert _stt_timeout_for_duration(55.0) >= 100.0
+    with tempfile.TemporaryDirectory() as td_save:
+        save_p = Path(td_save) / "last-dictation.txt"
+        _save_last_dictation("Long 55s email dictation saved safely.", path=save_p)
+        assert save_p.read_text(encoding="utf-8").strip() == "Long 55s email dictation saved safely."
+
+    # Persistent context default + per-session override + env override
+    with tempfile.TemporaryDirectory() as td:
+        cfg_p = Path(td) / "dictate.json"
+        assert _resolve_context_enabled(None, config_path=cfg_p, env={}) is True
+        _save_dictate_config({"context_autocorrect": False}, config_path=cfg_p)
+        assert _resolve_context_enabled(None, config_path=cfg_p, env={}) is False
+        assert _resolve_context_enabled(True, config_path=cfg_p, env={}) is True
+        assert _resolve_context_enabled(None, config_path=cfg_p, env={"AWNIX_DICTATE_CONTEXT_AUTOCORRECT": "1"}) is True
+        _save_dictate_config({"context_autocorrect": True}, config_path=cfg_p)
+        assert _resolve_context_enabled(False, config_path=cfg_p, env={}) is False
+
+    # Fast system context harvest (<150ms) + two-stage term auto-correct
+    ctx = _harvest_system_context("chromium", "AitherContext-Forge — LinkedIn", timeout_s=0.14, probe_desk=False)
+    assert ctx["elapsed_ms"] < 200 and "AitherContext-Forge" in ctx["terms"] and "AitherOS" in ctx["prompt"], ctx
+    r11 = parse_dictation("testing Eusira and Chaterbox on AitherContex-Forge", use_ai=False, context_enabled=True, context=ctx)
+    assert r11["text"] == "testing Eusyra and Chatterbox on AitherContext-Forge", r11
+    r12 = parse_dictation("testing Eusira raw without context", use_ai=False, context_enabled=False, context=ctx)
+    assert r12["text"] == "testing Eusira raw without context", r12
+    print(f"awnix-dictate --self-test: PASS (16/16 voice edit + lexicon + context-autocorrect + pause={SILENCE_STOP_S}s + cap={MAX_SPEECH_S}s checks)")
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    args = list(argv[1:])
+    if "--context-default" in args:
+        idx = args.index("--context-default")
+        val = (args[idx + 1] if idx + 1 < len(args) else "status").strip().lower()
+        cfg = _load_dictate_config()
+        if val in ("on", "true", "1", "enable"):
+            cfg["context_autocorrect"] = True
+            _save_dictate_config(cfg)
+        elif val in ("off", "false", "0", "disable"):
+            cfg["context_autocorrect"] = False
+            _save_dictate_config(cfg)
+        elif val != "status":
+            print(f"Usage: awnix-dictate --context-default <on|off|status>", file=sys.stderr)
+            return 2
+        print(json.dumps({"config": str(CONFIG_FILE), "context_autocorrect": bool(cfg.get("context_autocorrect", True))}))
+        return 0
+
+    context_override: Optional[bool] = None
+    filtered: List[str] = []
+    for a in args:
+        if a == "--context":
+            context_override = True
+        elif a == "--no-context":
+            context_override = False
+        else:
+            filtered.append(a)
+
+    cmd = filtered[0] if filtered else "toggle"
+    if cmd == "--self-test":
+        return _self_test()
+    if cmd == "status":
+        return _waybar_status()
+    if cmd in ("toggle", "stop", "continuous"):
+        # If already recording, SIGUSR1 stops recording & injects immediately!
+        try:
+            if PID_FILE.is_file():
+                pid = int(PID_FILE.read_text().strip() or "0")
+                if pid > 1:
+                    os.kill(pid, 0)
+                    os.kill(pid, signal.SIGUSR1 if cmd != "stop" else signal.SIGTERM)
+                    return 0
+        except Exception:
+            try:
+                PID_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if cmd == "stop":
+            return 0
+        return _run_dictate_ui(continuous=(cmd == "continuous"), context_override=context_override)
+    return _run_dictate_ui(continuous=False, context_override=context_override)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

@@ -32,9 +32,33 @@ RUN dnf -y install --setopt=install_weak_deps=False \
         grim slurp wl-clipboard tesseract \
         greetd tuigreet \
         greenboot \
-        python3-pip nodejs npm git curl jq \
+        python3-pip git curl jq tar xz \
         fonts-filesystem google-noto-sans-mono-fonts \
     && dnf clean all
+
+# Upstream static Node.js v22.14.0 (replaces Fedora 42 nodejs-22.22.0 RPM whose
+# shared libnode.so.127 + libicu-76.1 SIGSEGVs on Intl.Segmenter in awsh).
+ARG NODE_VERSION=22.14.0
+ARG TARGETARCH
+RUN set -eu; \
+    case "${TARGETARCH:-$(uname -m)}" in \
+      amd64|x86_64) NARCH=x64; NSHA=69b09dba5c8dcb05c4e4273a4340db1005abeafe3927efda2bc5b249e80437ec ;; \
+      arm64|aarch64) NARCH=arm64; NSHA=08bfbf538bad0e8cbb0269f0173cca28d705874a67a22f60b57d99dc99e30050 ;; \
+      *) echo "awnix-desktop-open: unsupported arch ${TARGETARCH:-$(uname -m)}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NARCH}.tar.xz"; \
+    echo "${NSHA}  /tmp/node.tar.xz" | sha256sum -c -; \
+    mkdir -p "/opt/node-v${NODE_VERSION}"; \
+    tar -xJf /tmp/node.tar.xz -C "/opt/node-v${NODE_VERSION}" --strip-components=1 --no-same-owner; \
+    rm -f /tmp/node.tar.xz; \
+    mkdir -p "/opt/node-v${NODE_VERSION}/etc"; \
+    printf 'prefix=/usr/local\n' > "/opt/node-v${NODE_VERSION}/etc/npmrc"; \
+    for b in node npm npx corepack; do \
+      ln -sfn "/opt/node-v${NODE_VERSION}/bin/${b}" "/usr/local/bin/${b}"; \
+      ln -sfn "/usr/local/bin/${b}" "/usr/bin/${b}"; \
+    done; \
+    /usr/local/bin/node -e 'new Intl.Segmenter("en",{granularity:"word"}).segment("hello world")'; \
+    /usr/bin/node -v | grep -qx "v${NODE_VERSION}"
 
 # awdk and awsh are PINNED, by hash, not "the newest on the day of the build": the
 # desktops on top of this layer auto-start awdk's daemons for every user, so which

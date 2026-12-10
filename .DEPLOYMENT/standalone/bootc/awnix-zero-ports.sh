@@ -41,7 +41,7 @@ PROG=awnix-zero-ports
 # an old base still ships it), avahi (mDNS). Updates on an airgap box are offline
 # bundles (awnix-offline-update). check_awnix_zero_ports.py ZP010 requires every
 # timer the base enables to be listed here or declared offline-safe there.
-AIRGAP_MASK="awnix-update.timer aither-license.timer awnix-mesh.timer garg-update.timer avahi-daemon.service avahi-daemon.socket"
+AIRGAP_MASK="awnix-update.timer aither-license.timer awnix-mesh.timer awnix-reconcile.timer aither-beacon-refresh.timer garg-update.timer avahi-daemon.service avahi-daemon.socket"
 # Where the network half of the profile lands (no DHCP, no mDNS/LLMNR, no probe).
 NM_CONF=/usr/lib/NetworkManager/conf.d/90-awnix-airgap.conf
 NM_WIRED=/usr/lib/NetworkManager/system-connections/awnix-airgap-wired.nmconnection

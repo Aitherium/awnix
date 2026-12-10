@@ -1,0 +1,78 @@
+#!/usr/bin/python3.11
+"""Dynamic Tailnet-only A2A TCP forwarder for awnix user sessions.
+
+Resolves this node's live Tailscale IPv4 via ``tailscale ip -4``, verifies it
+belongs strictly to RFC 6598 CGNAT ``100.64.0.0/10`` (never ``0.0.0.0`` or WAN),
+and execs ``socat`` to forward ``<tailnet_ip>:${AWNIX_AGENT_PORT}`` to the
+per-user loopback ``awsh-agent.service`` on ``127.0.0.1:${AWNIX_AGENT_PORT}``.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+import shutil
+import subprocess
+import sys
+
+TAILNET_NET = ipaddress.IPv4Network("100.64.0.0/10")
+
+
+def resolve_tailnet_ipv4() -> str:
+    ts_bin = shutil.which("tailscale") or "/usr/bin/tailscale"
+    if not os.path.isfile(ts_bin):
+        return ""
+    try:
+        proc = subprocess.run(
+            [ts_bin, "ip", "-4"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except OSError:
+        return ""
+    if proc.returncode != 0:
+        return ""
+    for line in proc.stdout.splitlines():
+        cand = line.strip()
+        if not cand:
+            continue
+        try:
+            addr = ipaddress.IPv4Address(cand)
+        except ValueError:
+            continue
+        if addr in TAILNET_NET:
+            return str(addr)
+    return ""
+
+
+def main(argv: list[str]) -> int:
+    ip = resolve_tailnet_ipv4()
+    if "--check" in argv:
+        return 0 if ip else 1
+    if not ip:
+        sys.stderr.write("awnix-a2a-tailnet: no active 100.64.0.0/10 Tailnet IPv4\n")
+        return 1
+    port_raw = (os.environ.get("AWNIX_AGENT_PORT") or "10001").strip()
+    try:
+        port = int(port_raw)
+        if not (1 <= port <= 65535):
+            raise ValueError(port_raw)
+    except ValueError:
+        sys.stderr.write(f"awnix-a2a-tailnet: invalid AWNIX_AGENT_PORT={port_raw!r}\n")
+        return 1
+    socat = shutil.which("socat") or "/usr/bin/socat"
+    os.execv(
+        socat,
+        [
+            socat,
+            f"TCP-LISTEN:{port},bind={ip},reuseaddr,fork",
+            f"TCP:127.0.0.1:{port}",
+        ],
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""awnix-open-browser — Focus-or-Launch normal Chromium browser (excludes --app= windows).
+
+Usage:
+  awnix-open-browser                # Focus existing normal Chromium window, or launch one if none exists
+  awnix-open-browser --new-tab      # Open a new tab in normal Chromium
+  awnix-open-browser --new-window   # Explicitly open a new Chromium window
+  awnix-open-browser --incognito    # Open an Incognito Chromium window
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+NORMAL_BROWSER_CLASSES = {"chromium-browser", "chromium", "google-chrome"}
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    if "HYPRLAND_INSTANCE_SIGNATURE" not in env:
+        rt = Path(env.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "hypr"
+        if rt.is_dir():
+            cands = sorted(rt.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+            if cands:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
+    return env
+
+
+def _hypr_json(cmd: List[str]) -> Any:
+    if not shutil.which("hyprctl"):
+        return None
+    try:
+        out = subprocess.check_output(
+            ["hyprctl", *cmd, "-j"],
+            env=_hypr_env(),
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.2,
+        )
+        return json.loads(out)
+    except Exception:
+        return None
+
+
+def find_normal_browser_window(clients: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Return the most recently focused normal Chromium window (strictly excluding chrome-* --app= windows)."""
+    matches = []
+    for c in clients or []:
+        if not isinstance(c, dict) or c.get("mapped") is False:
+            continue
+        cls = str(c.get("class") or "").strip().lower()
+        if cls in NORMAL_BROWSER_CLASSES:
+            matches.append(c)
+    if not matches:
+        return None
+    matches.sort(key=lambda c: int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 999))
+    return matches[0]
+
+
+def read_layout_mode(cfg_path: Optional[Path] = None) -> str:
+    """Read active layout mode (`tile`, `cascade`, `stage`, `zen`). Defaults to `tile`."""
+    cands = [cfg_path] if cfg_path is not None else [
+        Path.home() / ".config/awnix/layout-mode.json",
+        Path.home() / ".local/state/awnix/layout-mode",
+    ]
+    for p in cands:
+        if p is None or not p.is_file():
+            continue
+        try:
+            raw = p.read_text(encoding="utf-8").strip()
+            if raw.startswith("{"):
+                m = str(json.loads(raw).get("mode") or "tile").strip().lower()
+            else:
+                m = raw.lower()
+            if m:
+                return m
+        except Exception:
+            continue
+    return "tile"
+
+
+def build_focus_batch_cmds(
+    existing: Dict[str, Any],
+    active_ws: int,
+    layout_mode: str = "tile",
+) -> List[str]:
+    """Build Hyprland batch commands to focus an existing normal Chromium window.
+    Only emits `settiled` when layout_mode == 'tile' — NEVER breaks Stage Manager (`cascade`/`stage`)!
+    """
+    addr = str(existing.get("address") or "")
+    if not addr:
+        return []
+    ws_id = int((existing.get("workspace") or {}).get("id") or 0)
+    ws_name = str((existing.get("workspace") or {}).get("name") or "")
+    cmds: List[str] = []
+    if ws_name.startswith("special:"):
+        cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{addr}")
+    elif ws_id > 0:
+        cmds.append(f"dispatch workspace {ws_id}")
+    if layout_mode == "tile" and existing.get("floating"):
+        cmds.append(f"dispatch settiled address:{addr}")
+    cmds.append(f"dispatch focuswindow address:{addr}")
+    return cmds
+
+
+def _browser_bin() -> str:
+    for b in ("chromium-browser", "chromium", "google-chrome"):
+        if shutil.which(b):
+            return b
+    return "chromium-browser"
+
+
+def _spawn(cmd: List[str]) -> None:
+    subprocess.Popen(
+        cmd,
+        env=_hypr_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def main(argv: List[str]) -> int:
+    exe = _browser_bin()
+    if "--new-window" in argv:
+        _spawn([exe, "--ozone-platform=wayland", "--new-window"])
+        return 0
+    if "--incognito" in argv:
+        _spawn([exe, "--ozone-platform=wayland", "--incognito"])
+        return 0
+    if "--new-tab" in argv:
+        _spawn([exe, "--ozone-platform=wayland", "--new-tab", "chrome://newtab"])
+        return 0
+
+    clients = _hypr_json(["clients"]) or []
+    existing = find_normal_browser_window(clients)
+    if existing and existing.get("address"):
+        active_ws = int((_hypr_json(["activeworkspace"]) or {}).get("id") or 1)
+        cmds = build_focus_batch_cmds(existing, active_ws, layout_mode=read_layout_mode())
+        if cmds:
+            subprocess.run(
+                ["hyprctl", "--batch", " ; ".join(cmds)],
+                env=_hypr_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+            )
+        return 0
+
+    _spawn([exe, "--ozone-platform=wayland"])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

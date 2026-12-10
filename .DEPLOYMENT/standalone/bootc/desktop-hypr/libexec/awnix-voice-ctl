@@ -1,0 +1,614 @@
+#!/usr/bin/python3.11
+"""awnix-voice-ctl -- Voice selection, tuning, and reference-clip control for F28 & :9443 Settings."""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "schema": 1,
+    "engine": "local",
+    "voice": "local:aither",
+    "speed": 1.0,
+    "exaggeration": 0.5,
+    "ref_clip": "",
+    "aither_voice_url": "",
+    "tts_url": "",
+    "stt_url": "",
+}
+
+BUILTIN_CHATTERBOX_PERSONAS: dict[str, dict[str, str]] = {
+    "aither": {
+        "display": "Aither",
+        "voice": "chatterbox:aither",
+        "timbre": "the platform's own cloned voice (Chatterbox-Turbo)",
+    },
+    "atlas": {
+        "display": "Atlas",
+        "voice": "chatterbox:atlas",
+        "timbre": "even, measured male -- observability and command",
+    },
+    "demiurge": {
+        "display": "Demiurge",
+        "voice": "chatterbox:demiurge",
+        "timbre": "deep, deliberate male -- the code architect",
+    },
+    "lyra": {
+        "display": "Lyra",
+        "voice": "chatterbox:lyra",
+        "timbre": "bright, curious female -- research",
+    },
+    "iris": {
+        "display": "Iris",
+        "voice": "chatterbox:iris",
+        "timbre": "soft, close-mic female -- media and imagery",
+    },
+    "saga": {
+        "display": "Saga",
+        "voice": "chatterbox:saga",
+        "timbre": "warm British female -- storytelling",
+    },
+    "vera": {
+        "display": "Vera",
+        "voice": "chatterbox:vera",
+        "timbre": "clear, precise female -- documentation",
+    },
+    "hera": {
+        "display": "Hera",
+        "voice": "chatterbox:hera",
+        "timbre": "assured British female -- growth and brand",
+    },
+}
+
+MAX_CLIP_BYTES = 10 * 1024 * 1024
+CLIP_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\.(wav|mp3)$", re.IGNORECASE)
+VOICE_ID_RE = re.compile(r"^[A-Za-z0-9:._-]{1,96}$")
+URL_RE = re.compile(r"^https?://[A-Za-z0-9.\-:[\]]+(?:/[^\s]*)?$")
+
+
+def system_config_path() -> Path:
+    return Path(os.environ.get("AWNIX_VOICE_SYSTEM_CONFIG", "/etc/awnix/voice.json"))
+
+
+def user_config_path() -> Path:
+    default = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "awnix" / "voice.json"
+    return Path(os.environ.get("AWNIX_VOICE_USER_CONFIG", str(default)))
+
+
+def ref_clips_dirs() -> tuple[Path, Path]:
+    sys_dir = Path(os.environ.get("AWNIX_VOICE_SYSTEM_CLIPS_DIR", "/var/lib/awnix/voice/ref_clips"))
+    usr_default = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "awnix" / "voice" / "ref_clips"
+    usr_dir = Path(os.environ.get("AWNIX_VOICE_USER_CLIPS_DIR", str(usr_default)))
+    return sys_dir, usr_dir
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def load_merged_config() -> dict[str, Any]:
+    cfg = dict(DEFAULT_CONFIG)
+    cfg.update({k: v for k, v in _read_json(system_config_path()).items() if v is not None})
+    cfg.update({k: v for k, v in _read_json(user_config_path()).items() if v is not None})
+    return cfg
+
+
+def _agent_voices_candidates() -> list[Path]:
+    here = Path(__file__).resolve()
+    candidates = [
+        Path("/usr/share/awnix/agent_voices.json"),
+        Path("/etc/awnix/agent_voices.json"),
+    ]
+    for parent in here.parents:
+        cand = parent / "AitherOS" / "config" / "agent_voices.json"
+        if cand.is_file():
+            candidates.append(cand)
+            break
+    return candidates
+
+
+def list_offline_voices() -> list[dict[str, Any]]:
+    voices: list[dict[str, Any]] = [
+        {
+            "id": "local:aither",
+            "engine": "local",
+            "display": "Aither (Local ONNX)",
+            "timbre": "Offline local Piper/VITS en-US voice (zero network)",
+            "offline": True,
+        }
+    ]
+    personas = dict(BUILTIN_CHATTERBOX_PERSONAS)
+    for cand in _agent_voices_candidates():
+        data = _read_json(cand)
+        agents = data.get("agents")
+        if isinstance(agents, dict) and agents:
+            personas = {}
+            for key, info in agents.items():
+                if not isinstance(info, dict):
+                    continue
+                vid = str(info.get("voice") or f"chatterbox:{key}")
+                personas[key] = {
+                    "display": str(info.get("display") or key.title()),
+                    "voice": vid,
+                    "timbre": str(info.get("timbre") or "Chatterbox-Turbo persona"),
+                }
+            break
+    for key, info in personas.items():
+        voices.append(
+            {
+                "id": info["voice"],
+                "engine": "chatterbox",
+                "display": f"{info['display']} (Chatterbox-Turbo)",
+                "timbre": info["timbre"],
+                "offline": True,
+            }
+        )
+    seen_clips: set[str] = set()
+    for clip_dir in reversed(ref_clips_dirs()):
+        if clip_dir.is_dir():
+            for p in sorted(clip_dir.iterdir()):
+                if not p.is_symlink() and p.is_file() and p.suffix.lower() in (".wav", ".mp3") and p.stem not in seen_clips:
+                    seen_clips.add(p.stem)
+                    voices.append(
+                        {
+                            "id": f"custom:{p.stem}",
+                            "engine": "custom",
+                            "display": f"{p.stem} (Reference Clip)",
+                            "timbre": f"Custom reference voice clip ({p.name})",
+                            "ref_clip": str(p),
+                            "offline": True,
+                        }
+                    )
+    return voices
+
+
+def list_ref_clips() -> list[dict[str, Any]]:
+    clips: list[dict[str, Any]] = []
+    sys_dir, usr_dir = ref_clips_dirs()
+    for scope, d in (("user", usr_dir), ("system", sys_dir)):
+        if not d.is_dir():
+            continue
+        for p in sorted(d.iterdir()):
+            if not p.is_symlink() and p.is_file() and p.suffix.lower() in (".wav", ".mp3"):
+                clips.append({"name": p.name, "path": str(p), "scope": scope, "bytes": p.stat().st_size})
+    return clips
+
+
+def resolve_ref_clip(stem: str) -> Path | None:
+    if not stem:
+        return None
+    sys_dir, usr_dir = ref_clips_dirs()
+    for d in (usr_dir, sys_dir):
+        if not d.is_dir():
+            continue
+        for p in sorted(d.iterdir()):
+            if p.is_symlink():
+                continue
+            if p.is_file() and p.suffix.lower() in (".wav", ".mp3") and p.stem == stem:
+                return p
+    return None
+
+
+def validate_magic_audio(raw: bytes, ext: str) -> bool:
+    if not raw or len(raw) > MAX_CLIP_BYTES:
+        return False
+    ext_l = ext.lower()
+    if ext_l == ".wav":
+        return len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE"
+    if ext_l == ".mp3":
+        if raw[:3] == b"ID3":
+            return True
+        if len(raw) >= 2 and raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0:
+            return True
+        return False
+    return False
+
+
+def validate_voice_params(
+    *,
+    engine: str | None = None,
+    voice: str | None = None,
+    speed: float | None = None,
+    exaggeration: float | None = None,
+    ref_clip: str | None = None,
+    aither_voice_url: str | None = None,
+    tts_url: str | None = None,
+    stt_url: str | None = None,
+) -> dict[str, Any]:
+    updates: dict[str, Any] = {}
+    if engine is not None:
+        if engine not in ("local", "chatterbox", "custom"):
+            raise ValueError("engine must be one of: local, chatterbox, custom")
+        updates["engine"] = engine
+    if voice is not None:
+        v = voice.strip()
+        if not v or not VOICE_ID_RE.match(v):
+            raise ValueError("invalid voice id")
+        if v.lower().endswith("neural"):
+            raise ValueError("stock *Neural voices are disabled; choose local:aither, chatterbox:*, or custom:*")
+        updates["voice"] = v
+    if speed is not None:
+        if not (0.5 <= speed <= 2.0):
+            raise ValueError("speed must be between 0.5 and 2.0")
+        updates["speed"] = round(float(speed), 3)
+    if exaggeration is not None:
+        if not (0.0 <= exaggeration <= 2.0):
+            raise ValueError("exaggeration must be between 0.0 and 2.0")
+        updates["exaggeration"] = round(float(exaggeration), 3)
+    if ref_clip is not None:
+        rc = ref_clip.strip()
+        if rc:
+            if ".." in Path(rc).parts or not rc.lower().endswith((".wav", ".mp3")):
+                raise ValueError("ref_clip must be a safe .wav or .mp3 path")
+            p = Path(rc)
+            if p.is_symlink():
+                raise ValueError(f"refuse symlink reference clip: {rc}")
+            if not p.is_file():
+                raise ValueError(f"ref_clip does not exist: {rc}")
+        updates["ref_clip"] = rc
+    for key, val in (("aither_voice_url", aither_voice_url), ("tts_url", tts_url), ("stt_url", stt_url)):
+        if val is not None:
+            u = val.strip()
+            if u and not URL_RE.match(u):
+                raise ValueError(f"invalid URL for {key}")
+            updates[key] = u
+    return updates
+
+
+def _target_config_path(system: bool | None) -> Path:
+    if system is True:
+        return system_config_path()
+    if system is False:
+        return user_config_path()
+    return system_config_path() if os.geteuid() == 0 else user_config_path()
+
+
+def _write_config(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(path, 0o644 if path == system_config_path() else 0o600)
+    except OSError:
+        pass
+
+
+def cmd_status(as_json: bool) -> int:
+    cfg = load_merged_config()
+    voices = list_offline_voices()
+    clips = list_ref_clips()
+    env_venv = os.environ.get("AWNIX_VOICE_VENV", "").strip()
+    if env_venv:
+        venv_dir = Path(env_venv)
+    elif Path("/opt/awnix/voice-venv").exists():
+        venv_dir = Path("/opt/awnix/voice-venv")
+    else:
+        venv_dir = Path.home() / ".local/share/awnix/voice-venv"
+    payload = {
+        "ok": True,
+        "config": cfg,
+        "voices": voices,
+        "ref_clips": clips,
+        "paths": {
+            "system_config": str(system_config_path()),
+            "user_config": str(user_config_path()),
+        },
+        "engines": {
+            "awvoice": bool(shutil.which("awvoice") or (venv_dir / "bin" / "awvoice").is_file()),
+            "espeak_ng": bool(shutil.which("espeak-ng")),
+            "whisper_cli": bool(shutil.which("whisper-cli")),
+            "voice_venv": str(venv_dir) if venv_dir.exists() else "",
+        },
+    }
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"engine={cfg['engine']} voice={cfg['voice']} speed={cfg['speed']} exaggeration={cfg['exaggeration']}")
+    return 0
+
+
+def cmd_voices(as_json: bool) -> int:
+    voices = list_offline_voices()
+    if as_json:
+        print(json.dumps({"voices": voices, "offline": True}, indent=2))
+    else:
+        for v in voices:
+            print(f"{v['id']}\t{v['display']}")
+    return 0
+
+
+def cmd_set(args: argparse.Namespace) -> int:
+    try:
+        updates = validate_voice_params(
+            engine=args.engine,
+            voice=args.voice,
+            speed=args.speed,
+            exaggeration=args.exaggeration,
+            ref_clip=args.ref_clip,
+            aither_voice_url=args.aither_voice_url,
+            tts_url=args.tts_url,
+            stt_url=args.stt_url,
+        )
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        return 1
+    if not updates:
+        print(json.dumps({"ok": False, "error": "no voice parameters provided"}), file=sys.stderr)
+        return 2
+
+    if "voice" in updates:
+        v = str(updates["voice"])
+        if v.startswith("custom:"):
+            stem = v[len("custom:"):].strip()
+            if args.engine is None:
+                updates["engine"] = "custom"
+            if args.ref_clip is None:
+                clip_path = resolve_ref_clip(stem)
+                if clip_path is None:
+                    print(json.dumps({"ok": False, "error": f"reference clip not found for {v}"}), file=sys.stderr)
+                    return 1
+                updates["ref_clip"] = str(clip_path)
+        elif v.startswith(("local:", "chatterbox:")):
+            if args.engine is None:
+                updates["engine"] = "chatterbox" if v.startswith("chatterbox:") else "local"
+            if args.ref_clip is None:
+                updates["ref_clip"] = ""
+
+    target = _target_config_path(True if args.system else (False if args.user else None))
+    is_sys_target = target == system_config_path()
+    cur = (_read_json(target) or dict(DEFAULT_CONFIG)) if is_sys_target else _read_json(target)
+    cur["schema"] = 1
+    cur.update(updates)
+    _write_config(target, cur)
+    merged = load_merged_config()
+    if args.json:
+        print(json.dumps({"ok": True, "config": merged, "written": str(target)}))
+    else:
+        print(f"updated {target}")
+    return 0
+
+
+def cmd_reset(args: argparse.Namespace) -> int:
+    target = _target_config_path(True if args.system else (False if args.user else None))
+    is_sys_target = target == system_config_path()
+    _write_config(target, dict(DEFAULT_CONFIG) if is_sys_target else {"schema": 1})
+    merged = load_merged_config()
+    if args.json:
+        print(json.dumps({"ok": True, "config": merged, "written": str(target)}))
+    else:
+        print(f"reset {target}")
+    return 0
+
+
+def cmd_upload_clip(args: argparse.Namespace) -> int:
+    raw_name = (args.name or "").strip()
+    if "/" in raw_name or "\\" in raw_name or ".." in raw_name or not CLIP_NAME_RE.match(raw_name):
+        print(json.dumps({"ok": False, "error": "invalid clip filename (must match [A-Za-z0-9._-]+.(wav|mp3))"}), file=sys.stderr)
+        return 1
+    name = raw_name
+    if args.file:
+        src = Path(args.file)
+        if not src.is_file():
+            print(json.dumps({"ok": False, "error": f"file not found: {src}"}), file=sys.stderr)
+            return 1
+        raw = src.read_bytes()
+    elif args.base64:
+        try:
+            raw = base64.b64decode(args.base64, validate=True)
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": f"invalid base64: {exc}"}), file=sys.stderr)
+            return 1
+    else:
+        raw = sys.stdin.buffer.read(MAX_CLIP_BYTES + 1)
+
+    if len(raw) > MAX_CLIP_BYTES:
+        print(json.dumps({"ok": False, "error": "reference clip exceeds 10 MiB limit"}), file=sys.stderr)
+        return 1
+    ext = Path(name).suffix.lower()
+    if not validate_magic_audio(raw, ext):
+        print(json.dumps({"ok": False, "error": f"invalid {ext} audio magic bytes"}), file=sys.stderr)
+        return 1
+
+    sys_dir, usr_dir = ref_clips_dirs()
+    is_sys = args.system or (not args.user and os.geteuid() == 0)
+    dest_dir = sys_dir if is_sys else usr_dir
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_candidate = dest_dir / name
+    if dest_candidate.is_symlink():
+        print(json.dumps({"ok": False, "error": f"refusing symlink destination: {name}"}), file=sys.stderr)
+        return 1
+    try:
+        dest = dest_candidate.resolve()
+        dest.relative_to(dest_dir.resolve())
+    except ValueError:
+        print(json.dumps({"ok": False, "error": f"destination escapes clips directory: {name}"}), file=sys.stderr)
+        return 1
+    dest.write_bytes(raw)
+    try:
+        os.chmod(dest, 0o644 if is_sys else 0o600)
+    except OSError:
+        pass
+    print(json.dumps({"ok": True, "name": name, "path": str(dest), "bytes": len(raw)}))
+    return 0
+
+
+def cmd_test_say(args: argparse.Namespace) -> int:
+    cfg = load_merged_config()
+    voice = args.voice or cfg["voice"]
+    speed = str(args.speed if args.speed is not None else cfg["speed"])
+    exag = str(args.exaggeration if args.exaggeration is not None else cfg["exaggeration"])
+    text = args.text or "Aither voice system ready."
+    bin_path = shutil.which("awnix-voice") or str(Path(__file__).resolve().parent.parent / "bin" / "awnix-voice")
+    cmd = [bin_path, "say", "--voice", voice, "--speed", speed, "--exaggeration", exag]
+    explicit_clip = getattr(args, "ref_clip", None)
+    ref_clip = ""
+    if explicit_clip is not None:
+        ref_clip = explicit_clip.strip()
+    elif not args.voice:
+        ref_clip = str(cfg.get("ref_clip") or "")
+    elif args.voice.startswith("custom:"):
+        stem = args.voice[len("custom:"):].strip()
+        resolved = resolve_ref_clip(stem)
+        if resolved is not None:
+            ref_clip = str(resolved)
+        elif args.voice == cfg.get("voice") and cfg.get("ref_clip"):
+            ref_clip = str(cfg["ref_clip"])
+    if explicit_clip is not None or ref_clip:
+        cmd += ["--ref-clip", ref_clip]
+    cmd += ["--", text]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+    ok = r.returncode == 0
+    if args.json:
+        print(json.dumps({"ok": ok, "voice": voice, "speed": float(speed), "exaggeration": float(exag), "stdout": r.stdout.strip(), "stderr": r.stderr.strip()}))
+    else:
+        print(r.stdout.strip() or r.stderr.strip())
+    return 0 if ok else 1
+
+
+def self_test() -> int:
+    with tempfile.TemporaryDirectory(prefix="awnix-voice-ctl-") as td:
+        tdir = Path(td)
+        old_env = dict(os.environ)
+        try:
+            os.environ.pop("AITHER_API_KEY", None)
+            os.environ["AWNIX_VOICE_SYSTEM_CONFIG"] = str(tdir / "etc" / "voice.json")
+            os.environ["AWNIX_VOICE_USER_CONFIG"] = str(tdir / "user" / "voice.json")
+            os.environ["AWNIX_VOICE_SYSTEM_CLIPS_DIR"] = str(tdir / "sys_clips")
+            os.environ["AWNIX_VOICE_USER_CLIPS_DIR"] = str(tdir / "usr_clips")
+
+            voices = list_offline_voices()
+            ids = {v["id"] for v in voices}
+            assert "local:aither" in ids
+            assert "chatterbox:aither" in ids
+
+            # Bounds validation
+            for bad in ({"speed": 9.9}, {"exaggeration": -1.0}, {"voice": "en-GB-SoniaNeural"}, {"engine": "bogus"}):
+                try:
+                    validate_voice_params(**bad)  # type: ignore[arg-type]
+                    raise AssertionError(f"Expected ValueError for {bad}")
+                except ValueError:
+                    pass
+
+            # System config + sparse user override merge
+            assert main(["set", "--engine", "chatterbox", "--voice", "chatterbox:lyra", "--system", "--json"]) == 0
+            assert main(["set", "--speed", "1.25", "--user", "--json"]) == 0
+            cfg = load_merged_config()
+            assert cfg["engine"] == "chatterbox" and cfg["voice"] == "chatterbox:lyra" and cfg["speed"] == 1.25
+
+            # Magic byte check
+            assert validate_magic_audio(b"RIFF\x24\x00\x00\x00WAVEfmt ", ".wav")
+            assert not validate_magic_audio(b"NOT_A_WAV_FILE", ".wav")
+            assert validate_magic_audio(b"ID3\x04\x00", ".mp3")
+
+            wav_src = tdir / "sample.wav"
+            wav_src.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+            assert main(["upload-clip", "--name", "demo.wav", "--file", str(wav_src), "--user", "--json"]) == 0
+            assert main(["upload-clip", "--name", "../evil.wav", "--file", str(wav_src), "--user", "--json"]) != 0
+
+            # Symlink destination refused cleanly without traceback
+            victim = tdir / "victim.txt"
+            victim.write_text("KEEP", encoding="utf-8")
+            (tdir / "usr_clips" / "sym.wav").symlink_to(victim)
+            assert main(["upload-clip", "--name", "sym.wav", "--file", str(wav_src), "--user", "--json"]) == 1
+            assert victim.read_text(encoding="utf-8") == "KEEP"
+
+            # custom:<stem> auto-resolves ref_clip, missing custom returns 1, switching back clears ref_clip
+            assert main(["set", "--voice", "custom:demo", "--user", "--json"]) == 0
+            cfg_custom = load_merged_config()
+            assert cfg_custom["engine"] == "custom" and cfg_custom["ref_clip"].endswith("demo.wav")
+            assert main(["set", "--voice", "custom:nonexistent", "--user", "--json"]) == 1
+            assert main(["set", "--voice", "local:aither", "--user", "--json"]) == 0
+            cfg_local = load_merged_config()
+            assert cfg_local["engine"] == "local" and cfg_local["ref_clip"] == ""
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+    print("SELF-TEST PASS")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="awnix-voice-ctl")
+    ap.add_argument("--list-verbs", action="store_true")
+    ap.add_argument("--self-test", action="store_true")
+    sub = ap.add_subparsers(dest="verb")
+
+    p_st = sub.add_parser("status")
+    p_st.add_argument("--json", action="store_true")
+
+    p_vo = sub.add_parser("voices")
+    p_vo.add_argument("--json", action="store_true")
+
+    p_set = sub.add_parser("set")
+    p_set.add_argument("--engine")
+    p_set.add_argument("--voice")
+    p_set.add_argument("--speed", type=float)
+    p_set.add_argument("--exaggeration", type=float)
+    p_set.add_argument("--ref-clip")
+    p_set.add_argument("--aither-voice-url")
+    p_set.add_argument("--tts-url")
+    p_set.add_argument("--stt-url")
+    p_set.add_argument("--system", action="store_true")
+    p_set.add_argument("--user", action="store_true")
+    p_set.add_argument("--json", action="store_true")
+
+    p_say = sub.add_parser("test-say")
+    p_say.add_argument("--text", default="Aither voice system ready.")
+    p_say.add_argument("--voice")
+    p_say.add_argument("--speed", type=float)
+    p_say.add_argument("--exaggeration", type=float)
+    p_say.add_argument("--ref-clip")
+    p_say.add_argument("--json", action="store_true")
+
+    p_rst = sub.add_parser("reset")
+    p_rst.add_argument("--system", action="store_true")
+    p_rst.add_argument("--user", action="store_true")
+    p_rst.add_argument("--json", action="store_true")
+
+    p_up = sub.add_parser("upload-clip")
+    p_up.add_argument("--name", required=True)
+    p_up.add_argument("--file")
+    p_up.add_argument("--base64")
+    p_up.add_argument("--system", action="store_true")
+    p_up.add_argument("--user", action="store_true")
+    p_up.add_argument("--json", action="store_true")
+
+    args = ap.parse_args(argv)
+    if args.list_verbs:
+        for v in ("status", "voices", "set", "test-say", "reset", "upload-clip", "--self-test"):
+            print(v)
+        return 0
+    if args.self_test:
+        return self_test()
+    if args.verb == "status":
+        return cmd_status(args.json)
+    if args.verb == "voices":
+        return cmd_voices(args.json)
+    if args.verb == "set":
+        return cmd_set(args)
+    if args.verb == "test-say":
+        return cmd_test_say(args)
+    if args.verb == "reset":
+        return cmd_reset(args)
+    if args.verb == "upload-clip":
+        return cmd_upload_clip(args)
+    ap.print_help(sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

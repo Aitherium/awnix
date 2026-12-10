@@ -1,0 +1,1346 @@
+#!/usr/bin/env python3
+"""awnix-radial — Cursor-Centered 6-Wedge Radial Menu (1:1 parity with Windows awdesk).
+
+Replaces giant vertical taskbar/tray menus with a fluid, transparent GTK4 Layer-Shell
+cursor-centered radial menu rendered in Cairo + PangoCairo:
+  - Cursor-Centered Origin: spawns directly at the active Hyprland cursor position (clamped
+    safely inside the monitor bounds so wedges never clip off-screen)
+  - Center Orb: Aither Prime core (live GPU/Shell HUD; click to toggle Encasing Shell <-> Desktop)
+  - Inner Orbital Ring: 8 animated Spirit Fairies (Aither, Atlas, Demiurge, Lyra, Iris, Vera, Saga, Hera)
+    orbiting smoothly at 60 FPS with stardust trails; hover to inspect, click to summon
+  - 6 Primary Wedges (1:1 parity with Windows awdesk):
+      1. Ask Aither · 2. Apps · 3. Files · 4. Media · 5. Decisions · 6. Settings
+  - Tier 2 Outer Bloom Ring: Contextual concentric sub-petals smoothly bloom around the active
+    wedge on hover, scroll, or number key (1-6)
+  - Zero square window chrome, zero titlebar — pure floating Aitherium Obsidian radial geometry
+  - Start typing any letter to seamlessly jump into instant command search (awnix-palette)
+
+Usage:
+  awnix-radial [--daemon] [--toggle|--show|--hide] [--tier ask-aither|apps|files|media|decisions|settings] [--self-test]
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import math
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+
+# 8 Spirit Fairies orbiting the center Aither Prime orb (live-QA verified AitherChat + Agents Talk — ZERO AitherRelay!)
+SPIRIT_FAIRIES: List[Dict[str, Any]] = [
+    {"id": "aither", "name": "Aither", "role": "Prime Chat & Orchestrator", "color": (0.00, 0.90, 1.00), "cmd": "~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats"},
+    {"id": "atlas", "name": "Atlas", "role": "Planner & Ops Bridge", "color": (0.96, 0.62, 0.04), "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=agents&tab=talk&agent=atlas'"},
+    {"id": "demiurge", "name": "Demiurge", "role": "Code Forge Studio", "color": (0.55, 0.36, 0.96), "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=agents&tab=talk&agent=demi'"},
+    {"id": "lyra", "name": "Lyra", "role": "Library & Research", "color": (0.22, 0.74, 0.97), "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=agents&tab=talk&agent=lyra'"},
+    {"id": "iris", "name": "Iris", "role": "Visual Artisan & Media", "color": (0.93, 0.29, 0.60), "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=agents&tab=talk&agent=iris'"},
+    {"id": "vera", "name": "Vera", "role": "Docs & Spec Studio", "color": (0.29, 0.87, 0.50), "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=agents&tab=talk&agent=vera'"},
+    {"id": "saga", "name": "Saga", "role": "World Builder & Story", "color": (0.98, 0.80, 0.08), "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=agents&tab=talk&agent=saga'"},
+    {"id": "hera", "name": "Hera", "role": "News Wire & Broadcast", "color": (0.98, 0.44, 0.52), "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=agents&tab=talk&agent=hera'"},
+]
+
+
+# 6 Primary Wedges (1:1 parity with Windows awdesk: Ask Aither, Apps, Files, Media, Decisions, Settings)
+# Each wedge blooms its own concentric Tier-2 sub-petals!
+RADIAL_TIERS: List[Dict[str, Any]] = [
+    {
+        "id": "ask-aither",
+        "label": "Ask Aither",
+        "sub": "Voice & Chat",
+        "icon": "✦",
+        "color": (0.00, 0.90, 1.00),
+        "default_cmd": "awnix-mission-control",
+        "children": [
+            {"id": "ask-room", "label": "Voice Room", "hint": "Command :9446", "icon": "◉", "cmd": "awnix-mission-control"},
+            {"id": "ask-agent-do", "label": "Agent Do", "hint": "Act on App", "icon": "⚡", "cmd": "~/.local/bin/awnix-agent-do"},
+            {"id": "ask-chat", "label": "AitherChat", "hint": "Direct DMs", "icon": "✦", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/chat"},
+            {"id": "ask-talk", "label": "Talk Now", "hint": "Alt+V", "icon": "♪", "cmd": "awnix-voice toggle"},
+            {"id": "ask-search", "label": "Quick Search", "hint": "Palette", "icon": "⌘", "cmd": "awnix-palette"},
+            {"id": "ask-brain", "label": "6-Pillars", "hint": "Cognitive HUD", "icon": "◈", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain"},
+            {"id": "ask-vision", "label": "Ask Vision", "hint": "Screen Snip", "icon": "✂", "cmd": "awnix-screenshot vision"},
+        ],
+    },
+    {
+        "id": "apps",
+        "label": "Apps",
+        "sub": "Rolodex & Draw",
+        "icon": "❖",
+        "color": (0.22, 0.74, 0.97),
+        "default_cmd": "awnix-palette --rolodex",
+        "children": [
+            {"id": "app-rolodex", "label": "Rolodex", "hint": "Synced Deck", "icon": "◈", "cmd": "awnix-palette --rolodex"},
+            {"id": "app-kids-draw", "label": "Kids Draw", "hint": "Stylus Magic", "icon": "✎", "cmd": "~/.local/bin/awnix-kids-draw"},
+            {"id": "app-darkmatters", "label": "Dark Matters", "hint": "RPG & 3D", "icon": "✧", "cmd": "~/.local/bin/awnix-open-app https://aitherium.com/?app=darkmatters"},
+            {"id": "app-one", "label": "AitherOne", "hint": "Office Suite", "icon": "▤", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/one?embed=1&host=os'"},
+            {"id": "app-gobbo", "label": "GobboNet", "hint": "World Hub", "icon": "◎", "cmd": "~/.local/bin/awnix-gobbonet"},
+            {"id": "app-os", "label": "Living OS", "hint": "aitherium.com", "icon": "⌘", "cmd": "~/.local/bin/awnix-open-app https://aitherium.com/"},
+        ],
+    },
+    {
+        "id": "files",
+        "label": "Files",
+        "sub": "Strata & Vault",
+        "icon": "▤",
+        "color": (0.29, 0.87, 0.50),
+        "default_cmd": "awnix-strata-files",
+        "children": [
+            {"id": "files-strata", "label": "Strata Files", "hint": "Cloud + Local", "icon": "▤", "cmd": "awnix-strata-files"},
+            {"id": "files-home", "label": "Home Folder", "hint": "File Manager", "icon": "▣", "cmd": "xdg-open ~"},
+            {"id": "files-dl", "label": "Downloads", "hint": "~/Downloads", "icon": "↓", "cmd": "xdg-open ~/Downloads"},
+            {"id": "files-notes", "label": "Notes", "hint": "Super+Shift+N", "icon": "✎", "cmd": "awnix-palette --notes"},
+            {"id": "files-clip", "label": "Clipboard", "hint": "Super+V", "icon": "⎘", "cmd": "awnix-palette --clipboard"},
+            {"id": "files-snip", "label": "Freeze Snip", "hint": "Super+Shift+S", "icon": "✂", "cmd": "awnix-screenshot region"},
+        ],
+    },
+    {
+        "id": "media",
+        "label": "Media",
+        "sub": "Iris & Capture",
+        "icon": "◆",
+        "color": (0.93, 0.29, 0.60),
+        "default_cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'",
+        "children": [
+            {"id": "media-iris", "label": "Iris Studio", "hint": "Media :8786", "icon": "◆", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'"},
+            {"id": "media-draw", "label": "Bring to Life", "hint": "Kids Draw", "icon": "✦", "cmd": "~/.local/bin/awnix-kids-draw"},
+            {"id": "media-record", "label": "Record Screen", "hint": "Super+Shift+R", "icon": "●", "cmd": "awnix-record"},
+            {"id": "media-snip", "label": "Annotate Snip", "hint": "Super+Alt+S", "icon": "✎", "cmd": "awnix-screenshot edit"},
+            {"id": "media-voice", "label": "Voice Studio", "hint": "Chatterbox", "icon": "♪", "cmd": "awnix-palette --voice"},
+            {"id": "media-mute", "label": "Mute Audio", "hint": "Toggle Sink", "icon": "⊘", "cmd": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"},
+        ],
+    },
+    {
+        "id": "decisions",
+        "label": "Decisions",
+        "sub": "Cards & Ops",
+        "icon": "✓",
+        "color": (0.98, 0.80, 0.08),
+        "default_cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions",
+        "children": [
+            {"id": "dec-center", "label": "Decision Cards", "hint": "Pending Queue", "icon": "✓", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions"},
+            {"id": "dec-aeon", "label": "Aeon Ops", "hint": "Sessions & Wakes", "icon": "⌘", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/aeon"},
+            {"id": "dec-exp", "label": "Expeditions", "hint": "Mission Runs", "icon": "✦", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/expeditions"},
+            {"id": "dec-cal", "label": "Calendar", "hint": "Schedule", "icon": "▦", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/calendar"},
+            {"id": "dec-pulse", "label": "Fleet Pulse", "hint": "pulse.aitherium", "icon": "♥", "cmd": "~/.local/bin/awnix-open-app https://pulse.aitherium.com/"},
+            {"id": "dec-tasks", "label": "Processes", "hint": "Live Tasks", "icon": "⚙", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/tasks"},
+        ],
+    },
+    {
+        "id": "settings",
+        "label": "Settings",
+        "sub": "System & Shell",
+        "icon": "⚙",
+        "color": (0.96, 0.62, 0.04),
+        "default_cmd": "awnix-settings",
+        "children": [
+            {"id": "set-main", "label": "Aither Settings", "hint": ":9443", "icon": "⚙", "cmd": "awnix-settings"},
+            {"id": "set-magnify", "label": "Magnify", "hint": "Super+=", "icon": "⊕", "cmd": "~/.local/bin/awnix-magnify toggle"},
+            {"id": "set-display", "label": "Display", "hint": "Scale / Hz", "icon": "▣", "cmd": "awnix-display"},
+            {"id": "set-posture", "label": "GPU Posture", "hint": "Switch Model", "icon": "⚡", "cmd": "awnix-posture pick"},
+            {"id": "set-shell", "label": "Shell ⇄ Desk", "hint": "Super+Shift+A", "icon": "◫", "cmd": "awnix-shell-mode toggle"},
+            {"id": "set-power", "label": "Power & WoL", "hint": "Super+Alt+P", "icon": "⏻", "cmd": "~/.local/bin/awnix-power settings"},
+            {"id": "set-hud", "label": "System HUD", "hint": "Linux + GPU", "icon": "▦", "cmd": "awnix-shell-mode system"},
+            {"id": "set-lock", "label": "Lock Screen", "hint": "Super+L", "icon": "⚿", "cmd": "~/.local/bin/awnix-power lock"},
+        ],
+    },
+]
+
+
+def _resolve_cmd(cmd: str) -> str:
+    """Resolve ~/.local/bin priority for awnix-* commands."""
+    parts = cmd.strip().split(None, 1)
+    if not parts:
+        return cmd
+    exe = parts[0]
+    local = Path.home() / ".local/bin" / exe
+    if local.exists():
+        return f"{local} {parts[1]}" if len(parts) > 1 else str(local)
+    return cmd
+
+
+def _record_radial_habit(item_id: str, label: str) -> None:
+    try:
+        sib = str(Path(__file__).resolve().parent)
+        if sib not in sys.path:
+            sys.path.insert(0, sib)
+        import awnix_habit_graph as _hg  # type: ignore[import-not-found]
+        _hg.record_event(item_id, kind="radial", label=label)
+    except Exception:
+        pass
+
+
+def _launch(cmd: str) -> None:
+    resolved = _resolve_cmd(cmd)
+    env = dict(os.environ)
+    local_bin = str(Path.home() / ".local/bin")
+    if local_bin not in env.get("PATH", ""):
+        env["PATH"] = f"{local_bin}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    try:
+        subprocess.Popen(
+            ["/bin/sh", "-c", resolved],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
+def _socket_path() -> Path:
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-radial.sock"
+
+
+def _ensure_wayland_hypr_env() -> None:
+    """Populate WAYLAND_DISPLAY and HYPRLAND_INSTANCE_SIGNATURE if launched from systemd --user."""
+    rt_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        for cand in sorted(rt_dir.glob("wayland-*")):
+            if cand.name.endswith(".lock"):
+                continue
+            os.environ["WAYLAND_DISPLAY"] = cand.name
+            break
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr_dir = rt_dir / "hypr"
+        if hypr_dir.is_dir():
+            for cand in sorted(hypr_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                if cand.is_dir() and (cand / ".socket.sock").exists():
+                    os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = cand.name
+                    break
+
+
+def _read_shell_mode_state() -> str:
+    try:
+        state_file = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-shell-mode.state"
+        if state_file.is_file() and state_file.read_text().strip() == "shell":
+            return "Encased"
+    except Exception:
+        pass
+    return "Desk"
+
+
+def _query_nvidia_smi() -> str:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.used,memory.total,utilization.gpu", "--format=csv,noheader,nounits"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=0.8,
+        ).strip()
+        if out:
+            used, tot, util = [x.strip() for x in out.splitlines()[0].split(",")[:3]]
+            return f"5070 {used}/{tot}M · {util}%"
+    except Exception:
+        pass
+    return ""
+
+
+def _read_quick_telemetry() -> Dict[str, str]:
+    """Linux stats for the center orb subtitle (used by background TelemetryCache)."""
+    return {"gpu": _query_nvidia_smi(), "shell": _read_shell_mode_state()}
+
+
+class TelemetryCache:
+    """Asynchronous background telemetry cache — NEVER blocks show/toggle on nvidia-smi."""
+
+    def __init__(
+        self,
+        interval_s: float = 5.0,
+        gpu_probe: Callable[[], str] = _query_nvidia_smi,
+        shell_probe: Callable[[], str] = _read_shell_mode_state,
+    ) -> None:
+        self._interval_s = max(0.2, float(interval_s))
+        self._gpu_probe = gpu_probe
+        self._shell_probe = shell_probe
+        self._lock = threading.Lock()
+        self._data: Dict[str, str] = {"gpu": "", "shell": self._shell_probe()}
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def get(self) -> Dict[str, str]:
+        """Instant non-blocking snapshot (zero subprocesses)."""
+        shell = self._shell_probe()
+        with self._lock:
+            self._data["shell"] = shell
+            return dict(self._data)
+
+    def refresh_once(self) -> Dict[str, str]:
+        gpu = self._gpu_probe()
+        shell = self._shell_probe()
+        with self._lock:
+            if gpu:
+                self._data["gpu"] = gpu
+            self._data["shell"] = shell
+            return dict(self._data)
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.refresh_once()
+            except Exception:
+                pass
+            self._stop.wait(self._interval_s)
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="awnix-radial-telemetry", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=0.5)
+        self._thread = None
+
+
+def parse_daemon_command(raw: str) -> Tuple[str, Optional[str]]:
+    """Parse Unix socket command: 'toggle', 'show [tier]', 'hide', or 'ping'."""
+    parts = raw.strip().split(None, 1)
+    if not parts:
+        return ("toggle", None)
+    action = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+    if action not in ("toggle", "show", "hide", "ping"):
+        return ("toggle", None)
+    return (action, arg)
+
+
+def _send_daemon_command(
+    command: str, sock_path: Optional[Path] = None, timeout: float = 0.25
+) -> bool:
+    """Fast <2ms Unix socket client for pre-warmed awnix-radial --daemon."""
+    path = sock_path or _socket_path()
+    if not path.exists():
+        return False
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(str(path))
+        sock.sendall((command.strip() + "\n").encode("utf-8"))
+        resp = sock.recv(64)
+        return resp.startswith(b"ok")
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+class RadialSocketServer:
+    """Unix domain socket server dispatching toggle/show/hide to the GTK main loop."""
+
+    def __init__(
+        self,
+        on_command: Callable[[str, Optional[str]], None],
+        sock_path: Optional[Path] = None,
+    ) -> None:
+        self._on_command = on_command
+        self.sock_path = sock_path or _socket_path()
+        self._sock: Optional[socket.socket] = None
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        self.sock_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if self.sock_path.exists():
+                self.sock_path.unlink()
+        except OSError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(self.sock_path))
+        try:
+            os.chmod(self.sock_path, 0o600)
+        except OSError:
+            pass
+        srv.listen(16)
+        srv.settimeout(0.25)
+        self._sock = srv
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._serve, name="awnix-radial-sock", daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        assert self._sock is not None
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.settimeout(0.2)
+                raw = conn.recv(256).decode("utf-8", errors="ignore")
+                action, arg = parse_daemon_command(raw)
+                if action != "ping":
+                    self._on_command(action, arg)
+                conn.sendall(b"ok\n")
+            except Exception:
+                try:
+                    conn.sendall(b"err\n")
+                except OSError:
+                    pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=0.5)
+        self._thread = None
+        try:
+            if self.sock_path.exists():
+                self.sock_path.unlink()
+        except OSError:
+            pass
+
+
+def _compute_hint_strip_layout(
+    cx: float, cy: float, width: float, height: float, r_outer: float
+) -> Optional[Tuple[float, float, int]]:
+    """Return (hint_x, hint_y, max_w) clamped cleanly inside monitor width."""
+    hint_y = cy + r_outer + 28.0
+    if hint_y >= height - 16.0:
+        return None
+    max_w = max(80, int(width - 48))
+    half_w = max_w / 2.0
+    left_bound = 24.0 + half_w
+    right_bound = max(left_bound, width - 24.0 - half_w)
+    hint_x = max(left_bound, min(right_bound, cx))
+    return (hint_x, hint_y, max_w)
+
+
+def _hypr_ipc_json(cmd: str) -> Optional[Any]:
+    """Direct Hyprland Unix IPC query (<0.5ms vs spawning hyprctl)."""
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if not sig:
+        return None
+    rt_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    sock_path = rt_dir / "hypr" / sig / ".socket.sock"
+    if not sock_path.exists():
+        return None
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(0.2)
+        sock.connect(str(sock_path))
+        sock.sendall(cmd.encode("utf-8"))
+        chunks: List[bytes] = []
+        while True:
+            buf = sock.recv(65536)
+            if not buf:
+                break
+            chunks.append(buf)
+        return json.loads(b"".join(chunks).decode("utf-8", errors="ignore"))
+    except Exception:
+        return None
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def _angle_norm(a: float) -> float:
+    return a % math.tau
+
+
+def _angle_diff(a: float, b: float) -> float:
+    d = (a - b + math.pi) % math.tau - math.pi
+    return d
+
+
+def _read_cursor_local_pos() -> Optional[Tuple[float, float]]:
+    """Query Hyprland cursor position relative to the focused monitor (logical coords)."""
+    c = _hypr_ipc_json("j/cursorpos")
+    if c is None:
+        if not shutil.which("hyprctl"):
+            return None
+        try:
+            raw_c = subprocess.check_output(
+                ["hyprctl", "cursorpos", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.4
+            )
+            c = json.loads(raw_c)
+        except Exception:
+            return None
+    try:
+        gx, gy = float(c["x"]), float(c["y"])
+    except Exception:
+        return None
+
+    mons = _hypr_ipc_json("j/monitors")
+    if mons is None and shutil.which("hyprctl"):
+        try:
+            raw_m = subprocess.check_output(
+                ["hyprctl", "monitors", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.4
+            )
+            mons = json.loads(raw_m)
+        except Exception:
+            mons = None
+    try:
+        if isinstance(mons, list):
+            for m in mons:
+                if m.get("focused"):
+                    mx = float(m.get("x", 0))
+                    my = float(m.get("y", 0))
+                    return (gx - mx, gy - my)
+            for m in mons:
+                mx = float(m.get("x", 0))
+                my = float(m.get("y", 0))
+                scale = max(0.5, float(m.get("scale", 1.0)))
+                mw = float(m.get("width", 1920)) / scale
+                mh = float(m.get("height", 1080)) / scale
+                if mx <= gx <= mx + mw and my <= gy <= my + mh:
+                    return (gx - mx, gy - my)
+    except Exception:
+        pass
+    return (gx, gy)
+
+
+def _clamp_center(
+    pos: Optional[Tuple[float, float]], width: float, height: float, margin: float
+) -> Tuple[float, float]:
+    """Clamp cursor-centered origin safely inside the monitor viewport."""
+    if pos is None:
+        return (width / 2.0, height / 2.0)
+    cx, cy = pos
+    if width <= 2.0 * margin:
+        cx = width / 2.0
+    else:
+        cx = max(margin, min(width - margin, cx))
+    if height <= 2.0 * margin:
+        cy = height / 2.0
+    else:
+        cy = max(margin, min(height - margin, cy))
+    return (cx, cy)
+
+
+def _resolve_tier_index(tier_name: Optional[str]) -> int:
+    if not tier_name:
+        return -1
+    norm_t = tier_name.strip().lower().replace("_", "-")
+    for i, t in enumerate(RADIAL_TIERS):
+        if t["id"] == norm_t or t["label"].lower().replace(" ", "-") == norm_t:
+            return i
+    return -1
+
+
+def _run_radial(initial_tier: Optional[str] = None, daemon: bool = False) -> int:
+    _ensure_wayland_hypr_env()
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        pass
+
+    import cairo
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Pango", "1.0")
+    gi.require_version("PangoCairo", "1.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk, Pango, PangoCairo
+
+    layer_shell = None
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as layer_shell  # type: ignore
+    except Exception:
+        layer_shell = None
+
+    rt_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+    pid_file = rt_dir / "awnix-radial.pid"
+    if not daemon:
+        # Singleton lock so pressing Alt+Space twice toggles cleanly closed in standalone mode
+        if pid_file.is_file():
+            try:
+                old_pid = int(pid_file.read_text().strip())
+                if old_pid != os.getpid():
+                    os.kill(old_pid, 15)
+                    pid_file.unlink(missing_ok=True)
+                    return 0
+            except (ValueError, ProcessLookupError, PermissionError):
+                pid_file.unlink(missing_ok=True)
+        pid_file.write_text(str(os.getpid()))
+
+    telemetry_cache = TelemetryCache(interval_s=5.0)
+    telemetry_cache.start()
+
+    cursor_origin = None if daemon else _read_cursor_local_pos()
+    init_idx = _resolve_tier_index(initial_tier)
+
+    state: Dict[str, Any] = {
+        "t0": time.monotonic(),
+        "active_tier": init_idx,  # -1 = none expanded, 0..5 = bloomed Tier-2
+        "hover_tier": -1,
+        "hover_child": -1,
+        "hover_fairy": -1,
+        "hover_center": False,
+        "bloom": 1.0 if init_idx >= 0 else 0.0,
+        "open_anim": 1.0,
+        "mx": -1.0,
+        "my": -1.0,
+        "cursor_origin": cursor_origin,
+        "fairy_pos": [],  # list of (idx, x, y, r)
+        "child_arcs": [],  # list of (child_idx, a0, a1, r_in, r_out, cmd, label, hint)
+        "tick_id": 0,
+    }
+
+    # Radii for our multi-ring constellation
+    R_CENTER = 62.0
+    R_FAIRY_ORBIT = 92.0
+    R_T1_IN = 114.0
+    R_T1_OUT = 192.0
+    R_T2_IN = 204.0
+    R_T2_OUT = 286.0
+    CLAMP_MARGIN = R_T1_OUT + 28.0
+
+    def _get_center(width: float, height: float) -> Tuple[float, float]:
+        return _clamp_center(state["cursor_origin"], width, height, CLAMP_MARGIN)
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.radial.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _draw_text_centered(
+        cr: cairo.Context,
+        text: str,
+        cx: float,
+        cy: float,
+        font_str: str,
+        rgba: Tuple[float, float, float, float],
+        max_w: int = -1,
+    ) -> Tuple[int, int]:
+        layout = PangoCairo.create_layout(cr)
+        layout.set_font_description(Pango.FontDescription.from_string(font_str))
+        layout.set_alignment(Pango.Alignment.CENTER)
+        if max_w > 0:
+            layout.set_width(int(max_w * Pango.SCALE))
+            layout.set_ellipsize(Pango.EllipsizeMode.END)
+        layout.set_text(text, -1)
+        tw, th = layout.get_pixel_size()
+        cr.set_source_rgba(*rgba)
+        if max_w > 0:
+            cr.move_to(cx - max_w / 2.0, cy - th / 2.0)
+        else:
+            cr.move_to(cx - tw / 2.0, cy - th / 2.0)
+        PangoCairo.show_layout(cr, layout)
+        return tw, th
+
+    def _arc_wedge_path(
+        cr: cairo.Context, cx: float, cy: float, r_in: float, r_out: float, a0: float, a1: float
+    ) -> None:
+        cr.new_sub_path()
+        cr.arc(cx, cy, r_out, a0, a1)
+        cr.arc_negative(cx, cy, r_in, a1, a0)
+        cr.close_path()
+
+    sock_server_ref: List[Optional[RadialSocketServer]] = [None]
+
+    def _on_activate(a: Gtk.Application) -> None:
+        if daemon:
+            a.hold()
+
+        # Fully transparent window CSS — ZERO dark square box!
+        css = Gtk.CssProvider()
+        css.load_from_data(b"window, .background { background-color: transparent; background: none; }")
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("Aither Radial")
+        win.set_decorated(False)
+
+        if layer_shell is not None and layer_shell.is_supported():
+            layer_shell.init_for_window(win)
+            layer_shell.set_namespace(win, "awnix-radial")
+            layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
+            layer_shell.set_exclusive_zone(win, -1)
+            layer_shell.set_keyboard_mode(
+                win,
+                layer_shell.KeyboardMode.NONE if daemon else layer_shell.KeyboardMode.EXCLUSIVE,
+            )
+            for edge in (
+                layer_shell.Edge.TOP,
+                layer_shell.Edge.BOTTOM,
+                layer_shell.Edge.LEFT,
+                layer_shell.Edge.RIGHT,
+            ):
+                layer_shell.set_anchor(win, edge, True)
+        else:
+            win.set_default_size(700, 700)
+
+        area = Gtk.DrawingArea()
+        area.set_hexpand(True)
+        area.set_vexpand(True)
+        area.set_focusable(True)
+
+        def _draw(_area: Gtk.DrawingArea, cr: cairo.Context, width: int, height: int) -> None:
+            # Clear to full transparency (subtle radial scrim behind constellation only)
+            cr.set_operator(cairo.OPERATOR_SOURCE)
+            cr.set_source_rgba(0.02, 0.025, 0.04, 0.28 * state["open_anim"])
+            cr.paint()
+            cr.set_operator(cairo.OPERATOR_OVER)
+
+            cx, cy = _get_center(float(width), float(height))
+            now = time.monotonic() - state["t0"]
+            oa = state["open_anim"]
+            s_open = 0.86 + 0.14 * oa
+
+            cr.save()
+            cr.translate(cx, cy)
+            cr.scale(s_open, s_open)
+            cr.translate(-cx, -cy)
+
+            # Soft ambient radial aura behind constellation
+            aura = cairo.RadialGradient(cx, cy, R_CENTER * 0.4, cx, cy, R_T2_OUT + 45.0)
+            aura.add_color_stop_rgba(0.0, 0.0, 0.85, 1.0, 0.16 * oa)
+            aura.add_color_stop_rgba(0.45, 0.04, 0.05, 0.09, 0.56 * oa)
+            aura.add_color_stop_rgba(1.0, 0.02, 0.03, 0.05, 0.0)
+            cr.set_source(aura)
+            cr.arc(cx, cy, R_T2_OUT + 45.0, 0, math.tau)
+            cr.fill()
+
+            # Hairline orbital guide rings
+            for rr, alpha in ((R_FAIRY_ORBIT, 0.18), (R_T1_IN - 4, 0.14), (R_T1_OUT + 4, 0.12)):
+                cr.arc(cx, cy, rr, 0, math.tau)
+                cr.set_source_rgba(0.0, 0.90, 1.0, alpha * oa)
+                cr.set_line_width(1.0)
+                cr.stroke()
+
+            n_tiers = len(RADIAL_TIERS)
+            step = math.tau / n_tiers
+            gap = 0.045
+
+            # 1. Draw Tier-1 Ring (6 sculpted Obsidian arc wedges)
+            for idx, tier in enumerate(RADIAL_TIERS):
+                mid = -math.pi / 2.0 + idx * step
+                a0 = mid - step / 2.0 + gap / 2.0
+                a1 = mid + step / 2.0 - gap / 2.0
+                r_col = tier["color"]
+                is_active = state["active_tier"] == idx
+                is_hover = state["hover_tier"] == idx
+
+                r_in = R_T1_IN
+                r_out = R_T1_OUT + (7.0 if (is_hover or is_active) else 0.0)
+
+                _arc_wedge_path(cr, cx, cy, r_in, r_out, a0, a1)
+                if is_hover or is_active:
+                    grad = cairo.RadialGradient(cx, cy, r_in, cx, cy, r_out)
+                    grad.add_color_stop_rgba(0.0, r_col[0] * 0.28 + 0.06, r_col[1] * 0.28 + 0.07, r_col[2] * 0.28 + 0.10, 0.95)
+                    grad.add_color_stop_rgba(1.0, r_col[0] * 0.14 + 0.05, r_col[1] * 0.14 + 0.06, r_col[2] * 0.14 + 0.09, 0.92)
+                    cr.set_source(grad)
+                else:
+                    cr.set_source_rgba(0.047, 0.055, 0.078, 0.90)
+                cr.fill_preserve()
+
+                cr.set_source_rgba(
+                    r_col[0], r_col[1], r_col[2], 0.92 if (is_hover or is_active) else 0.24
+                )
+                cr.set_line_width(2.0 if (is_hover or is_active) else 1.0)
+                cr.stroke()
+
+                # Outer colored rim accent bar
+                cr.new_sub_path()
+                cr.arc(cx, cy, r_out - 2.0, a0 + 0.04, a1 - 0.04)
+                cr.set_source_rgba(r_col[0], r_col[1], r_col[2], 0.95 if (is_hover or is_active) else 0.45)
+                cr.set_line_width(2.6)
+                cr.stroke()
+
+                # Icon + Label + Number hint inside wedge
+                rm = (r_in + r_out) / 2.0
+                lx = cx + rm * math.cos(mid)
+                ly = cy + rm * math.sin(mid)
+                _draw_text_centered(
+                    cr,
+                    tier["icon"],
+                    lx,
+                    ly - 13.0,
+                    "Symbols Nerd Font Mono, Sans 14",
+                    (r_col[0], r_col[1], r_col[2], 1.0) if (is_hover or is_active) else (0.88, 0.93, 0.98, 0.92),
+                )
+                _draw_text_centered(
+                    cr,
+                    tier["label"],
+                    lx,
+                    ly + 7.0,
+                    "Inter, Sans Bold 9",
+                    (0.95, 0.97, 1.0, 1.0),
+                )
+                _draw_text_centered(
+                    cr,
+                    f"{idx + 1} · {tier['sub']}",
+                    lx,
+                    ly + 20.0,
+                    "JetBrains Mono, Monospace 7",
+                    (0.58, 0.64, 0.76, 0.92),
+                )
+
+            # 2. Draw Tier-2 Outer Concentric Sub-Ring (bloomed around active Tier-1 sector!)
+            state["child_arcs"] = []
+            at = state["active_tier"]
+            if at >= 0 and state["bloom"] > 0.02:
+                tier = RADIAL_TIERS[at]
+                children = tier["children"]
+                nc = len(children)
+                t_mid = -math.pi / 2.0 + at * step
+                # Span nicely around the parent sector (~125-175 deg depending on item count)
+                span = min(math.radians(178.0), max(math.radians(110.0), nc * math.radians(28.0)))
+                c_step = span / max(1, nc)
+                c_gap = 0.028
+                b = state["bloom"]
+                r_in = R_T2_IN
+                r_out = R_T2_IN + (R_T2_OUT - R_T2_IN) * b
+
+                for ci, ch in enumerate(children):
+                    cmid = t_mid - span / 2.0 + (ci + 0.5) * c_step
+                    ca0 = cmid - c_step / 2.0 + c_gap / 2.0
+                    ca1 = cmid + c_step / 2.0 - c_gap / 2.0
+                    ccol = ch.get("color") or tier["color"]
+                    ch_hover = state["hover_child"] == ci
+
+                    r_out_eff = r_out + (6.0 if ch_hover else 0.0)
+                    _arc_wedge_path(cr, cx, cy, r_in, r_out_eff, ca0, ca1)
+                    if ch_hover:
+                        cr.set_source_rgba(
+                            ccol[0] * 0.30 + 0.07,
+                            ccol[1] * 0.30 + 0.08,
+                            ccol[2] * 0.30 + 0.12,
+                            0.96 * b,
+                        )
+                    else:
+                        cr.set_source_rgba(0.055, 0.065, 0.095, 0.93 * b)
+                    cr.fill_preserve()
+
+                    cr.set_source_rgba(ccol[0], ccol[1], ccol[2], (0.98 if ch_hover else 0.58) * b)
+                    cr.set_line_width(1.8 if ch_hover else 1.0)
+                    cr.stroke()
+
+                    if b > 0.25:
+                        rm = (r_in + r_out_eff) / 2.0
+                        tx = cx + rm * math.cos(cmid)
+                        ty = cy + rm * math.sin(cmid)
+                        _draw_text_centered(
+                            cr,
+                            ch["icon"],
+                            tx,
+                            ty - 12.0,
+                            "Symbols Nerd Font Mono, Sans 11",
+                            (ccol[0], ccol[1], ccol[2], b),
+                        )
+                        _draw_text_centered(
+                            cr,
+                            ch["label"],
+                            tx,
+                            ty + 4.0,
+                            "Inter, Sans Bold 8",
+                            (0.94, 0.97, 1.0, b),
+                            max_w=88,
+                        )
+                        _draw_text_centered(
+                            cr,
+                            ch["hint"],
+                            tx,
+                            ty + 16.0,
+                            "JetBrains Mono, Monospace 6.5",
+                            (0.58, 0.65, 0.78, 0.88 * b),
+                            max_w=86,
+                        )
+
+                    state["child_arcs"].append((ci, ca0, ca1, r_in, r_out_eff, ch["cmd"], ch["label"], ch["hint"]))
+
+            # 3. Draw Orbiting Spirit Fairies (Inner Living Halo!)
+            state["fairy_pos"] = []
+            n_f = len(SPIRIT_FAIRIES)
+            orbit_speed = 0.24  # gentle fluid drift
+            for fi, sp in enumerate(SPIRIT_FAIRIES):
+                ang = now * orbit_speed + fi * (math.tau / n_f) - math.pi / 2.0
+                wobble = math.sin(now * 2.1 + fi * 1.3) * 3.2
+                rr = R_FAIRY_ORBIT + wobble
+                fx = cx + rr * math.cos(ang)
+                fy = cy + rr * math.sin(ang)
+                col = sp["color"]
+                f_hover = state["hover_fairy"] == fi
+                fr = 10.5 if f_hover else 6.8
+
+                # Stardust trail (3 tiny trailing dots)
+                for k in (1, 2, 3):
+                    ta = ang - k * 0.085
+                    tx = cx + (rr - k * 0.6) * math.cos(ta)
+                    ty = cy + (rr - k * 0.6) * math.sin(ta)
+                    cr.arc(tx, ty, max(1.2, 2.8 - k * 0.7), 0, math.tau)
+                    cr.set_source_rgba(col[0], col[1], col[2], (0.42 - k * 0.11) * oa)
+                    cr.fill()
+
+                # Luminous fairy halo glow
+                fg = cairo.RadialGradient(fx, fy, 1.0, fx, fy, fr * 2.6)
+                fg.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.95 * oa)
+                fg.add_color_stop_rgba(0.35, col[0], col[1], col[2], (0.92 if f_hover else 0.72) * oa)
+                fg.add_color_stop_rgba(1.0, col[0], col[1], col[2], 0.0)
+                cr.set_source(fg)
+                cr.arc(fx, fy, fr * 2.6, 0, math.tau)
+                cr.fill()
+
+                # Delicate translucent wings (fluttering gently)
+                flap = math.sin(now * 7.0 + fi * 2.0) * 0.28
+                for side in (-1.0, 1.0):
+                    cr.save()
+                    cr.translate(fx, fy)
+                    cr.rotate(side * (0.55 + flap))
+                    cr.scale(1.0, 0.45)
+                    cr.arc(side * fr * 0.95, 0, fr * 0.85, 0, math.tau)
+                    cr.set_source_rgba(col[0], col[1], col[2], 0.45 * oa)
+                    cr.fill()
+                    cr.restore()
+
+                # Bright white-tinted spirit core
+                cr.arc(fx, fy, fr * 0.55, 0, math.tau)
+                cr.set_source_rgba(0.96, 0.99, 1.0, 0.96 * oa)
+                cr.fill()
+
+                if f_hover:
+                    _draw_text_centered(
+                        cr,
+                        sp["name"],
+                        fx,
+                        fy - fr - 11.0,
+                        "Inter, Sans Bold 8",
+                        (1.0, 1.0, 1.0, 1.0),
+                    )
+
+                state["fairy_pos"].append((fi, fx, fy, fr + 6.0))
+
+            # 4. Draw Center Aither Prime Orb
+            pulse = 0.5 + 0.5 * math.sin(now * 2.8)
+            cg = cairo.RadialGradient(cx, cy, 4.0, cx, cy, R_CENTER + 14.0)
+            cg.add_color_stop_rgba(0.0, 0.06, 0.14, 0.22, 0.98)
+            cg.add_color_stop_rgba(0.72, 0.035, 0.045, 0.075, 0.97)
+            cg.add_color_stop_rgba(1.0, 0.0, 0.88, 1.0, (0.22 + 0.16 * pulse) if state["hover_center"] else 0.08)
+            cr.set_source(cg)
+            cr.arc(cx, cy, R_CENTER + (4.0 if state["hover_center"] else 0.0), 0, math.tau)
+            cr.fill()
+
+            cr.arc(cx, cy, R_CENTER, 0, math.tau)
+            cr.set_source_rgba(0.0, 0.90, 1.0, 0.92 if state["hover_center"] else (0.50 + 0.25 * pulse))
+            cr.set_line_width(2.2 if state["hover_center"] else 1.5)
+            cr.stroke()
+
+            # Dynamic Center Readout (shows whatever fairy / tier / child you're hovering!)
+            telemetry = telemetry_cache.get()
+            title = "AITHER"
+            sub = f"Shell: {telemetry['shell']}"
+            sub2 = telemetry["gpu"] or "Type to search"
+            accent = (0.0, 0.90, 1.0, 1.0)
+
+            if state["hover_fairy"] >= 0:
+                sp = SPIRIT_FAIRIES[state["hover_fairy"]]
+                title = sp["name"]
+                sub = sp["role"]
+                sub2 = "Click to summon"
+                accent = (*sp["color"], 1.0)
+            elif state["hover_child"] >= 0 and state["active_tier"] >= 0:
+                ch = RADIAL_TIERS[state["active_tier"]]["children"][state["hover_child"]]
+                title = ch["label"]
+                sub = ch["hint"]
+                sub2 = "Click to launch"
+                col = ch.get("color") or RADIAL_TIERS[state["active_tier"]]["color"]
+                accent = (*col, 1.0)
+            elif state["hover_tier"] >= 0:
+                t = RADIAL_TIERS[state["hover_tier"]]
+                title = t["label"]
+                sub = t["sub"]
+                sub2 = "Click or pick outer"
+                accent = (*t["color"], 1.0)
+            elif state["hover_center"]:
+                title = "Shell ⇄ Desk"
+                sub = f"Now: {telemetry['shell']}"
+                sub2 = "Click to switch"
+                accent = (0.29, 0.87, 0.50, 1.0)
+
+            _draw_text_centered(cr, title, cx, cy - 15.0, "Inter, Sans Bold 10", accent, max_w=108)
+            _draw_text_centered(cr, sub, cx, cy + 4.0, "Inter, Sans 8", (0.90, 0.94, 0.98, 0.95), max_w=108)
+            _draw_text_centered(cr, sub2, cx, cy + 19.0, "JetBrains Mono, Monospace 6.5", (0.56, 0.63, 0.76, 0.90), max_w=108)
+
+            # Bottom compact hint strip (clamped cleanly inside monitor width)
+            hint_layout = _compute_hint_strip_layout(cx, cy, float(width), float(height), R_T2_OUT)
+            if hint_layout is not None:
+                hint_x, hint_y, hint_max_w = hint_layout
+                _draw_text_centered(
+                    cr,
+                    "1–6 Rings  ·  Scroll Rotate  ·  Click Fairy Summon  ·  Type to Search  ·  Esc Close",
+                    hint_x,
+                    hint_y,
+                    "JetBrains Mono, Monospace 8",
+                    (0.68, 0.75, 0.86, 0.85 * oa),
+                    max_w=hint_max_w,
+                )
+
+            cr.restore()
+
+        area.set_draw_func(_draw)
+
+        def _hit_test(x: float, y: float) -> None:
+            w = float(max(1, area.get_width()))
+            h = float(max(1, area.get_height()))
+            cx, cy = _get_center(w, h)
+            dx, dy = x - cx, y - cy
+            dist = math.hypot(dx, dy)
+            ang = math.atan2(dy, dx)
+
+            state["hover_center"] = dist <= R_CENTER
+            state["hover_fairy"] = -1
+            state["hover_tier"] = -1
+            state["hover_child"] = -1
+
+            if state["hover_center"]:
+                return
+
+            # Check fairies first (within orbital band)
+            if R_CENTER < dist < R_T1_IN:
+                best_fi = -1
+                best_d = 9999.0
+                for fi, fx, fy, fr in state["fairy_pos"]:
+                    d = math.hypot(x - fx, y - fy)
+                    if d <= fr and d < best_d:
+                        best_d = d
+                        best_fi = fi
+                if best_fi >= 0:
+                    state["hover_fairy"] = best_fi
+                    return
+
+            # Check Tier-1 ring
+            if R_T1_IN <= dist <= R_T1_OUT + 8.0:
+                n = len(RADIAL_TIERS)
+                step = math.tau / n
+                rel = _angle_norm(ang + math.pi / 2.0 + step / 2.0)
+                idx = int(rel // step) % n
+                state["hover_tier"] = idx
+                if state["active_tier"] != idx:
+                    state["active_tier"] = idx
+                    state["bloom"] = 0.45
+                return
+
+            # Check Tier-2 bloomed ring
+            if state["active_tier"] >= 0 and R_T2_IN <= dist <= R_T2_OUT + 12.0:
+                for ci, a0, a1, r_in, r_out, _cmd, _lbl, _hint in state["child_arcs"]:
+                    if r_in <= dist <= r_out + 8.0:
+                        mid = (a0 + a1) / 2.0
+                        half = (a1 - a0) / 2.0
+                        if abs(_angle_diff(ang, mid)) <= half:
+                            state["hover_child"] = ci
+                            return
+
+        motion = Gtk.EventControllerMotion.new()
+
+        def _on_motion(_ctrl: Gtk.EventControllerMotion, x: float, y: float) -> None:
+            state["mx"] = x
+            state["my"] = y
+            _hit_test(x, y)
+            area.queue_draw()
+
+        motion.connect("motion", _on_motion)
+        area.add_controller(motion)
+
+        scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+
+        def _on_scroll(_ctrl: Gtk.EventControllerScroll, _dx: float, dy: float) -> bool:
+            n = len(RADIAL_TIERS)
+            cur = state["active_tier"] if state["active_tier"] >= 0 else 0
+            state["active_tier"] = (cur + (1 if dy > 0 else -1)) % n
+            state["bloom"] = 0.45
+            area.queue_draw()
+            return True
+
+        scroll.connect("scroll", _on_scroll)
+        area.add_controller(scroll)
+
+        def _stop_tick() -> None:
+            tid = state.get("tick_id", 0)
+            if tid:
+                try:
+                    GLib.source_remove(tid)
+                except Exception:
+                    pass
+                state["tick_id"] = 0
+
+        # Smooth 60 FPS animation tick (orbiting fairies + Tier-2 bloom spring)
+        def _tick() -> bool:
+            if not win.get_visible():
+                state["tick_id"] = 0
+                return False
+            if state["open_anim"] < 1.0:
+                state["open_anim"] = min(1.0, state["open_anim"] + 0.28)
+            if state["active_tier"] >= 0 and state["bloom"] < 1.0:
+                state["bloom"] = min(1.0, state["bloom"] + 0.28)
+            elif state["active_tier"] < 0 and state["bloom"] > 0.0:
+                state["bloom"] = max(0.0, state["bloom"] - 0.24)
+            area.queue_draw()
+            return True
+
+        def _ensure_tick() -> None:
+            if not state.get("tick_id"):
+                state["tick_id"] = GLib.timeout_add(16, _tick)
+
+        def _hide_window() -> None:
+            _stop_tick()
+            if layer_shell is not None and layer_shell.is_supported():
+                layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)
+            win.set_visible(False)
+
+        def _show_window(tier_arg: Optional[str] = None) -> None:
+            state["cursor_origin"] = _read_cursor_local_pos()
+            idx = _resolve_tier_index(tier_arg)
+            state["t0"] = time.monotonic()
+            state["active_tier"] = idx
+            state["hover_tier"] = -1
+            state["hover_child"] = -1
+            state["hover_fairy"] = -1
+            state["hover_center"] = False
+            state["bloom"] = 1.0 if idx >= 0 else 0.0
+            state["open_anim"] = 1.0
+            if layer_shell is not None and layer_shell.is_supported():
+                layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
+                win.set_visible(True)
+            else:
+                win.set_visible(True)
+                win.present()
+            area.queue_draw()
+            _ensure_tick()
+
+        def _dismiss() -> None:
+            if daemon:
+                _hide_window()
+            else:
+                win.close()
+
+        click = Gtk.GestureClick.new()
+        click.set_button(0)
+
+        def _on_press(_gest: Gtk.GestureClick, _n: int, x: float, y: float) -> None:
+            btn = _gest.get_current_button()
+            if btn == 3:
+                # Right-click collapses Tier-2 or closes
+                if state["active_tier"] >= 0:
+                    state["active_tier"] = -1
+                    state["bloom"] = 0.0
+                    area.queue_draw()
+                else:
+                    _dismiss()
+                return
+            if btn != 1:
+                return
+            _hit_test(x, y)
+            if state["hover_center"]:
+                _launch("awnix-shell-mode toggle")
+                _dismiss()
+                return
+            if state["hover_fairy"] >= 0:
+                sp = SPIRIT_FAIRIES[state["hover_fairy"]]
+                _record_radial_habit(f"slot_{sp['id']}", sp["name"])
+                _launch(sp["cmd"])
+                _dismiss()
+                return
+            if state["hover_child"] >= 0 and state["active_tier"] >= 0:
+                ch = RADIAL_TIERS[state["active_tier"]]["children"][state["hover_child"]]
+                _record_radial_habit(ch["id"], ch["label"])
+                _launch(ch["cmd"])
+                _dismiss()
+                return
+            if state["hover_tier"] >= 0:
+                t = RADIAL_TIERS[state["hover_tier"]]
+                _record_radial_habit(t["id"], t["label"])
+                _launch(t["default_cmd"])
+                _dismiss()
+                return
+            # Clicked outside constellation -> dismiss cleanly
+            _dismiss()
+
+        click.connect("pressed", _on_press)
+        area.add_controller(click)
+
+        keys = Gtk.EventControllerKey.new()
+
+        def _on_key(_ctrl: Gtk.EventControllerKey, keyval: int, _kc: int, _mod: Gdk.ModifierType) -> bool:
+            if keyval == Gdk.KEY_Escape:
+                _dismiss()
+                return True
+            if keyval in (Gdk.KEY_Tab, Gdk.KEY_Right):
+                n = len(RADIAL_TIERS)
+                cur = state["active_tier"] if state["active_tier"] >= 0 else -1
+                state["active_tier"] = (cur + 1) % n
+                state["bloom"] = 0.45
+                return True
+            if keyval in (Gdk.KEY_ISO_Left_Tab, Gdk.KEY_Left):
+                n = len(RADIAL_TIERS)
+                cur = state["active_tier"] if state["active_tier"] >= 0 else 0
+                state["active_tier"] = (cur - 1) % n
+                state["bloom"] = 0.45
+                return True
+            if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                if state["active_tier"] >= 0:
+                    _launch(RADIAL_TIERS[state["active_tier"]]["default_cmd"])
+                else:
+                    _launch("awnix-shell-mode toggle")
+                _dismiss()
+                return True
+            if Gdk.KEY_1 <= keyval <= Gdk.KEY_6:
+                idx = keyval - Gdk.KEY_1
+                if idx < len(RADIAL_TIERS):
+                    state["active_tier"] = idx
+                    state["bloom"] = 0.45
+                return True
+            # Any printable letter jumps straight into unified palette search!
+            uni = Gdk.keyval_to_unicode(keyval)
+            if uni and 33 <= uni <= 126:
+                ch = chr(uni)
+                if ch.isalpha() or ch in (">", "?", "@"):
+                    _launch("awnix-palette")
+                    _dismiss()
+                    return True
+            return False
+
+        keys.connect("key-pressed", _on_key)
+        win.add_controller(keys)
+
+        win.set_child(area)
+
+        if daemon:
+            def _on_close_request(_w: Gtk.Window) -> bool:
+                _hide_window()
+                return True
+
+            win.connect("close-request", _on_close_request)
+            win.set_visible(False)
+
+            def _handle_daemon_cmd(action: str, arg: Optional[str]) -> None:
+                def _apply() -> bool:
+                    if action == "hide":
+                        _hide_window()
+                    elif action == "show":
+                        _show_window(arg)
+                    else:  # toggle
+                        if win.get_visible():
+                            _hide_window()
+                        else:
+                            _show_window(arg)
+                    return False
+
+                GLib.idle_add(_apply)
+
+            srv = RadialSocketServer(_handle_daemon_cmd)
+            srv.start()
+            sock_server_ref[0] = srv
+        else:
+            _ensure_tick()
+            win.present()
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        GLib.idle_add(app.quit)
+
+    try:
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+    except Exception:
+        pass
+
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    finally:
+        if sock_server_ref[0] is not None:
+            sock_server_ref[0].stop()
+        telemetry_cache.stop()
+        if not daemon:
+            try:
+                if pid_file.is_file() and pid_file.read_text().strip() == str(os.getpid()):
+                    pid_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return 0
+
+
+def _self_test() -> int:
+    import cairo
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("PangoCairo", "1.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gtk4LayerShell
+
+    assert len(SPIRIT_FAIRIES) == 8
+    assert len(RADIAL_TIERS) == 6
+    expected_labels = ["Ask Aither", "Apps", "Files", "Media", "Decisions", "Settings"]
+    actual_labels = [t["label"] for t in RADIAL_TIERS]
+    assert actual_labels == expected_labels, f"wedge mismatch: {actual_labels} != {expected_labels}"
+    for t in RADIAL_TIERS:
+        assert len(t["children"]) >= 4, f"tier {t['id']} needs >=4 sub-petals"
+    # Verify cursor-centered clamping stays inside viewport
+    assert _clamp_center((50.0, 50.0), 1920.0, 1080.0, 220.0) == (220.0, 220.0)
+    assert _clamp_center((900.0, 500.0), 1920.0, 1080.0, 220.0) == (900.0, 500.0)
+    assert _clamp_center((1900.0, 1070.0), 1920.0, 1080.0, 220.0) == (1700.0, 860.0)
+    assert _clamp_center(None, 1920.0, 1080.0, 220.0) == (960.0, 540.0)
+    # Verify headless Cairo draw of arcs + fairies succeeds cleanly
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 640, 640)
+    cr = cairo.Context(surf)
+    cr.arc(320, 320, 62, 0, math.tau)
+    cr.fill()
+    assert Gtk4LayerShell is not None
+    total_sub = sum(len(t["children"]) for t in RADIAL_TIERS)
+    print(f"awnix-radial --self-test: PASS (6 cursor-centered wedges: {', '.join(actual_labels)}; 8 fairies; {total_sub} sub-petals; Gtk4LayerShell + Cairo verified)")
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    if "--self-test" in argv:
+        return _self_test()
+    daemon = "--daemon" in argv
+    tier = None
+    for i, a in enumerate(argv[1:], start=1):
+        if a == "--tier" and i + 1 < len(argv):
+            tier = argv[i + 1]
+    if daemon:
+        return _run_radial(initial_tier=tier, daemon=True)
+
+    # Fast <2ms client path when pre-warmed daemon is listening on Unix socket
+    if "--hide" in argv:
+        cmd = "hide"
+    elif "--show" in argv:
+        cmd = f"show {tier}" if tier else "show"
+    elif tier:
+        cmd = f"show {tier}"
+    else:
+        cmd = "toggle"
+
+    if _send_daemon_command(cmd):
+        return 0
+    if "--hide" in argv:
+        return 0
+    return _run_radial(initial_tier=tier, daemon=False)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

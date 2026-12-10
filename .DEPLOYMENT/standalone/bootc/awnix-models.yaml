@@ -31,6 +31,10 @@ sources:
     base: "https://huggingface.co/prism-ml/"
     # Public, no credential. The proven lane -- AitherVeil's own install-bonsai.sh has
     # fetched from here live.
+  huggingface_hub:
+    kind: direct
+    base: "https://huggingface.co/"
+    # Public Hugging Face root for non-prism-ml GGUF repos (e.g. unsloth/Qwen3.8-27B-GGUF).
   aitherkvcache:
     kind: github-release
     repo: "Aitherium/aitherkvcache"
@@ -188,6 +192,36 @@ models:
       fork (stock llama.cpp loads it and emits gibberish); every awnix inference layer
       pins one. PQ2_0 (7206 MB) is the faster CUDA format; this is the Vulkan/CPU one.
 
+  bonsai2.5-27b:
+    source: huggingface
+    path: "Ternary-Bonsai-2.5-27B-GGUF/resolve/main/Ternary-Bonsai-2.5-27B-PTQ1_0.gguf"
+    file: "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf"
+    min_engine: "prism-b12128"
+    size_mb: 5716
+    size_bytes: 5993834848
+    sha256: "929560ec9d37cf3cadd4b00cc87b51c570082a628dd830b4692dc0b2ed18dbbe"
+    quant: PTQ1_0
+    requires: prism-llama.cpp
+    note: >-
+      Bonsai 2.5 27B (1.76 bpw ternary, measured 5,993,834,848 bytes on Hugging Face).
+      Drop-in format compatible with the pinned PrismML llama.cpp build and awzeal CUDA;
+      fits 8 GB GPUs alongside mmproj Q8_0. Scored 0.9221 vs Bonsai 2's 0.9164 on our
+      65-item bench. Not on the default ladder until mirrored to weights.aitherium.com.
+
+  bonsai2.5-27b-pq2:
+    source: huggingface
+    path: "Ternary-Bonsai-2.5-27B-GGUF/resolve/main/Ternary-Bonsai-2.5-27B-PQ2_0.gguf"
+    file: "Ternary-Bonsai-2.5-27B-PQ2_0.gguf"
+    min_engine: "prism-b12128"
+    size_mb: 6917
+    size_bytes: 7253354848
+    sha256: "103a11c94324029d8bae3f8152f30bba414730064cfb77438f8589db72e1aa85"
+    quant: PQ2_0
+    requires: prism-llama.cpp
+    note: >-
+      Bonsai 2.5 27B PQ2_0 CUDA format (measured 7,253,354,848 bytes on Hugging Face).
+      Higher-precision CUDA quant for >=10 GB GPUs / unified memory boxes.
+
   # ── the fleet models: OPT-IN, never reached by the default ladder ─────────────────
   # Real, measured, and ours. Listed so a booted box can run what the fleet runs without
   # anyone re-deriving a URL -- not so a first boot pulls 20 GB unasked.
@@ -218,14 +252,58 @@ models:
     opt_in: true
     note: "Dense 12B."
 
-  qwen36-27b:
+  qwen38-27b:
     source: aitherkvcache
-    release: "fleet-qwen36-27b-q4"
-    file: "qwen36-27b-Q4_K_M.gguf"
-    parts: 5
-    size_mb: 9055
-    quant: Q4_K_M
+    release: "qwen38-27b-q4-v1"
+    file: "Qwen3.8-27B-UD-Q4_K_M.gguf"
+    parts: 9
+    size_mb: 15701
+    size_bytes: 16464259744
+    quant: UD-Q4_K_M
     opt_in: true
+    note: "Qwen 3.8 27B dense (UD-Q4_K_M, mirrored on Aitherium/aitherkvcache, 262K context)."
+
+  aitherbits-4b-v2:
+    source: aitherkvcache
+    release: "aitherbits-4b-v2-ptq1"
+    file: "AitherBits-4B-v2-Qwen35-PTQ1_0.gguf"
+    parts: 2
+    part_pad: 2
+    size_mb: 2452
+    size_bytes: 2571373856
+    sha256: "3b50ace7772c2f734a830ea460130c45f2d2ef26c703a49fd9d247cdfc6e5b48"
+    quant: PTQ1_0
+    requires: awzeal
+    opt_in: true
+    note: "AitherBits-4B v2 (2.39 GiB, Qwen3.5-4B clean-room KL-QAT, first-party aitherkvcache & weights.aitherium.com R2)."
+
+  aitherzeal-35b-v2-128e:
+    source: aitherkvcache
+    release: "aitherzeal-35b-v2-128e-ptq1-mote"
+    file: "AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf"
+    parts: 11
+    part_pad: 2
+    size_mb: 19060
+    size_bytes: 19985674272
+    sha256: "15c9ff240fca1ebaa101db0e1dd1c2770a4a30c1660be2b53095eda1d1391dcd"
+    quant: PTQ1_0
+    requires: awzeal
+    opt_in: true
+    note: "AitherZeal-35B v2 128E edge GPU MoTE for 8-16 GB laptops (5.49 GiB GPU weights + RAM PLE, 228/345 = 66.7%, first-party aitherkvcache)."
+
+  aitherzeal-35b-v2:
+    source: aitherkvcache
+    release: "aitherzeal-35b-v2-ptq1-mote"
+    file: "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf"
+    parts: 13
+    part_pad: 2
+    size_mb: 22460
+    size_bytes: 23550832512
+    sha256: "100ba4d5f1bcc919d419416a03ae137d26d902785e11f52207d28cbfbf97c637"
+    quant: PTQ1_0
+    requires: awzeal
+    opt_in: true
+    note: "AitherZeal-35B v2 256E prime flagship MoTE for >=24 GB GPUs & Spark (8.81 GiB GPU weights + RAM PLE, 250/345 = 73.2%, first-party aitherkvcache)."
 
   deepseek-v4-flash:
     source: aitherkvcache
@@ -239,3 +317,67 @@ models:
       Sharded 00001-of-00003 .. 00003-of-00003, and the middle shard is itself split
       into 12 parts. Large; measured 18.2 tok/s on the fleet and COMPUTE-bound rather
       than bandwidth-bound, so a small GPU does not rescue it.
+
+# ── default voice companions (STT + TTS for mouse-free agent OS control) ──────────
+# Tiny (~139 MB combined) and completely local so every awnix desktop can talk to
+# its local agent (Win/Cmd+V) with zero cloud dependency. Sizes measured via live
+# HTTP HEAD (2026-11-26) and pinned in awvoice/aither_voice_runtime.py.
+voice:
+  stt:
+    id: "whisper-base-en"
+    source: huggingface_hub
+    path: "ggerganov/whisper.cpp/resolve/main/ggml-base.en-q8_0.bin"
+    file: "ggml-base.en-q8_0.bin"
+    size_mb: 78
+    size_bytes: 81781811
+    quant: Q8_0
+    note: "Local Whisper base.en Q8_0 STT (~78 MB, <200ms latency on CPU or GPU)."
+
+  tts:
+    id: "aither-voice"
+    source: weights
+    path: "aither-voice-v1/aither-voice.onnx"
+    config_path: "aither-voice-v1/aither-voice.onnx.json"
+    file: "aither-voice.onnx"
+    config_file: "aither-voice.onnx.json"
+    size_mb: 61
+    size_bytes: 63511038
+    config_bytes: 7088
+    quant: ONNX
+    note: "Aither local Piper/VITS en-US TTS (MIT, ~61 MB, matches awvoice local:aither)."
+
+# ── default local image companion (Sana Sprint 0.6B, 1-step 1024px, port 8202) ───
+# Apache-2.0 checkpoint from Efficient-Large-Model; sizes measured via HTTP HEAD
+# (2026-11-26). Consumed by `adk image --backend sana` and `awnix-voice` ("draw ...").
+image:
+  sana:
+    id: "sana-sprint-0.6b"
+    source: huggingface_hub
+    repo: "Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers"
+    path: "Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers/resolve/main/transformer/diffusion_pytorch_model.safetensors"
+    vae_path: "Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers/resolve/main/vae/diffusion_pytorch_model.safetensors"
+    file: "sana-sprint-0.6b-transformer.safetensors"
+    vae_file: "sana-sprint-0.6b-vae.safetensors"
+    port: 8202
+    size_mb: 2323
+    size_bytes: 1187078584
+    vae_bytes: 1249044836
+    quant: BF16
+    note: "Sana Sprint 0.6B 1024px (1-step local image gen ~0.1s on GPU, port 8202)."
+
+# ── default vision projector companion (multimodal Bonsai 2.5 27B) ────────────────
+vision:
+  bonsai2.5-mmproj:
+    id: "bonsai2.5-27b-mmproj"
+    source: huggingface
+    path: "Ternary-Bonsai-2.5-27B-GGUF/resolve/main/Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf"
+    file: "Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf"
+    fallback_source: aitherkvcache
+    release: "bonsai25-v1"
+    size_mb: 600
+    size_bytes: 629246976
+    sha256: "6807ede61d570bb86ba34b756a0fa109edc33668604de867c6ea6d8f1d631903"
+    quant: Q8_0
+    note: "Bonsai 2.5 27B Qwen3-VL multimodal vision projector (Q8_0, 629,246,976 bytes)."
+
+

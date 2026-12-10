@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep the AitherOS _aither._tcp LAN beacon current
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=15min
+RandomizedDelaySec=20s
+Unit=aither-beacon-refresh.service
+
+[Install]
+WantedBy=timers.target

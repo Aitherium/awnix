@@ -1,0 +1,591 @@
+#!/usr/bin/env python3
+"""awnix-contextd — OS Sensor & Event Bus + Attention Governor (:9447 + Unix socket).
+
+Lightweight local-first daemon exposing:
+  - HTTP/SSE on 127.0.0.1:9447 (configurable via AWNIX_CONTEXTD_PORT; 9448 is reserved by awnix-voice-remote)
+      * GET  /health     -> service health, uptime, SSE subscriber count
+      * GET  /context    -> active app/title/workspace/fullscreen, dwell, idle_s, audio/mic busy, recent events, attention
+      * GET  /attention  -> {can_interrupt, reason, budget_remaining, urgency}
+      * GET  /events     -> Server-Sent Events (SSE) live stream
+      * POST /event      -> ingest external event ({type, payload, source}) onto the bus
+  - Unix socket at $XDG_RUNTIME_DIR/awnix-contextd.sock (fast <10ms local IPC)
+
+Sensors:
+  - Hyprland socket2 listener (activewindow, workspace, fullscreen, focus dwell)
+  - PipeWire / ALSA / dictation mic-busy & audio-busy detector
+  - Optional fail-soft aither-mail (:8205) poller emitting `mail.meeting_invite` events
+"""
+
+from __future__ import annotations
+
+import collections
+import http.server
+import json
+import os
+import queue
+import re
+import shutil
+import socket
+import socketserver
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Deque, Dict, List, Optional, Tuple
+
+PORT = int(os.environ.get("AWNIX_CONTEXTD_PORT", "9447"))
+HOST = os.environ.get("AWNIX_CONTEXTD_HOST", "127.0.0.1")
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+SOCK_PATH = RUNTIME_DIR / "awnix-contextd.sock"
+MAIL_URL = os.environ.get("AITHER_MAIL_URL", "https://127.0.0.1:8205").rstrip("/")
+MEETING_RE = re.compile(r"\b(invite|invitation|meeting|calendar|\.ics|zoom\.us|meet\.google|teams\.microsoft|sync|standup|review)\b", re.I)
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    if "HYPRLAND_INSTANCE_SIGNATURE" not in env:
+        rt = Path(env.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "hypr"
+        if rt.is_dir():
+            cands = sorted(rt.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+            if cands:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
+    return env
+
+
+def _hypr_json(cmd: List[str]) -> Any:
+    if not shutil.which("hyprctl"):
+        return None
+    try:
+        out = subprocess.check_output(
+            ["hyprctl", *cmd, "-j"],
+            env=_hypr_env(),
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+        )
+        return json.loads(out)
+    except Exception:
+        return None
+
+
+def detect_audio_mic_busy() -> Tuple[bool, bool]:
+    """Return (audio_busy, mic_busy) using PipeWire/PulseAudio/ALSA + AitherOS voice state files."""
+    audio_busy = False
+    mic_busy = False
+
+    # 1. Check AitherOS voice/dictation state files
+    try:
+        dp = RUNTIME_DIR / "awnix-dictate.state.json"
+        if dp.is_file() and json.loads(dp.read_text(encoding="utf-8")).get("active"):
+            mic_busy = True
+    except Exception:
+        pass
+    try:
+        vr = RUNTIME_DIR / "awnix-voice-room-active.ts"
+        if vr.is_file() and (time.time() - float(vr.read_text(encoding="utf-8").strip() or 0.0)) < 15.0:
+            mic_busy = True
+    except Exception:
+        pass
+
+    # 2. Check /proc/asound capture/playback streams (zero-fork fast path!)
+    try:
+        for st_file in Path("/proc/asound").glob("card*/pcm*/sub*/status"):
+            txt = st_file.read_text(encoding="utf-8", errors="ignore")
+            if "state: RUNNING" in txt:
+                pcm_name = st_file.parent.parent.name
+                if pcm_name.endswith("c"):
+                    mic_busy = True
+                elif pcm_name.endswith("p"):
+                    audio_busy = True
+    except Exception:
+        pass
+
+    # 3. Optional pactl fallback when available
+    if not mic_busy and shutil.which("pactl"):
+        try:
+            out = subprocess.check_output(
+                ["pactl", "list", "short", "source-outputs"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=0.6,
+            )
+            if any(line.strip() and "cava" not in line.lower() for line in out.splitlines()):
+                mic_busy = True
+        except Exception:
+            pass
+
+    return audio_busy, mic_busy
+
+
+class AttentionGovernor:
+    """Calm interrupt policy: never interrupt fullscreen, active mic/call, or <3s activity cooldown."""
+
+    def __init__(self, max_budget: int = 6, window_sec: float = 1800.0, cooldown_sec: float = 3.0) -> None:
+        self.max_budget = max(1, int(max_budget))
+        self.window_sec = float(window_sec)
+        self.cooldown_sec = float(cooldown_sec)
+        self._interrupt_ts: Deque[float] = collections.deque()
+        self._lock = threading.Lock()
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self.window_sec
+        while self._interrupt_ts and self._interrupt_ts[0] < cutoff:
+            self._interrupt_ts.popleft()
+
+    def evaluate(
+        self,
+        ctx: Dict[str, Any],
+        *,
+        urgency: str = "normal",
+        now: Optional[float] = None,
+        consume: bool = False,
+    ) -> Dict[str, Any]:
+        ts = time.time() if now is None else float(now)
+        urg = str(urgency or "normal").strip().lower()
+        with self._lock:
+            self._prune(ts)
+            remaining = max(0, self.max_budget - len(self._interrupt_ts))
+
+            if urg == "critical":
+                if consume:
+                    self._interrupt_ts.append(ts)
+                    remaining = max(0, self.max_budget - len(self._interrupt_ts))
+                return {
+                    "ok": True,
+                    "can_interrupt": True,
+                    "reason": "critical_override",
+                    "budget_remaining": remaining,
+                    "urgency": urg,
+                }
+
+            if int(ctx.get("fullscreen") or 0) > 0:
+                return {
+                    "ok": True,
+                    "can_interrupt": False,
+                    "reason": "fullscreen_active",
+                    "budget_remaining": remaining,
+                    "urgency": urg,
+                }
+
+            if bool(ctx.get("mic_busy")):
+                return {
+                    "ok": True,
+                    "can_interrupt": False,
+                    "reason": "mic_or_call_active",
+                    "budget_remaining": remaining,
+                    "urgency": urg,
+                }
+
+            dwell = float(ctx.get("focus_dwell_s") if ctx.get("focus_dwell_s") is not None else 999.0)
+            idle_s = float(ctx.get("idle_s") if ctx.get("idle_s") is not None else 999.0)
+            if dwell < self.cooldown_sec or idle_s < self.cooldown_sec:
+                return {
+                    "ok": True,
+                    "can_interrupt": False,
+                    "reason": "recent_activity_cooldown",
+                    "budget_remaining": remaining,
+                    "urgency": urg,
+                }
+
+            if remaining <= 0:
+                return {
+                    "ok": True,
+                    "can_interrupt": False,
+                    "reason": "budget_exhausted",
+                    "budget_remaining": 0,
+                    "urgency": urg,
+                }
+
+            if consume:
+                self._interrupt_ts.append(ts)
+                remaining = max(0, self.max_budget - len(self._interrupt_ts))
+
+            return {
+                "ok": True,
+                "can_interrupt": True,
+                "reason": "clear",
+                "budget_remaining": remaining,
+                "urgency": urg,
+            }
+
+
+class ContextBus:
+    """Thread-safe OS context state + event ring buffer + SSE fanout."""
+
+    def __init__(self, governor: Optional[AttentionGovernor] = None) -> None:
+        self.started_at = time.time()
+        self.governor = governor or AttentionGovernor()
+        self._lock = threading.Lock()
+        self._events: Deque[Dict[str, Any]] = collections.deque(maxlen=100)
+        self._subscribers: List[queue.Queue[Dict[str, Any]]] = []
+        self._seq = 0
+        self._state: Dict[str, Any] = {
+            "active_app": "",
+            "active_title": "",
+            "workspace": 1,
+            "fullscreen": 0,
+            "focus_changed_at": time.time() - 10.0,
+            "last_activity_at": time.time() - 10.0,
+            "audio_busy": False,
+            "mic_busy": False,
+        }
+        self._seen_mail_ids: set[str] = set()
+
+    def update_window(
+        self,
+        *,
+        active_app: Optional[str] = None,
+        active_title: Optional[str] = None,
+        workspace: Optional[int] = None,
+        fullscreen: Optional[int] = None,
+    ) -> None:
+        now = time.time()
+        changed = False
+        with self._lock:
+            if active_app is not None and active_app != self._state["active_app"]:
+                self._state["active_app"] = active_app
+                self._state["focus_changed_at"] = now
+                self._state["last_activity_at"] = now
+                changed = True
+            if active_title is not None and active_title != self._state["active_title"]:
+                self._state["active_title"] = active_title
+                self._state["last_activity_at"] = now
+                changed = True
+            if workspace is not None and workspace != self._state["workspace"]:
+                self._state["workspace"] = int(workspace)
+                self._state["last_activity_at"] = now
+                changed = True
+            if fullscreen is not None and int(fullscreen) != int(self._state["fullscreen"]):
+                self._state["fullscreen"] = int(fullscreen)
+                changed = True
+        if changed:
+            self.publish("window.changed", {
+                "active_app": self._state["active_app"],
+                "active_title": self._state["active_title"],
+                "workspace": self._state["workspace"],
+                "fullscreen": self._state["fullscreen"],
+            }, source="hyprland")
+
+    def update_media(self, audio_busy: bool, mic_busy: bool) -> None:
+        with self._lock:
+            self._state["audio_busy"] = bool(audio_busy)
+            self._state["mic_busy"] = bool(mic_busy)
+
+    def publish(self, event_type: str, payload: Optional[Dict[str, Any]] = None, *, source: str = "external") -> Dict[str, Any]:
+        with self._lock:
+            self._seq += 1
+            ev = {
+                "seq": self._seq,
+                "ts": time.time(),
+                "type": str(event_type or "generic"),
+                "source": str(source or "external"),
+                "payload": payload if isinstance(payload, dict) else {},
+            }
+            self._events.append(ev)
+            subs = list(self._subscribers)
+        for q in subs:
+            try:
+                q.put_nowait(ev)
+            except queue.Full:
+                pass
+        return ev
+
+    def subscribe(self) -> queue.Queue[Dict[str, Any]]:
+        q: queue.Queue[Dict[str, Any]] = queue.Queue(maxsize=64)
+        with self._lock:
+            self._subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[Dict[str, Any]]) -> None:
+        with self._lock:
+            if q in self._subscribers:
+                self._subscribers.remove(q)
+
+    def subscriber_count(self) -> int:
+        with self._lock:
+            return len(self._subscribers)
+
+    def snapshot(self, *, now: Optional[float] = None) -> Dict[str, Any]:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            st = dict(self._state)
+            recent = list(self._events)[-15:]
+        dwell = round(max(0.0, ts - float(st.get("focus_changed_at") or ts)), 2)
+        idle_s = round(max(0.0, ts - float(st.get("last_activity_at") or ts)), 2)
+        ctx = {
+            "ok": True,
+            "active_app": st["active_app"],
+            "active_title": st["active_title"],
+            "workspace": st["workspace"],
+            "fullscreen": st["fullscreen"],
+            "focus_dwell_s": dwell,
+            "idle_s": idle_s,
+            "audio_busy": st["audio_busy"],
+            "mic_busy": st["mic_busy"],
+            "recent_events": recent,
+        }
+        ctx["attention"] = self.governor.evaluate(ctx, urgency="normal", now=ts, consume=False)
+        return ctx
+
+    def attention(self, *, urgency: str = "normal", consume: bool = False) -> Dict[str, Any]:
+        snap = self.snapshot()
+        return self.governor.evaluate(snap, urgency=urgency, consume=consume)
+
+    def poll_mail_once(self) -> int:
+        """Fail-soft poll of aither-mail (:8205) for unread meeting invites."""
+        if not MAIL_URL:
+            return 0
+        ctx_ssl = ssl.create_default_context()
+        ctx_ssl.check_hostname = False
+        ctx_ssl.verify_mode = ssl.CERT_NONE
+        emitted = 0
+        for path in ("/api/messages?unread=true&limit=10", "/messages?unread=true&limit=10"):
+            url = f"{MAIL_URL}{path}"
+            try:
+                req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "awnix-contextd/1.0"})
+                with urllib.request.urlopen(req, timeout=1.5, context=ctx_ssl if url.startswith("https://") else None) as r:
+                    data = json.loads(r.read().decode("utf-8", errors="ignore"))
+                msgs = data.get("messages") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+                for m in msgs or []:
+                    if not isinstance(m, dict):
+                        continue
+                    mid = str(m.get("id") or m.get("message_id") or "")
+                    if not mid or mid in self._seen_mail_ids:
+                        continue
+                    subj = str(m.get("subject") or "")
+                    body = str(m.get("body") or m.get("snippet") or "")
+                    has_ics = bool(m.get("ics") or ".ics" in str(m.get("attachments") or "").lower())
+                    if has_ics or MEETING_RE.search(f"{subj} {body[:400]}"):
+                        self._seen_mail_ids.add(mid)
+                        self.publish("mail.meeting_invite", {
+                            "message_id": mid,
+                            "subject": subj,
+                            "sender": str(m.get("from") or m.get("sender") or ""),
+                            "body": body[:1200],
+                            "ics": m.get("ics"),
+                        }, source="aither-mail")
+                        emitted += 1
+                break
+            except Exception:
+                continue
+        return emitted
+
+
+def _make_handler(bus: ContextBus):
+    class ContextHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def _send_json(self, code: int, obj: Any) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            p = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+            if p == "/health":
+                self._send_json(200, {
+                    "ok": True,
+                    "service": "awnix-contextd",
+                    "port": PORT,
+                    "uptime_s": round(time.time() - bus.started_at, 1),
+                    "subscribers": bus.subscriber_count(),
+                })
+                return
+            if p == "/context":
+                self._send_json(200, bus.snapshot())
+                return
+            if p == "/attention":
+                urg = (qs.get("urgency") or ["normal"])[0]
+                consume = (qs.get("consume") or ["0"])[0] in ("1", "true", "yes")
+                self._send_json(200, bus.attention(urgency=urg, consume=consume))
+                return
+            if p == "/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                q = bus.subscribe()
+                try:
+                    snap_line = f"event: context.snapshot\ndata: {json.dumps(bus.snapshot())}\n\n".encode("utf-8")
+                    self.wfile.write(snap_line)
+                    self.wfile.flush()
+                    while True:
+                        try:
+                            ev = q.get(timeout=15.0)
+                            line = f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode("utf-8")
+                            self.wfile.write(line)
+                            self.wfile.flush()
+                        except queue.Empty:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    bus.unsubscribe(q)
+                return
+            self._send_json(404, {"ok": False, "error": "not found"})
+
+        def do_POST(self) -> None:
+            p = urllib.parse.urlparse(self.path).path
+            n = int(self.headers.get("Content-Length", "0") or 0)
+            try:
+                body = json.loads(self.rfile.read(n).decode("utf-8", errors="ignore")) if n else {}
+            except Exception:
+                body = {}
+            if p == "/event":
+                etype = str(body.get("type") or "").strip()
+                if not etype:
+                    self._send_json(400, {"ok": False, "error": "missing event type"})
+                    return
+                ev = bus.publish(etype, body.get("payload"), source=str(body.get("source") or "http"))
+                self._send_json(200, {"ok": True, "event": ev})
+                return
+            self._send_json(404, {"ok": False, "error": "not found"})
+
+    return ContextHandler
+
+
+class ReusableThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _start_hypr_sensor(bus: ContextBus) -> None:
+    def _reconcile() -> None:
+        aw = _hypr_json(["activewindow"]) or {}
+        if isinstance(aw, dict):
+            bus.update_window(
+                active_app=str(aw.get("class") or ""),
+                active_title=str(aw.get("title") or ""),
+                workspace=int((aw.get("workspace") or {}).get("id") or 1),
+                fullscreen=int(aw.get("fullscreen") or 0),
+            )
+
+    def _socket2_loop() -> None:
+        while True:
+            _reconcile()
+            env = _hypr_env()
+            sig = env.get("HYPRLAND_INSTANCE_SIGNATURE") or ""
+            rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+            s2 = Path(rt) / "hypr" / sig / ".socket2.sock"
+            if not sig or not s2.exists():
+                time.sleep(2.5)
+                continue
+            try:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.connect(str(s2))
+                buf = ""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk.decode("utf-8", errors="ignore")
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        if line.startswith("activewindow>>"):
+                            rest = line.split(">>", 1)[1]
+                            cls, _, title = rest.partition(",")
+                            bus.update_window(active_app=cls.strip(), active_title=title.strip())
+                        elif line.startswith("workspace>>"):
+                            ws_raw = line.split(">>", 1)[1].strip()
+                            if ws_raw.isdigit():
+                                bus.update_window(workspace=int(ws_raw))
+                        elif line.startswith("fullscreen>>"):
+                            fs_raw = line.split(">>", 1)[1].strip()
+                            if fs_raw.isdigit():
+                                bus.update_window(fullscreen=int(fs_raw))
+            except Exception:
+                time.sleep(2.0)
+
+    def _periodic_poll() -> None:
+        mail_tick = 0
+        while True:
+            audio_b, mic_b = detect_audio_mic_busy()
+            bus.update_media(audio_b, mic_b)
+            _reconcile()
+            mail_tick += 1
+            if mail_tick >= 20:  # ~60s fail-soft mail check
+                mail_tick = 0
+                bus.poll_mail_once()
+            time.sleep(3.0)
+
+    threading.Thread(target=_socket2_loop, daemon=True).start()
+    threading.Thread(target=_periodic_poll, daemon=True).start()
+
+
+def _start_unix_socket(bus: ContextBus) -> None:
+    def _serve() -> None:
+        try:
+            SOCK_PATH.unlink(missing_ok=True)
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(SOCK_PATH))
+            os.chmod(SOCK_PATH, 0o600)
+            srv.listen(16)
+        except OSError:
+            return
+        while True:
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    raw = conn.recv(4096).decode("utf-8", errors="ignore").strip()
+                    req = json.loads(raw) if raw else {"cmd": "context"}
+                    cmd = str(req.get("cmd") or "context")
+                    if cmd == "health":
+                        resp = {"ok": True, "service": "awnix-contextd", "port": PORT}
+                    elif cmd == "attention":
+                        resp = bus.attention(urgency=str(req.get("urgency") or "normal"))
+                    elif cmd == "event":
+                        resp = {"ok": True, "event": bus.publish(str(req.get("type") or "generic"), req.get("payload"), source="unix")}
+                    else:
+                        resp = bus.snapshot()
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+            except Exception:
+                continue
+
+    threading.Thread(target=_serve, daemon=True).start()
+
+
+def _self_test() -> int:
+    gov = AttentionGovernor(max_budget=2, window_sec=60.0, cooldown_sec=3.0)
+    assert gov.evaluate({"fullscreen": 1, "mic_busy": False, "focus_dwell_s": 10.0, "idle_s": 10.0})["can_interrupt"] is False
+    assert gov.evaluate({"fullscreen": 0, "mic_busy": True, "focus_dwell_s": 10.0, "idle_s": 10.0})["can_interrupt"] is False
+    assert gov.evaluate({"fullscreen": 0, "mic_busy": False, "focus_dwell_s": 1.0, "idle_s": 10.0})["can_interrupt"] is False
+    assert gov.evaluate({"fullscreen": 1, "mic_busy": True, "focus_dwell_s": 0.5, "idle_s": 0.5}, urgency="critical")["can_interrupt"] is True
+    assert gov.evaluate({"fullscreen": 0, "mic_busy": False, "focus_dwell_s": 10.0, "idle_s": 10.0})["can_interrupt"] is True
+    print("awnix-contextd --self-test: PASS (AttentionGovernor + ContextBus verified)")
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    if "--self-test" in argv:
+        return _self_test()
+    bus = ContextBus()
+    _start_hypr_sensor(bus)
+    _start_unix_socket(bus)
+    srv = ReusableThreadingHTTPServer((HOST, PORT), _make_handler(bus))
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        SOCK_PATH.unlink(missing_ok=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

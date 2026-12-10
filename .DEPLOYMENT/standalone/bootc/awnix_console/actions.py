@@ -21,12 +21,16 @@ here is listed by the owning CLI's `--list-verbs`.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+log = logging.getLogger("awnix_console.actions")
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 # A mesh enroll token (awnix-mesh join): opaque, bounded, and passed on STDIN (`join -`),
@@ -37,6 +41,10 @@ MESH_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]{16,4096}$")
 MEDIA_ROOTS = ("/run/media/", "/var/mnt/", "/media/")
 MEDIA_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+-]{1,1024}$")
 LICENSE_RE = re.compile(r"^AITHER1\.[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]+={0,2}$")
+TZ_RE = re.compile(r"^[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+){0,2}$")
+VOICE_ID_RE = re.compile(r"^[A-Za-z0-9:._-]{1,96}$")
+DISPLAY_MONITOR_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+DISPLAY_MODE_RE = re.compile(r"^(?:preferred|\d{3,5}x\d{3,5}(?:@\d+(?:\.\d+)?)?)$")
 MAX_LICENSE = 16 * 1024
 TAIL = 4000
 
@@ -80,6 +88,41 @@ ACTIONS: Dict[str, Dict[str, Any]] = {
                             "timeout": 300},
     "update-offline-stage": {"argv": ["awnix-offline-update", "stage", "{bundle}", "--json"],
                              "params": {"bundle": ("media-path",)}, "timeout": 1800},
+    # desktop UX & local AI settings (awnix-hypr)
+    "desktop-scroll": {"argv": ["awnix-scroll", "set", "{mode}", "--json"],
+                       "params": {"mode": ("enum", ("traditional", "natural"))}},
+    "desktop-timezone": {"argv": ["awnix-timezone", "set", "{timezone}"],
+                         "params": {"timezone": ("timezone",)}},
+    "desktop-voice": {"argv": ["awnix-voice-ctl", "set", "--voice", "{voice}", "--user", "--json"],
+                      "params": {"voice": ("voice",)}},
+    "desktop-voice-speed": {
+        "argv": ["awnix-voice-ctl", "set", "--speed", "{speed}", "--user", "--json"],
+        "params": {"speed": ("float-range", 0.5, 2.0)},
+    },
+    "desktop-voice-exaggeration": {
+        "argv": [
+            "awnix-voice-ctl", "set", "--exaggeration", "{exaggeration}", "--user", "--json",
+        ],
+        "params": {"exaggeration": ("float-range", 0.0, 1.0)},
+    },
+    "desktop-posture": {
+        "argv": ["awnix-posture", "apply", "{posture}", "--json"],
+        "params": {
+            "posture": ("enum", ("dual-spirit", "fleet-multi", "heavy-moe", "creator", "quiet")),
+        },
+    },
+    "desktop-display": {
+        "argv": [
+            "awnix-display", "set", "--monitor", "{monitor}", "--mode", "{mode}",
+            "--scale", "{scale}", "--text-scale", "{text_scale}", "--json",
+        ],
+        "params": {
+            "monitor": ("display-monitor",),
+            "mode": ("display-mode",),
+            "scale": ("float-range", 0.75, 3.0),
+            "text_scale": ("float-range", 0.75, 2.5),
+        },
+    },
 }
 
 # GET /api/appliance/<section> -> the owning CLI's --json status.
@@ -181,6 +224,42 @@ def validate(verb: str, body: Dict[str, Any], lock_path: str) -> Dict[str, str]:
             if not LICENSE_RE.match(val.strip()):
                 raise RefusalError(422, "not an AITHER1.<payload>.<signature> license envelope")
             val = val.strip()
+        elif kind[0] == "timezone":
+            tz = val.strip()
+            if not tz or ".." in tz or not TZ_RE.match(tz):
+                raise RefusalError(422, f"'{name}' is not a valid IANA timezone")
+            try:
+                from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+                ZoneInfo(tz)
+            except ZoneInfoNotFoundError:
+                raise RefusalError(422, f"'{name}' is not a known IANA timezone")
+            except ImportError as exc:
+                log.debug("zoneinfo unavailable, skipping IANA lookup: %s", exc)
+            val = tz
+        elif kind[0] == "voice":
+            v = val.strip()
+            if not v or not VOICE_ID_RE.match(v) or v.lower().endswith("neural"):
+                raise RefusalError(422, f"'{name}' is not a valid Aither/local voice id")
+            val = v
+        elif kind[0] == "display-monitor":
+            mon = val.strip()
+            if not mon or not DISPLAY_MONITOR_RE.match(mon):
+                raise RefusalError(422, f"'{name}' is not a valid display monitor name")
+            val = mon
+        elif kind[0] == "display-mode":
+            md = val.strip()
+            if not md or not DISPLAY_MODE_RE.match(md):
+                raise RefusalError(422, f"'{name}' is not a valid display mode")
+            val = md
+        elif kind[0] == "float-range":
+            lo, hi = float(kind[1]), float(kind[2])
+            try:
+                num = float(val.strip())
+            except ValueError:
+                raise RefusalError(422, f"'{name}' must be a number between {lo} and {hi}")
+            if not (lo <= num <= hi) or num != num:
+                raise RefusalError(422, f"'{name}' must be between {lo} and {hi}")
+            val = str(round(num, 3))
         out[name] = val
     return out
 
@@ -210,14 +289,92 @@ def envelope(verb: str, http: int, state: str, *, exit_code: Optional[int] = Non
     return http, body
 
 
+def desktop_user_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Populate desktop user HOME/XDG/Hyprland env when invoked with AWNIX_CONSOLE_DESKTOP_USER."""
+    merged = dict(extra or {})
+    desk_user = (
+        merged.get("AWNIX_CONSOLE_DESKTOP_USER")
+        or os.environ.get("AWNIX_CONSOLE_DESKTOP_USER")
+        or ""
+    ).strip()
+    uid: Optional[int] = None
+    home: Optional[Path] = None
+    explicit_home = (merged.get("AWNIX_CONSOLE_DESKTOP_HOME") or "").strip()
+    if explicit_home:
+        home = Path(explicit_home)
+    if desk_user and os.name != "nt":
+        try:
+            import pwd  # noqa: PLC0415
+            pw = pwd.getpwnam(desk_user)
+            uid = int(pw.pw_uid)
+            if home is None:
+                home = Path(pw.pw_dir)
+        except (ImportError, KeyError):
+            if home is None and Path(f"/home/{desk_user}").is_dir():
+                home = Path(f"/home/{desk_user}")
+    if home is not None:
+        merged["HOME"] = str(home)
+        merged["XDG_CONFIG_HOME"] = str(home / ".config")
+        merged["XDG_DATA_HOME"] = str(home / ".local" / "share")
+    rt_raw = (merged.get("XDG_RUNTIME_DIR") or "").strip()
+    if not rt_raw and uid is not None and Path(f"/run/user/{uid}").is_dir():
+        rt_raw = f"/run/user/{uid}"
+        merged["XDG_RUNTIME_DIR"] = rt_raw
+    if rt_raw:
+        rt_path = Path(rt_raw)
+        if not merged.get("DBUS_SESSION_BUS_ADDRESS") and (rt_path / "bus").exists():
+            merged["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={rt_path / 'bus'}"
+        if not merged.get("WAYLAND_DISPLAY"):
+            try:
+                wlist = sorted(
+                    (p for p in rt_path.glob("wayland-*") if not p.name.endswith(".lock")),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                if wlist:
+                    merged["WAYLAND_DISPLAY"] = wlist[0].name
+            except OSError as exc:
+                log.debug("wayland socket scan failed in %s: %s", rt_path, exc)
+        if not merged.get("HYPRLAND_INSTANCE_SIGNATURE") and (rt_path / "hypr").is_dir():
+            try:
+                hlist = sorted(
+                    (
+                        p
+                        for p in (rt_path / "hypr").iterdir()
+                        if p.is_dir() and (p / ".socket.sock").exists()
+                    ),
+                    key=lambda p: (p / ".socket.sock").stat().st_mtime,
+                    reverse=True,
+                )
+                if not hlist:
+                    hlist = sorted(
+                        (p for p in (rt_path / "hypr").iterdir() if p.is_dir()),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                if hlist:
+                    merged["HYPRLAND_INSTANCE_SIGNATURE"] = hlist[0].name
+            except OSError as exc:
+                log.debug("hyprland socket scan failed in %s: %s", rt_path, exc)
+    return merged
+
+
 def run_argv(verb: str, argv: List[str], dirs: List[str], *, stdin: Optional[str] = None,
              timeout: int = 60, detached: bool = False,
-             extra_env: Optional[Dict[str, str]] = None) -> Tuple[int, Dict[str, Any]]:
+             extra_env: Optional[Dict[str, str]] = None,
+             user_ids: Optional[Tuple[int, int]] = None) -> Tuple[int, Dict[str, Any]]:
     prefix = resolve_tool(argv[0], dirs)
     if prefix is None:
         return envelope(verb, 501, "unavailable", detail=f"{argv[0]} is not installed",
                         available=False)
     cmd = prefix + argv[1:]
+    if user_ids is not None and os.name != "nt" and os.geteuid() == 0:
+        sp = resolve_tool("setpriv", ["/usr/bin", "/bin"] + dirs)
+        if sp is None:
+            return envelope(verb, 501, "unavailable", detail="setpriv is not available",
+                            available=False)
+        uid, gid = user_ids
+        cmd = sp + [f"--reuid={uid}", f"--regid={gid}", "--clear-groups"] + cmd
     if detached:
         sr = resolve_tool("systemd-run", dirs + ["/usr/bin", "/bin"])
         if sr is None:
@@ -269,7 +426,8 @@ def run_argv(verb: str, argv: List[str], dirs: List[str], *, stdin: Optional[str
 
 
 def run_action(verb: str, body: Dict[str, Any], *, dirs: List[str], lock_path: str,
-               extra_env: Optional[Dict[str, str]] = None) -> Tuple[int, Dict[str, Any]]:
+               extra_env: Optional[Dict[str, str]] = None,
+               user_ids: Optional[Tuple[int, int]] = None) -> Tuple[int, Dict[str, Any]]:
     if verb not in ACTIONS:
         return envelope(verb, 404, "error", detail="unknown action")
     spec = ACTIONS[verb]
@@ -285,8 +443,10 @@ def run_action(verb: str, body: Dict[str, Any], *, dirs: List[str], lock_path: s
         else:
             argv.append(el)
     stdin = vals.get(spec["stdin"]) + "\n" if spec.get("stdin") else None
+    is_desktop = verb.startswith("desktop-") and verb != "desktop-timezone"
+    eff_env = desktop_user_env(extra_env) if is_desktop else extra_env
     return run_argv(verb, argv, dirs, stdin=stdin, timeout=int(spec.get("timeout", 60)),
-                    detached=bool(spec.get("detached")), extra_env=extra_env)
+                    detached=bool(spec.get("detached")), extra_env=eff_env, user_ids=user_ids)
 
 
 def run_read(section: str, *, dirs: List[str],

@@ -67,6 +67,8 @@ class Settings:
     # The awnix desktop: style the page with the CONNECTING user's awnix-theme tokens
     # (usertheme.py). Off everywhere else; console.d/desktop.conf turns it on.
     user_theme: bool = False
+    # Test-only override for desktop user HOME in --self-test (None in production).
+    desktop_home: Optional[str] = None
     # Extra environment handed to child CLIs (tests only; production is scrubbed).
     child_env: Dict[str, str] = dataclasses.field(default_factory=dict)
 

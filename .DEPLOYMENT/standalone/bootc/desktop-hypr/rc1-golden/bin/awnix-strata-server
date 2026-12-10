@@ -1,0 +1,1580 @@
+#!/usr/bin/env python3
+"""
+awnix-strata-server — Obsidian-dark AitherStrata Mesh File Manager (:9445)
+Replaces bright-white Thunar with a fast, local + AitherMesh-connected file manager:
+  - Local filesystem browser (Grid thumbnails & List view, search, sort, hidden toggle)
+  - Live inline previews (Images, HTML5 Video/Audio with Range streaming, Code/Text)
+  - Safe file ops: New Folder, Rename, Duplicate, Trash (gio trash), Open (xdg-open), Terminal Here, Copy Image/Path (wl-copy)
+  - Real AitherMesh Peer Integration: live tailscale status + TCP port probes (:22, :443, :8001, :8310),
+    real Taildrop transfer (`tailscale file cp`) to any peer, real Strata Inbox pull (`tailscale file get`),
+    and remote peer listing via SSH when authorized
+  - 1-click handoff to Aither & Iris Live Media Director (`awnix-media-director`) and AitherStrata Cloud
+"""
+
+from __future__ import annotations
+
+import datetime
+import html
+import http.server
+import json
+import mimetypes
+import os
+import pathlib
+import shutil
+import socket
+import socketserver
+import stat
+import subprocess
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+HOST = "127.0.0.1"
+PORT = int(os.environ.get("AWNIX_STRATA_PORT", "9445"))
+HOME = Path.home()
+INBOX_DIR = HOME / "Downloads" / "StrataInbox"
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".avif"}
+VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"}
+AUDIO_EXTS = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".opus"}
+TEXT_EXTS = {
+    ".txt", ".md", ".py", ".js", ".ts", ".tsx", ".jsx", ".json", ".jsonc",
+    ".yaml", ".yml", ".toml", ".ini", ".conf", ".cfg", ".sh", ".bash", ".zsh",
+    ".css", ".html", ".htm", ".xml", ".csv", ".log", ".rs", ".go", ".c", ".h",
+    ".cpp", ".hpp", ".sql", ".env", ".service", ".timer", ".desktop",
+}
+
+
+def _human_size(n: int) -> str:
+    if n < 0:
+        return "—"
+    units = ["B", "KB", "MB", "GB", "TB"]
+    v = float(n)
+    for u in units:
+        if v < 1024.0 or u == units[-1]:
+            return f"{v:.0f} {u}" if u == "B" else f"{v:.1f} {u}"
+        v /= 1024.0
+    return f"{n} B"
+
+
+def _file_kind(p: Path, is_dir: bool) -> str:
+    if is_dir:
+        return "dir"
+    ext = p.suffix.lower()
+    if ext in IMAGE_EXTS:
+        return "image"
+    if ext in VIDEO_EXTS:
+        return "video"
+    if ext in AUDIO_EXTS:
+        return "audio"
+    if ext in TEXT_EXTS:
+        return "text"
+    return "file"
+
+
+def _safe_path(raw: Optional[str]) -> Path:
+    if not raw:
+        return HOME
+    try:
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            p = HOME / p
+        return p.resolve(strict=False)
+    except Exception:
+        return HOME
+
+
+def _tcp_open(ip: str, port: int, timeout: float = 0.45) -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((ip, port))
+        return True
+    except Exception:
+        return False
+    finally:
+        s.close()
+
+
+_MESH_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+_MESH_LOCK = threading.Lock()
+
+
+def get_mesh_peers(force: bool = False) -> Dict[str, Any]:
+    now = time.time()
+    with _MESH_LOCK:
+        if not force and _MESH_CACHE["data"] is not None and (now - _MESH_CACHE["ts"]) < 12.0:
+            return _MESH_CACHE["data"]
+
+    peers: List[Dict[str, Any]] = []
+    self_info: Dict[str, Any] = {"hostname": socket.gethostname(), "ip": "127.0.0.1", "os": "linux"}
+    try:
+        raw = subprocess.check_output(["tailscale", "status", "--json"], timeout=4, text=True)
+        st = json.loads(raw)
+        me = st.get("Self") or {}
+        me_ips = me.get("TailscaleIPs") or []
+        self_info = {
+            "hostname": me.get("HostName") or socket.gethostname(),
+            "dns": (me.get("DNSName") or "").rstrip("."),
+            "ip": me_ips[0] if me_ips else "127.0.0.1",
+            "os": me.get("OS") or "linux",
+            "online": True,
+            "self": True,
+        }
+        peer_map = st.get("Peer") or {}
+        for _, p in peer_map.items():
+            ips = p.get("TailscaleIPs") or []
+            ip = ips[0] if ips else ""
+            if not ip:
+                continue
+            ports = []
+            for pt in (22, 443, 8001, 8310, 9445):
+                if _tcp_open(ip, pt, 0.35):
+                    ports.append(pt)
+            peers.append({
+                "hostname": p.get("HostName") or ip,
+                "dns": (p.get("DNSName") or "").rstrip("."),
+                "ip": ip,
+                "os": p.get("OS") or "",
+                "tailscale_online": bool(p.get("Online")),
+                "live": bool(ports) or bool(p.get("Online")),
+                "ports": ports,
+                "cur_addr": p.get("CurAddr") or "",
+                "tx": int(p.get("TxBytes") or 0),
+                "rx": int(p.get("RxBytes") or 0),
+            })
+        peers.sort(key=lambda x: (not x["live"], x["hostname"]))
+    except Exception as exc:
+        self_info["error"] = str(exc)
+
+    # Disk stats
+    try:
+        du = shutil.disk_usage(str(HOME))
+        disk = {
+            "total": du.total,
+            "used": du.used,
+            "free": du.free,
+            "pct": round((du.used / du.total) * 100, 1) if du.total else 0.0,
+            "total_h": _human_size(du.total),
+            "used_h": _human_size(du.used),
+            "free_h": _human_size(du.free),
+        }
+    except Exception:
+        disk = {"pct": 0, "used_h": "?", "total_h": "?", "free_h": "?"}
+
+    INBOX_DIR.mkdir(parents=True, exist_ok=True)
+    inbox_count = sum(1 for _ in INBOX_DIR.iterdir()) if INBOX_DIR.exists() else 0
+
+    data = {
+        "self": self_info,
+        "peers": peers,
+        "disk": disk,
+        "inbox_dir": str(INBOX_DIR),
+        "inbox_count": inbox_count,
+        "ts": now,
+    }
+    with _MESH_LOCK:
+        _MESH_CACHE["ts"] = now
+        _MESH_CACHE["data"] = data
+    return data
+
+
+def list_directory(path_str: str, show_hidden: bool = False, query: str = "", sort_by: str = "name", desc: bool = False) -> Dict[str, Any]:
+    target = _safe_path(path_str)
+    if not target.exists():
+        return {"ok": False, "error": f"Path not found: {target}", "path": str(target), "items": []}
+    if not target.is_dir():
+        target = target.parent
+
+    q = query.strip().lower()
+    items: List[Dict[str, Any]] = []
+    try:
+        with os.scandir(target) as it:
+            for entry in it:
+                name = entry.name
+                if not show_hidden and name.startswith("."):
+                    continue
+                if q and q not in name.lower():
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=True)
+                    is_dir = stat.S_ISDIR(st.st_mode)
+                    size = 0 if is_dir else st.st_size
+                    mtime = st.st_mtime
+                    mode = stat.filemode(st.st_mode)
+                except Exception:
+                    is_dir = False
+                    size = 0
+                    mtime = 0.0
+                    mode = "??????????"
+                p = Path(entry.path)
+                kind = _file_kind(p, is_dir)
+                items.append({
+                    "name": name,
+                    "path": str(p),
+                    "is_dir": is_dir,
+                    "is_link": entry.is_symlink(),
+                    "kind": kind,
+                    "ext": p.suffix.lower().lstrip("."),
+                    "size": size,
+                    "size_h": "—" if is_dir else _human_size(size),
+                    "mtime": mtime,
+                    "mtime_h": datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M") if mtime else "",
+                    "mode": mode,
+                })
+    except PermissionError:
+        return {"ok": False, "error": f"Permission denied: {target}", "path": str(target), "items": []}
+
+    def sort_key(x: Dict[str, Any]):
+        if sort_by == "mtime":
+            return (not x["is_dir"], -x["mtime"] if not desc else x["mtime"], x["name"].lower())
+        if sort_by == "size":
+            return (not x["is_dir"], -x["size"] if not desc else x["size"], x["name"].lower())
+        if sort_by == "kind":
+            return (not x["is_dir"], x["kind"], x["name"].lower())
+        return (not x["is_dir"], x["name"].lower())
+
+    items.sort(key=sort_key, reverse=(desc and sort_by in ("name", "kind")))
+    # Keep dirs first even on reverse name/kind
+    if desc and sort_by in ("name", "kind"):
+        dirs = [x for x in items if x["is_dir"]]
+        files = [x for x in items if not x["is_dir"]]
+        items = dirs + files
+
+    # Build breadcrumbs
+    parts: List[Dict[str, str]] = []
+    cur = target
+    chain = [cur] + list(cur.parents)
+    for anc in reversed(chain):
+        label = "/" if str(anc) == "/" else anc.name
+        parts.append({"label": label, "path": str(anc)})
+
+    places = [
+        {"label": "Home", "icon": "⌂", "path": str(HOME)},
+        {"label": "Screenshots", "icon": "◫", "path": str(HOME / "Screenshots")},
+        {"label": "Videos", "icon": "▶", "path": str(HOME / "Videos")},
+        {"label": "Downloads", "icon": "↓", "path": str(HOME / "Downloads")},
+        {"label": "Strata Inbox", "icon": "◈", "path": str(INBOX_DIR)},
+        {"label": "Pictures", "icon": "▣", "path": str(HOME / "Pictures")},
+        {"label": "Artcraft", "icon": "✦", "path": str(HOME / "Artcraft")},
+        {"label": "Aither Boards", "icon": "▦", "path": str(HOME / "Aither Boards")},
+        {"label": "awzeal-omni", "icon": "⚡", "path": str(HOME / "awzeal-omni")},
+        {"label": "Filesystem /", "icon": "/", "path": "/"},
+    ]
+    places = [pl for pl in places if Path(pl["path"]).exists()]
+
+    return {
+        "ok": True,
+        "path": str(target),
+        "parent": str(target.parent) if target.parent != target else str(target),
+        "breadcrumbs": parts,
+        "places": places,
+        "count": len(items),
+        "items": items[:1500],
+    }
+
+
+def _launch_detached(cmd: List[str], cwd: Optional[str] = None) -> None:
+    subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def _wl_copy_file(p: Path) -> str:
+    if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp"} and p.is_file():
+        mime = mimetypes.guess_type(str(p))[0] or "image/png"
+        with open(p, "rb") as fh:
+            subprocess.Popen(["wl-copy", "--type", mime], stdin=fh, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return f"Copied image {p.name} to clipboard"
+    subprocess.run(["wl-copy", str(p)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return f"Copied path {p} to clipboard"
+
+
+HTML_PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>AitherStrata — Mesh File Manager</title>
+<style>
+  :root {
+    --bg: #06080E;
+    --panel: #0A0E18;
+    --card: #0F1524;
+    --card-h: #151E33;
+    --line: rgba(148,163,184,0.14);
+    --line-hi: rgba(0,229,255,0.42);
+    --text: #E8F0F8;
+    --muted: #8B9BB4;
+    --cyan: #00E5FF;
+    --violet: #8B5CF6;
+    --green: #34D399;
+    --amber: #F59E0B;
+    --red: #FB7185;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: "Inter", system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+  }
+  .mono { font-family: "JetBrains Mono", ui-monospace, monospace; }
+  .app { display: grid; grid-template-columns: 244px 1fr 330px; grid-template-rows: 48px 1fr 28px; height: 100vh; }
+  .topbar {
+    grid-column: 1 / -1;
+    display: flex; align-items: center; gap: 8px; padding: 0 12px;
+    background: linear-gradient(180deg, #0D1322 0%, #090D17 100%);
+    border-bottom: 1px solid var(--line);
+  }
+  .brand {
+    display: flex; align-items: center; gap: 8px; padding-right: 10px;
+    border-right: 1px solid var(--line); white-space: nowrap;
+  }
+  .brand-dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: radial-gradient(circle, var(--cyan), #0284C7);
+    box-shadow: 0 0 10px rgba(0,229,255,0.7);
+  }
+  .brand-title { font-weight: 700; letter-spacing: 0.04em; color: #F8FAFC; }
+  .brand-sub { font-size: 10px; color: var(--cyan); letter-spacing: 0.14em; text-transform: uppercase; }
+  .btn {
+    background: rgba(255,255,255,0.04); color: var(--text);
+    border: 1px solid var(--line); border-radius: 7px;
+    padding: 5px 10px; font-size: 12px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px;
+    transition: all .12s ease; white-space: nowrap;
+  }
+  .btn:hover { background: rgba(0,229,255,0.10); border-color: var(--line-hi); color: #FFF; }
+  .btn.primary { background: rgba(0,229,255,0.14); border-color: rgba(0,229,255,0.45); color: var(--cyan); }
+  .btn.primary:hover { background: rgba(0,229,255,0.24); }
+  .btn.violet { background: rgba(139,92,246,0.16); border-color: rgba(139,92,246,0.48); color: #C4B5FD; }
+  .btn.violet:hover { background: rgba(139,92,246,0.28); }
+  .btn.danger:hover { background: rgba(251,113,133,0.16); border-color: rgba(251,113,133,0.5); color: var(--red); }
+  .btn.active { background: rgba(0,229,255,0.18); border-color: var(--cyan); color: var(--cyan); }
+
+  .crumbs {
+    flex: 1; min-width: 140px; display: flex; align-items: center; gap: 2px;
+    background: #060911; border: 1px solid var(--line); border-radius: 8px;
+    padding: 3px 8px; overflow-x: auto; scrollbar-width: none;
+  }
+  .crumb {
+    padding: 2px 6px; border-radius: 5px; cursor: pointer; color: #CBD5E1;
+    white-space: nowrap; font-size: 12px;
+  }
+  .crumb:hover { background: rgba(0,229,255,0.12); color: var(--cyan); }
+  .crumb-sep { color: #475569; font-size: 11px; }
+  .path-edit {
+    flex: 1; background: transparent; border: none; color: var(--cyan);
+    outline: none; font-family: "JetBrains Mono", monospace; font-size: 12px;
+  }
+  .search {
+    width: 190px; background: #060911; border: 1px solid var(--line);
+    border-radius: 8px; color: var(--text); padding: 6px 10px; font-size: 12px; outline: none;
+  }
+  .search:focus { border-color: var(--cyan); }
+
+  /* Sidebar */
+  .sidebar {
+    background: var(--panel); border-right: 1px solid var(--line);
+    overflow-y: auto; padding: 10px 8px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .sec-hdr {
+    font-size: 10px; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase;
+    color: var(--muted); padding: 0 8px 4px; display: flex; justify-content: space-between; align-items: center;
+  }
+  .place {
+    display: flex; align-items: center; gap: 8px; padding: 6px 9px; border-radius: 7px;
+    cursor: pointer; color: #CBD5E1; font-size: 12.5px; transition: background .1s;
+  }
+  .place:hover { background: rgba(255,255,255,0.05); color: #FFF; }
+  .place.active { background: rgba(0,229,255,0.13); color: var(--cyan); border: 1px solid rgba(0,229,255,0.28); }
+  .place-ic { width: 16px; text-align: center; color: var(--cyan); opacity: 0.9; }
+
+  .peer-card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+    padding: 8px 9px; margin: 0 2px 6px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .peer-top { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 12px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+  .dot.on { background: var(--green); box-shadow: 0 0 8px rgba(52,211,153,0.7); }
+  .dot.off { background: #475569; }
+  .peer-meta { font-size: 10.5px; color: var(--muted); display: flex; justify-content: space-between; }
+  .peer-actions { display: flex; gap: 4px; margin-top: 2px; }
+  .peer-btn {
+    flex: 1; font-size: 10.5px; padding: 3px 6px; border-radius: 5px;
+    background: rgba(255,255,255,0.04); border: 1px solid var(--line);
+    color: #CBD5E1; cursor: pointer; text-align: center;
+  }
+  .peer-btn:hover { border-color: var(--cyan); color: var(--cyan); background: rgba(0,229,255,0.1); }
+
+  .disk-box {
+    background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+    padding: 8px 10px; margin: 0 2px;
+  }
+  .disk-bar { height: 5px; background: #1E293B; border-radius: 4px; overflow: hidden; margin: 5px 0; }
+  .disk-fill { height: 100%; background: linear-gradient(90deg, var(--cyan), var(--violet)); }
+
+  /* Main File Pane */
+  .main {
+    display: flex; flex-direction: column; min-width: 0; overflow: hidden;
+    background: radial-gradient(circle at 20% 0%, rgba(0,229,255,0.04), transparent 45%), var(--bg);
+  }
+  .subbar {
+    display: flex; align-items: center; gap: 6px; padding: 6px 12px;
+    border-bottom: 1px solid var(--line); background: rgba(10,14,24,0.7);
+    flex-wrap: wrap;
+  }
+  .content { flex: 1; overflow-y: auto; padding: 12px; position: relative; }
+  .content.drop-over { outline: 2px dashed var(--cyan); outline-offset: -8px; background: rgba(0,229,255,0.06); }
+  .tile.dragging, .row.dragging { opacity: 0.42; }
+  .tile.drop-target, .row.drop-target, .place.drop-target, .crumb.drop-target, .peer-card.drop-target {
+    outline: 2px solid var(--cyan) !important;
+    background: rgba(0, 229, 255, 0.14) !important;
+    border-color: var(--cyan) !important;
+  }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(136px, 1fr)); gap: 10px; }
+  .tile {
+    background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+    padding: 8px; cursor: pointer; display: flex; flex-direction: column; gap: 6px;
+    transition: all .12s ease; user-select: none;
+  }
+  .tile:hover { background: var(--card-h); border-color: rgba(0,229,255,0.35); transform: translateY(-1px); }
+  .tile.sel { background: rgba(0,229,255,0.12); border-color: var(--cyan); box-shadow: 0 0 0 1px rgba(0,229,255,0.28); }
+  .thumb {
+    height: 88px; border-radius: 7px; background: #070B14;
+    display: flex; align-items: center; justify-content: center; overflow: hidden;
+    font-size: 28px; color: var(--cyan); position: relative;
+  }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .thumb-badge {
+    position: absolute; bottom: 4px; right: 4px; font-size: 9px; padding: 1px 5px;
+    border-radius: 4px; background: rgba(6,8,14,0.84); border: 1px solid var(--line);
+    color: #CBD5E1; text-transform: uppercase;
+  }
+  .tile-name {
+    font-size: 12px; color: #F1F5F9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .tile-sub { font-size: 10.5px; color: var(--muted); display: flex; justify-content: space-between; }
+
+  .list { display: flex; flex-direction: column; gap: 2px; }
+  .row {
+    display: grid; grid-template-columns: 28px 1fr 90px 135px 86px; align-items: center; gap: 8px;
+    padding: 7px 10px; border-radius: 7px; cursor: pointer; border: 1px solid transparent;
+    user-select: none;
+  }
+  .row:hover { background: rgba(255,255,255,0.04); }
+  .row.sel { background: rgba(0,229,255,0.12); border-color: rgba(0,229,255,0.4); }
+  .row-hdr {
+    display: grid; grid-template-columns: 28px 1fr 90px 135px 86px; gap: 8px;
+    padding: 4px 10px 8px; font-size: 10.5px; color: var(--muted); text-transform: uppercase;
+    letter-spacing: 0.1em; border-bottom: 1px solid var(--line); margin-bottom: 4px;
+  }
+
+  /* Inspector */
+  .inspector {
+    background: var(--panel); border-left: 1px solid var(--line);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .insp-body { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+  .preview-box {
+    background: #05070D; border: 1px solid var(--line); border-radius: 10px;
+    min-height: 190px; max-height: 290px; display: flex; align-items: center; justify-content: center;
+    overflow: hidden; position: relative;
+  }
+  .preview-box img, .preview-box video { max-width: 100%; max-height: 285px; object-fit: contain; }
+  .preview-box pre {
+    width: 100%; height: 260px; margin: 0; padding: 10px; overflow: auto;
+    font-size: 11px; color: #CBD5E1; font-family: "JetBrains Mono", monospace; white-space: pre-wrap; word-break: break-word;
+  }
+  .kv { display: grid; grid-template-columns: 82px 1fr; gap: 5px 8px; font-size: 11.5px; }
+  .kv .k { color: var(--muted); }
+  .kv .v { color: #E2E8F0; word-break: break-all; }
+  .act-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .mesh-send {
+    background: var(--card); border: 1px solid var(--line); border-radius: 9px;
+    padding: 10px; display: flex; flex-direction: column; gap: 8px;
+  }
+  select {
+    background: #060911; color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 6px 8px; font-size: 12px; width: 100%;
+  }
+
+  .statusbar {
+    grid-column: 1 / -1; background: #080B14; border-top: 1px solid var(--line);
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 12px; font-size: 11px; color: var(--muted);
+  }
+  .toast {
+    position: fixed; bottom: 38px; left: 50%; transform: translateX(-50%);
+    background: #0F172A; border: 1px solid var(--cyan); color: #F8FAFC;
+    padding: 8px 14px; border-radius: 8px; font-size: 12px;
+    box-shadow: 0 8px 30px rgba(0,0,0,0.6); display: none; z-index: 99;
+  }
+
+  /* === AitherOS Obsidian Responsive & Dark Scrollbars === */
+  * { scrollbar-width: thin; scrollbar-color: rgba(148,163,184,0.28) #06080E; }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: #06080E; }
+  ::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.28); border-radius: 4px; border: 2px solid #06080E; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(148,163,184,0.48); }
+  ::-webkit-scrollbar-corner { background: #06080E; }
+
+  /* Keep center file list wide in tiled / half-screen windows */
+  @media (max-width: 1120px) {
+    .app { grid-template-columns: 215px minmax(260px, 1fr) !important; }
+    .inspector { display: none !important; }
+    .app.show-inspector .inspector {
+      display: flex !important;
+      position: fixed;
+      top: 48px;
+      right: 0;
+      bottom: 28px;
+      width: min(320px, 85vw);
+      z-index: 60;
+      box-shadow: -12px 0 32px rgba(0, 0, 0, 0.72);
+    }
+  }
+  @media (max-width: 720px) {
+    .app { grid-template-columns: 180px minmax(200px, 1fr) !important; }
+    .sidebar { padding: 8px !important; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- TOP BAR -->
+  <div class="topbar">
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <div>
+        <div class="brand-title">AitherStrata</div>
+        <div class="brand-sub mono">Mesh File Plane</div>
+      </div>
+    </div>
+    <button class="btn" id="btn-back" title="Back">←</button>
+    <button class="btn" id="btn-up" title="Parent folder">↑</button>
+    <button class="btn" id="btn-refresh" title="Refresh">↻</button>
+    <div class="crumbs" id="crumbs" title="Double-click to type path"></div>
+    <input class="search" id="search" placeholder="Filter files… (Ctrl+F)" />
+    <button class="btn" id="btn-grid">▦ Grid</button>
+    <button class="btn" id="btn-list">☰ List</button>
+    <button class="btn" id="btn-hidden" title="Show dotfiles">· Hidden</button>
+  </div>
+
+  <!-- SIDEBAR -->
+  <aside class="sidebar">
+    <div>
+      <div class="sec-hdr"><span>This Node</span><span class="mono" id="self-ip" style="color:var(--cyan)"></span></div>
+      <div id="places"></div>
+    </div>
+
+    <div>
+      <div class="sec-hdr">
+        <span>AitherMesh Peers</span>
+        <button class="peer-btn" style="flex:0;padding:1px 6px" id="btn-probe">Probe</button>
+      </div>
+      <div id="peers"></div>
+      <button class="btn primary" style="width:100%;justify-content:center;margin-top:4px" id="btn-pull-inbox">
+        ↓ Pull Taildrop Inbox <span id="inbox-badge" class="mono"></span>
+      </button>
+    </div>
+
+    <div>
+      <div class="sec-hdr"><span>Strata Cloud & AI</span></div>
+      <div style="display:flex;flex-direction:column;gap:5px;padding:0 2px">
+        <button class="btn violet" id="btn-strata-cloud">☁ AitherStrata Cloud</button>
+        <button class="btn" id="btn-open-director">✦ Aither & Iris Director</button>
+        <button class="btn" id="btn-term-here">>_ Terminal Here</button>
+      </div>
+    </div>
+
+    <div class="disk-box" style="margin-top:auto">
+      <div style="display:flex;justify-content:space-between;font-size:11px">
+        <span style="color:var(--muted)">Local NVMe</span>
+        <span class="mono" id="disk-pct" style="color:var(--cyan)">—</span>
+      </div>
+      <div class="disk-bar"><div class="disk-fill" id="disk-fill" style="width:0%"></div></div>
+      <div class="mono" style="font-size:10px;color:var(--muted)" id="disk-text">Loading…</div>
+    </div>
+  </aside>
+
+  <!-- MAIN PANE -->
+  <main class="main">
+    <div class="subbar">
+      <button class="btn primary" id="btn-mkdir">+ New Folder</button>
+      <button class="btn" id="btn-rename">✎ Rename</button>
+      <button class="btn" id="btn-dup">⧉ Duplicate</button>
+      <button class="btn danger" id="btn-trash">⌫ Trash</button>
+      <span style="flex:1"></span>
+      <span style="font-size:11px;color:var(--muted)">Sort:</span>
+      <button class="btn" data-sort="name">Name</button>
+      <button class="btn" data-sort="mtime">Modified</button>
+      <button class="btn" data-sort="size">Size</button>
+      <button class="btn" data-sort="kind">Type</button>
+    </div>
+    <div class="content" id="content"></div>
+  </main>
+
+  <!-- INSPECTOR -->
+  <aside class="inspector">
+    <div class="subbar" style="justify-content:space-between">
+      <span style="font-weight:600;color:#F8FAFC">Inspector</span>
+      <span class="mono" id="insp-kind" style="font-size:10.5px;color:var(--cyan)">—</span>
+    </div>
+    <div class="insp-body" id="insp-body">
+      <div class="preview-box" id="preview-box"><span style="color:var(--muted)">Select a file to inspect</span></div>
+      <div id="insp-name" style="font-weight:700;font-size:14px;word-break:break-word">No selection</div>
+      <div class="kv" id="insp-kv"></div>
+      <div class="act-grid">
+        <button class="btn primary" id="act-open">↗ Open</button>
+        <button class="btn" id="act-copy">⎘ Copy</button>
+        <button class="btn violet" id="act-iris">✦ Edit w/ Iris</button>
+        <button class="btn" id="act-term">>_ Term</button>
+      </div>
+      <div class="mesh-send">
+        <div style="font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--cyan)">
+          Send Across AitherMesh
+        </div>
+        <select id="peer-select"><option value="">Loading mesh peers…</option></select>
+        <button class="btn primary" id="act-send-peer" style="justify-content:center">⇄ Send via Taildrop</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- STATUS BAR -->
+  <div class="statusbar">
+    <div id="status-left" class="mono">Ready</div>
+    <div id="status-right" class="mono">AitherStrata :9445 · Live AitherMesh</div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const state = {
+  path: "",
+  history: [],
+  items: [],
+  selected: null,
+  view: localStorage.getItem("strata_view") || "grid",
+  hidden: false,
+  sort: "name",
+  desc: false,
+  query: "",
+  mesh: null,
+};
+
+function toast(msg) {
+  const t = document.getElementById("toast");
+  t.textContent = msg;
+  t.style.display = "block";
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => t.style.display = "none", 2800);
+}
+
+async function api(url, opts) {
+  const r = await fetch(url, opts);
+  return await r.json();
+}
+
+function kindIcon(it) {
+  if (it.is_dir) return "📁";
+  if (it.kind === "image") return "🖼";
+  if (it.kind === "video") return "🎬";
+  if (it.kind === "audio") return "🎵";
+  if (it.kind === "text") return "📄";
+  return "📦";
+}
+
+let dragSrcPath = "";
+
+async function movePathToDir(srcPath, dstDir) {
+  if (!srcPath || !dstDir) return;
+  const r = await api("/api/action", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({action: "move", path: srcPath, dst_dir: dstDir}),
+  });
+  toast(r.ok ? (r.msg || "Moved") : (r.error || "Move failed"));
+  if (r.ok) loadDir(state.path);
+}
+
+async function uploadExternalFiles(fileList, dstDir) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  let okCount = 0;
+  for (const f of files) {
+    const rel = f.webkitRelativePath || f.name || "dropped_file";
+    try {
+      const res = await fetch(`/api/upload?dir=${encodeURIComponent(dstDir)}&name=${encodeURIComponent(rel)}`, {
+        method: "POST",
+        body: f,
+      });
+      const d = await res.json();
+      if (d.ok) okCount++;
+      else toast(d.error || `Failed to drop ${f.name}`);
+    } catch (e) {
+      toast(`Drop failed: ${f.name}`);
+    }
+  }
+  if (okCount > 0) {
+    toast(`Dropped ${okCount} item${okCount > 1 ? "s" : ""} into ${dstDir}`);
+    loadDir(state.path);
+  }
+}
+
+async function collectDroppedFiles(dt) {
+  const out = [];
+  const items = dt.items ? Array.from(dt.items) : [];
+  async function walkEntry(entry, prefix) {
+    if (!entry) return;
+    if (entry.isFile) {
+      await new Promise(resolve => entry.file(f => {
+        if (prefix) Object.defineProperty(f, "webkitRelativePath", {value: prefix + f.name});
+        out.push(f);
+        resolve();
+      }, () => resolve()));
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      const readAll = async () => {
+        const batch = await new Promise(resolve => reader.readEntries(resolve, () => resolve([])));
+        if (!batch.length) return;
+        for (const ch of batch) await walkEntry(ch, prefix + entry.name + "/");
+        await readAll();
+      };
+      await readAll();
+    }
+  }
+  if (items.length && typeof items[0].webkitGetAsEntry === "function") {
+    for (const it of items) {
+      const ent = it.webkitGetAsEntry();
+      if (ent) await walkEntry(ent, "");
+    }
+  }
+  if (!out.length && dt.files && dt.files.length) {
+    return Array.from(dt.files);
+  }
+  return out;
+}
+
+function attachDropTarget(el, getDstDir, onPeerHost) {
+  el.addEventListener("dragover", (e) => {
+    const hasInternal = !!dragSrcPath || (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("application/x-strata-path"));
+    const hasFiles = e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files");
+    if (!hasInternal && !hasFiles) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = hasInternal ? "move" : "copy";
+    el.classList.add("drop-target");
+  });
+  el.addEventListener("dragleave", (e) => {
+    if (!el.contains(e.relatedTarget)) el.classList.remove("drop-target");
+  });
+  el.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    el.classList.remove("drop-target");
+    const internal = dragSrcPath || (e.dataTransfer ? e.dataTransfer.getData("application/x-strata-path") : "");
+    dragSrcPath = "";
+    if (onPeerHost) {
+      if (internal) {
+        toast(`Sending ${internal.split("/").pop()} → ${onPeerHost}…`);
+        const r = await api("/api/action", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({action: "taildrop_send", path: internal, host: onPeerHost}),
+        });
+        toast(r.ok ? (r.msg || `Sent to ${onPeerHost}`) : (r.error || "Transfer failed"));
+      }
+      return;
+    }
+    const dstDir = typeof getDstDir === "function" ? getDstDir() : getDstDir;
+    if (internal) {
+      await movePathToDir(internal, dstDir);
+      return;
+    }
+    if (e.dataTransfer) {
+      const files = await collectDroppedFiles(e.dataTransfer);
+      if (files.length) await uploadExternalFiles(files, dstDir);
+    }
+  });
+}
+
+function makeItemDraggable(el, it) {
+  el.setAttribute("draggable", "true");
+  el.addEventListener("dragstart", (e) => {
+    dragSrcPath = it.path;
+    el.classList.add("dragging");
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "copyMove";
+      e.dataTransfer.setData("application/x-strata-path", it.path);
+      e.dataTransfer.setData("text/plain", it.path);
+    }
+  });
+  el.addEventListener("dragend", () => {
+    el.classList.remove("dragging");
+    dragSrcPath = "";
+    document.querySelectorAll(".drop-target,.drop-over").forEach(n => n.classList.remove("drop-target", "drop-over"));
+  });
+  if (it.is_dir) {
+    attachDropTarget(el, () => it.path, null);
+  }
+}
+
+function renderCrumbs(crumbs) {
+  const el = document.getElementById("crumbs");
+  el.innerHTML = "";
+  crumbs.forEach((c, idx) => {
+    const sp = document.createElement("span");
+    sp.className = "crumb mono";
+    sp.textContent = c.label;
+    sp.onclick = () => navigate(c.path);
+    attachDropTarget(sp, () => c.path, null);
+    el.appendChild(sp);
+    if (idx < crumbs.length - 1) {
+      const sep = document.createElement("span");
+      sep.className = "crumb-sep";
+      sep.textContent = "/";
+      el.appendChild(sep);
+    }
+  });
+  el.ondblclick = () => {
+    el.innerHTML = "";
+    const inp = document.createElement("input");
+    inp.className = "path-edit";
+    inp.value = state.path;
+    inp.onkeydown = (e) => {
+      if (e.key === "Enter") navigate(inp.value);
+      if (e.key === "Escape") loadDir(state.path);
+    };
+    inp.onblur = () => loadDir(state.path);
+    el.appendChild(inp);
+    inp.focus();
+    inp.select();
+  };
+}
+
+function renderPlaces(places) {
+  const el = document.getElementById("places");
+  el.innerHTML = "";
+  places.forEach(p => {
+    const d = document.createElement("div");
+    d.className = "place" + (state.path === p.path ? " active" : "");
+    d.innerHTML = `<span class="place-ic">${p.icon}</span><span>${p.label}</span>`;
+    d.onclick = () => navigate(p.path);
+    attachDropTarget(d, () => p.path, null);
+    el.appendChild(d);
+  });
+}
+
+function renderItems() {
+  const el = document.getElementById("content");
+  el.innerHTML = "";
+  document.getElementById("btn-grid").classList.toggle("active", state.view === "grid");
+  document.getElementById("btn-list").classList.toggle("active", state.view === "list");
+  document.getElementById("btn-hidden").classList.toggle("active", state.hidden);
+  document.querySelectorAll("[data-sort]").forEach(b => {
+    b.classList.toggle("active", b.dataset.sort === state.sort);
+  });
+
+  if (!state.items.length) {
+    el.innerHTML = `<div style="padding:40px;text-align:center;color:var(--muted)">Empty directory — drag &amp; drop files or folders here</div>`;
+    return;
+  }
+
+  if (state.view === "grid") {
+    const g = document.createElement("div");
+    g.className = "grid";
+    state.items.forEach(it => {
+      const t = document.createElement("div");
+      t.className = "tile" + (state.selected && state.selected.path === it.path ? " sel" : "");
+      const thumbHtml = it.kind === "image"
+        ? `<img loading="lazy" draggable="false" src="/api/raw?path=${encodeURIComponent(it.path)}" alt=""/>`
+        : `<span>${kindIcon(it)}</span>`;
+      const badge = it.is_dir ? "DIR" : (it.ext || it.kind);
+      t.innerHTML = `
+        <div class="thumb">${thumbHtml}<span class="thumb-badge mono">${badge}</span></div>
+        <div class="tile-name" title="${it.name}">${it.name}</div>
+        <div class="tile-sub mono"><span>${it.size_h}</span><span>${it.mtime_h.slice(5,10)}</span></div>
+      `;
+      t.onclick = () => selectItem(it);
+      t.ondblclick = () => openItem(it);
+      makeItemDraggable(t, it);
+      g.appendChild(t);
+    });
+    el.appendChild(g);
+  } else {
+    const hdr = document.createElement("div");
+    hdr.className = "row-hdr mono";
+    hdr.innerHTML = `<span></span><span>Name</span><span>Size</span><span>Modified</span><span>Mode</span>`;
+    el.appendChild(hdr);
+    const l = document.createElement("div");
+    l.className = "list";
+    state.items.forEach(it => {
+      const r = document.createElement("div");
+      r.className = "row" + (state.selected && state.selected.path === it.path ? " sel" : "");
+      r.innerHTML = `
+        <span>${kindIcon(it)}</span>
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${it.name}</span>
+        <span class="mono" style="color:var(--muted);font-size:11.5px">${it.size_h}</span>
+        <span class="mono" style="color:var(--muted);font-size:11.5px">${it.mtime_h}</span>
+        <span class="mono" style="color:#64748B;font-size:10.5px">${it.mode}</span>
+      `;
+      r.onclick = () => selectItem(it);
+      r.ondblclick = () => openItem(it);
+      makeItemDraggable(r, it);
+      l.appendChild(r);
+    });
+    el.appendChild(l);
+  }
+}
+
+async function selectItem(it) {
+  state.selected = it;
+  renderItems();
+  document.getElementById("insp-name").textContent = it.name;
+  document.getElementById("insp-kind").textContent = it.is_dir ? "FOLDER" : (it.ext || it.kind).toUpperCase();
+  document.getElementById("insp-kv").innerHTML = `
+    <div class="k">Path</div><div class="v mono">${it.path}</div>
+    <div class="k">Size</div><div class="v mono">${it.size_h}</div>
+    <div class="k">Modified</div><div class="v mono">${it.mtime_h}</div>
+    <div class="k">Perms</div><div class="v mono">${it.mode}</div>
+  `;
+  const pb = document.getElementById("preview-box");
+  if (it.kind === "image") {
+    pb.innerHTML = `<img src="/api/raw?path=${encodeURIComponent(it.path)}" />`;
+  } else if (it.kind === "video") {
+    pb.innerHTML = `<video controls preload="metadata" src="/api/raw?path=${encodeURIComponent(it.path)}"></video>`;
+  } else if (it.kind === "audio") {
+    pb.innerHTML = `<audio controls src="/api/raw?path=${encodeURIComponent(it.path)}" style="width:92%"></audio>`;
+  } else if (it.kind === "text") {
+    pb.innerHTML = `<pre>Loading preview…</pre>`;
+    const d = await api(`/api/preview?path=${encodeURIComponent(it.path)}`);
+    pb.innerHTML = `<pre></pre>`;
+    pb.querySelector("pre").textContent = d.text || "(empty)";
+  } else {
+    pb.innerHTML = `<div style="font-size:48px">${kindIcon(it)}</div>`;
+  }
+}
+
+async function openItem(it) {
+  if (it.is_dir) {
+    navigate(it.path);
+    return;
+  }
+  const r = await api("/api/action", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({action: "open", path: it.path}),
+  });
+  toast(r.msg || r.error || "Opened");
+}
+
+async function loadDir(path) {
+  const qs = new URLSearchParams({
+    path: path || "",
+    hidden: state.hidden ? "1" : "0",
+    q: state.query,
+    sort: state.sort,
+    desc: state.desc ? "1" : "0",
+  });
+  const d = await api("/api/ls?" + qs.toString());
+  if (!d.ok) {
+    toast(d.error || "Failed to list directory");
+    return;
+  }
+  state.path = d.path;
+  state.items = d.items || [];
+  state.selected = null;
+  renderCrumbs(d.breadcrumbs || []);
+  renderPlaces(d.places || []);
+  renderItems();
+  document.getElementById("status-left").textContent = `${d.count} items · ${d.path}`;
+}
+
+function navigate(path) {
+  if (state.path && state.path !== path) state.history.push(state.path);
+  loadDir(path);
+}
+
+async function loadMesh(force = false) {
+  const d = await api("/api/mesh" + (force ? "?force=1" : ""));
+  state.mesh = d;
+  document.getElementById("self-ip").textContent = d.self?.ip || "";
+  document.getElementById("disk-pct").textContent = `${d.disk?.pct ?? 0}%`;
+  document.getElementById("disk-fill").style.width = `${d.disk?.pct ?? 0}%`;
+  document.getElementById("disk-text").textContent = `${d.disk?.used_h} / ${d.disk?.total_h} (${d.disk?.free_h} free)`;
+  document.getElementById("inbox-badge").textContent = d.inbox_count ? `(${d.inbox_count})` : "";
+
+  const peersEl = document.getElementById("peers");
+  const selEl = document.getElementById("peer-select");
+  peersEl.innerHTML = "";
+  selEl.innerHTML = "";
+  (d.peers || []).forEach(p => {
+    const c = document.createElement("div");
+    c.className = "peer-card";
+    const portsStr = p.ports.length ? p.ports.map(x => ":"+x).join(" ") : (p.live ? "tailnet" : "offline");
+    c.innerHTML = `
+      <div class="peer-top">
+        <span class="dot ${p.live ? "on" : "off"}"></span>
+        <span>${p.hostname}</span>
+        <span style="margin-left:auto;font-size:10px;color:var(--muted)">${p.os}</span>
+      </div>
+      <div class="peer-meta mono"><span>${p.ip}</span><span style="color:${p.live ? "var(--green)" : "#64748B"}">${portsStr}</span></div>
+      <div class="peer-actions">
+        <button class="peer-btn" data-ssh="${p.ip}">SSH</button>
+        <button class="peer-btn" data-send="${p.hostname}">Send Sel</button>
+      </div>
+    `;
+    c.querySelector("[data-ssh]").onclick = async () => {
+      await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"ssh", host: p.ip, label: p.hostname})});
+      toast(`Opened SSH terminal to ${p.hostname} (${p.ip})`);
+    };
+    c.querySelector("[data-send]").onclick = () => sendToPeer(p.hostname);
+    attachDropTarget(c, null, p.hostname);
+    peersEl.appendChild(c);
+
+    const opt = document.createElement("option");
+    opt.value = p.hostname;
+    opt.textContent = `${p.hostname} (${p.ip}) ${p.live ? "● online" : "○ offline"}`;
+    selEl.appendChild(opt);
+  });
+  if (!d.peers || !d.peers.length) {
+    peersEl.innerHTML = `<div style="padding:8px;color:var(--muted);font-size:11px">No Tailscale peers detected</div>`;
+    selEl.innerHTML = `<option value="">No peers</option>`;
+  }
+}
+
+async function sendToPeer(host) {
+  if (!state.selected) return toast("Select a file first");
+  if (state.selected.is_dir) return toast("Taildrop transfers files — select a file");
+  if (!host) return toast("Pick a target peer");
+  toast(`Sending ${state.selected.name} → ${host}…`);
+  const r = await api("/api/action", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({action: "taildrop_send", path: state.selected.path, host}),
+  });
+  toast(r.ok ? (r.msg || `Sent to ${host}`) : (r.error || "Transfer failed"));
+}
+
+// Wiring buttons
+document.getElementById("btn-back").onclick = () => { if (state.history.length) loadDir(state.history.pop()); };
+document.getElementById("btn-up").onclick = () => {
+  const parts = state.path.split("/").filter(Boolean);
+  parts.pop();
+  navigate("/" + parts.join("/"));
+};
+document.getElementById("btn-refresh").onclick = () => { loadDir(state.path); loadMesh(true); };
+document.getElementById("btn-grid").onclick = () => { state.view = "grid"; localStorage.setItem("strata_view", "grid"); renderItems(); };
+document.getElementById("btn-list").onclick = () => { state.view = "list"; localStorage.setItem("strata_view", "list"); renderItems(); };
+document.getElementById("btn-hidden").onclick = () => { state.hidden = !state.hidden; loadDir(state.path); };
+document.getElementById("btn-probe").onclick = () => { toast("Live-probing AitherMesh peers…"); loadMesh(true); };
+document.getElementById("btn-pull-inbox").onclick = async () => {
+  toast("Pulling Taildrop inbox…");
+  const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"taildrop_get"})});
+  toast(r.msg || r.error || "Inbox checked");
+  await loadMesh(true);
+  if (r.inbox_dir) navigate(r.inbox_dir);
+};
+document.getElementById("btn-strata-cloud").onclick = () => api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"strata_cloud"})});
+document.getElementById("btn-open-director").onclick = () => api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"iris_edit", path: state.selected?.path || ""})});
+document.getElementById("btn-term-here").onclick = () => api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"terminal", path: state.path})});
+
+document.getElementById("btn-mkdir").onclick = async () => {
+  const name = prompt("New folder name:");
+  if (!name) return;
+  const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"mkdir", path: state.path, name})});
+  toast(r.msg || r.error);
+  loadDir(state.path);
+};
+document.getElementById("btn-rename").onclick = async () => {
+  if (!state.selected) return toast("Select an item first");
+  const name = prompt("Rename to:", state.selected.name);
+  if (!name || name === state.selected.name) return;
+  const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"rename", path: state.selected.path, name})});
+  toast(r.msg || r.error);
+  loadDir(state.path);
+};
+document.getElementById("btn-dup").onclick = async () => {
+  if (!state.selected) return toast("Select an item first");
+  const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"duplicate", path: state.selected.path})});
+  toast(r.msg || r.error);
+  loadDir(state.path);
+};
+document.getElementById("btn-trash").onclick = async () => {
+  if (!state.selected) return toast("Select an item first");
+  if (!confirm(`Move "${state.selected.name}" to Trash?`)) return;
+  const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"trash", path: state.selected.path})});
+  toast(r.msg || r.error);
+  loadDir(state.path);
+};
+
+document.querySelectorAll("[data-sort]").forEach(b => {
+  b.onclick = () => {
+    if (state.sort === b.dataset.sort) state.desc = !state.desc;
+    else { state.sort = b.dataset.sort; state.desc = false; }
+    loadDir(state.path);
+  };
+});
+
+document.getElementById("search").oninput = (e) => {
+  state.query = e.target.value;
+  clearTimeout(window._sq);
+  window._sq = setTimeout(() => loadDir(state.path), 140);
+};
+
+document.getElementById("act-open").onclick = () => state.selected && openItem(state.selected);
+document.getElementById("act-copy").onclick = async () => {
+  if (!state.selected) return toast("Select an item first");
+  const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"copy", path: state.selected.path})});
+  toast(r.msg || r.error);
+};
+document.getElementById("act-iris").onclick = async () => {
+  const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"iris_edit", path: state.selected?.path || ""})});
+  toast(r.msg || r.error);
+};
+document.getElementById("act-term").onclick = () => {
+  const dir = state.selected?.is_dir ? state.selected.path : state.path;
+  api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"terminal", path: dir})});
+};
+document.getElementById("act-send-peer").onclick = () => sendToPeer(document.getElementById("peer-select").value);
+
+// Keyboard shortcuts
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+    e.preventDefault();
+    document.getElementById("search").focus();
+  } else if (e.key === "Backspace" && document.activeElement.tagName !== "INPUT") {
+    document.getElementById("btn-up").click();
+  } else if (e.key === "F2" && state.selected) {
+    document.getElementById("btn-rename").click();
+  }
+});
+
+// Native titlebar click-drag + double-click fullscreen for frameless Wayland app mode
+(function initTitlebarDrag() {
+  const bar = document.querySelector(".topbar");
+  if (!bar) return;
+  bar.style.cursor = "grab";
+  bar.style.userSelect = "none";
+  let dragging = false, lastSend = 0, pid = null;
+  bar.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.target.closest("button,input,select,a,.crumb")) return;
+    dragging = true;
+    pid = e.pointerId;
+    bar.style.cursor = "grabbing";
+    try { bar.setPointerCapture(pid); } catch {}
+    fetch("/api/win/drag_start", {method:"POST", body:"{}"}).catch(() => {});
+  });
+  bar.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const now = performance.now();
+    if (now - lastSend < 16) return;
+    lastSend = now;
+    fetch("/api/win/drag_move", {method:"POST", body:"{}"}).catch(() => {});
+  });
+  const endDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    bar.style.cursor = "grab";
+    if (pid !== null) { try { bar.releasePointerCapture(pid); } catch {} pid = null; }
+  };
+  bar.addEventListener("pointerup", endDrag);
+  bar.addEventListener("pointercancel", endDrag);
+  bar.addEventListener("dblclick", (e) => {
+    if (e.target.closest("button,input,select,a,.crumb")) return;
+    fetch("/api/win/fullscreen", {method:"POST", body:"{}"}).catch(() => {});
+  });
+})();
+
+// External OS / browser file & folder drag-and-drop into current directory
+(function initContentDropZone() {
+  const el = document.getElementById("content");
+  if (!el) return;
+  el.addEventListener("dragover", (e) => {
+    const types = e.dataTransfer ? Array.from(e.dataTransfer.types || []) : [];
+    if (!types.includes("Files")) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    el.classList.add("drop-over");
+  });
+  el.addEventListener("dragleave", (e) => {
+    if (!el.contains(e.relatedTarget)) el.classList.remove("drop-over");
+  });
+  el.addEventListener("drop", async (e) => {
+    if (dragSrcPath) return;
+    const types = e.dataTransfer ? Array.from(e.dataTransfer.types || []) : [];
+    if (!types.includes("Files")) return;
+    e.preventDefault();
+    el.classList.remove("drop-over");
+    const files = await collectDroppedFiles(e.dataTransfer);
+    if (files.length) await uploadExternalFiles(files, state.path);
+  });
+})();
+
+// Boot
+const initPath = new URLSearchParams(location.search).get("path") || "";
+loadDir(initPath);
+loadMesh(false);
+setInterval(() => loadMesh(false), 20000);
+</script>
+</body>
+</html>
+"""
+
+
+_WIN_DRAG: Dict[str, Any] = {"addr": "", "ox": 0, "oy": 0, "cx": 0, "cy": 0}
+
+
+def _strata_hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    env["XDG_RUNTIME_DIR"] = rt
+    hd = Path(rt) / "hypr"
+    if hd.is_dir():
+        cands = sorted(hd.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+        if cands:
+            env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
+    return env
+
+
+def _strata_cursorpos(env: Dict[str, str]) -> Tuple[int, int]:
+    out = subprocess.check_output(["hyprctl", "cursorpos"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.5).strip()
+    a, b = out.split(",", 1)
+    return int(a.strip()), int(b.strip())
+
+
+class StrataHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt: str, *args: Any) -> None:
+        pass
+
+    def _handle_win_drag(self, path: str) -> None:
+        env = _strata_hypr_env()
+        try:
+            if path == "/api/win/fullscreen":
+                subprocess.run(["hyprctl", "dispatch", "fullscreen", "1"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.6)
+                self._send_json(200, {"ok": True})
+                return
+            if path == "/api/win/drag_start":
+                aw = json.loads(subprocess.check_output(["hyprctl", "activewindow", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.6))
+                addr = str(aw.get("address") or "")
+                at = aw.get("at") or [0, 0]
+                cx, cy = _strata_cursorpos(env)
+                if addr and not aw.get("floating"):
+                    subprocess.run(["hyprctl", "dispatch", "setfloating", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.6)
+                _WIN_DRAG.update({"addr": addr, "ox": int(at[0]), "oy": int(at[1]), "cx": cx, "cy": cy})
+                self._send_json(200, {"ok": True})
+                return
+            if path == "/api/win/drag_move" and _WIN_DRAG.get("addr"):
+                cx, cy = _strata_cursorpos(env)
+                nx = _WIN_DRAG["ox"] + (cx - _WIN_DRAG["cx"])
+                ny = max(30, _WIN_DRAG["oy"] + (cy - _WIN_DRAG["cy"]))
+                subprocess.run(["hyprctl", "dispatch", "movewindowpixel", "exact", str(nx), f"{ny},address:{_WIN_DRAG['addr']}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.5)
+                self._send_json(200, {"ok": True})
+                return
+        except Exception as exc:
+            self._send_json(500, {"ok": False, "error": str(exc)})
+            return
+        self._send_json(200, {"ok": True})
+
+    def _send_bytes(self, code: int, body: bytes, ctype: str = "application/json") -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, code: int, obj: Any) -> None:
+        self._send_bytes(code, json.dumps(obj).encode("utf-8"), "application/json")
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if parsed.path in ("/", "/index.html"):
+            self._send_bytes(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            return
+
+        if parsed.path == "/health":
+            self._send_json(200, {"ok": True, "service": "awnix-strata-server", "port": PORT})
+            return
+
+        if parsed.path == "/api/ls":
+            path = (qs.get("path") or [""])[0]
+            hidden = (qs.get("hidden") or ["0"])[0] == "1"
+            q = (qs.get("q") or [""])[0]
+            sort_by = (qs.get("sort") or ["name"])[0]
+            desc = (qs.get("desc") or ["0"])[0] == "1"
+            self._send_json(200, list_directory(path, hidden, q, sort_by, desc))
+            return
+
+        if parsed.path == "/api/mesh":
+            force = (qs.get("force") or ["0"])[0] == "1"
+            self._send_json(200, get_mesh_peers(force=force))
+            return
+
+        if parsed.path == "/api/preview":
+            p = _safe_path((qs.get("path") or [""])[0])
+            if not p.is_file():
+                self._send_json(404, {"ok": False, "error": "Not a file"})
+                return
+            try:
+                raw = p.read_bytes()[:131072]
+                text = raw.decode("utf-8", errors="replace")
+                self._send_json(200, {"ok": True, "text": text})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            return
+
+        if parsed.path == "/api/raw":
+            p = _safe_path((qs.get("path") or [""])[0])
+            if not p.is_file():
+                self._send_bytes(404, b"Not found", "text/plain")
+                return
+            mime = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
+            size = p.stat().st_size
+            rng = self.headers.get("Range")
+            if rng and rng.startswith("bytes="):
+                try:
+                    spec = rng.split("=", 1)[1].split(",")[0].strip()
+                    s_str, e_str = spec.split("-", 1)
+                    start = int(s_str) if s_str else 0
+                    end = int(e_str) if e_str else min(size - 1, start + 2 * 1024 * 1024 - 1)
+                    end = min(end, size - 1)
+                    length = max(0, end - start + 1)
+                    with open(p, "rb") as fh:
+                        fh.seek(start)
+                        chunk = fh.read(length)
+                    self.send_response(206)
+                    self.send_header("Content-Type", mime)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                except Exception:
+                    pass
+            try:
+                data = p.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except Exception as exc:
+                self._send_bytes(500, str(exc).encode(), "text/plain")
+            return
+
+        self._send_bytes(404, b"Not found", "text/plain")
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path in ("/api/win/drag_start", "/api/win/drag_move", "/api/win/fullscreen"):
+            self._handle_win_drag(parsed.path)
+            return
+        if parsed.path == "/api/upload":
+            qs = urllib.parse.parse_qs(parsed.query)
+            dst_dir = _safe_path((qs.get("dir") or [""])[0])
+            raw_rel = str((qs.get("name") or ["dropped_file"])[0]).replace("\\", "/").lstrip("/")
+            parts = [seg for seg in raw_rel.split("/") if seg and seg not in (".", "..")]
+            if not parts or not dst_dir.is_dir():
+                self._send_json(400, {"ok": False, "error": "Invalid drop destination or filename"})
+                return
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                if n < 0 or n > 512 * 1024 * 1024:
+                    self._send_json(413, {"ok": False, "error": "File exceeds 512MB drop limit"})
+                    return
+                dst = dst_dir.joinpath(*parts)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.exists():
+                    stem, suf = dst.stem, dst.suffix
+                    idx = 2
+                    while dst.exists():
+                        dst = dst.parent / f"{stem}_{idx}{suf}"
+                        idx += 1
+                remaining = n
+                with dst.open("wb") as fh:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        remaining -= len(chunk)
+                self._send_json(200, {"ok": True, "path": str(dst), "msg": f"Dropped {dst.name}"})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            return
+        if parsed.path != "/api/action":
+            self._send_json(404, {"ok": False, "error": "Not found"})
+            return
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            data = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+        except Exception:
+            data = {}
+
+        act = str(data.get("action") or "")
+        raw_path = str(data.get("path") or "")
+        p = _safe_path(raw_path)
+
+        try:
+            if act == "move":
+                dst_dir = _safe_path(str(data.get("dst_dir") or ""))
+                if not p.exists() or not dst_dir.is_dir():
+                    self._send_json(400, {"ok": False, "error": "Source or target folder missing"})
+                    return
+                src_res = p.resolve()
+                dst_res = dst_dir.resolve()
+                if src_res == dst_res or (src_res.is_dir() and dst_res.is_relative_to(src_res)):
+                    self._send_json(400, {"ok": False, "error": "Cannot move a folder into itself"})
+                    return
+                if src_res.parent == dst_res:
+                    self._send_json(200, {"ok": True, "msg": f"{p.name} is already in {dst_dir.name}"})
+                    return
+                target = dst_res / p.name
+                if target.exists():
+                    self._send_json(409, {"ok": False, "error": f"{p.name} already exists in {dst_dir.name}"})
+                    return
+                shutil.move(str(src_res), str(target))
+                self._send_json(200, {"ok": True, "path": str(target), "msg": f"Moved {p.name} → {dst_dir.name}/"})
+                return
+            if act == "open":
+                _launch_detached(["xdg-open", str(p)])
+                self._send_json(200, {"ok": True, "msg": f"Opened {p.name}"})
+                return
+
+            if act == "terminal":
+                d = p if p.is_dir() else p.parent
+                _launch_detached(["foot", "--working-directory", str(d)])
+                self._send_json(200, {"ok": True, "msg": f"Opened terminal in {d}"})
+                return
+
+            if act == "copy":
+                msg = _wl_copy_file(p)
+                self._send_json(200, {"ok": True, "msg": msg})
+                return
+
+            if act == "mkdir":
+                name = str(data.get("name") or "").strip()
+                if not name or "/" in name:
+                    self._send_json(400, {"ok": False, "error": "Invalid folder name"})
+                    return
+                dst = p / name
+                dst.mkdir(parents=False, exist_ok=False)
+                self._send_json(200, {"ok": True, "msg": f"Created folder {name}"})
+                return
+
+            if act == "rename":
+                name = str(data.get("name") or "").strip()
+                if not name or "/" in name:
+                    self._send_json(400, {"ok": False, "error": "Invalid name"})
+                    return
+                dst = p.parent / name
+                if dst.exists():
+                    self._send_json(409, {"ok": False, "error": f"{name} already exists"})
+                    return
+                p.rename(dst)
+                self._send_json(200, {"ok": True, "msg": f"Renamed to {name}"})
+                return
+
+            if act == "duplicate":
+                stem = p.stem if not p.is_dir() else p.name
+                suf = p.suffix if not p.is_dir() else ""
+                dst = p.parent / f"{stem}_copy{suf}"
+                i = 2
+                while dst.exists():
+                    dst = p.parent / f"{stem}_copy{i}{suf}"
+                    i += 1
+                if p.is_dir():
+                    shutil.copytree(p, dst)
+                else:
+                    shutil.copy2(p, dst)
+                self._send_json(200, {"ok": True, "msg": f"Duplicated → {dst.name}"})
+                return
+
+            if act == "trash":
+                res = subprocess.run(["gio", "trash", str(p)], capture_output=True, text=True)
+                if res.returncode != 0:
+                    trash_dir = HOME / ".local/share/Trash/files"
+                    trash_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(p), str(trash_dir / p.name))
+                self._send_json(200, {"ok": True, "msg": f"Moved {p.name} to Trash"})
+                return
+
+            if act == "taildrop_send":
+                host = str(data.get("host") or "").strip()
+                if not host or not p.is_file():
+                    self._send_json(400, {"ok": False, "error": "Need valid file and peer"})
+                    return
+                res = subprocess.run(
+                    ["tailscale", "file", "cp", str(p), f"{host}:"],
+                    capture_output=True, text=True, timeout=45,
+                )
+                if res.returncode == 0:
+                    self._send_json(200, {"ok": True, "msg": f"Sent {p.name} → {host} via Taildrop"})
+                else:
+                    err = (res.stderr or res.stdout or "tailscale file cp failed").strip()
+                    self._send_json(500, {"ok": False, "error": err[:180]})
+                return
+
+            if act == "taildrop_get":
+                INBOX_DIR.mkdir(parents=True, exist_ok=True)
+                res = subprocess.run(
+                    ["tailscale", "file", "get", "--conflict=rename", str(INBOX_DIR)],
+                    capture_output=True, text=True, timeout=20,
+                )
+                msg = (res.stdout or res.stderr or "Checked Strata Inbox").strip() or "Strata Inbox up to date"
+                self._send_json(200, {"ok": res.returncode == 0, "msg": msg[:180], "inbox_dir": str(INBOX_DIR)})
+                return
+
+            if act == "ssh":
+                host = str(data.get("host") or "").strip()
+                label = str(data.get("label") or host)
+                _launch_detached(["foot", "--title", f"SSH {label}", "-e", "ssh", host])
+                self._send_json(200, {"ok": True, "msg": f"Opened SSH to {label}"})
+                return
+
+            if act == "iris_edit":
+                cmd = ["/home/wzns/.local/bin/awnix-media-director"]
+                if raw_path and p.is_file():
+                    cmd.append(str(p))
+                _launch_detached(cmd)
+                self._send_json(200, {"ok": True, "msg": "Launched Aither & Iris Media Director"})
+                return
+
+            if act == "strata_cloud":
+                _launch_detached(["chromium-browser", "--app=https://app.aitherium.com/workspace/files"])
+                self._send_json(200, {"ok": True, "msg": "Opened AitherStrata Cloud"})
+                return
+
+            self._send_json(400, {"ok": False, "error": f"Unknown action: {act}"})
+        except Exception as exc:
+            self._send_json(500, {"ok": False, "error": str(exc)})
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def main() -> None:
+    INBOX_DIR.mkdir(parents=True, exist_ok=True)
+    srv = ThreadingHTTPServer((HOST, PORT), StrataHandler)
+    print(f"[awnix-strata-server] listening on http://{HOST}:{PORT}", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

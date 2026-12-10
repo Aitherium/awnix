@@ -5,13 +5,53 @@ set -u
 t="${XDG_CONFIG_HOME:-$HOME/.config}/awnix/theme"
 dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP \
     HYPRLAND_INSTANCE_SIGNATURE >/dev/null 2>&1 || true
+if command -v awnix-display >/dev/null 2>&1; then
+    awnix-display auto-scale >/dev/null 2>&1 || true
+fi
+swappy_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/swappy/config"
+if [ ! -f "$swappy_cfg" ]; then
+    mkdir -p "$(dirname "$swappy_cfg")"
+    if [ -f /etc/xdg/swappy/config ]; then
+        cp /etc/xdg/swappy/config "$swappy_cfg" 2>/dev/null || true
+    else
+        printf '[Default]\nsave_dir=%s/Pictures/Screenshots\nsave_filename_format=%%Y-%%m-%%d_%%H-%%M-%%S.png\nshow_panel=true\nearly_exit=true\n' "$HOME" > "$swappy_cfg"
+    fi
+fi
 swaybg -m fill -i "$t/wallpaper.png" >/dev/null 2>&1 &
 waybar -c /usr/share/awnix/desktop/waybar.jsonc -s "$t/waybar.css" >/dev/null 2>&1 &
+if [ -f /usr/share/awnix/desktop/waybar-taskbar.jsonc ]; then
+    waybar -c /usr/share/awnix/desktop/waybar-taskbar.jsonc -s "$t/waybar-taskbar.css" >/dev/null 2>&1 &
+fi
 mako --config "$t/mako.conf" >/dev/null 2>&1 &
 nm-applet --indicator >/dev/null 2>&1 &
 blueman-applet >/dev/null 2>&1 &
 /usr/libexec/polkit-mate-authentication-agent-1 >/dev/null 2>&1 &
-swayidle -w timeout 300 'awnix-lock' \
+swayidle -w \
+    timeout 300 'awnix-lock' \
     timeout 600 'hyprctl dispatch dpms off' resume 'hyprctl dispatch dpms on' \
-    before-sleep 'awnix-lock' >/dev/null 2>&1 &
+    timeout 900 'awnix-idle-suspend' \
+    before-sleep 'awnix-lock' \
+    lock 'awnix-lock' >/dev/null 2>&1 &
+# Auto-register Flathub for the user session (fail-soft if offline or flatpak absent).
+if command -v flatpak >/dev/null 2>&1; then
+    (flatpak remote-add --if-not-exists --user flathub \
+        https://flathub.org/repo/flathub.flatpakrepo >/dev/null 2>&1 || true) &
+fi
+if command -v xdg-mime >/dev/null 2>&1; then
+    (xdg-mime default awnix-browser.desktop x-scheme-handler/http x-scheme-handler/https text/html >/dev/null 2>&1 || true) &
+fi
+if command -v wl-paste >/dev/null 2>&1 && command -v awnix-clipboard >/dev/null 2>&1; then
+    wl-paste --type text --watch awnix-clipboard store >/dev/null 2>&1 &
+fi
+if command -v awdesk >/dev/null 2>&1; then
+    desk_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/Desk"
+    if [ ! -f "$desk_cfg/orb.json" ]; then
+        mkdir -p "$desk_cfg"
+        printf '{"visible":true,"companionsV":1,"swarm":false,"cluster":false,"autoSpeak":false,"muteUntil":4102444800000,"card":{"mode":"off"}}\n' > "$desk_cfg/orb.json"
+    fi
+    awdesk --background >/dev/null 2>&1 &
+fi
+if [ -f /usr/share/awnix/awconnect/manifest.json ] && [ -n "${HOME:-}" ] && [ -e "${HOME}/.local/share/awconnect" ]; then
+    rm -rf "${HOME}/.local/share/awconnect" >/dev/null 2>&1 || true
+fi
 awnix-desktop-firstrun --if-new &

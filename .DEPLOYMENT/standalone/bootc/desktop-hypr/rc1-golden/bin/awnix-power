@@ -1,0 +1,1276 @@
+#!/usr/bin/env python3
+"""awnix-power — AitherOS Laptop Power Menu, Settings Panel, Idle Supervisor, Hibernate & Wake-on-LAN.
+
+Subcommands:
+  awnix-power menu                         Obsidian LayerShell Power Menu
+  awnix-power button                       Execute configured power_button action (default: menu)
+  awnix-power settings                     GTK4 Obsidian Power, Timers, Hibernate & WoL Settings
+  awnix-power lock                         Obsidian-styled swaylock (non-blocking)
+  awnix-power sleep                        Lock + systemctl suspend
+  awnix-power hibernate                    Lock + systemctl hibernate
+  awnix-power suspend-then-hibernate       Lock + systemctl suspend-then-hibernate
+  awnix-power reboot                       systemctl reboot
+  awnix-power poweroff                     systemctl poweroff
+  awnix-power wake <name_or_mac>           Send UDP port 9 Wake-on-LAN Magic Packet
+  awnix-power status [--json]              Live power, hibernate readiness & WoL status
+  awnix-power apply                        Apply logind/sleep/WoL drop-ins (safe SIGHUP) + restart idle
+  awnix-power arm-hibernate [--size-gb N] [--dry-run]
+  awnix-power idle-daemon                  AC/Battery-aware swayidle supervisor
+  awnix-power --self-test                  Verify config, generators, magic packet & GTK4 imports
+"""
+
+from __future__ import annotations
+
+import copy
+import ctypes
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+CONFIG_DIR = Path.home() / ".config/aither"
+CONFIG_FILE = CONFIG_DIR / "power.json"
+
+LOGIND_DROPIN = Path("/etc/systemd/logind.conf.d/60-awnix-power.conf")
+SLEEP_DROPIN = Path("/etc/systemd/sleep.conf.d/60-awnix-sleep.conf")
+WOL_LINK = Path("/etc/systemd/network/50-awnix-wol.link")
+
+VALID_POWER_BUTTON_ACTIONS = ("menu", "suspend", "hibernate", "suspend-then-hibernate", "lock", "poweroff")
+VALID_LID_ACTIONS = ("suspend", "suspend-then-hibernate", "hibernate", "lock", "ignore")
+
+TIMER_CHOICES: List[Tuple[str, int]] = [
+    ("Never", 0),
+    ("1 min", 60),
+    ("2 min", 120),
+    ("3 min", 180),
+    ("5 min", 300),
+    ("7 min", 420),
+    ("10 min", 600),
+    ("15 min", 900),
+    ("20 min", 1200),
+    ("30 min", 1800),
+    ("1 hour", 3600),
+    ("2 hours", 7200),
+]
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "power_button": "menu",
+    "lid_battery": "suspend",
+    "lid_ac": "lock",
+    "ac_timers": {
+        "dim_s": 300,
+        "lock_s": 600,
+        "dpms_s": 900,
+        "sleep_s": 0,
+        "hibernate_delay_s": 3600,
+    },
+    "battery_timers": {
+        "dim_s": 120,
+        "lock_s": 300,
+        "dpms_s": 420,
+        "sleep_s": 900,
+        "hibernate_delay_s": 3600,
+    },
+    "wol_wired": True,
+    "wol_wifi": False,
+    "fleet_wol_hosts": [
+        {"name": "DESKTOP-EG38V5F", "mac": "A0:AD:9F:87:32:E9", "broadcast": "192.168.1.255"},
+        {"name": "awnix0", "mac": "9C:BF:0D:02:47:DD", "broadcast": "192.168.1.255"},
+        {"name": "garg-jason", "mac": "9C:BF:0D:02:47:DE", "broadcast": "192.168.1.255"},
+    ],
+}
+
+
+def _ensure_wayland_hypr_env() -> None:
+    rt_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        for cand in sorted(rt_dir.glob("wayland-*")):
+            if cand.name.endswith(".lock"):
+                continue
+            os.environ["WAYLAND_DISPLAY"] = cand.name
+            break
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr_dir = rt_dir / "hypr"
+        if hypr_dir.is_dir():
+            for cand in sorted(hypr_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                if cand.is_dir() and (cand / ".socket.sock").exists():
+                    os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = cand.name
+                    break
+
+
+def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
+    cfg_path = path or CONFIG_FILE
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    if cfg_path.is_file():
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                if raw.get("power_button") in VALID_POWER_BUTTON_ACTIONS:
+                    cfg["power_button"] = raw["power_button"]
+                if raw.get("lid_battery") in VALID_LID_ACTIONS:
+                    cfg["lid_battery"] = raw["lid_battery"]
+                if raw.get("lid_ac") in VALID_LID_ACTIONS:
+                    cfg["lid_ac"] = raw["lid_ac"]
+                for key in ("ac_timers", "battery_timers"):
+                    if isinstance(raw.get(key), dict):
+                        for tk in ("dim_s", "lock_s", "dpms_s", "sleep_s", "hibernate_delay_s"):
+                            if tk in raw[key]:
+                                try:
+                                    cfg[key][tk] = max(0, int(raw[key][tk]))
+                                except (TypeError, ValueError):
+                                    pass
+                if "wol_wired" in raw:
+                    cfg["wol_wired"] = bool(raw["wol_wired"])
+                if "wol_wifi" in raw:
+                    cfg["wol_wifi"] = bool(raw["wol_wifi"])
+                if isinstance(raw.get("fleet_wol_hosts"), list):
+                    cleaned: List[Dict[str, str]] = []
+                    for item in raw["fleet_wol_hosts"]:
+                        if isinstance(item, dict) and item.get("mac"):
+                            cleaned.append({
+                                "name": str(item.get("name") or item.get("mac")).strip(),
+                                "mac": normalize_mac(str(item["mac"])),
+                                "broadcast": str(item.get("broadcast") or "192.168.1.255").strip(),
+                            })
+                    if cleaned:
+                        cfg["fleet_wol_hosts"] = cleaned
+        except Exception:
+            pass
+    return cfg
+
+
+def save_config(cfg: Dict[str, Any], path: Optional[Path] = None) -> Path:
+    cfg_path = path or CONFIG_FILE
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cfg_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(cfg_path)
+    return cfg_path
+
+
+def normalize_mac(mac: str) -> str:
+    hex_only = re.sub(r"[^0-9A-Fa-f]", "", mac or "")
+    if len(hex_only) != 12:
+        raise ValueError(f"Invalid MAC address: {mac!r}")
+    return ":".join(hex_only[i : i + 2].upper() for i in range(0, 12, 2))
+
+
+def build_magic_packet(mac: str) -> bytes:
+    """Build standard 102-byte Wake-on-LAN Magic Packet (6x 0xFF + 16x MAC)."""
+    norm = normalize_mac(mac)
+    raw_mac = bytes.fromhex(norm.replace(":", ""))
+    return b"\xff" * 6 + raw_mac * 16
+
+
+def resolve_wol_target(name_or_mac: str, cfg: Dict[str, Any]) -> Tuple[str, str, Optional[str]]:
+    q = (name_or_mac or "").strip()
+    if not q:
+        raise ValueError("Empty WoL target")
+    for h in cfg.get("fleet_wol_hosts") or []:
+        if str(h.get("name") or "").strip().lower() == q.lower():
+            return (str(h["name"]), normalize_mac(str(h["mac"])), str(h.get("broadcast") or "192.168.1.255"))
+    return (q, normalize_mac(q), None)
+
+
+def send_magic_packet(
+    mac: str, broadcasts: Optional[List[str]] = None, port: int = 9
+) -> Dict[str, Any]:
+    packet = build_magic_packet(mac)
+    targets: List[str] = ["255.255.255.255"]
+    for b in broadcasts or []:
+        b = (b or "").strip()
+        if b and b not in targets:
+            targets.append(b)
+    sent_to: List[str] = []
+    errors: List[str] = []
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        for dst in targets:
+            try:
+                sock.sendto(packet, (dst, port))
+                sent_to.append(f"{dst}:{port}")
+            except OSError as exc:
+                errors.append(f"{dst}: {exc}")
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    return {
+        "ok": len(sent_to) > 0,
+        "mac": normalize_mac(mac),
+        "bytes": len(packet),
+        "sent_to": sent_to,
+        "errors": errors,
+    }
+
+
+def render_logind_conf(cfg: Dict[str, Any]) -> str:
+    lid_batt = cfg.get("lid_battery") or "suspend"
+    lid_ac = cfg.get("lid_ac") or "lock"
+    if lid_batt not in VALID_LID_ACTIONS:
+        lid_batt = "suspend"
+    if lid_ac not in VALID_LID_ACTIONS:
+        lid_ac = "lock"
+    return (
+        "# Managed by awnix-power — safe SIGHUP reload only (never restart systemd-logind)\n"
+        "[Login]\n"
+        "HandlePowerKey=ignore\n"
+        "HandlePowerKeyLongPress=poweroff\n"
+        f"HandleLidSwitch={lid_batt}\n"
+        f"HandleLidSwitchExternalPower={lid_ac}\n"
+        "IdleAction=ignore\n"
+    )
+
+
+def render_sleep_conf(cfg: Dict[str, Any]) -> str:
+    ac_delay = int((cfg.get("ac_timers") or {}).get("hibernate_delay_s", 3600) or 0)
+    batt_delay = int((cfg.get("battery_timers") or {}).get("hibernate_delay_s", 3600) or 0)
+    delay = batt_delay if batt_delay > 0 else (ac_delay if ac_delay > 0 else 3600)
+    delay = max(60, delay)
+    if delay % 60 == 0:
+        val = f"{delay // 60}min"
+    else:
+        val = f"{delay}s"
+    return (
+        "# Managed by awnix-power\n"
+        "[Sleep]\n"
+        f"HibernateDelaySec={val}\n"
+    )
+
+
+def render_wol_link(cfg: Dict[str, Any]) -> str:
+    policy = "magic" if cfg.get("wol_wired", True) else "off"
+    return (
+        "# Managed by awnix-power\n"
+        "[Match]\n"
+        "Type=ether\n\n"
+        "[Link]\n"
+        f"WakeOnLanPolicy={policy}\n"
+    )
+
+
+def build_swaylock_cmd() -> List[str]:
+    return [
+        "swaylock",
+        "-f",
+        "-c", "07080b",
+        "--ring-color", "00e5ff",
+        "--key-hl-color", "34d399",
+        "--inside-color", "0c0e13",
+        "--line-color", "1e293b",
+        "--text-color", "e2e8f0",
+        "--indicator-radius", "96",
+        "--indicator-thickness", "5",
+    ]
+
+
+def build_swaylock_shell_str() -> str:
+    return " ".join(shlex.quote(x) for x in build_swaylock_cmd())
+
+
+def build_swayidle_argv(cfg: Dict[str, Any], on_ac: bool) -> List[str]:
+    timers = cfg.get("ac_timers" if on_ac else "battery_timers") or {}
+    dim_s = int(timers.get("dim_s", 0) or 0)
+    lock_s = int(timers.get("lock_s", 0) or 0)
+    dpms_s = int(timers.get("dpms_s", 0) or 0)
+    sleep_s = int(timers.get("sleep_s", 0) or 0)
+
+    lock_cmd = build_swaylock_shell_str()
+    argv: List[str] = ["swayidle", "-w"]
+    if dim_s > 0:
+        argv.extend(["timeout", str(dim_s), "brightnessctl -s set 25%", "resume", "brightnessctl -r"])
+    if lock_s > 0:
+        argv.extend(["timeout", str(lock_s), lock_cmd])
+    if dpms_s > 0:
+        argv.extend(["timeout", str(dpms_s), "hyprctl dispatch dpms off", "resume", "hyprctl dispatch dpms on"])
+    if sleep_s > 0:
+        argv.extend(["timeout", str(sleep_s), "systemctl suspend"])
+    argv.extend(["before-sleep", lock_cmd, "lock", lock_cmd])
+    return argv
+
+
+def is_on_ac_power(power_supply_dir: Path = Path("/sys/class/power_supply")) -> bool:
+    """Return True if AC/Mains adapter is online (defaults to True on desktop/unknown)."""
+    if not power_supply_dir.is_dir():
+        return True
+    found_ac = False
+    for dev in sorted(power_supply_dir.iterdir()):
+        try:
+            ptype = (dev / "type").read_text(encoding="utf-8").strip().lower()
+            if ptype == "mains":
+                found_ac = True
+                online = (dev / "online").read_text(encoding="utf-8").strip()
+                if online == "1":
+                    return True
+        except Exception:
+            continue
+    return not found_ac
+
+
+def read_battery_summary(power_supply_dir: Path = Path("/sys/class/power_supply")) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"on_ac": is_on_ac_power(power_supply_dir), "percent": None, "status": "Unknown"}
+    if not power_supply_dir.is_dir():
+        return out
+    for dev in sorted(power_supply_dir.iterdir()):
+        try:
+            ptype = (dev / "type").read_text(encoding="utf-8").strip().lower()
+            if ptype == "battery":
+                out["percent"] = int((dev / "capacity").read_text(encoding="utf-8").strip())
+                out["status"] = (dev / "status").read_text(encoding="utf-8").strip()
+                break
+        except Exception:
+            continue
+    return out
+
+
+def check_hibernate_readiness(
+    swaps_text: Optional[str] = None,
+    cmdline_text: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Check whether real disk swap (non-zram) AND resume= kernel arg are configured."""
+    if swaps_text is None:
+        try:
+            swaps_text = Path("/proc/swaps").read_text(encoding="utf-8")
+        except Exception:
+            swaps_text = ""
+    if cmdline_text is None:
+        try:
+            cmdline_text = Path("/proc/cmdline").read_text(encoding="utf-8")
+        except Exception:
+            cmdline_text = ""
+
+    disk_swaps: List[str] = []
+    for line in swaps_text.splitlines()[1:]:
+        parts = line.split()
+        if not parts:
+            continue
+        dev = parts[0]
+        if dev.startswith("/dev/zram"):
+            continue
+        disk_swaps.append(dev)
+
+    resume_val = ""
+    resume_offset = ""
+    for tok in cmdline_text.split():
+        if tok.startswith("resume="):
+            resume_val = tok.split("=", 1)[1]
+        elif tok.startswith("resume_offset="):
+            resume_offset = tok.split("=", 1)[1]
+
+    has_disk_swap = len(disk_swaps) > 0
+    has_resume = bool(resume_val)
+    ready = has_disk_swap and has_resume
+    return {
+        "ready": ready,
+        "has_disk_swap": has_disk_swap,
+        "disk_swaps": disk_swaps,
+        "has_resume_karg": has_resume,
+        "resume": resume_val,
+        "resume_offset": resume_offset,
+        "badge": "Ready" if ready else "Needs swapfile — configure in Settings",
+    }
+
+
+def _detect_ram_gb() -> int:
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                kb = int(line.split()[1])
+                return max(8, (kb + 1024 * 1024 - 1) // (1024 * 1024))
+    except Exception:
+        pass
+    return 16
+
+
+def arm_hibernate(size_gb: int = 0, dry_run: bool = False) -> Dict[str, Any]:
+    """Create btrfs /var/swap/swapfile + rpm-ostree resume kargs (supports --dry-run)."""
+    target_gb = int(size_gb) if int(size_gb or 0) > 0 else _detect_ram_gb()
+    swapfile = "/var/swap/swapfile"
+    steps = [
+        ["sudo", "mkdir", "-p", "/var/swap"],
+        ["sudo", "btrfs", "filesystem", "mkswapfile", "--size", f"{target_gb}g", "--uuid", "clear", swapfile],
+        ["sudo", "swapon", swapfile],
+    ]
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "size_gb": target_gb,
+            "swapfile": swapfile,
+            "commands": [
+                " ".join(s) for s in steps
+            ] + [
+                f"btrfs inspect-internal map-swapfile -r {swapfile}",
+                f"findmnt -no UUID -T {swapfile}",
+                "sudo rpm-ostree kargs --append-if-missing=resume=UUID=<UUID> --append-if-missing=resume_offset=<OFFSET>",
+            ],
+            "note": "Dry-run only. Re-run without --dry-run and reboot to activate disk hibernate.",
+        }
+
+    for cmd in steps:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0 and "File exists" not in (res.stderr or ""):
+            return {"ok": False, "step": " ".join(cmd), "error": (res.stderr or res.stdout).strip()}
+
+    offset_res = subprocess.run(
+        ["sudo", "btrfs", "inspect-internal", "map-swapfile", "-r", swapfile],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    uuid_res = subprocess.run(
+        ["findmnt", "-no", "UUID", "-T", swapfile],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    offset = (offset_res.stdout or "").strip()
+    uuid = (uuid_res.stdout or "").strip()
+    if not offset or not uuid:
+        return {"ok": False, "error": f"Could not resolve swapfile UUID/offset (uuid={uuid!r}, offset={offset!r})"}
+
+    kargs_cmd = [
+        "sudo",
+        "rpm-ostree",
+        "kargs",
+        f"--append-if-missing=resume=UUID={uuid}",
+        f"--append-if-missing=resume_offset={offset}",
+    ]
+    k_res = subprocess.run(kargs_cmd, capture_output=True, text=True, check=False)
+    if k_res.returncode != 0:
+        return {"ok": False, "step": " ".join(kargs_cmd), "error": (k_res.stderr or k_res.stdout).strip()}
+    return {
+        "ok": True,
+        "dry_run": False,
+        "size_gb": target_gb,
+        "swapfile": swapfile,
+        "uuid": uuid,
+        "resume_offset": offset,
+        "note": "Hibernate swapfile + kargs armed. Reboot once to activate disk hibernate.",
+    }
+
+
+def inspect_wol_interfaces(net_dir: Path = Path("/sys/class/net")) -> List[Dict[str, Any]]:
+    nics: List[Dict[str, Any]] = []
+    if not net_dir.is_dir():
+        return nics
+    skip_prefixes = ("lo", "docker", "podman", "veth", "virbr", "br-", "tailscale", "wg", "cni")
+    for iface_dir in sorted(net_dir.iterdir()):
+        name = iface_dir.name
+        if name == "lo" or name.startswith(skip_prefixes):
+            continue
+        try:
+            mac = (iface_dir / "address").read_text(encoding="utf-8").strip().upper()
+            operstate = (iface_dir / "operstate").read_text(encoding="utf-8").strip()
+        except Exception:
+            continue
+        is_wifi = (iface_dir / "wireless").is_dir() or (iface_dir / "phy80211").exists()
+        wol_state = "unknown"
+        wol_supports = ""
+        if is_wifi:
+            if shutil.which("iw"):
+                try:
+                    out = subprocess.check_output(
+                        ["iw", "phy0", "wowlan", "show"], text=True, stderr=subprocess.DEVNULL, timeout=1.5
+                    )
+                    wol_state = "enabled (magic-packet)" if "magic-packet" in out and "disabled" not in out.lower() else "disabled"
+                    wol_supports = "magic-packet"
+                except Exception:
+                    wol_state = "unavailable"
+        else:
+            if shutil.which("ethtool"):
+                try:
+                    out = subprocess.check_output(
+                        ["sudo", "-n", "ethtool", name], text=True, stderr=subprocess.DEVNULL, timeout=1.5
+                    )
+                except Exception:
+                    try:
+                        out = subprocess.check_output(
+                            ["ethtool", name], text=True, stderr=subprocess.DEVNULL, timeout=1.5
+                        )
+                    except Exception:
+                        out = ""
+                for line in out.splitlines():
+                    ls = line.strip()
+                    if ls.startswith("Supports Wake-on:"):
+                        wol_supports = ls.split(":", 1)[1].strip()
+                    elif ls.startswith("Wake-on:"):
+                        wol_state = ls.split(":", 1)[1].strip()
+        nics.append({
+            "name": name,
+            "type": "wifi" if is_wifi else "wired",
+            "mac": mac,
+            "state": operstate,
+            "wol": wol_state,
+            "supports": wol_supports,
+        })
+    return nics
+
+
+def _sudo_write_file(target: Path, content: str) -> Tuple[bool, str]:
+    try:
+        subprocess.run(
+            ["sudo", "-n", "mkdir", "-p", str(target.parent)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        subprocess.run(
+            ["sudo", "-n", "tee", str(target)],
+            input=content,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        return (True, str(target))
+    except Exception as exc:
+        return (False, f"{target}: {exc}")
+
+
+def apply_system_power_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Write logind/sleep/WoL drop-ins, SAFE SIGHUP logind, apply live WoL, and restart awnix-idle."""
+    results: Dict[str, Any] = {"ok": True, "steps": [], "errors": []}
+
+    for path, content in (
+        (LOGIND_DROPIN, render_logind_conf(cfg)),
+        (SLEEP_DROPIN, render_sleep_conf(cfg)),
+        (WOL_LINK, render_wol_link(cfg)),
+    ):
+        ok, info = _sudo_write_file(path, content)
+        if ok:
+            results["steps"].append(f"wrote {info}")
+        else:
+            results["ok"] = False
+            results["errors"].append(info)
+
+    # SAFE reload of systemd-logind (NEVER restart systemd-logind — kills Wayland session!)
+    try:
+        subprocess.run(
+            ["sudo", "-n", "systemctl", "kill", "-s", "HUP", "systemd-logind"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        results["steps"].append("SIGHUP systemd-logind")
+    except Exception as exc:
+        results["errors"].append(f"SIGHUP logind: {exc}")
+
+    # Live wired WoL + nmcli persistence
+    wol_wired = bool(cfg.get("wol_wired", True))
+    wol_wifi = bool(cfg.get("wol_wifi", False))
+    for nic in inspect_wol_interfaces():
+        if nic["type"] == "wired" and shutil.which("ethtool"):
+            mode = "g" if wol_wired else "d"
+            r = subprocess.run(
+                ["sudo", "-n", "ethtool", "-s", nic["name"], "wol", mode],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if r.returncode == 0:
+                results["steps"].append(f"ethtool {nic['name']} wol={mode}")
+        if nic["type"] == "wifi" and shutil.which("iw"):
+            iw_cmd = (
+                ["sudo", "-n", "iw", "phy0", "wowlan", "enable", "magic-packet"]
+                if wol_wifi
+                else ["sudo", "-n", "iw", "phy0", "wowlan", "disable"]
+            )
+            r = subprocess.run(iw_cmd, capture_output=True, text=True, timeout=3, check=False)
+            if r.returncode == 0:
+                results["steps"].append(f"iw phy0 wowlan={'magic-packet' if wol_wifi else 'disable'}")
+
+    if shutil.which("nmcli"):
+        try:
+            out = subprocess.check_output(
+                ["nmcli", "-t", "-f", "UUID,TYPE", "connection", "show"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+            nm_val = "magic" if wol_wired else "ignore"
+            for line in out.splitlines():
+                parts = line.split(":", 1)
+                if len(parts) == 2 and parts[1] == "802-3-ethernet":
+                    subprocess.run(
+                        ["nmcli", "connection", "modify", parts[0], "802-3-ethernet.wake-on-lan", nm_val],
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                        check=False,
+                    )
+                    results["steps"].append(f"nmcli {parts[0][:8]} wol={nm_val}")
+        except Exception:
+            pass
+
+    # Restart user idle daemon cleanly
+    try:
+        subprocess.run(
+            ["systemctl", "--user", "restart", "awnix-idle.service"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        results["steps"].append("restarted awnix-idle.service")
+    except Exception:
+        pass
+
+    return results
+
+
+def run_lock() -> int:
+    _ensure_wayland_hypr_env()
+    try:
+        subprocess.Popen(
+            build_swaylock_cmd(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return 0
+    except Exception:
+        return 1
+
+
+def run_power_action(action: str) -> int:
+    act = (action or "").strip().lower()
+    if act == "menu":
+        return _run_power_menu()
+    if act == "lock":
+        return run_lock()
+    if act in ("sleep", "suspend"):
+        run_lock()
+        time.sleep(0.15)
+        return subprocess.run(["systemctl", "suspend"], check=False).returncode
+    if act == "hibernate":
+        run_lock()
+        time.sleep(0.15)
+        return subprocess.run(["systemctl", "hibernate"], check=False).returncode
+    if act == "suspend-then-hibernate":
+        run_lock()
+        time.sleep(0.15)
+        return subprocess.run(["systemctl", "suspend-then-hibernate"], check=False).returncode
+    if act == "reboot":
+        return subprocess.run(["systemctl", "reboot"], check=False).returncode
+    if act == "poweroff":
+        return subprocess.run(["systemctl", "poweroff"], check=False).returncode
+    return 1
+
+
+def _run_idle_daemon() -> int:
+    """Dynamic AC/Battery-aware swayidle supervisor."""
+    _ensure_wayland_hypr_env()
+    stop_flag = [False]
+    proc_ref: List[Optional[subprocess.Popen]] = [None]
+
+    def _stop_child() -> None:
+        p = proc_ref[0]
+        if p is not None and p.poll() is None:
+            try:
+                p.terminate()
+                p.wait(timeout=2.0)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+        proc_ref[0] = None
+
+    def _on_sig(_signum: int, _frame: Any) -> None:
+        stop_flag[0] = True
+        _stop_child()
+
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
+
+    last_sig: Optional[Tuple[bool, float, str]] = None
+    while not stop_flag[0]:
+        on_ac = is_on_ac_power()
+        mtime = CONFIG_FILE.stat().st_mtime if CONFIG_FILE.is_file() else 0.0
+        cfg = load_config()
+        argv = build_swayidle_argv(cfg, on_ac)
+        sig = (on_ac, mtime, json.dumps(argv))
+        child_dead = proc_ref[0] is None or proc_ref[0].poll() is not None
+        if sig != last_sig or child_dead:
+            _stop_child()
+            if shutil.which("swayidle"):
+                print(f"[awnix-idle] starting swayidle on_ac={on_ac} argv={argv}", flush=True)
+                proc_ref[0] = subprocess.Popen(argv)
+            last_sig = sig
+        for _ in range(20):
+            if stop_flag[0]:
+                break
+            time.sleep(0.5)
+    _stop_child()
+    return 0
+
+
+OBSIDIAN_CSS = b"""
+window, .background {
+    background-color: transparent;
+}
+.power-card {
+    background-color: #07080B;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 14px;
+    padding: 18px 20px;
+}
+.settings-root {
+    background-color: #07080B;
+    color: #E2E8F0;
+}
+.section-card {
+    background-color: #0C0E13;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 10px;
+    padding: 14px;
+}
+.title-lbl {
+    color: #F8FAFC;
+    font-size: 16px;
+    font-weight: 700;
+}
+.sub-lbl {
+    color: #94A3B8;
+    font-size: 11px;
+}
+.badge-ready {
+    color: #34D399;
+    font-size: 11px;
+    font-weight: 600;
+}
+.badge-warn {
+    color: #FBBF24;
+    font-size: 11px;
+    font-weight: 600;
+}
+button.pwr-btn {
+    background-color: #0C0E13;
+    color: #E2E8F0;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 9px;
+    padding: 10px 14px;
+    font-weight: 600;
+}
+button.pwr-btn:hover {
+    background-color: #141925;
+    border-color: rgba(0, 229, 255, 0.55);
+}
+button.pwr-danger {
+    background-color: rgba(239, 68, 68, 0.12);
+    color: #FCA5A5;
+    border: 1px solid rgba(239, 68, 68, 0.35);
+    border-radius: 9px;
+    padding: 10px 14px;
+    font-weight: 600;
+}
+button.pwr-danger:hover {
+    background-color: rgba(239, 68, 68, 0.24);
+    border-color: rgba(239, 68, 68, 0.70);
+}
+button.pwr-accent {
+    background-color: rgba(0, 229, 255, 0.14);
+    color: #67E8F9;
+    border: 1px solid rgba(0, 229, 255, 0.45);
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-weight: 600;
+}
+button.pwr-accent:hover {
+    background-color: rgba(0, 229, 255, 0.24);
+}
+"""
+
+
+def _import_gtk4():
+    _ensure_wayland_hypr_env()
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        pass
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk
+    layer_shell = None
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as layer_shell  # type: ignore
+    except Exception:
+        layer_shell = None
+    return Gtk, Gdk, Gio, GLib, layer_shell
+
+
+def _run_power_menu() -> int:
+    Gtk, Gdk, Gio, GLib, layer_shell = _import_gtk4()
+    hib = check_hibernate_readiness()
+    batt = read_battery_summary()
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.powermenu.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a) -> None:
+        css = Gtk.CssProvider()
+        css.load_from_data(OBSIDIAN_CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("Aither Power Menu")
+        win.set_decorated(False)
+        win.set_default_size(400, 440)
+
+        if layer_shell is not None and layer_shell.is_supported():
+            layer_shell.init_for_window(win)
+            layer_shell.set_namespace(win, "awnix-power")
+            layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
+            layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card.add_css_class("power-card")
+        card.set_size_request(380, -1)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        t_lbl = Gtk.Label(label="⚡ Power & Sleep")
+        t_lbl.add_css_class("title-lbl")
+        t_lbl.set_xalign(0.0)
+        mode_str = "AC Power" if batt["on_ac"] else "Battery"
+        pct_str = f" · {batt['percent']}% ({batt['status']})" if batt["percent"] is not None else ""
+        s_lbl = Gtk.Label(label=f"{mode_str}{pct_str}  ·  Esc to close")
+        s_lbl.add_css_class("sub-lbl")
+        s_lbl.set_xalign(0.0)
+        hdr.append(t_lbl)
+        hdr.append(s_lbl)
+        card.append(hdr)
+
+        def _spawn_action(act: str) -> None:
+            win.close()
+            if act == "settings":
+                subprocess.Popen(
+                    [str(Path(__file__).resolve()), "settings"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            else:
+                threading.Thread(target=run_power_action, args=(act,), daemon=True).start()
+
+        actions = [
+            ("🔒  Lock Screen", "swaylock (Super+L)", "lock", False),
+            ("🌙  Sleep (Suspend)", "Instant wake · locks first", "sleep", False),
+            ("❄️  Hibernate", hib["badge"], "hibernate", False),
+            ("⏳  Sleep → Hibernate", "Suspend then disk hibernate", "suspend-then-hibernate", False),
+            ("↻   Reboot", "Restart system", "reboot", False),
+            ("⏻   Shut Down", "Power off system", "poweroff", True),
+            ("⚙   Power & WoL Settings", "Timers, Lid, Hibernate & Fleet Wake", "settings", False),
+        ]
+
+        for label, sub, act, danger in actions:
+            btn = Gtk.Button()
+            btn.add_css_class("pwr-danger" if danger else "pwr-btn")
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            l1 = Gtk.Label(label=label)
+            l1.set_xalign(0.0)
+            l1.set_hexpand(True)
+            l2 = Gtk.Label(label=sub)
+            l2.add_css_class(
+                "badge-ready" if (act == "hibernate" and hib["ready"]) else (
+                    "badge-warn" if act == "hibernate" else "sub-lbl"
+                )
+            )
+            row.append(l1)
+            row.append(l2)
+            btn.set_child(row)
+            btn.connect("clicked", lambda _b, k=act: _spawn_action(k))
+            card.append(btn)
+
+        keys = Gtk.EventControllerKey.new()
+        def _on_key(_c, keyval, _kc, _mod):
+            if keyval == Gdk.KEY_Escape:
+                win.close()
+                return True
+            return False
+        keys.connect("key-pressed", _on_key)
+        win.add_controller(keys)
+
+        win.set_child(card)
+        win.present()
+
+    app.connect("activate", _on_activate)
+    app.run([])
+    return 0
+
+
+def _run_power_settings() -> int:
+    Gtk, Gdk, Gio, GLib, _layer_shell = _import_gtk4()
+    cfg = load_config()
+    hib = check_hibernate_readiness()
+    nics = inspect_wol_interfaces()
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.powersettings.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _make_dropdown(labels: List[str], current_idx: int):
+        dd = Gtk.DropDown.new_from_strings(labels)
+        dd.set_selected(max(0, min(len(labels) - 1, current_idx)))
+        return dd
+
+    def _timer_idx(seconds: int) -> int:
+        vals = [v for _, v in TIMER_CHOICES]
+        if seconds in vals:
+            return vals.index(seconds)
+        return min(range(len(vals)), key=lambda i: abs(vals[i] - seconds))
+
+    def _on_activate(a) -> None:
+        css = Gtk.CssProvider()
+        css.load_from_data(OBSIDIAN_CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("Aither Power, Hibernate & Wake-on-LAN Settings")
+        win.set_default_size(680, 560)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.add_css_class("settings-root")
+        root.set_margin_top(14)
+        root.set_margin_bottom(14)
+        root.set_margin_start(16)
+        root.set_margin_end(16)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        title = Gtk.Label(label="⚡ Power, Sleep, Hibernate & Wake-on-LAN")
+        title.add_css_class("title-lbl")
+        title.set_xalign(0.0)
+        title.set_hexpand(True)
+        status_lbl = Gtk.Label(label="Ready")
+        status_lbl.add_css_class("sub-lbl")
+        hdr.append(title)
+        hdr.append(status_lbl)
+        root.append(hdr)
+
+        stack = Gtk.Stack()
+        stack.set_vexpand(True)
+        switcher = Gtk.StackSwitcher()
+        switcher.set_stack(stack)
+        root.append(switcher)
+        root.append(stack)
+
+        # --- Tab 1: Buttons & Lid ---
+        t1 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        t1.add_css_class("section-card")
+
+        pb_dd = _make_dropdown(list(VALID_POWER_BUTTON_ACTIONS), VALID_POWER_BUTTON_ACTIONS.index(cfg["power_button"]))
+        lb_dd = _make_dropdown(list(VALID_LID_ACTIONS), VALID_LID_ACTIONS.index(cfg["lid_battery"]))
+        la_dd = _make_dropdown(list(VALID_LID_ACTIONS), VALID_LID_ACTIONS.index(cfg["lid_ac"]))
+
+        for lbl_txt, widget in (
+            ("Power Button Press", pb_dd),
+            ("Laptop Lid Close (Battery)", lb_dd),
+            ("Laptop Lid Close (AC Power)", la_dd),
+        ):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            l = Gtk.Label(label=lbl_txt)
+            l.set_xalign(0.0)
+            l.set_hexpand(True)
+            row.append(l)
+            row.append(widget)
+            t1.append(row)
+
+        note1 = Gtk.Label(
+            label="Uses safe SIGHUP reload on systemd-logind (never kills your Wayland session)."
+        )
+        note1.add_css_class("sub-lbl")
+        note1.set_xalign(0.0)
+        t1.append(note1)
+        stack.add_titled(t1, "buttons", "Buttons & Lid")
+
+        # --- Tab 2: Timers ---
+        t2 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        t2.add_css_class("section-card")
+        t_labels = [lbl for lbl, _ in TIMER_CHOICES]
+        timer_widgets: Dict[str, Dict[str, Any]] = {"ac_timers": {}, "battery_timers": {}}
+
+        grid = Gtk.Grid()
+        grid.set_column_spacing(14)
+        grid.set_row_spacing(8)
+        grid.attach(Gtk.Label(label="Timer"), 0, 0, 1, 1)
+        grid.attach(Gtk.Label(label="On AC Power"), 1, 0, 1, 1)
+        grid.attach(Gtk.Label(label="On Battery"), 2, 0, 1, 1)
+
+        timer_rows = [
+            ("Dim Screen", "dim_s"),
+            ("Lockscreen (swaylock)", "lock_s"),
+            ("Screen Off (DPMS)", "dpms_s"),
+            ("Auto-Sleep", "sleep_s"),
+            ("Hibernate Delay", "hibernate_delay_s"),
+        ]
+        for r_i, (r_lbl, key) in enumerate(timer_rows, start=1):
+            rl = Gtk.Label(label=r_lbl)
+            rl.set_xalign(0.0)
+            rl.set_hexpand(True)
+            ac_dd = _make_dropdown(t_labels, _timer_idx(cfg["ac_timers"][key]))
+            bt_dd = _make_dropdown(t_labels, _timer_idx(cfg["battery_timers"][key]))
+            timer_widgets["ac_timers"][key] = ac_dd
+            timer_widgets["battery_timers"][key] = bt_dd
+            grid.attach(rl, 0, r_i, 1, 1)
+            grid.attach(ac_dd, 1, r_i, 1, 1)
+            grid.attach(bt_dd, 2, r_i, 1, 1)
+        t2.append(grid)
+        stack.add_titled(t2, "timers", "Sleep & Timers")
+
+        # --- Tab 3: Hibernate ---
+        t3 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        t3.add_css_class("section-card")
+        h_badge = Gtk.Label(label=f"Hibernate Status: {hib['badge']}")
+        h_badge.add_css_class("badge-ready" if hib["ready"] else "badge-warn")
+        h_badge.set_xalign(0.0)
+        h_det = Gtk.Label(
+            label=(
+                f"Disk swaps: {', '.join(hib['disk_swaps']) or 'none (zram only)'}\n"
+                f"Kernel resume=: {hib['resume'] or 'missing'}  "
+                f"resume_offset=: {hib['resume_offset'] or 'missing'}"
+            )
+        )
+        h_det.add_css_class("sub-lbl")
+        h_det.set_xalign(0.0)
+        h_out = Gtk.Label(label="")
+        h_out.add_css_class("sub-lbl")
+        h_out.set_xalign(0.0)
+        h_out.set_wrap(True)
+
+        h_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        dry_btn = Gtk.Button(label="Preview Arm Plan (Dry-Run)")
+        dry_btn.add_css_class("pwr-btn")
+        arm_btn = Gtk.Button(label="1-Click Arm Disk Hibernate")
+        arm_btn.add_css_class("pwr-accent")
+
+        def _run_arm(dry: bool) -> None:
+            status_lbl.set_text("Running hibernate check…" if dry else "Arming swapfile + kargs…")
+            def _worker():
+                res = arm_hibernate(dry_run=dry)
+                msg = res.get("note") or res.get("error") or json.dumps(res)
+                if dry and res.get("commands"):
+                    msg = "\n".join(res["commands"])
+                GLib.idle_add(lambda: (h_out.set_text(msg), status_lbl.set_text("Done"), False)[2])
+            threading.Thread(target=_worker, daemon=True).start()
+
+        dry_btn.connect("clicked", lambda *_: _run_arm(True))
+        arm_btn.connect("clicked", lambda *_: _run_arm(False))
+        h_btns.append(dry_btn)
+        h_btns.append(arm_btn)
+        t3.append(h_badge)
+        t3.append(h_det)
+        t3.append(h_btns)
+        t3.append(h_out)
+        stack.add_titled(t3, "hibernate", "Hibernate")
+
+        # --- Tab 4: Wake-on-LAN & Fleet Wake ---
+        t4 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        t4.add_css_class("section-card")
+
+        wol_w_sw = Gtk.Switch()
+        wol_w_sw.set_active(bool(cfg.get("wol_wired", True)))
+        wol_f_sw = Gtk.Switch()
+        wol_f_sw.set_active(bool(cfg.get("wol_wifi", False)))
+
+        for txt, sw in (
+            ("Wired Ethernet Wake-on-LAN (ethtool magic + 50-awnix-wol.link)", wol_w_sw),
+            ("Wi-Fi WoWLAN Magic-Packet (iw phy0 wowlan)", wol_f_sw),
+        ):
+            r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            l = Gtk.Label(label=txt)
+            l.set_xalign(0.0)
+            l.set_hexpand(True)
+            r.append(l)
+            r.append(sw)
+            t4.append(r)
+
+        nic_lines = [
+            f"• {n['name']} ({n['type']}, {n['state']})  MAC {n['mac']}  WoL: {n['wol']}"
+            for n in nics
+        ] or ["No physical NICs detected."]
+        nic_lbl = Gtk.Label(label="\n".join(nic_lines))
+        nic_lbl.add_css_class("sub-lbl")
+        nic_lbl.set_xalign(0.0)
+        t4.append(nic_lbl)
+
+        fw_title = Gtk.Label(label="Fleet Wake (UDP Port 9 Magic Packet)")
+        fw_title.set_xalign(0.0)
+        t4.append(fw_title)
+
+        for host in cfg.get("fleet_wol_hosts") or []:
+            hr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            hl = Gtk.Label(label=f"{host['name']}  ({host['mac']})")
+            hl.set_xalign(0.0)
+            hl.set_hexpand(True)
+            wbtn = Gtk.Button(label="Wake")
+            wbtn.add_css_class("pwr-accent")
+            def _wake_host(_b, h=host):
+                res = send_magic_packet(h["mac"], [h.get("broadcast", "192.168.1.255")])
+                status_lbl.set_text(
+                    f"✓ Magic packet -> {h['name']} ({', '.join(res['sent_to'])})"
+                    if res["ok"] else f"! Wake failed: {res['errors']}"
+                )
+            wbtn.connect("clicked", _wake_host)
+            hr.append(hl)
+            hr.append(wbtn)
+            t4.append(hr)
+
+        stack.add_titled(t4, "wol", "Wake-on-LAN")
+
+        # --- Footer Save & Apply ---
+        ftr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        save_btn = Gtk.Button(label="Save & Apply Live")
+        save_btn.add_css_class("pwr-accent")
+        close_btn = Gtk.Button(label="Close")
+        close_btn.add_css_class("pwr-btn")
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        ftr.append(spacer)
+        ftr.append(close_btn)
+        ftr.append(save_btn)
+        root.append(ftr)
+
+        def _on_save(*_):
+            cfg["power_button"] = VALID_POWER_BUTTON_ACTIONS[pb_dd.get_selected()]
+            cfg["lid_battery"] = VALID_LID_ACTIONS[lb_dd.get_selected()]
+            cfg["lid_ac"] = VALID_LID_ACTIONS[la_dd.get_selected()]
+            for group in ("ac_timers", "battery_timers"):
+                for tk, dd in timer_widgets[group].items():
+                    cfg[group][tk] = TIMER_CHOICES[dd.get_selected()][1]
+            cfg["wol_wired"] = bool(wol_w_sw.get_active())
+            cfg["wol_wifi"] = bool(wol_f_sw.get_active())
+            save_config(cfg)
+            status_lbl.set_text("Applying config…")
+            def _apply_worker():
+                res = apply_system_power_config(cfg)
+                msg = "✓ Saved & applied live" if res["ok"] else f"Saved (warnings: {'; '.join(res['errors'])})"
+                GLib.idle_add(lambda: (status_lbl.set_text(msg), False)[1])
+            threading.Thread(target=_apply_worker, daemon=True).start()
+
+        save_btn.connect("clicked", _on_save)
+        close_btn.connect("clicked", lambda *_: win.close())
+
+        win.set_child(root)
+        win.present()
+
+    app.connect("activate", _on_activate)
+    app.run([])
+    return 0
+
+
+def _self_test() -> int:
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    logind = render_logind_conf(cfg)
+    assert "HandlePowerKey=ignore" in logind
+    assert "HandleLidSwitch=suspend" in logind
+    assert "HandleLidSwitchExternalPower=lock" in logind
+
+    sleep_c = render_sleep_conf(cfg)
+    assert "HibernateDelaySec=60min" in sleep_c
+
+    wol_l = render_wol_link(cfg)
+    assert "WakeOnLanPolicy=magic" in wol_l
+
+    pkt = build_magic_packet("9C:BF:0D:02:47:DD")
+    assert len(pkt) == 102 and pkt[:6] == b"\xff" * 6
+
+    ac_argv = build_swayidle_argv(cfg, on_ac=True)
+    batt_argv = build_swayidle_argv(cfg, on_ac=False)
+    assert "before-sleep" in ac_argv and "systemctl suspend" not in ac_argv
+    assert "before-sleep" in batt_argv and "systemctl suspend" in batt_argv
+
+    hib_no = check_hibernate_readiness("Filename Type Size\n/dev/zram0 partition 8G\n", "quiet rhgb")
+    assert hib_no["ready"] is False
+    hib_yes = check_hibernate_readiness(
+        "Filename Type Size\n/var/swap/swapfile file 16G\n",
+        "quiet resume=UUID=1234 resume_offset=5555",
+    )
+    assert hib_yes["ready"] is True
+
+    dry = arm_hibernate(size_gb=16, dry_run=True)
+    assert dry["ok"] is True and dry["dry_run"] is True
+
+    print("awnix-power --self-test: PASS (config, logind/sleep/wol renderers, 102B magic packet, swayidle AC/Battery, hibernate readiness verified)")
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    if "--self-test" in argv:
+        return _self_test()
+    cmd = argv[1].lower() if len(argv) > 1 else "menu"
+    if cmd == "menu":
+        return _run_power_menu()
+    if cmd == "button":
+        cfg = load_config()
+        return run_power_action(cfg.get("power_button", "menu"))
+    if cmd == "settings":
+        return _run_power_settings()
+    if cmd in ("lock", "sleep", "suspend", "hibernate", "suspend-then-hibernate", "reboot", "poweroff"):
+        return run_power_action(cmd)
+    if cmd == "wake":
+        if len(argv) < 3:
+            print("Usage: awnix-power wake <host_or_mac>", file=sys.stderr)
+            return 2
+        cfg = load_config()
+        name, mac, bcast = resolve_wol_target(argv[2], cfg)
+        res = send_magic_packet(mac, [bcast] if bcast else None)
+        print(json.dumps({"target": name, **res}))
+        return 0 if res["ok"] else 1
+    if cmd == "status":
+        cfg = load_config()
+        payload = {
+            "config_file": str(CONFIG_FILE),
+            "config": cfg,
+            "battery": read_battery_summary(),
+            "hibernate": check_hibernate_readiness(),
+            "nics": inspect_wol_interfaces(),
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+    if cmd == "apply":
+        cfg = load_config()
+        save_config(cfg)
+        res = apply_system_power_config(cfg)
+        print(json.dumps(res, indent=2))
+        return 0 if res["ok"] else 1
+    if cmd == "arm-hibernate":
+        dry = "--dry-run" in argv
+        size_gb = 0
+        for i, a in enumerate(argv[2:], start=2):
+            if a == "--size-gb" and i + 1 < len(argv):
+                size_gb = int(argv[i + 1])
+        res = arm_hibernate(size_gb=size_gb, dry_run=dry)
+        print(json.dumps(res, indent=2))
+        return 0 if res["ok"] else 1
+    if cmd == "idle-daemon":
+        return _run_idle_daemon()
+    print(f"Unknown awnix-power command: {cmd}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

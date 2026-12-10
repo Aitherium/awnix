@@ -1,0 +1,1462 @@
+#!/usr/bin/env python3
+"""awnix-window-fx — GPU GLSL ES 3.0 Nightcrawler BAMF Smoke + Pixel-Dissolve FX Daemon.
+
+Click-through GTK4 LayerShell (`Layer.OVERLAY`, empty `cairo.Region()` input region)
+running a genuine 5-octave domain-warped FBM curl smoke + 10px quantized pixel-dissolve
+fragment shader inside `Gtk.GLArea` via `ctypes.CDLL("libepoxy.so.0")` (zero PyOpenGL!).
+
+- Materialize (`in`, 320ms): Swirling luminous amethyst/indigo/cyan Nightcrawler smoke
+  coalesces across the window surface as quantized 10px pixels ignite electric cyan and
+  clear cleanly to reveal the window at 1:1 size.
+- Dematerialize (`out`, 360ms — Nightcrawler BAMF!): Captures/dissolves the real window
+  texture (when `snap_path` is provided via `grim -g`) or volumetric obsidian-pixel matrix
+  into billowing turbulent violet/magenta/cyan smoke clouds + rising glowing square embers.
+- Zero plain flat rectangle outline. 100% click-through. 0% idle CPU.
+
+Usage:
+  awnix-window-fx                                 # Run GPU GLSL overlay daemon
+  awnix-window-fx --self-test                     # Verify physics, cache, timer, shader & GL/GTK
+  awnix-window-fx --burst x,y,w,h,in|out[,snap]   # Trigger a live Nightcrawler shader burst
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+from dataclasses import dataclass, field
+import json
+import math
+import os
+from pathlib import Path
+import random
+import socket
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+CONTROL_SOCK = RUNTIME_DIR / "awnix-window-fx.sock"
+
+MATERIALIZE_DURATION_S = 0.320
+DEMATERIALIZE_DURATION_S = 0.360
+MATERIALIZE_COUNT = 36
+DEMATERIALIZE_COUNT = 44
+MATERIALIZE_SMOKE_COUNT = 22
+DEMATERIALIZE_SMOKE_COUNT = 28
+
+CYAN_RGB = (0.0, 0.898, 1.0)               # #00E5FF
+ICE_WHITE_RGB = (0.878, 0.949, 0.996)      # #E0F2FE
+VIOLET_RGB = (0.753, 0.518, 0.988)         # #C084FC
+AMETHYST_RGB = (0.486, 0.227, 0.929)       # #7C3AED
+INDIGO_SMOKE_RGB = (0.118, 0.063, 0.251)   # #1E1040
+DARK_VIOLET_RGB = (0.298, 0.114, 0.584)    # #4C1D95
+OBSIDIAN_VIOLET_RGB = (0.180, 0.090, 0.380)
+BAMF_PURPLE_RGB = (0.486, 0.227, 0.929)
+
+IGNORED_CLASSES = frozenset(
+    {
+        "awnix-window-fx",
+        "awnix-radial",
+        "awnix-desktop-scrubber",
+        "awnix-palette",
+        "awnix-stage",
+        "awnix-draw-type",
+        "xdg-desktop-portal-gtk",
+        "xdg-desktop-portal-hyprland",
+        "org.freedesktop.impl.portal.desktop.gtk",
+    }
+)
+IGNORED_TITLES = frozenset(
+    {
+        "Aither spirit",
+        "Aither swarm",
+        "Aither spirit trail",
+        "Aither pinned fairy",
+    }
+)
+
+# ── GLSL ES 3.0 / GL 3.3 Core Nightcrawler BAMF Smoke + 10px Pixel-Dissolve ───
+
+VERT_SHADER_BODY = """
+out vec2 v_uv;
+void main() {
+    vec2 pos[6] = vec2[6](
+        vec2(-1.0, -1.0), vec2( 1.0, -1.0), vec2(-1.0,  1.0),
+        vec2(-1.0,  1.0), vec2( 1.0, -1.0), vec2( 1.0,  1.0)
+    );
+    vec2 p = pos[gl_VertexID];
+    v_uv = p * 0.5 + 0.5;
+    gl_Position = vec4(p, 0.0, 1.0);
+}
+"""
+
+FRAG_SHADER_BODY = """
+in vec2 v_uv;
+out vec4 fragColor;
+
+uniform vec2 u_resolution;
+uniform vec4 u_rect;      // x, y, w, h in top-left logical pixels
+uniform float u_progress; // 0.0 -> 1.0
+uniform float u_kind;     // 0.0 = materialize (in), 1.0 = dematerialize (out / BAMF)
+uniform float u_seed;
+uniform float u_has_tex;
+uniform sampler2D u_tex;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// 5-octave rotated FBM for turbulent billowing Nightcrawler smoke
+float fbm(vec2 p) {
+    float v = 0.0;
+    float a = 0.52;
+    mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
+    for (int i = 0; i < 5; i++) {
+        v += a * vnoise(p);
+        p = rot * p * 2.03 + vec2(17.1, 31.7);
+        a *= 0.50;
+    }
+    return v;
+}
+
+void main() {
+    // Convert GL bottom-left frag coord to Hyprland top-left logical pixels
+    vec2 px = vec2(v_uv.x * u_resolution.x, (1.0 - v_uv.y) * u_resolution.y);
+    vec2 rMin = u_rect.xy;
+    vec2 rSize = max(u_rect.zw, vec2(1.0));
+    vec2 rMax = rMin + rSize;
+    vec2 local = px - rMin;
+    vec2 norm = local / rSize;
+
+    // Early discard outside generous smoke billow envelope
+    float margin = 115.0;
+    if (px.x < rMin.x - margin || px.x > rMax.x + margin ||
+        px.y < rMin.y - margin * 1.35 || px.y > rMax.y + margin) {
+        fragColor = vec4(0.0);
+        return;
+    }
+
+    float p = clamp(u_progress, 0.0, 1.0);
+    bool isOut = (u_kind > 0.5);
+    float t = p * 2.4 + u_seed * 0.37;
+
+    // Signed distance to window box (negative inside, positive outside)
+    vec2 halfSz = rSize * 0.5;
+    vec2 dVec = abs(px - (rMin + halfSz)) - halfSz;
+    float boxSdf = length(max(dVec, vec2(0.0))) + min(max(dVec.x, dVec.y), 0.0);
+
+    // 5-octave domain-warped FBM curl smoke field
+    vec2 smokeUv = (px - rMin) / max(140.0, min(rSize.x, rSize.y) * 0.42);
+    // Upward convection drift in smoke
+    float driftY = isOut ? (p * 1.15) : ((1.0 - p) * 0.55);
+    vec2 sp = smokeUv + vec2(u_seed * 0.13, driftY);
+
+    vec2 q = vec2(
+        fbm(sp + vec2(0.0, t * 0.85)),
+        fbm(sp + vec2(5.2, -t * 0.70))
+    );
+    vec2 r = vec2(
+        fbm(sp + 2.5 * q + vec2(1.7, 9.2) + vec2(0.0, t * 1.35)),
+        fbm(sp + 2.5 * q + vec2(8.3, 2.8) + vec2(-t * 0.55, t * 1.05))
+    );
+    float f = fbm(sp + 2.35 * r);
+
+    // Organic billowing spatial mask (expands outward on BAMF out, coalesces inward on materialize)
+    float expand = isOut ? mix(10.0, 92.0, pow(p, 0.75)) : mix(76.0, 6.0, pow(p, 0.85));
+    float warpedSdf = boxSdf - (f - 0.38) * 115.0;
+    float smokeMask = 1.0 - smoothstep(-14.0, expand, warpedSdf);
+
+    // Envelope fade
+    float smokeEnv = isOut
+        ? (smoothstep(0.0, 0.14, p) * pow(1.0 - p, 1.15))
+        : (smoothstep(0.0, 0.16, p) * pow(1.0 - p, 1.30));
+
+    // Wispy filaments & turbulent core density
+    float plume = smoothstep(0.24, 0.82, f) * smokeMask * smokeEnv;
+    float wisp = smoothstep(0.56, 0.90, f + 0.18 * length(r - vec2(0.5))) * smokeMask * smokeEnv;
+
+    // Luminous Nightcrawler palette (high contrast on #07080B!)
+    vec3 colCore     = vec3(0.118, 0.063, 0.251); // #1e1040 deep nightcrawler indigo
+    vec3 colAmethyst = vec3(0.486, 0.227, 0.929); // #7c3aed vivid amethyst body
+    vec3 colLavender = vec3(0.753, 0.518, 0.988); // #c084fc bright wispy violet
+    vec3 colCyan     = vec3(0.000, 0.898, 1.000); // #00e5ff electric cyan rim wisps
+    vec3 colIce      = vec3(0.878, 0.949, 0.996); // #e0f2fe ice-white frontier sparks
+
+    vec3 smokeCol = mix(colCore, colAmethyst, smoothstep(0.25, 0.68, f));
+    smokeCol = mix(smokeCol, colLavender, smoothstep(0.52, 0.86, length(q)));
+    float cyanRim = smoothstep(0.60, 0.92, f * 0.7 + length(r) * 0.45) * (1.0 - smoothstep(0.0, 48.0, abs(boxSdf)));
+    smokeCol = mix(smokeCol, colCyan, cyanRim * 0.65);
+    smokeCol += colLavender * wisp * 0.55;
+    float smokeAlpha = clamp(plume * 1.15 + wisp * 0.45, 0.0, 0.92);
+
+    // ── Quantized 10px x 10px Pixel-Dissolve Erosion ──────────────────────────
+    float cellPx = 10.0;
+    vec2 cell = floor(local / cellPx);
+    vec2 cellUv = fract(local / cellPx);
+    float cellNoise = fbm(cell * 0.16 + vec2(u_seed * 0.71, u_seed * 0.29)) * 0.70
+                    + hash21(cell + u_seed) * 0.30;
+
+    // Organic radial bias so edges/corners erode slightly ahead of center
+    vec2 centered = (norm - 0.5) * 2.0;
+    float radialBias = clamp(length(centered) * 0.18, 0.0, 0.25);
+    float fieldVal = clamp(cellNoise - radialBias * 0.5, 0.0, 1.0);
+
+    vec3 outCol = smokeCol;
+    float outAlpha = smokeAlpha;
+
+    bool insideBox = (local.x >= 0.0 && local.y >= 0.0 && local.x <= rSize.x && local.y <= rSize.y);
+    if (insideBox) {
+        if (isOut) {
+            float thresh = p * 1.18;
+            // Dissolving real window snapshot (when captured via grim)
+            if (u_has_tex > 0.5 && fieldVal > thresh) {
+                vec4 winTex = texture(u_tex, clamp(norm, 0.0, 1.0));
+                float remainAlpha = smoothstep(thresh, thresh + 0.08, fieldVal) * (1.0 - smoothstep(0.75, 1.0, p));
+                vec3 tinted = mix(winTex.rgb, colAmethyst, p * 0.35);
+                // Composite smoke over remaining dissolving window pixels
+                outCol = mix(tinted, smokeCol, smokeAlpha);
+                outAlpha = max(remainAlpha * winTex.a, smokeAlpha);
+            }
+            // Bright electric cyan / ice-white / amethyst ignition along the dissolve frontier
+            float frontier = 1.0 - smoothstep(0.0, 0.13, abs(fieldVal - thresh));
+            float sqMask = step(0.10, cellUv.x) * step(cellUv.x, 0.90) * step(0.10, cellUv.y) * step(cellUv.y, 0.90);
+            float spark = frontier * sqMask * (1.0 - smoothstep(0.82, 1.0, p));
+            if (spark > 0.01) {
+                vec3 sparkCol = mix(colCyan, colIce, hash21(cell + 13.7));
+                sparkCol = mix(sparkCol, colLavender, step(0.65, hash21(cell + 91.3)));
+                outCol = mix(outCol, sparkCol * 1.25, clamp(spark * 0.95, 0.0, 1.0));
+                outAlpha = max(outAlpha, spark * 0.96);
+            }
+        } else {
+            // Materialize ("in"): pixels ignite from swirling smoke & lock in
+            float thresh = (1.0 - p) * 1.12;
+            float frontier = 1.0 - smoothstep(0.0, 0.16, abs(fieldVal - thresh));
+            float sqMask = step(0.12, cellUv.x) * step(cellUv.x, 0.88) * step(0.12, cellUv.y) * step(cellUv.y, 0.88);
+            float spark = frontier * sqMask * smoothstep(0.0, 0.15, p) * (1.0 - smoothstep(0.78, 1.0, p));
+            if (spark > 0.01) {
+                vec3 sparkCol = mix(colCyan, colIce, hash21(cell + 7.3));
+                outCol = mix(outCol, sparkCol * 1.25, clamp(spark * 0.92, 0.0, 1.0));
+                outAlpha = max(outAlpha, spark * 0.95);
+            }
+        }
+    }
+
+    // ── Rising Detached Square Pixel Embers in the Smoke Current ──────────────
+    vec2 emberShift = isOut
+        ? vec2((f - 0.5) * 48.0 * p, -p * 95.0)
+        : vec2((f - 0.5) * 42.0 * (1.0 - p), (1.0 - p) * 58.0);
+    vec2 eLocal = local - emberShift;
+    if (eLocal.x >= -20.0 && eLocal.y >= -20.0 && eLocal.x <= rSize.x + 20.0 && eLocal.y <= rSize.y + 20.0) {
+        vec2 eCell = floor(eLocal / cellPx);
+        vec2 eUv = fract(eLocal / cellPx);
+        float eRand = hash21(eCell + u_seed * 3.1);
+        if (eRand > 0.83) {
+            float eBox = step(0.22, eUv.x) * step(eUv.x, 0.78) * step(0.22, eUv.y) * step(eUv.y, 0.78);
+            float eFade = isOut
+                ? (smoothstep(0.05, 0.25, p) * pow(1.0 - p, 1.2))
+                : (smoothstep(0.0, 0.20, p) * pow(1.0 - p, 1.4));
+            float ember = eBox * eFade * (0.65 + 0.35 * sin(p * 18.0 + eRand * 25.0));
+            if (ember > 0.02) {
+                vec3 eCol = (eRand > 0.92) ? colIce : ((eRand > 0.87) ? colCyan : colLavender);
+                outCol = mix(outCol, eCol * 1.2, clamp(ember, 0.0, 1.0));
+                outAlpha = max(outAlpha, ember * 0.95);
+            }
+        }
+    }
+
+    outAlpha = clamp(outAlpha, 0.0, 1.0);
+    // GTK4/Wayland expects premultiplied alpha
+    fragColor = vec4(outCol * outAlpha, outAlpha);
+}
+"""
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    if "HYPRLAND_INSTANCE_SIGNATURE" not in env:
+        hypr_dir = RUNTIME_DIR / "hypr"
+        if hypr_dir.is_dir():
+            cands = sorted(hypr_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+            if cands:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
+    if "WAYLAND_DISPLAY" not in env:
+        for sock in sorted(RUNTIME_DIR.glob("wayland-*")):
+            if not sock.name.endswith(".lock"):
+                env["WAYLAND_DISPLAY"] = sock.name
+                break
+    return env
+
+
+def _normalize_addr(addr: str) -> str:
+    s = str(addr or "").strip().lower()
+    if s.startswith("0x"):
+        s = s[2:]
+    return s.lstrip("0") or "0"
+
+
+@dataclass(frozen=True)
+class WindowBox:
+    address: str
+    x: float
+    y: float
+    w: float
+    h: float
+    cls: str = ""
+    title: str = ""
+    workspace_id: int = 1
+    workspace_name: str = ""
+
+
+class WindowGeometryCache:
+    """Live address -> WindowBox cache so `closewindow` / `movewindowv2` know exact rects."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._boxes: Dict[str, WindowBox] = {}
+
+    def sync_clients(self, clients: Sequence[Dict[str, Any]]) -> int:
+        fresh: Dict[str, WindowBox] = {}
+        for c in clients or []:
+            if not isinstance(c, dict):
+                continue
+            cls = str(c.get("class") or c.get("initialClass") or "")
+            title = str(c.get("title") or c.get("initialTitle") or "")
+            if cls in IGNORED_CLASSES or title in IGNORED_TITLES:
+                continue
+            at = c.get("at") or [0, 0]
+            size = c.get("size") or [0, 0]
+            if len(at) < 2 or len(size) < 2:
+                continue
+            w, h = float(size[0]), float(size[1])
+            if w < 16 or h < 16:
+                continue
+            addr = _normalize_addr(str(c.get("address") or ""))
+            ws = c.get("workspace") or {}
+            ws_id = int(ws.get("id", 1)) if isinstance(ws, dict) else 1
+            ws_name = str(ws.get("name") or "") if isinstance(ws, dict) else ""
+            fresh[addr] = WindowBox(
+                address=addr,
+                x=float(at[0]),
+                y=float(at[1]),
+                w=w,
+                h=h,
+                cls=cls,
+                title=title,
+                workspace_id=ws_id,
+                workspace_name=ws_name,
+            )
+        with self._lock:
+            self._boxes = fresh
+            return len(self._boxes)
+
+    def upsert(self, box: WindowBox) -> None:
+        with self._lock:
+            self._boxes[_normalize_addr(box.address)] = box
+
+    def get(self, address: str) -> Optional[WindowBox]:
+        with self._lock:
+            return self._boxes.get(_normalize_addr(address))
+
+    def pop(self, address: str) -> Optional[WindowBox]:
+        with self._lock:
+            return self._boxes.pop(_normalize_addr(address), None)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._boxes)
+
+
+@dataclass(frozen=True)
+class Particle:
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    radius: float
+    color_rgb: Tuple[float, float, float]
+    delay_s: float = 0.0
+    duration_s: float = MATERIALIZE_DURATION_S
+
+
+@dataclass(frozen=True)
+class SmokePuff:
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    r0: float
+    r1: float
+    color_rgb: Tuple[float, float, float]
+    peak_alpha: float = 0.62
+    delay_s: float = 0.0
+    duration_s: float = MATERIALIZE_DURATION_S
+
+
+@dataclass
+class ParticleBurst:
+    kind: str  # "in" (materialize) | "out" (dematerialize)
+    x: float
+    y: float
+    w: float
+    h: float
+    start_t: float
+    duration_s: float
+    seed: float = 1.0
+    snap_path: str = ""
+    gl_tex_id: int = 0
+    tex_loaded: bool = False
+    particles: List[Particle] = field(default_factory=list)
+    smoke_puffs: List[SmokePuff] = field(default_factory=list)
+
+    @property
+    def end_t(self) -> float:
+        return self.start_t + self.duration_s + 0.030
+
+
+def _perimeter_point_and_outward_normal(
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    t: float,
+) -> Tuple[float, float, float, float]:
+    perim = 2.0 * (w + h)
+    d = (t % 1.0) * perim
+    if d < w:
+        return x + d, y, 0.0, -1.0
+    d -= w
+    if d < h:
+        return x + w, y + d, 1.0, 0.0
+    d -= h
+    if d < w:
+        return x + w - d, y + h, 0.0, 1.0
+    d -= w
+    return x, y + h - d, -1.0, 0.0
+
+
+def _surface_grid_points(
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    count: int,
+    rng: random.Random,
+) -> List[Tuple[float, float]]:
+    n = max(1, count)
+    aspect = max(0.25, min(4.0, w / max(1.0, h)))
+    cols = max(1, int(round(math.sqrt(n * aspect))))
+    rows = max(1, int(math.ceil(n / float(cols))))
+    pts: List[Tuple[float, float]] = []
+    for i in range(n):
+        col = i % cols
+        row = (i // cols) % rows
+        gx = x + ((col + rng.uniform(0.12, 0.88)) / float(cols)) * w
+        gy = y + ((row + rng.uniform(0.12, 0.88)) / float(rows)) * h
+        pts.append((gx, gy))
+    return pts
+
+
+def create_materialize_burst(
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    *,
+    now_t: Optional[float] = None,
+    count: int = MATERIALIZE_COUNT,
+    smoke_count: int = MATERIALIZE_SMOKE_COUNT,
+    seed: Optional[int] = None,
+    snap_path: str = "",
+) -> ParticleBurst:
+    rng = random.Random(seed)
+    t0 = time.monotonic() if now_t is None else float(now_t)
+    cx, cy = x + w * 0.5, y + h * 0.5
+    base_rad = max(32.0, min(125.0, math.hypot(w, h) * 0.15))
+
+    smoke_puffs: List[SmokePuff] = []
+    palette = (AMETHYST_RGB, VIOLET_RGB, DARK_VIOLET_RGB, CYAN_RGB)
+    for idx, (gx, gy) in enumerate(_surface_grid_points(x, y, w, h, smoke_count, rng)):
+        dx, dy = gx - cx, gy - cy
+        dist = max(1.0, math.hypot(dx, dy))
+        swirl = rng.uniform(20.0, 48.0)
+        sx = gx + (dx / dist) * swirl - (dy / dist) * (swirl * 0.35)
+        sy = gy + (dy / dist) * swirl + (dx / dist) * (swirl * 0.35)
+        color = CYAN_RGB if (idx % 4 == 0) else palette[idx % 3]
+        peak_a = 0.42 if color == CYAN_RGB else rng.uniform(0.55, 0.78)
+        r0 = base_rad * rng.uniform(0.95, 1.45)
+        smoke_puffs.append(
+            SmokePuff(
+                x0=sx,
+                y0=sy,
+                x1=gx,
+                y1=gy,
+                r0=r0,
+                r1=r0 * 0.48,
+                color_rgb=color,
+                peak_alpha=peak_a,
+                delay_s=rng.uniform(0.0, 0.030),
+                duration_s=MATERIALIZE_DURATION_S - rng.uniform(0.0, 0.030),
+            )
+        )
+
+    particles: List[Particle] = []
+    for i in range(max(1, count)):
+        if i % 3 == 0:
+            bx = x + rng.uniform(0.05, 0.95) * w
+            by = y + rng.uniform(0.05, 0.95) * h
+            ang = rng.uniform(0.0, math.tau)
+            dist = rng.uniform(24.0, 48.0)
+            sx = bx + math.cos(ang) * dist
+            sy = by + math.sin(ang) * dist
+        else:
+            frac = (i + rng.uniform(-0.3, 0.3)) / float(max(1, count))
+            bx, by, nx, ny = _perimeter_point_and_outward_normal(x, y, w, h, frac)
+            dist = rng.uniform(24.0, 48.0)
+            tangent = rng.uniform(-10.0, 10.0)
+            sx = bx + nx * dist - ny * tangent
+            sy = by + ny * dist + nx * tangent
+        color = CYAN_RGB if (i % 3 != 0) else ICE_WHITE_RGB
+        particles.append(
+            Particle(
+                x0=sx,
+                y0=sy,
+                x1=bx,
+                y1=by,
+                radius=rng.uniform(2.4, 4.6),
+                color_rgb=color,
+                delay_s=rng.uniform(0.0, 0.030),
+                duration_s=MATERIALIZE_DURATION_S - rng.uniform(0.0, 0.030),
+            )
+        )
+    return ParticleBurst(
+        kind="in",
+        x=x,
+        y=y,
+        w=w,
+        h=h,
+        start_t=t0,
+        duration_s=MATERIALIZE_DURATION_S,
+        seed=float(seed if seed is not None else rng.uniform(1.0, 99.0)),
+        snap_path=snap_path,
+        particles=particles,
+        smoke_puffs=smoke_puffs,
+    )
+
+
+def create_dematerialize_burst(
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    *,
+    now_t: Optional[float] = None,
+    count: int = DEMATERIALIZE_COUNT,
+    smoke_count: int = DEMATERIALIZE_SMOKE_COUNT,
+    seed: Optional[int] = None,
+    snap_path: str = "",
+) -> ParticleBurst:
+    rng = random.Random(seed)
+    t0 = time.monotonic() if now_t is None else float(now_t)
+    cx, cy = x + w * 0.5, y + h * 0.5
+    base_rad = max(36.0, min(135.0, math.hypot(w, h) * 0.16))
+
+    smoke_puffs: List[SmokePuff] = []
+    bamf_palette = (AMETHYST_RGB, VIOLET_RGB, DARK_VIOLET_RGB, CYAN_RGB)
+    for idx, (gx, gy) in enumerate(_surface_grid_points(x, y, w, h, smoke_count, rng)):
+        dx, dy = gx - cx, gy - cy
+        dist = max(1.0, math.hypot(dx, dy))
+        outward = rng.uniform(24.0, 62.0)
+        upward = rng.uniform(18.0, 48.0)
+        ex = gx + (dx / dist) * outward + rng.uniform(-12.0, 12.0)
+        ey = gy + (dy / dist) * outward - upward
+        color = CYAN_RGB if (idx % 5 == 0) else bamf_palette[idx % 3]
+        peak_a = 0.45 if color == CYAN_RGB else rng.uniform(0.62, 0.85)
+        r0 = base_rad * rng.uniform(0.65, 1.05)
+        smoke_puffs.append(
+            SmokePuff(
+                x0=gx,
+                y0=gy,
+                x1=ex,
+                y1=ey,
+                r0=r0,
+                r1=r0 * rng.uniform(1.55, 2.05),
+                color_rgb=color,
+                peak_alpha=peak_a,
+                delay_s=rng.uniform(0.0, 0.030),
+                duration_s=DEMATERIALIZE_DURATION_S - rng.uniform(0.0, 0.030),
+            )
+        )
+
+    particles: List[Particle] = []
+    for i in range(max(1, count)):
+        if i % 3 == 0:
+            bx = x + rng.uniform(0.05, 0.95) * w
+            by = y + rng.uniform(0.05, 0.95) * h
+            dx, dy = bx - cx, by - cy
+            d = max(1.0, math.hypot(dx, dy))
+            dist = rng.uniform(32.0, 74.0)
+            ex = bx + (dx / d) * dist + rng.uniform(-14.0, 14.0)
+            ey = by + (dy / d) * dist - rng.uniform(14.0, 36.0)
+        else:
+            frac = (i + rng.uniform(-0.35, 0.35)) / float(max(1, count))
+            bx, by, nx, ny = _perimeter_point_and_outward_normal(x, y, w, h, frac)
+            dist = rng.uniform(30.0, 68.0)
+            tangent = rng.uniform(-14.0, 14.0)
+            ex = bx + nx * dist - ny * tangent
+            ey = by + ny * dist + nx * tangent - rng.uniform(10.0, 26.0)
+        color = CYAN_RGB if (i % 2 == 0) else VIOLET_RGB
+        particles.append(
+            Particle(
+                x0=bx,
+                y0=by,
+                x1=ex,
+                y1=ey,
+                radius=rng.uniform(2.4, 4.6),
+                color_rgb=color,
+                delay_s=rng.uniform(0.0, 0.030),
+                duration_s=DEMATERIALIZE_DURATION_S - rng.uniform(0.0, 0.030),
+            )
+        )
+    return ParticleBurst(
+        kind="out",
+        x=x,
+        y=y,
+        w=w,
+        h=h,
+        start_t=t0,
+        duration_s=DEMATERIALIZE_DURATION_S,
+        seed=float(seed if seed is not None else rng.uniform(1.0, 99.0)),
+        snap_path=snap_path,
+        particles=particles,
+        smoke_puffs=smoke_puffs,
+    )
+
+
+def sample_smoke_puff(puff: SmokePuff, elapsed_s: float, kind: str) -> Optional[Tuple[float, float, float, float]]:
+    local = elapsed_s - puff.delay_s
+    if local < 0.0 or local > puff.duration_s:
+        return None
+    u = max(0.0, min(1.0, local / max(0.001, puff.duration_s)))
+    if kind == "in":
+        eased = 1.0 - (1.0 - u) ** 3
+        alpha = puff.peak_alpha * min(1.0, u * 4.5) * ((1.0 - u) ** 1.35)
+    else:
+        eased = 1.0 - (1.0 - u) ** 2.2
+        alpha = puff.peak_alpha * min(1.0, u * 6.0) * ((1.0 - u) ** 1.25)
+    px = puff.x0 + (puff.x1 - puff.x0) * eased
+    py = puff.y0 + (puff.y1 - puff.y0) * eased
+    rad = puff.r0 + (puff.r1 - puff.r0) * eased
+    return px, py, max(4.0, rad), max(0.0, min(1.0, alpha))
+
+
+def sample_particle(p: Particle, elapsed_s: float, kind: str) -> Optional[Tuple[float, float, float, float]]:
+    local = elapsed_s - p.delay_s
+    if local < 0.0 or local > p.duration_s:
+        return None
+    u = max(0.0, min(1.0, local / max(0.001, p.duration_s)))
+    if kind == "in":
+        eased = 1.0 - (1.0 - u) ** 3
+        alpha = min(1.0, u * 3.5) * (1.0 - max(0.0, (u - 0.65) / 0.35))
+        radius = p.radius * (1.15 - 0.35 * u)
+    else:
+        eased = 1.0 - (1.0 - u) ** 2
+        alpha = (1.0 - u) ** 1.35
+        radius = p.radius * (1.0 - 0.45 * u)
+    px = p.x0 + (p.x1 - p.x0) * eased
+    py = p.y0 + (p.y1 - p.y0) * eased
+    return px, py, max(0.4, radius), max(0.0, min(1.0, alpha))
+
+
+class BurstEngine:
+    """Tracks active Nightcrawler shader/particle bursts with zero-idle-timer semantics."""
+
+    def __init__(self, on_timer_start: Optional[Callable[[], None]] = None) -> None:
+        self._lock = threading.Lock()
+        self.bursts: List[ParticleBurst] = []
+        self.expired_tex_ids: List[int] = []
+        self.timer_running: bool = False
+        self._on_timer_start = on_timer_start
+
+    def spawn_in(
+        self,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        *,
+        now_t: Optional[float] = None,
+        snap_path: str = "",
+    ) -> ParticleBurst:
+        return self._add(create_materialize_burst(x, y, w, h, now_t=now_t, snap_path=snap_path))
+
+    def spawn_out(
+        self,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        *,
+        now_t: Optional[float] = None,
+        snap_path: str = "",
+    ) -> ParticleBurst:
+        return self._add(create_dematerialize_burst(x, y, w, h, now_t=now_t, snap_path=snap_path))
+
+    def _add(self, burst: ParticleBurst) -> ParticleBurst:
+        should_start = False
+        with self._lock:
+            self.bursts.append(burst)
+            if not self.timer_running:
+                self.timer_running = True
+                should_start = True
+        if should_start and self._on_timer_start is not None:
+            self._on_timer_start()
+        return burst
+
+    def prune(self, now_t: Optional[float] = None) -> bool:
+        now = time.monotonic() if now_t is None else float(now_t)
+        with self._lock:
+            kept: List[ParticleBurst] = []
+            for b in self.bursts:
+                if now <= b.end_t:
+                    kept.append(b)
+                elif b.gl_tex_id:
+                    self.expired_tex_ids.append(b.gl_tex_id)
+            self.bursts = kept
+            if not self.bursts:
+                self.timer_running = False
+                return False
+            return True
+
+    def drain_expired_textures(self) -> List[int]:
+        with self._lock:
+            out = list(self.expired_tex_ids)
+            self.expired_tex_ids.clear()
+            return out
+
+    def snapshot(self) -> List[ParticleBurst]:
+        with self._lock:
+            return list(self.bursts)
+
+
+def handle_movewindowv2(
+    cache: WindowGeometryCache,
+    engine: BurstEngine,
+    address: str,
+    ws_name: str,
+    *,
+    refresh_clients_fn: Optional[Callable[[], Sequence[Dict[str, Any]]]] = None,
+    now_t: Optional[float] = None,
+) -> Optional[str]:
+    prev = cache.get(address)
+    prev_special = bool(prev and (prev.workspace_id < 0 or prev.workspace_name.startswith("special:")))
+    dest_special = str(ws_name or "").strip().startswith("special:")
+
+    if dest_special and not prev_special:
+        if prev is not None:
+            engine.spawn_out(prev.x, prev.y, prev.w, prev.h, now_t=now_t)
+            cache.upsert(
+                WindowBox(
+                    address=prev.address,
+                    x=prev.x,
+                    y=prev.y,
+                    w=prev.w,
+                    h=prev.h,
+                    cls=prev.cls,
+                    title=prev.title,
+                    workspace_id=-99,
+                    workspace_name=ws_name,
+                )
+            )
+            return "out"
+        return None
+
+    if not dest_special and prev_special:
+        if refresh_clients_fn is not None:
+            cache.sync_clients(refresh_clients_fn())
+        cur = cache.get(address) or prev
+        if cur is not None:
+            engine.spawn_in(cur.x, cur.y, cur.w, cur.h, now_t=now_t)
+            return "in"
+        return None
+
+    if refresh_clients_fn is not None:
+        cache.sync_clients(refresh_clients_fn())
+    return None
+
+
+def parse_socket2_line(line: str) -> Optional[Tuple[str, str]]:
+    if ">>" not in line:
+        return None
+    ev, data = line.split(">>", 1)
+    return ev.strip(), data.strip()
+
+
+def parse_burst_spec(spec: str) -> Tuple[float, float, float, float, str, str]:
+    """Parse `x,y,w,h,in|out[,/tmp/snap.png]`."""
+    parts = [p.strip() for p in spec.split(",", 5)]
+    if len(parts) not in (5, 6):
+        raise ValueError("expected x,y,w,h,in|out[,snap_path]")
+    x, y, w, h = float(parts[0]), float(parts[1]), float(parts[2]), float(parts[3])
+    kind = parts[4].lower()
+    if kind not in ("in", "out"):
+        raise ValueError("kind must be 'in' or 'out'")
+    snap = parts[5] if len(parts) == 6 else ""
+    return x, y, w, h, kind, snap
+
+
+def _hypr_clients() -> List[Dict[str, Any]]:
+    try:
+        out = subprocess.check_output(
+            ["hyprctl", "clients", "-j"],
+            env=_hypr_env(),
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.2,
+        )
+        data = json.loads(out)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _send_control_burst(spec: str) -> bool:
+    if not CONTROL_SOCK.exists():
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1.0)
+            s.connect(str(CONTROL_SOCK))
+            s.sendall((spec.strip() + "\n").encode("utf-8"))
+        return True
+    except OSError:
+        return False
+
+
+def _preload_layer_shell() -> None:
+    for lib_name in ("libgtk4-layer-shell.so.0", "libgtk4-layer-shell.so"):
+        try:
+            ctypes.CDLL(lib_name, mode=ctypes.RTLD_GLOBAL)
+            return
+        except OSError:
+            continue
+
+
+# ── Minimal ctypes libepoxy GLSL ES 3.0 Renderer (zero PyOpenGL!) ─────────────
+
+GL_TRIANGLES = 0x0004
+GL_BLEND = 0x0BE2
+GL_ONE = 1
+GL_ONE_MINUS_SRC_ALPHA = 0x0303
+GL_COLOR_BUFFER_BIT = 0x4000
+GL_VERTEX_SHADER = 0x8B31
+GL_FRAGMENT_SHADER = 0x8B30
+GL_COMPILE_STATUS = 0x8B81
+GL_LINK_STATUS = 0x8B82
+GL_VERSION = 0x1F02
+GL_TEXTURE_2D = 0x0DE1
+GL_TEXTURE0 = 0x84C0
+GL_RGBA = 0x1908
+GL_UNSIGNED_BYTE = 0x1401
+GL_TEXTURE_MIN_FILTER = 0x2801
+GL_TEXTURE_MAG_FILTER = 0x2800
+GL_TEXTURE_WRAP_S = 0x2802
+GL_TEXTURE_WRAP_T = 0x2803
+GL_LINEAR = 0x2601
+GL_CLAMP_TO_EDGE = 0x812F
+
+
+class EpoxyGLRenderer:
+    """Direct GPU GLSL ES 3.0 shader renderer via ctypes libGLESv2.so.2 (libglvnd)."""
+
+    def __init__(self) -> None:
+        # libGLESv2.so.2 exports real C functions (libepoxy exports function-pointer globals!)
+        self.gl = ctypes.CDLL("libGLESv2.so.2")
+        self._p = ""
+        self._bind_signatures()
+        self.program: int = 0
+        self.vao: int = 0
+        self.dummy_tex: int = 0
+        self.uniforms: Dict[str, int] = {}
+        self.ready: bool = False
+        self.renderer_tag: str = "UNINITIALIZED"
+
+    def _fn(self, name: str) -> Any:
+        return getattr(self.gl, self._p + name)
+
+    def _bind_signatures(self) -> None:
+        fn = self._fn
+        self.glGetString = fn("glGetString")
+        self.glGetString.argtypes = [ctypes.c_uint]
+        self.glGetString.restype = ctypes.c_char_p
+        self.glCreateShader = fn("glCreateShader")
+        self.glCreateShader.argtypes = [ctypes.c_uint]
+        self.glCreateShader.restype = ctypes.c_uint
+        self.glShaderSource = fn("glShaderSource")
+        self.glShaderSource.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_char_p), ctypes.c_void_p]
+        self.glCompileShader = fn("glCompileShader")
+        self.glCompileShader.argtypes = [ctypes.c_uint]
+        self.glGetShaderiv = fn("glGetShaderiv")
+        self.glGetShaderiv.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_int)]
+        self.glGetShaderInfoLog = fn("glGetShaderInfoLog")
+        self.glGetShaderInfoLog.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p]
+        self.glCreateProgram = fn("glCreateProgram")
+        self.glCreateProgram.argtypes = []
+        self.glCreateProgram.restype = ctypes.c_uint
+        self.glAttachShader = fn("glAttachShader")
+        self.glAttachShader.argtypes = [ctypes.c_uint, ctypes.c_uint]
+        self.glLinkProgram = fn("glLinkProgram")
+        self.glLinkProgram.argtypes = [ctypes.c_uint]
+        self.glGetProgramiv = fn("glGetProgramiv")
+        self.glGetProgramiv.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_int)]
+        self.glGetProgramInfoLog = fn("glGetProgramInfoLog")
+        self.glGetProgramInfoLog.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p]
+        self.glDeleteShader = fn("glDeleteShader")
+        self.glDeleteShader.argtypes = [ctypes.c_uint]
+        self.glUseProgram = fn("glUseProgram")
+        self.glUseProgram.argtypes = [ctypes.c_uint]
+        self.glGetUniformLocation = fn("glGetUniformLocation")
+        self.glGetUniformLocation.argtypes = [ctypes.c_uint, ctypes.c_char_p]
+        self.glGetUniformLocation.restype = ctypes.c_int
+        self.glUniform1f = fn("glUniform1f")
+        self.glUniform1f.argtypes = [ctypes.c_int, ctypes.c_float]
+        self.glUniform1i = fn("glUniform1i")
+        self.glUniform1i.argtypes = [ctypes.c_int, ctypes.c_int]
+        self.glUniform2f = fn("glUniform2f")
+        self.glUniform2f.argtypes = [ctypes.c_int, ctypes.c_float, ctypes.c_float]
+        self.glUniform4f = fn("glUniform4f")
+        self.glUniform4f.argtypes = [ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float]
+        self.glGenVertexArrays = fn("glGenVertexArrays")
+        self.glGenVertexArrays.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint)]
+        self.glBindVertexArray = fn("glBindVertexArray")
+        self.glBindVertexArray.argtypes = [ctypes.c_uint]
+        self.glGenTextures = fn("glGenTextures")
+        self.glGenTextures.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint)]
+        self.glDeleteTextures = fn("glDeleteTextures")
+        self.glDeleteTextures.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint)]
+        self.glBindTexture = fn("glBindTexture")
+        self.glBindTexture.argtypes = [ctypes.c_uint, ctypes.c_uint]
+        self.glActiveTexture = fn("glActiveTexture")
+        self.glActiveTexture.argtypes = [ctypes.c_uint]
+        self.glTexParameteri = fn("glTexParameteri")
+        self.glTexParameteri.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_int]
+        self.glTexImage2D = fn("glTexImage2D")
+        self.glTexImage2D.argtypes = [
+            ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p,
+        ]
+        self.glViewport = fn("glViewport")
+        self.glViewport.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        self.glClearColor = fn("glClearColor")
+        self.glClearColor.argtypes = [ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float]
+        self.glClear = fn("glClear")
+        self.glClear.argtypes = [ctypes.c_uint]
+        self.glEnable = fn("glEnable")
+        self.glEnable.argtypes = [ctypes.c_uint]
+        self.glBlendFunc = fn("glBlendFunc")
+        self.glBlendFunc.argtypes = [ctypes.c_uint, ctypes.c_uint]
+        self.glDrawArrays = fn("glDrawArrays")
+        self.glDrawArrays.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_int]
+
+    def _compile(self, kind: int, src: str) -> int:
+        sh = self.glCreateShader(kind)
+        buf = ctypes.c_char_p(src.encode("utf-8"))
+        self.glShaderSource(sh, 1, ctypes.byref(buf), None)
+        self.glCompileShader(sh)
+        ok = ctypes.c_int(0)
+        self.glGetShaderiv(sh, GL_COMPILE_STATUS, ctypes.byref(ok))
+        if not ok.value:
+            log = ctypes.create_string_buffer(2048)
+            self.glGetShaderInfoLog(sh, 2048, None, log)
+            raise RuntimeError(f"GLSL compile failed: {log.value.decode('utf-8', 'replace')}")
+        return sh
+
+    def realize(self) -> None:
+        ver_raw = self.glGetString(GL_VERSION)
+        ver_str = ver_raw.decode("utf-8", "replace") if ver_raw else ""
+        is_es = "OpenGL ES" in ver_str
+        header = "#version 300 es\nprecision highp float;\n" if is_es else "#version 330 core\n"
+
+        vs = self._compile(GL_VERTEX_SHADER, header + VERT_SHADER_BODY)
+        fs = self._compile(GL_FRAGMENT_SHADER, header + FRAG_SHADER_BODY)
+        prog = self.glCreateProgram()
+        self.glAttachShader(prog, vs)
+        self.glAttachShader(prog, fs)
+        self.glLinkProgram(prog)
+        self.glDeleteShader(vs)
+        self.glDeleteShader(fs)
+
+        ok = ctypes.c_int(0)
+        self.glGetProgramiv(prog, GL_LINK_STATUS, ctypes.byref(ok))
+        if not ok.value:
+            log = ctypes.create_string_buffer(2048)
+            self.glGetProgramInfoLog(prog, 2048, None, log)
+            raise RuntimeError(f"GLSL link failed: {log.value.decode('utf-8', 'replace')}")
+
+        self.program = prog
+        vao = ctypes.c_uint(0)
+        self.glGenVertexArrays(1, ctypes.byref(vao))
+        self.vao = int(vao.value)
+
+        for name in ("u_resolution", "u_rect", "u_progress", "u_kind", "u_seed", "u_has_tex", "u_tex"):
+            self.uniforms[name] = int(self.glGetUniformLocation(prog, name.encode("ascii")))
+
+        self.dummy_tex = self._upload_rgba_texture(b"\x00\x00\x00\x00", 1, 1)
+        self.ready = True
+        self.renderer_tag = "GLSL_ES3"
+        print(f"[awnix-window-fx] renderer=GLSL_ES3 gl_version={ver_str}", flush=True)
+
+    def _upload_rgba_texture(self, rgba_bytes: bytes, w: int, h: int) -> int:
+        tid = ctypes.c_uint(0)
+        self.glGenTextures(1, ctypes.byref(tid))
+        t = int(tid.value)
+        self.glBindTexture(GL_TEXTURE_2D, t)
+        self.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        self.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        self.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+        self.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+        buf = ctypes.create_string_buffer(rgba_bytes, len(rgba_bytes))
+        self.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf)
+        return t
+
+    def load_burst_texture(self, burst: ParticleBurst) -> None:
+        if burst.tex_loaded:
+            return
+        burst.tex_loaded = True
+        if not burst.snap_path:
+            return
+        p = Path(burst.snap_path)
+        if not p.is_file():
+            return
+        try:
+            from PIL import Image
+
+            with Image.open(p) as im:
+                rgba = im.convert("RGBA")
+                burst.gl_tex_id = self._upload_rgba_texture(rgba.tobytes(), rgba.width, rgba.height)
+        except Exception:
+            burst.gl_tex_id = 0
+        finally:
+            try:
+                if str(p).startswith("/tmp/awnix-fx-"):
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def delete_textures(self, tex_ids: Sequence[int]) -> None:
+        for tid in tex_ids:
+            if tid:
+                arr = ctypes.c_uint(tid)
+                self.glDeleteTextures(1, ctypes.byref(arr))
+
+    def render(self, logical_w: int, logical_h: int, scale: int, engine: BurstEngine) -> None:
+        if not self.ready:
+            return
+        expired = engine.drain_expired_textures()
+        if expired:
+            self.delete_textures(expired)
+
+        fb_w = max(1, int(logical_w) * max(1, int(scale)))
+        fb_h = max(1, int(logical_h) * max(1, int(scale)))
+        self.glViewport(0, 0, fb_w, fb_h)
+        self.glClearColor(0.0, 0.0, 0.0, 0.0)
+        self.glClear(GL_COLOR_BUFFER_BIT)
+
+        bursts = engine.snapshot()
+        if not bursts:
+            return
+
+        self.glEnable(GL_BLEND)
+        self.glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
+        self.glUseProgram(self.program)
+        self.glBindVertexArray(self.vao)
+        self.glUniform2f(self.uniforms["u_resolution"], float(logical_w), float(logical_h))
+        self.glActiveTexture(GL_TEXTURE0)
+        self.glUniform1i(self.uniforms["u_tex"], 0)
+
+        now = time.monotonic()
+        for burst in bursts:
+            elapsed = now - burst.start_t
+            if elapsed < 0.0:
+                continue
+            prog = max(0.0, min(1.0, elapsed / max(0.001, burst.duration_s)))
+            self.load_burst_texture(burst)
+            tex_id = burst.gl_tex_id if burst.gl_tex_id else self.dummy_tex
+            self.glBindTexture(GL_TEXTURE_2D, tex_id)
+            self.glUniform1f(self.uniforms["u_has_tex"], 1.0 if burst.gl_tex_id else 0.0)
+            self.glUniform4f(self.uniforms["u_rect"], float(burst.x), float(burst.y), float(burst.w), float(burst.h))
+            self.glUniform1f(self.uniforms["u_progress"], float(prog))
+            self.glUniform1f(self.uniforms["u_kind"], 1.0 if burst.kind == "out" else 0.0)
+            self.glUniform1f(self.uniforms["u_seed"], float(burst.seed))
+            self.glDrawArrays(GL_TRIANGLES, 0, 6)
+
+
+def _run_daemon() -> int:
+    _preload_layer_shell()
+    import cairo
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell
+
+    cache = WindowGeometryCache()
+    cache.sync_clients(_hypr_clients())
+
+    app = Gtk.Application(application_id="ai.aitheros.awnix.windowfx")
+    widget_ref: List[Any] = []
+    gl_renderer_ref: List[Optional[EpoxyGLRenderer]] = [None]
+
+    def _schedule_timer() -> None:
+        GLib.idle_add(_start_tick)
+
+    engine = BurstEngine(on_timer_start=_schedule_timer)
+
+    def _queue_redraw() -> None:
+        if not widget_ref:
+            return
+        w = widget_ref[0]
+        if hasattr(w, "queue_render"):
+            w.queue_render()
+        else:
+            w.queue_draw()
+
+    def _tick() -> bool:
+        alive = engine.prune()
+        _queue_redraw()
+        return alive
+
+    def _start_tick() -> bool:
+        _queue_redraw()
+        GLib.timeout_add(16, _tick)
+        return False
+
+    def _cairo_fallback_draw(_area: Any, cr: Any, _w: int, _h: int) -> None:
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+
+        now = time.monotonic()
+        for burst in engine.snapshot():
+            elapsed = now - burst.start_t
+            if elapsed < 0.0:
+                continue
+            for puff in burst.smoke_puffs:
+                sp = sample_smoke_puff(puff, elapsed, burst.kind)
+                if sp is None:
+                    continue
+                px, py, rad, alpha = sp
+                if alpha <= 0.01:
+                    continue
+                r, g, b = puff.color_rgb
+                grad = cairo.RadialGradient(px, py, 0.0, px, py, rad)
+                grad.add_color_stop_rgba(0.0, r, g, b, alpha)
+                grad.add_color_stop_rgba(0.55, r, g, b, alpha * 0.48)
+                grad.add_color_stop_rgba(1.0, r, g, b, 0.0)
+                cr.set_source(grad)
+                cr.arc(px, py, rad, 0.0, math.tau)
+                cr.fill()
+
+            for p in burst.particles:
+                sampled = sample_particle(p, elapsed, burst.kind)
+                if sampled is None:
+                    continue
+                px, py, rad, alpha = sampled
+                if alpha <= 0.01:
+                    continue
+                r, g, b = p.color_rgb
+                cr.set_source_rgba(r, g, b, alpha * 0.28)
+                cr.arc(px, py, rad * 2.2, 0.0, math.tau)
+                cr.fill()
+                cr.set_source_rgba(r, g, b, alpha)
+                cr.rectangle(px - rad, py - rad, rad * 2.0, rad * 2.0)
+                cr.fill()
+
+    def _apply_click_through(win: Any) -> None:
+        try:
+            native = win.get_native()
+            surface = native.get_surface() if native else None
+            if surface is not None:
+                surface.set_input_region(cairo.Region())
+        except Exception:
+            pass
+
+    def _on_activate(application: Any) -> None:
+        win = Gtk.ApplicationWindow(application=application)
+        win.set_decorated(False)
+        win.set_can_focus(False)
+        win.set_focusable(False)
+
+        css = Gtk.CssProvider()
+        css.load_from_data(b"window, window.background { background: transparent; background-color: transparent; }")
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            css,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+        Gtk4LayerShell.init_for_window(win)
+        Gtk4LayerShell.set_layer(win, Gtk4LayerShell.Layer.OVERLAY)
+        Gtk4LayerShell.set_namespace(win, "awnix-window-fx")
+        Gtk4LayerShell.set_exclusive_zone(win, -1)
+        Gtk4LayerShell.set_keyboard_mode(win, Gtk4LayerShell.KeyboardMode.NONE)
+        for edge in (
+            Gtk4LayerShell.Edge.TOP,
+            Gtk4LayerShell.Edge.BOTTOM,
+            Gtk4LayerShell.Edge.LEFT,
+            Gtk4LayerShell.Edge.RIGHT,
+        ):
+            Gtk4LayerShell.set_anchor(win, edge, True)
+
+        def _install_cairo_fallback(reason: str) -> None:
+            print(f"[awnix-window-fx] renderer=CAIRO_FALLBACK reason={reason}", flush=True)
+            area = Gtk.DrawingArea()
+            area.set_can_target(False)
+            area.set_can_focus(False)
+            area.set_draw_func(_cairo_fallback_draw)
+            area.connect("resize", lambda _a, _w, _h: _apply_click_through(win))
+            win.set_child(area)
+            widget_ref.clear()
+            widget_ref.append(area)
+            _apply_click_through(win)
+
+        try:
+            gl_area = Gtk.GLArea()
+            gl_area.set_can_target(False)
+            gl_area.set_can_focus(False)
+            gl_area.set_auto_render(True)
+            if hasattr(gl_area, "set_allowed_apis") and hasattr(Gdk, "GLAPI"):
+                gl_area.set_allowed_apis(Gdk.GLAPI.GLES)
+
+            def _on_realize(area: Any) -> None:
+                _apply_click_through(win)
+                area.make_current()
+                err = area.get_error()
+                if err is not None:
+                    err_msg = str(err)
+                    GLib.idle_add(lambda r=err_msg: (_install_cairo_fallback(r), False)[1])
+                    return
+                try:
+                    renderer = EpoxyGLRenderer()
+                    renderer.realize()
+                    gl_renderer_ref[0] = renderer
+                except Exception as exc:
+                    err_msg = str(exc)
+                    GLib.idle_add(lambda r=err_msg: (_install_cairo_fallback(r), False)[1])
+
+            def _on_render(area: Any, _ctx: Any) -> bool:
+                renderer = gl_renderer_ref[0]
+                if renderer is not None and renderer.ready:
+                    renderer.render(
+                        max(1, area.get_width()),
+                        max(1, area.get_height()),
+                        max(1, area.get_scale_factor()),
+                        engine,
+                    )
+                return True
+
+            gl_area.connect("realize", _on_realize)
+            gl_area.connect("render", _on_render)
+            gl_area.connect("resize", lambda _a, _w, _h: _apply_click_through(win))
+            win.set_child(gl_area)
+            widget_ref.append(gl_area)
+        except Exception as exc:
+            _install_cairo_fallback(str(exc))
+
+        win.connect("realize", lambda w: _apply_click_through(w))
+        win.connect("map", lambda w: _apply_click_through(w))
+        win.present()
+        GLib.idle_add(lambda: (_apply_click_through(win), False)[1])
+
+    def _handle_open(addr: str, cls: str, title: str, ws_name: str = "") -> None:
+        if cls in IGNORED_CLASSES or title in IGNORED_TITLES:
+            return
+        if ws_name.startswith("special:") and ws_name != "special:awnix-right":
+            # Never play a phantom materialize animation for a window born on a hidden special workspace
+            cache.sync_clients(_hypr_clients())
+            return
+        time.sleep(0.025)
+        clients = _hypr_clients()
+        cache.sync_clients(clients)
+        # Re-check actual workspace after sync (avoid phantom burst if moved/born on special:hotbar)
+        norm_addr = _normalize_addr(addr)
+        for c in clients:
+            if _normalize_addr(str(c.get("address") or "")) == norm_addr:
+                c_ws = str((c.get("workspace") or {}).get("name") or "")
+                if c_ws.startswith("special:") and c_ws != "special:awnix-right":
+                    return
+                break
+        box = cache.get(addr)
+        if box is not None:
+            engine.spawn_in(box.x, box.y, box.w, box.h)
+
+    def _socket2_loop() -> None:
+        while True:
+            env = _hypr_env()
+            sig = env.get("HYPRLAND_INSTANCE_SIGNATURE")
+            sock_path = RUNTIME_DIR / "hypr" / sig / ".socket2.sock" if sig else None
+            if not sock_path or not sock_path.exists():
+                time.sleep(1.0)
+                continue
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.connect(str(sock_path))
+                    buf = ""
+                    while True:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk.decode("utf-8", errors="replace")
+                        while "\n" in buf:
+                            line, buf = buf.split("\n", 1)
+                            parsed = parse_socket2_line(line)
+                            if not parsed:
+                                continue
+                            ev, data = parsed
+                            if ev == "openwindow":
+                                parts = data.split(",", 3)
+                                addr = parts[0] if len(parts) > 0 else ""
+                                ws_name = parts[1] if len(parts) > 1 else ""
+                                cls = parts[2] if len(parts) > 2 else ""
+                                title = parts[3] if len(parts) > 3 else ""
+                                threading.Thread(
+                                    target=_handle_open,
+                                    args=(addr, cls, title, ws_name),
+                                    daemon=True,
+                                ).start()
+                            elif ev == "closewindow":
+                                box = cache.pop(data)
+                                if box is not None:
+                                    engine.spawn_out(box.x, box.y, box.w, box.h)
+                            elif ev == "movewindowv2":
+                                parts = data.split(",", 2)
+                                addr = parts[0] if len(parts) > 0 else ""
+                                ws_name = parts[2] if len(parts) > 2 else ""
+                                handle_movewindowv2(
+                                    cache,
+                                    engine,
+                                    addr,
+                                    ws_name,
+                                    refresh_clients_fn=_hypr_clients,
+                                )
+                            elif ev in ("changefloatingmode", "fullscreen"):
+                                cache.sync_clients(_hypr_clients())
+            except OSError:
+                time.sleep(1.0)
+
+    def _control_loop() -> None:
+        try:
+            CONTROL_SOCK.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                srv.bind(str(CONTROL_SOCK))
+                srv.listen(8)
+                while True:
+                    conn, _ = srv.accept()
+                    with conn:
+                        raw = conn.recv(512).decode("utf-8", errors="replace").strip()
+                        if not raw:
+                            continue
+                        try:
+                            x, y, w, h, kind, snap = parse_burst_spec(raw)
+                            if kind == "in":
+                                engine.spawn_in(x, y, w, h, snap_path=snap)
+                            else:
+                                engine.spawn_out(x, y, w, h, snap_path=snap)
+                        except ValueError:
+                            pass
+        except OSError:
+            pass
+
+    threading.Thread(target=_socket2_loop, daemon=True).start()
+    threading.Thread(target=_control_loop, daemon=True).start()
+    app.connect("activate", _on_activate)
+    return int(app.run([]))
+
+
+def run_self_test() -> int:
+    cache = WindowGeometryCache()
+    cache.sync_clients(
+        [
+            {"address": "0xabc123", "at": [100, 80], "size": [800, 600], "class": "foot", "title": "Term", "workspace": {"id": 1}},
+            {"address": "0xdead", "at": [0, 0], "size": [1920, 1080], "class": "awnix-window-fx", "title": ""},
+        ]
+    )
+    assert len(cache) == 1
+    box = cache.pop("abc123")
+    assert box is not None and box.w == 800 and box.h == 600
+
+    starts = []
+    eng = BurstEngine(on_timer_start=lambda: starts.append(1))
+    b_in = eng.spawn_in(100, 80, 800, 600, now_t=10.0)
+    b_out = eng.spawn_out(100, 80, 800, 600, now_t=10.0, snap_path="/tmp/fake.png")
+    assert len(b_in.particles) == MATERIALIZE_COUNT
+    assert len(b_out.particles) == DEMATERIALIZE_COUNT
+    assert b_out.snap_path == "/tmp/fake.png"
+    assert eng.timer_running is True and len(starts) == 1
+    assert eng.prune(10.10) is True
+    assert eng.prune(10.60) is False
+    assert eng.timer_running is False
+    assert "fbm(" in FRAG_SHADER_BODY
+
+    gl_note = "headless-core-only"
+    try:
+        ctypes.CDLL("libepoxy.so.0")
+        _preload_layer_shell()
+        import cairo  # noqa: F401
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell  # noqa: F401
+
+        gl_note = "libepoxy + Gtk4LayerShell + GLSL_ES3 ready"
+    except Exception:
+        pass
+
+    print(
+        f"awnix-window-fx --self-test: PASS "
+        f"(materialize={MATERIALIZE_COUNT}p/{int(MATERIALIZE_DURATION_S*1000)}ms, "
+        f"dematerialize={DEMATERIALIZE_COUNT}p/{int(DEMATERIALIZE_DURATION_S*1000)}ms, "
+        f"zero-idle-timer verified, {gl_note})"
+    )
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="awnix-window-fx")
+    parser.add_argument("--self-test", action="store_true", help="Run headless physics + shader self-test")
+    parser.add_argument("--burst", help="Trigger a live burst: x,y,w,h,in|out[,snap_path]")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+    if args.burst:
+        parse_burst_spec(args.burst)
+        if _send_control_burst(args.burst):
+            print(f"awnix-window-fx: burst dispatched ({args.burst})")
+            return 0
+        print("awnix-window-fx: daemon socket not active", file=sys.stderr)
+        return 1
+    return _run_daemon()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

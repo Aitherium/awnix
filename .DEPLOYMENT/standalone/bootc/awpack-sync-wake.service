@@ -1,0 +1,12 @@
+[Unit]
+Description=AitherOS awpack: trigger non-blocking sync after system resume from sleep
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+ConditionPathExists=/usr/libexec/awnix/awpack-sync
+
+[Service]
+Type=oneshot
+# Non-blocking kick via /usr/bin/systemctl (SELinux bin_t) so resume never stalls on network or sync.
+ExecStart=/usr/bin/systemctl start --no-block awpack-sync.service
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

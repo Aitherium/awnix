@@ -205,3 +205,66 @@ def run_interactive() -> int:
     say("=" * 68)
     say(json.dumps({"admin_user": st.get("admin_user"), "installed": st.get("installed")}))
     return 0
+
+
+def run_features_tui(as_json: bool = False) -> int:
+    """Interactive Roles & Features selector (Windows Server Features / tasksel style).
+
+    Can be run anytime after first boot without resetting setup.json.
+    """
+    roles = core.role_menu()
+    bricks = core.component_menu()
+    if as_json:
+        say(json.dumps({"roles": roles, "components": bricks}, indent=2))
+        return 0
+
+    say()
+    say("=" * 68)
+    say("  awnix -- Roles & Features (optional aw* bricks)")
+    say("  Base OS stays lean; every role and brick below is optional.")
+    say("=" * 68)
+    say()
+    if not roles and not bricks:
+        say("  No optional features are offered on this image right now.")
+        return 0
+
+    chosen_tokens: list[str] = []
+    if roles:
+        say("  ROLES (grouped feature bundles):")
+        for i, r in enumerate(roles, 1):
+            say(f"    {i}. {r['label']}")
+            say(f"       {r['detail']}")
+        say()
+        raw = ask("  Pick role numbers (e.g. 1 3), 'all', 'bricks' to pick individually, or Enter to skip: ").strip()
+        if raw.lower() == "bricks":
+            pass
+        elif raw:
+            chosen_tokens.extend(core.parse_selection(raw, roles))
+    else:
+        raw = "bricks"
+
+    if raw.lower() == "bricks" or (not chosen_tokens and ask("  Browse individual bricks instead? [y/N]: ").strip().lower().startswith("y")):
+        say()
+        say(f"  INDIVIDUAL BRICKS ({len(bricks)} available):")
+        for i, b in enumerate(bricks, 1):
+            say(f"    {i:>3}. {b['label']:<20} {b.get('detail', '')}")
+        say()
+        braw = ask("  Pick brick numbers (e.g. 2 5 12), 'all', or Enter for none: ").strip()
+        if braw:
+            chosen_tokens.extend(core.parse_selection(braw, bricks))
+
+    if not chosen_tokens:
+        say("  No changes selected.")
+        return 0
+
+    resolved, rejected = core.expand_roles_and_components(chosen_tokens)
+    if rejected:
+        say(f"  Rejected unknown/unavailable tokens: {', '.join(rejected)}")
+        return 1
+    say(f"  Installing {len(resolved)} brick(s): {', '.join(resolved)}")
+    ok, res = core.install_components(resolved)
+    if ok:
+        say(f"  Done. Installed: {', '.join(res.get('installed') or resolved)}")
+        return 0
+    say(f"  Failed: {res.get('error')}")
+    return 1

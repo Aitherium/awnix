@@ -1,0 +1,19 @@
+# Declarative Endpoint Kit Manifest: Aitherium Fleet Workstation
+# Consumed by: `adk node provision --tenant aitherium` and `adk node verify --delivery --tenant aitherium`
+slug: aitherium
+brand: AitherOS
+tenant_id: platform
+role: fleet
+hostname_prefix: awnix
+customer_user: wzns
+support_user: wzns
+theme: aither-dark
+icon_theme: Papirus
+logo_svg: /usr/share/awnix/icons/aither.svg
+default_model: aitherzeal-35b-v2
+portal_url: https://aitherium.com
+join_headscale_mesh: true
+headscale_url: https://hs.aitherium.com
+remote_support: awnix-rc
+skip_connect_wizard: true
+waybar_bottom: true

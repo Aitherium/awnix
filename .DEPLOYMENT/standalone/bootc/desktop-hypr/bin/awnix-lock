@@ -1,6 +1,14 @@
 #!/bin/sh
 # awnix-lock -- the lock screen (swaylock), in the current theme.
-c="${XDG_CONFIG_HOME:-$HOME/.config}/awnix/theme/swaylock.conf"
+lock_file="${XDG_RUNTIME_DIR:-/tmp}/awnix-lock.lock"
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$lock_file"
+    flock -n 9 || exit 0
+fi
 pgrep -x swaylock >/dev/null 2>&1 && exit 0
-[ -f "$c" ] && exec swaylock -f -C "$c"
-exec swaylock -f -c 0b1020
+c="${XDG_CONFIG_HOME:-$HOME/.config}/awnix/theme/swaylock.conf"
+if [ -f "$c" ]; then
+    swaylock -f -C "$c"
+else
+    swaylock -f -c 0b1020
+fi

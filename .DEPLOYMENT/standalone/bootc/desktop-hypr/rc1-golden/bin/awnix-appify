@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# awnix-appify — 1-click "App Mode" pop-out for the active Chromium tab.
+# Copies the current tab URL, closes the tab, and reopens it as a chromeless
+# standalone desktop window (zero tab bar, zero URL bar) via awnix-open-app.
+set -euo pipefail
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+    HYPRLAND_INSTANCE_SIGNATURE=$(ls -1 "$XDG_RUNTIME_DIR/hypr" 2>/dev/null | head -n 1 || true)
+    export HYPRLAND_INSTANCE_SIGNATURE
+fi
+
+CLS=$(hyprctl activewindow -j 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("class") or "").lower())' 2>/dev/null || echo "")
+
+if [[ "$CLS" != *chromium* && "$CLS" != *chrome* ]]; then
+    # Non-browser window: toggle maximize-in-place so it fills cleanly under the 2nd bar
+    hyprctl dispatch fullscreen 1 >/dev/null 2>&1 || true
+    exit 0
+fi
+
+# Save existing clipboard, focus address bar, copy URL
+PREV_CLIP=$(wl-paste --no-newline 2>/dev/null || true)
+hyprctl dispatch sendshortcut "CTRL, L, activewindow" >/dev/null 2>&1 || true
+sleep 0.12
+hyprctl dispatch sendshortcut "CTRL, C, activewindow" >/dev/null 2>&1 || true
+sleep 0.12
+URL=$(wl-paste --no-newline 2>/dev/null || true)
+
+# Restore previous clipboard
+if [ -n "$PREV_CLIP" ]; then
+    printf '%s' "$PREV_CLIP" | wl-copy 2>/dev/null || true
+fi
+
+if [[ "$URL" =~ ^https?:// ]]; then
+    # Close the redundant browser tab and pop out as a chromeless app window
+    hyprctl dispatch sendshortcut "CTRL, W, activewindow" >/dev/null 2>&1 || true
+    sleep 0.08
+    nohup "$HOME/.local/bin/awnix-open-app" "$URL" >/dev/null 2>&1 </dev/null &
+else
+    notify-send -t 2500 "App Mode" "Focus a Chromium tab with an http/https URL first." 2>/dev/null || true
+fi

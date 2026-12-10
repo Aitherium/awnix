@@ -1,0 +1,14 @@
+[Unit]
+Description=AitherOS Bottom Window Taskbar (All Monitors)
+After=graphical-session.target
+PartOf=graphical-session.target
+ConditionPathExists=/usr/share/awnix/desktop/waybar-taskbar.jsonc
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/awnix-waybar-bottom
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

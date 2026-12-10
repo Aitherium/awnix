@@ -1,0 +1,215 @@
+#!/bin/sh
+# 95-aither-hs-lan -- roaming-safe NetworkManager dispatcher for Headscale LAN hairpin.
+#
+# Installed at /usr/lib/NetworkManager/dispatcher.d/95-aither-hs-lan (0755, root:root).
+#
+# Residential/SMB NAT routers without NAT-hairpin drop packets sent from an internal
+# laptop to the public WAN IP of a self-hosted Headscale server on the same LAN. When
+# /etc/awnix/lan-hairpin.conf sets LAN_HAIRPIN_IP=<lan-ip>, this hook probes
+# https://<host>/ resolved to <lan-ip>:443 with strict CA/hostname TLS verification
+# (never -k/--insecure) and a 2-second cap:
+#   * On-LAN (real TLS cert for <host> verified within 2s): pins `<ip> <host> # aither-hs-lan`
+#     in /etc/hosts so local WireGuard/control traffic reaches the LAN endpoint directly.
+#   * Off-LAN, unreachable, or wrong TLS cert: strips any `# aither-hs-lan` pin from
+#     /etc/hosts so public DNS works normally when roaming.
+#
+# Config (/etc/awnix/lan-hairpin.conf, KEY=VALUE, read without sourcing):
+#   LAN_HAIRPIN_IP=<ipv4-or-ipv6>          (required to pin; absent/empty removes any pin)
+#   LAN_HAIRPIN_HOST=hs.aitherium.com      (optional; derived from LAN_HAIRPIN_URL if unset)
+#   LAN_HAIRPIN_PORT=443                   (optional)
+#   LAN_HAIRPIN_URL=https://hs.aitherium.com/ (optional)
+set -u
+
+TAG="# aither-hs-lan"
+CONF="${AWNIX_HAIRPIN_CONF:-/etc/awnix/lan-hairpin.conf}"
+HOSTS="${AWNIX_HOSTS_FILE:-/etc/hosts}"
+CURL_BIN="${AWNIX_CURL_BIN:-curl}"
+DEFAULT_URL="${AWNIX_HS_URL:-https://hs.aitherium.com}/"
+
+read_kv() {
+    # $1 = file, $2 = key; prints last assignment, quotes/CR stripped, never evaluated.
+    [ -r "$1" ] || return 0
+    sed -n "s/^[[:space:]]*$2=[\"']\{0,1\}\([^\"'#]*\)[\"']\{0,1\}[[:space:]]*\$/\1/p" "$1" \
+        | tail -n 1 | tr -d ' \t\r'
+}
+
+valid_ip() {
+    case "${1:-}" in
+        ""|*[!0-9a-fA-F.:]*) return 1 ;;
+        *.*.*.*)
+            printf '%s\n' "$1" | awk -F. '
+                NF != 4 { exit 1 }
+                { for (i = 1; i <= 4; i++) if ($i !~ /^[0-9]+$/ || $i < 0 || $i > 255) exit 1 }
+            '
+            return $?
+            ;;
+        *:*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+valid_host() {
+    printf '%s\n' "${1:-}" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$'
+}
+
+valid_port() {
+    case "${1:-}" in
+        ""|*[!0-9]*) return 1 ;;
+        *) [ "$1" -ge 1 ] && [ "$1" -le 65535 ] ;;
+    esac
+}
+
+host_from_url() {
+    printf '%s\n' "$1" | sed -n 's|^https://\([^/:?#]*\).*$|\1|p'
+}
+
+update_hosts() {
+    # $1 = target hosts file, $2 = desired line (empty to remove pin only)
+    _hf="$1"
+    _want="${2:-}"
+    [ -e "$_hf" ] || return 0
+    _tmp="${_hf}.aither-hs.$$"
+    (
+        umask 022
+        grep -v "[[:space:]]${TAG}\$" "$_hf" > "$_tmp" 2>/dev/null || : > "$_tmp"
+        if [ -n "$_want" ]; then
+            printf '%s\n' "$_want" >> "$_tmp"
+        fi
+    ) || { rm -f "$_tmp"; return 1; }
+    if cmp -s "$_tmp" "$_hf" 2>/dev/null; then
+        rm -f "$_tmp"
+        return 0
+    fi
+    chmod 0644 "$_tmp" 2>/dev/null || true
+    if ! mv -Z "$_tmp" "$_hf" 2>/dev/null; then
+        cat "$_tmp" > "$_hf" 2>/dev/null || mv "$_tmp" "$_hf"
+        rm -f "$_tmp"
+    fi
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon "$_hf" >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
+probe_tls_hairpin() {
+    # $1 = host, $2 = port, $3 = ip, $4 = https url
+    # Strict TLS verification: NEVER pass -k / --insecure. Any HTTPS response over a
+    # CA-verified certificate matching <host> within 2s proves the LAN hairpin host.
+    "$CURL_BIN" -sS -o /dev/null \
+        --connect-timeout 2 \
+        --max-time 2 \
+        --proto '=https' \
+        --resolve "${1}:${2}:${3}" \
+        "$4" >/dev/null 2>&1
+}
+
+reconcile() {
+    _ip="${LAN_HAIRPIN_IP:-$(read_kv "$CONF" LAN_HAIRPIN_IP)}"
+    [ -n "$_ip" ] || _ip="$(read_kv "$CONF" HAIRPIN_IP)"
+    if [ -z "$_ip" ] || ! valid_ip "$_ip"; then
+        update_hosts "$HOSTS" ""
+        return 0
+    fi
+    _url="${LAN_HAIRPIN_URL:-$(read_kv "$CONF" LAN_HAIRPIN_URL)}"
+    [ -n "$_url" ] || _url="$DEFAULT_URL"
+    case "$_url" in
+        https://*) ;;
+        *) update_hosts "$HOSTS" ""; return 1 ;;
+    esac
+    _host="${LAN_HAIRPIN_HOST:-$(read_kv "$CONF" LAN_HAIRPIN_HOST)}"
+    [ -n "$_host" ] || _host="$(host_from_url "$_url")"
+    _port="${LAN_HAIRPIN_PORT:-$(read_kv "$CONF" LAN_HAIRPIN_PORT)}"
+    [ -n "$_port" ] || _port="443"
+    if ! valid_host "$_host" || ! valid_port "$_port"; then
+        update_hosts "$HOSTS" ""
+        return 1
+    fi
+    if probe_tls_hairpin "$_host" "$_port" "$_ip" "$_url"; then
+        update_hosts "$HOSTS" "${_ip} ${_host} ${TAG}"
+    else
+        update_hosts "$HOSTS" ""
+    fi
+    return 0
+}
+
+self_test() {
+    _t="$(mktemp -d)" || exit 2
+    trap 'rm -rf "$_t"' EXIT
+    _fail=0
+    _chk() {
+        if [ "$1" = "$2" ]; then
+            printf '  ok   %s\n' "$3"
+        else
+            printf '  FAIL %s (got %s, want %s)\n' "$3" "$1" "$2" >&2
+            _fail=1
+        fi
+    }
+
+    HOSTS="$_t/hosts"
+    CONF="$_t/lan-hairpin.conf"
+    CURL_BIN="$_t/curl"
+    unset LAN_HAIRPIN_IP LAN_HAIRPIN_HOST LAN_HAIRPIN_PORT LAN_HAIRPIN_URL
+
+    cat > "$CURL_BIN" <<'STUB'
+#!/bin/sh
+for a in "$@"; do
+    case "$a" in
+        -k|--insecure) echo "FORBIDDEN_INSECURE" >> "$CURL_LOG"; exit 99 ;;
+    esac
+done
+printf '%s\n' "$*" > "$CURL_LOG"
+[ -e "$CURL_PASS" ] && exit 0
+exit 60
+STUB
+    chmod 0755 "$CURL_BIN"
+    export CURL_LOG="$_t/curl.log" CURL_PASS="$_t/pass"
+
+    printf '127.0.0.1 localhost\n' > "$HOSTS"
+    printf 'LAN_HAIRPIN_IP=198.51.100.42\n' > "$CONF"
+
+    # 1. Valid TLS cert on LAN -> pins host
+    touch "$CURL_PASS"
+    reconcile
+    _chk "$(grep -c "$TAG" "$HOSTS")" "1" "on-LAN verified TLS pins host in /etc/hosts"
+    _chk "$(grep "$TAG" "$HOSTS")" "198.51.100.42 hs.aitherium.com # aither-hs-lan" "pin line exact"
+    _chk "$(grep -q -- '--max-time 2' "$CURL_LOG" && grep -q -- '--resolve hs.aitherium.com:443:198.51.100.42' "$CURL_LOG" && echo yes || echo no)" "yes" "curl uses 2s timeout and --resolve without -k"
+
+    # 2. Roaming off-LAN / bad cert -> strips pin cleanly while preserving other /etc/hosts lines
+    rm -f "$CURL_PASS"
+    reconcile
+    _chk "$(grep -c "$TAG" "$HOSTS")" "0" "off-LAN strips hairpin pin"
+    _chk "$(cat "$HOSTS")" "127.0.0.1 localhost" "unrelated /etc/hosts entries preserved"
+
+    # 3. Absent config -> removes any stale pin and never invokes curl
+    printf '127.0.0.1 localhost\n198.51.100.42 hs.aitherium.com # aither-hs-lan\n' > "$HOSTS"
+    rm -f "$CONF" "$CURL_LOG"
+    reconcile
+    _chk "$(grep -c "$TAG" "$HOSTS")" "0" "absent lan-hairpin.conf strips stale pin"
+    _chk "$([ -e "$CURL_LOG" ] && echo called || echo skipped)" "skipped" "absent config does not probe network"
+
+    # 4. Malformed IP rejected
+    printf 'LAN_HAIRPIN_IP=999.1.1.1\n' > "$CONF"
+    touch "$CURL_PASS"
+    reconcile
+    _chk "$(grep -c "$TAG" "$HOSTS")" "0" "invalid IPv4 octet rejected"
+
+    [ "$_fail" -eq 0 ] && { echo "SELF-TEST PASS"; exit 0; } || { echo "SELF-TEST FAILED"; exit 1; }
+}
+
+if [ "${1:-}" = "--self-test" ]; then
+    self_test
+fi
+
+IFACE="${1:-}"
+ACTION="${2:-reconcile}"
+
+case "$IFACE" in
+    lo|tailscale*|aithernet*|wg*|docker*|podman*|cni*|virbr*|veth*) exit 0 ;;
+esac
+
+case "$ACTION" in
+    up|down|vpn-up|vpn-down|connectivity-change|dhcp4-change|dhcp6-change|reconcile)
+        reconcile
+        ;;
+esac
+exit 0

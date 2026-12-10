@@ -1,0 +1,81 @@
+#!/bin/sh
+# awnix-rc -- start/check Antigravity-style remote control (adk rc -> a30.link) and mesh.
+set -u
+
+export PYTHONUSERBASE=/nonexistent
+SYS_ADK="${AWNIX_RC_SYSTEM_ADK:-/usr/local/bin/adk}"
+if [ -x "$SYS_ADK" ]; then
+    SYS_ADK_DIR=$(dirname "$SYS_ADK")
+    case ":${PATH:-}:" in
+        "${SYS_ADK_DIR}":*) ;;
+        *) PATH="${SYS_ADK_DIR}${PATH:+:$PATH}" ;;
+    esac
+    export PATH
+fi
+
+HARNESS_URL="${AITHER_HARNESS_URL:-http://127.0.0.1:${AWNIX_HARNESS_PORT:-10002}}"
+
+wait_harness() {
+    i=0
+    while [ "$i" -lt 20 ]; do
+        if curl -sf --max-time 2 "${HARNESS_URL}/health" >/dev/null 2>&1; then
+            return 0
+        fi
+        i=$((i + 1))
+        sleep 1
+    done
+    return 0
+}
+
+cmd="${1:-start}"
+case "$cmd" in
+    start)
+        if [ "${AITHER_OFFLINE:-0}" = "1" ]; then
+            echo "awnix-rc: AITHER_OFFLINE=1; refusing outbound remote link" >&2
+            exit 1
+        fi
+        if [ ! -s "${AITHER_HOME:-$HOME/.aither}/auth.json" ]; then
+            echo "awnix-rc: not signed in (~/.aither/auth.json missing)" >&2
+            exit 2
+        fi
+        if ! command -v adk >/dev/null 2>&1; then
+            echo "awnix-rc: adk CLI not found on PATH" >&2
+            exit 2
+        fi
+        wait_harness
+        exec adk rc --harness-url "$HARNESS_URL"
+        ;;
+    status)
+        shift || true
+        if command -v adk >/dev/null 2>&1; then
+            exec adk rc status --harness-url "$HARNESS_URL" "$@"
+        fi
+        echo '{"active":false,"error":"adk missing"}'
+        exit 2
+        ;;
+    link)
+        if command -v adk >/dev/null 2>&1; then
+            exec adk rc status --harness-url "$HARNESS_URL" --json
+        fi
+        exit 2
+        ;;
+    mesh)
+        if command -v awnix >/dev/null 2>&1; then
+            exec awnix mesh status
+        elif command -v awnix-mesh >/dev/null 2>&1; then
+            exec awnix-mesh status
+        fi
+        echo "awnix-rc: awnix-mesh CLI not available" >&2
+        exit 2
+        ;;
+    --help|-h)
+        cat <<'EOF'
+usage: awnix-rc [start | status [--json] | link | mesh]
+EOF
+        exit 0
+        ;;
+    *)
+        echo "usage: awnix-rc [start | status [--json] | link | mesh]" >&2
+        exit 2
+        ;;
+esac

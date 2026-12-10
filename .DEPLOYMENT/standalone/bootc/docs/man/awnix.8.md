@@ -18,12 +18,14 @@ verb_sources:
   renewal: awnix-renewal.py
   offline-update: awnix-offline-update.py
   mesh: awnix-mesh.py
+  enroll: awnix-enroll.py
   fleet: awnix-fleet.py
   backup: awnix-backup.py
   restore: awnix-restore.sh
   reset: awnix-reset.sh
   proof: proof/awnix-proof.py
   secureboot: awnix-secureboot.py
+  hw: awnix-hw.py
   awsh: awsh/awnix-awsh.py
   ops-doctor: ops/awnix-ops-doctor.py
   awdk: awdk/awnix-awdk.py
@@ -73,6 +75,9 @@ Every verb follows the same conventions: `--json` on status-like commands, `--se
 `mesh`
 : join this box to your workspace mesh as a client-only node, show it, and leave it. See awnix-mesh(8).
 
+`enroll`
+: sign in with a device code, join the workspace the account belongs to, pick the model lane from this box's hardware, and keep it reconciled to the workspace's desired state. See awnix-enroll(8).
+
 `fleet`
 : offer this machine to the placement controller of a fleet you run, show what was offered, and withdraw it. `awnix fleet join <controller-url> <token>` measures the machine before it asks the controller anything, and refuses it, leaving it untouched, when there is no quadlet-capable podman (4.4 or newer, its systemd generator, systemd as PID 1) or when less than 4 GiB of memory would remain after 6 GiB of headroom. A joined machine is pending until the fleet's operator approves it on the controller, and its agent runs in observe mode: it reports capacity and starts, stops and installs nothing. `awnix fleet status` shows whether the box is joined, the measured capacity and any reason it would be refused. `awnix fleet leave` stops the agent and removes the join; `--purge` also removes the node key.
 
@@ -87,6 +92,9 @@ Every verb follows the same conventions: `--json` on status-like commands, `--se
 
 `secureboot`
 : Secure Boot and NVIDIA driver state, and enrollment of the module-signing key. See awnix-secureboot(8).
+
+`hw`
+: probe OEM laptop hardware, apply keyboard backlight and touchscreen driver profiles live, and package reproducible bootc driver layers. See awnix-hw(8).
 
 `awsh`
 : check and set up the awsh shell for offline use. See awnix-awsh(8).
@@ -141,4 +149,4 @@ Every verb follows the same conventions: `--json` on status-like commands, `--se
 
 ## SEE ALSO
 
-awnix(7), awnix-update(8), awnix-component(8), awnix-console(8), awnix-endpoints(8), awnix-setup(8), awnix-offline-update(8), awnix-mesh(8), awnix-backup(8), awnix-secureboot(8), awnix-awsh(8)
+awnix(7), awnix-update(8), awnix-component(8), awnix-console(8), awnix-endpoints(8), awnix-setup(8), awnix-offline-update(8), awnix-mesh(8), awnix-backup(8), awnix-secureboot(8), awnix-hw(8), awnix-awsh(8)

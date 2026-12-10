@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "id": "framework-16",
+  "name": "Framework Laptop 16",
+  "description": "Framework 16 EC keyboard backlight permissions, QMK/VIA input module udev access, and touchpad wake rules.",
+  "priority": 90,
+  "match": {
+    "dmi_vendor_regex": "(?i)^Framework$",
+    "dmi_product_regex": "(?i)Laptop 16",
+    "usb_vendors": ["32ac"],
+    "usb_ids": [],
+    "i2c_prefixes": ["PIXA"],
+    "require_any": false
+  },
+  "copr_repos": [],
+  "rpms": [
+    "iio-sensor-proxy",
+    "usbutils",
+    "i2c-tools",
+    "linux-firmware"
+  ],
+  "kernel_modules": [
+    "cros_ec_lpcs",
+    "cros_ec_chardev",
+    "leds_cros_ec",
+    "i2c_hid_acpi",
+    "hid_multitouch"
+  ],
+  "dracut_add_drivers": [
+    "cros_ec_lpcs",
+    "i2c_hid_acpi",
+    "hid_multitouch"
+  ],
+  "modprobe_options": [],
+  "udev_rules": [
+    "# Managed by awnix hw (profile: framework-16)",
+    "ACTION==\"add|change\", SUBSYSTEM==\"leds\", KERNEL==\"*kbd_backlight*\", RUN+=\"/bin/chgrp video /sys%p/brightness\", RUN+=\"/bin/chmod g+w /sys%p/brightness\", TAG+=\"uaccess\"",
+    "ACTION==\"add|change\", SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"32ac\", MODE=\"0660\", GROUP=\"input\", TAG+=\"uaccess\"",
+    "ACTION==\"add|change\", SUBSYSTEM==\"usb\", ATTR{idVendor}==\"32ac\", TEST==\"power/control\", ATTR{power/control}=\"on\""
+  ],
+  "usb_no_autosuspend_vendors": [
+    "32ac"
+  ],
+  "systemd_enable": [
+    "iio-sensor-proxy.service"
+  ],
+  "hyprland_conf": [
+    "# Managed by awnix hw (profile: framework-16)",
+    "input {",
+    "    touchdevice {",
+    "        enabled = true",
+    "    }",
+    "}"
+  ],
+  "kbd_backlight": {
+    "prefer_asusctl": false,
+    "step_small_max_threshold": 10,
+    "default_wake_level": 1
+  },
+  "notes": [
+    "Grants uaccess to Framework 16 QMK/VIA input modules (USB vendor 32ac) and prevents module autosuspend."
+  ]
+}

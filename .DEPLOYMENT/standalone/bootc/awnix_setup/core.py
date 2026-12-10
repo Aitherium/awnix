@@ -752,14 +752,107 @@ def baked_components(lock: dict | None = None) -> list[str]:
     )
 
 
+#: Grouped server/workstation roles (Windows Server Features / tasksel style).
+#: Every member id is filtered dynamically against component_menu() so only
+#: available, entitled bricks are ever offered or installed.
+FEATURE_ROLES: list[dict[str, Any]] = [
+    {
+        "id": "workstation",
+        "label": "Workstation & Desktop Companions",
+        "detail": "Companion overlays, voice, vision, screen control, and browser tools (~1.5 GiB)",
+        "members": ["awdesk", "awvoice", "awvision", "awscreen", "awbrowse", "awavatar", "firefox"],
+    },
+    {
+        "id": "inference",
+        "label": "Local Inference & Model Pool",
+        "detail": "Embeddings, KV cache, benchmarks, posture pool, and model router (~0.5 GiB + models)",
+        "members": ["awembed", "aitherkvcache", "awbench", "awpool", "awrouter"],
+    },
+    {
+        "id": "fleet",
+        "label": "Fleet & Bare-Metal Boot Server",
+        "detail": "PXE/iPXE/bootc provisioning, mesh networking, relay, and tunnels (~0.3 GiB)",
+        "members": ["awboot", "awnet", "awrelay", "awshare", "awtunnel"],
+    },
+    {
+        "id": "coding",
+        "label": "Coding & Autonomous Automation",
+        "detail": "Semantic git, scheduled wakes, workflows, grounded wiki, research (~0.4 GiB)",
+        "members": ["awgit", "awrise", "awflow", "awbrain", "awmine", "awresearch", "awdelphi", "awrecurse"],
+    },
+    {
+        "id": "security",
+        "label": "Security & Policy Guardrails",
+        "detail": "Egress allowlist firewall, Ed25519 sealing, decision cards, approval gates (~0.2 GiB)",
+        "members": ["awwall", "awseal", "awask", "awdecide"],
+    },
+]
+
+
+def role_menu(lock: dict | None = None, ents: set[str] | None = None) -> list[dict[str, Any]]:
+    """Grouped Roles & Features menu backed by component_menu()."""
+    offered = {r["value"] for r in component_menu(lock=lock, ents=ents)}
+    rows: list[dict[str, Any]] = []
+    for role in FEATURE_ROLES:
+        avail = [m for m in role["members"] if m in offered]
+        if not avail:
+            continue
+        rows.append(
+            {
+                "value": f"role:{role['id']}",
+                "id": role["id"],
+                "label": role["label"],
+                "detail": f"{role['detail']} [{len(avail)} brick(s): {', '.join(avail)}]",
+                "members": avail,
+            }
+        )
+    return rows
+
+
+def expand_roles_and_components(
+    selection: list[str],
+    lock: dict | None = None,
+    ents: set[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Expand any ``role:<id>`` tokens alongside individual brick ids.
+
+    Returns ``(resolved_brick_ids, rejected_tokens)`` preserving order without duplicates.
+    """
+    offered = {r["value"] for r in component_menu(lock=lock, ents=ents)}
+    roles = {r["id"]: r["members"] for r in role_menu(lock=lock, ents=ents)}
+    resolved: list[str] = []
+    rejected: list[str] = []
+    seen: set[str] = set()
+    for raw in selection:
+        tok = str(raw).strip()
+        if not tok:
+            continue
+        if tok.startswith("role:"):
+            rid = tok.split(":", 1)[1]
+            members = roles.get(rid)
+            if not members:
+                rejected.append(tok)
+                continue
+            for m in members:
+                if m not in seen:
+                    seen.add(m)
+                    resolved.append(m)
+        elif tok in offered:
+            if tok not in seen:
+                seen.add(tok)
+                resolved.append(tok)
+        else:
+            rejected.append(tok)
+    return resolved, rejected
+
+
 def install_components(ids: list[str]) -> tuple[bool, dict]:
-    offered = {r["value"] for r in component_menu()}
-    bad = [i for i in ids if i not in offered]
+    resolved, bad = expand_roles_and_components(ids)
     if bad:
         return False, {"error": f"not offered: {', '.join(bad)}"}
-    if not ids:
+    if not resolved:
         return True, {"installed": []}
-    rc, out, err = run([AWNIX_BIN, "component", "install", "--json", *ids], timeout=3600)
+    rc, out, err = run([AWNIX_BIN, "component", "install", "--json", *resolved], timeout=3600)
     try:
         res = json.loads(out) if out.strip() else {}
     except ValueError:
@@ -1138,26 +1231,44 @@ def validate_seed(seed: Any) -> list[str]:
     blob = json.dumps(seed)
     if looks_private(blob):
         errs.append("seed contains a PRIVATE key")
+    adm_raw = seed.get("admin")
     for bad in ("password", "plaintext_password", "update_token", "license_file"):
-        if bad in (seed.get("admin") or {}) or bad in seed:
+        if (isinstance(adm_raw, dict) and bad in adm_raw) or bad in seed:
             errs.append(f"field '{bad}' is not allowed (plaintext secret or dropped field)")
-    adm = seed.get("admin")
+    adm = adm_raw
     if adm is not None:
         if not isinstance(adm, dict) or not valid_username(str(adm.get("name", ""))):
             errs.append("admin.name is not a valid username")
         else:
-            for k in adm.get("ssh_keys") or []:
-                if not pubkey_shape_ok(k):
-                    errs.append("admin.ssh_keys has a line that is not a public key")
+            raw_keys = adm.get("ssh_keys")
+            if raw_keys is not None:
+                if not isinstance(raw_keys, list):
+                    errs.append("admin.ssh_keys must be a list of public key strings")
+                else:
+                    for k in raw_keys:
+                        if not isinstance(k, str) or not pubkey_shape_ok(k):
+                            errs.append("admin.ssh_keys has a line that is not a public key")
+            gh_user = adm.get("github_user")
+            if gh_user is not None and (not isinstance(gh_user, str) or not gh_user.strip()):
+                errs.append("admin.github_user must be a non-empty string")
             ph = adm.get("password_hash")
-            if ph is not None and not str(ph).startswith("$"):
+            if ph is not None and (not isinstance(ph, str) or not ph.startswith("$")):
                 errs.append("admin.password_hash must be a crypt(3) hash")
-    if seed.get("hostname") is not None and not valid_hostname(str(seed["hostname"])):
+    hostname = seed.get("hostname")
+    if hostname is not None and (not isinstance(hostname, str) or not valid_hostname(hostname)):
         errs.append("hostname is invalid")
     if seed.get("wipe") and not seed.get("disk"):
         errs.append("wipe:true needs disk")
-    if seed.get("setup") is not None and not isinstance(seed.get("setup"), dict):
-        errs.append("setup must be an object of {step_id: value}")
+    setup = seed.get("setup")
+    if setup is not None:
+        if not isinstance(setup, dict):
+            errs.append("setup must be an object of {step_id: value}")
+        elif "components" in setup:
+            comps = setup["components"]
+            if not isinstance(comps, list) or not all(
+                isinstance(x, str) and bool(x.strip()) for x in comps
+            ):
+                errs.append("setup.components must be a list of non-empty strings")
     return errs
 
 
@@ -1187,14 +1298,16 @@ def apply_seed(path: Path | None = None) -> tuple[int, dict]:
         _discard_seed(sfile, path)
         return 1, report
 
-    adm = seed.get("admin") or {}
-    keys = list(adm.get("ssh_keys") or [])
-    if adm.get("github_user"):
-        gk, why = import_github_keys(adm["github_user"])
+    adm = seed.get("admin") if isinstance(seed.get("admin"), dict) else {}
+    raw_keys = adm.get("ssh_keys")
+    keys = [k for k in raw_keys if isinstance(k, str)] if isinstance(raw_keys, list) else []
+    gh_user = adm.get("github_user")
+    if isinstance(gh_user, str) and gh_user.strip():
+        gk, why = import_github_keys(gh_user.strip())
         keys += gk
         if why and not gk:
             report["failed"].append(f"github keys: {why}")
-    if adm.get("name"):
+    if isinstance(adm.get("name"), str) and adm.get("name"):
         ok, res = create_admin(adm["name"], keys, password_hash=adm.get("password_hash"))
         if ok:
             report["applied"].append("admin")
@@ -1207,12 +1320,13 @@ def apply_seed(path: Path | None = None) -> tuple[int, dict]:
         else:
             report["failed"].append(f"admin: {res.get('error')}")
             mark_step("admin", "failed")
-    if seed.get("hostname"):
-        ok, msg = set_hostname(seed["hostname"])
+    hostname = seed.get("hostname")
+    if isinstance(hostname, str) and hostname:
+        ok, msg = set_hostname(hostname)
         (report["applied"] if ok else report["failed"]).append(
             "hostname" if ok else f"hostname: {msg}"
         )
-        mark_step("hostname", "done" if ok else "failed", hostname=seed["hostname"])
+        mark_step("hostname", "done" if ok else "failed", hostname=hostname)
 
     lic = sdir / "license.lic"
     if lic.exists():
@@ -1237,7 +1351,15 @@ def apply_seed(path: Path | None = None) -> tuple[int, dict]:
         by_id = {s["id"]: s for s in steps}
         for sid, val in answers.items():
             if sid in ("components",):
-                ok, res = install_components(list(val or []))
+                if not isinstance(val, list) or not all(
+                    isinstance(x, str) and bool(x.strip()) for x in val
+                ):
+                    report["failed"].append(
+                        "components: setup.components must be a list of non-empty strings"
+                    )
+                    mark_step("components", "failed", installed=[])
+                    continue
+                ok, res = install_components(list(val))
                 (report["applied"] if ok else report["failed"]).append(
                     "components" if ok else f"components: {res.get('error')}"
                 )

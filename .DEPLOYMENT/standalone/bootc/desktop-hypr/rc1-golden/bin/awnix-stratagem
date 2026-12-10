@@ -1,0 +1,829 @@
+#!/usr/bin/env python3
+"""awnix-stratagem — Helldivers-Style Arrow-Key Tactical Stratagem Caller for AitherOS (awnix).
+
+Zero normal arrow-key hijacking: arrows stay 100% default everywhere on the desktop.
+Arm the Stratagem HUD via `Super+CapsLock`, `Super+Shift+Space`, `Super+Alt+G`, or the
+MMO Hotbar `[⚡ ↑↓]` button, then punch arrow sequences (`↑ ↓ ← →` or `W A S D`):
+
+  - Plain Arrows / WASD       -> COMMAND bank (AitherChat, 8-Way Council, Copilot, Dictate, ...)
+  - Shift + Arrows            -> SPIRITS bank (Atlas, Demiurge, Lyra, Iris, Vera, Saga, Hera, Pulse)
+  - Caps Lock ON              -> LATCHED MULTI-CALL MODE (acts like holding Shift + keeps HUD armed
+                                 for rapid back-to-back stratagems until Caps Lock OFF or Esc!)
+  - Ctrl + Arrows             -> TACTICAL bank (Dock/BAMF, Recall, Snap L/R, Fullscreen, Layout)
+  - Alt + Arrows              -> CAPTURE bank (Record, Snip, Vision, Magnify, Read Aloud, Clipboard)
+  - Tab                       -> Cycle banks manually without holding modifiers
+  - BackSpace                 -> Step back one arrow
+  - Esc                       -> Dismiss immediately
+
+CLI:
+  awnix-stratagem                     # Toggle/open Tactical Stratagem HUD
+  awnix-stratagem --bank spirits      # Start focused on a specific bank
+  awnix-stratagem --seed U            # Start with an initial arrow direction
+  awnix-stratagem --self-test         # Run offline engine & manifest prefix-free verification
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+PID_FILE = RT_DIR / "awnix-stratagem.pid"
+
+ARROW_GLYPH: Dict[str, str] = {"U": "↑", "D": "↓", "L": "←", "R": "→"}
+BANK_ORDER: Tuple[str, ...] = ("command", "spirits", "tactical", "capture")
+
+
+def _manifest_candidates() -> List[Path]:
+    here = Path(__file__).resolve()
+    return [
+        here.parent.parent.parent / "tokens" / "stratagems.json",
+        Path.home() / ".local/share/awnix/stratagems.json",
+        Path("/usr/share/awnix/tokens/stratagems.json"),
+        Path("/usr/share/awnix/desktop/stratagems.json"),
+    ]
+
+
+def load_stratagem_manifest(path: Optional[Path] = None) -> Dict[str, Any]:
+    candidates = [path] if path is not None else _manifest_candidates()
+    for p in candidates:
+        if p and p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("stratagems"), list):
+                    return data
+            except Exception:
+                pass
+    # Minimal resilient fallback if manifest not yet installed
+    return {
+        "version": 1,
+        "banks": [
+            {"id": "command", "label": "COMMAND", "mod": "", "badge": "ARROWS / WASD", "color": "#00E5FF"},
+            {"id": "spirits", "label": "SPIRITS", "mod": "SHIFT", "badge": "SHIFT / CAPS + ARR", "color": "#FACC15"},
+            {"id": "tactical", "label": "TACTICAL", "mod": "CTRL", "badge": "CTRL + ARROWS", "color": "#C084FC"},
+            {"id": "capture", "label": "CAPTURE", "mod": "ALT", "badge": "ALT + ARROWS", "color": "#FB7185"},
+        ],
+        "stratagems": [
+            {
+                "id": "call_aitherchat", "bank": "command", "label": "Call AitherChat",
+                "icon": "✦", "color": "#00E5FF", "seq": ["U", "R", "D", "D", "D"],
+                "hotkey": "Super+Alt+C", "gesture": "3F↖",
+                "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/chat",
+                "desc": "Direct DM room with Aither Prime",
+            },
+            {
+                "id": "call_dictate", "bank": "command", "label": "Voice Dictate",
+                "icon": "🎙", "color": "#FB7185", "seq": ["D", "U", "L", "R"],
+                "hotkey": "Super+Alt+D", "gesture": "3F-Hold",
+                "cmd": "~/.local/bin/awnix-dictate toggle",
+                "desc": "Local Whisper voice-to-cursor dictation",
+            },
+        ],
+    }
+
+
+def format_seq(seq: Sequence[str]) -> str:
+    return "".join(ARROW_GLYPH.get(s, s) for s in seq)
+
+
+def validate_prefix_free(stratagems: Sequence[Dict[str, Any]]) -> List[str]:
+    """Return list of prefix collision errors (empty = valid prefix-free code set per bank)."""
+    errors: List[str] = []
+    by_bank: Dict[str, List[Tuple[str, Tuple[str, ...]]]] = {}
+    for s in stratagems:
+        b = str(s.get("bank") or "command")
+        seq = tuple(str(x).upper() for x in (s.get("seq") or []))
+        if not seq:
+            errors.append(f"{s.get('id')}: empty sequence")
+            continue
+        by_bank.setdefault(b, []).append((str(s.get("id") or "?"), seq))
+    for bank, items in by_bank.items():
+        for i, (id_a, seq_a) in enumerate(items):
+            for j, (id_b, seq_b) in enumerate(items):
+                if i == j:
+                    continue
+                if len(seq_a) <= len(seq_b) and seq_b[: len(seq_a)] == seq_a:
+                    errors.append(f"bank={bank}: {id_a} ({format_seq(seq_a)}) is a prefix of {id_b} ({format_seq(seq_b)})")
+    return errors
+
+
+def resolve_bank_for_modifiers(
+    *,
+    shift: bool = False,
+    ctrl: bool = False,
+    alt: bool = False,
+    caps_lock: bool = False,
+    manual_bank: Optional[str] = None,
+) -> str:
+    """Resolve active stratagem bank from held modifiers or Caps-Lock convenience latch."""
+    if ctrl:
+        return "tactical"
+    if alt:
+        return "capture"
+    if shift:
+        return "spirits"
+    if manual_bank in BANK_ORDER:
+        return manual_bank
+    if caps_lock:
+        return "spirits"
+    return "command"
+
+
+@dataclass
+class StepResult:
+    status: str  # "progress" | "deploy" | "miss"
+    bank: str
+    buffer: List[str]
+    candidates: List[Dict[str, Any]]
+    deployed: Optional[Dict[str, Any]] = None
+
+
+@dataclass
+class StratagemEngine:
+    manifest: Dict[str, Any]
+    active_bank: str = "command"
+    manual_bank: Optional[str] = None
+    buffer: List[str] = field(default_factory=list)
+    last_deployed: Optional[Dict[str, Any]] = None
+    miss_count: int = 0
+
+    def bank_items(self, bank: Optional[str] = None) -> List[Dict[str, Any]]:
+        b = bank or self.active_bank
+        return [s for s in (self.manifest.get("stratagems") or []) if str(s.get("bank") or "command") == b]
+
+    def candidates(self, bank: Optional[str] = None) -> List[Dict[str, Any]]:
+        items = self.bank_items(bank)
+        if not self.buffer:
+            return items
+        n = len(self.buffer)
+        return [s for s in items if [str(x).upper() for x in (s.get("seq") or [])][:n] == self.buffer]
+
+    def cycle_bank(self, step: int = 1) -> str:
+        cur = self.active_bank if self.active_bank in BANK_ORDER else BANK_ORDER[0]
+        nxt = BANK_ORDER[(BANK_ORDER.index(cur) + step) % len(BANK_ORDER)]
+        self.active_bank = nxt
+        self.manual_bank = nxt
+        self.buffer.clear()
+        return nxt
+
+    def backspace(self) -> List[str]:
+        if self.buffer:
+            self.buffer.pop()
+        return list(self.buffer)
+
+    def reset(self) -> None:
+        self.buffer.clear()
+
+    def push(
+        self,
+        direction: str,
+        *,
+        shift: bool = False,
+        ctrl: bool = False,
+        alt: bool = False,
+        caps_lock: bool = False,
+    ) -> StepResult:
+        d = direction.strip().upper()
+        if d not in ARROW_GLYPH:
+            return StepResult("miss", self.active_bank, list(self.buffer), self.candidates())
+
+        target_bank = resolve_bank_for_modifiers(
+            shift=shift,
+            ctrl=ctrl,
+            alt=alt,
+            caps_lock=caps_lock,
+            manual_bank=self.manual_bank,
+        )
+        # If starting a new sequence OR switching banks via modifier chord, align bank cleanly
+        if not self.buffer or (target_bank != self.active_bank and (shift or ctrl or alt)):
+            if target_bank != self.active_bank:
+                self.active_bank = target_bank
+                self.buffer.clear()
+
+        self.buffer.append(d)
+        cands = self.candidates(self.active_bank)
+        if not cands:
+            # Helldivers mistake bounce: reset buffer and report miss
+            self.miss_count += 1
+            self.buffer.clear()
+            return StepResult("miss", self.active_bank, [], self.bank_items(self.active_bank))
+
+        # Check exact match
+        for item in cands:
+            seq = [str(x).upper() for x in (item.get("seq") or [])]
+            if seq == self.buffer:
+                self.last_deployed = item
+                deployed_seq = list(self.buffer)
+                self.buffer.clear()
+                return StepResult("deploy", self.active_bank, deployed_seq, [item], deployed=item)
+
+        return StepResult("progress", self.active_bank, list(self.buffer), cands)
+
+
+def _expand_cmd(cmd: str) -> str:
+    return cmd.replace("~/", f"{Path.home()}/")
+
+
+def _launch_stratagem(cmd: str) -> None:
+    expanded = _expand_cmd(cmd)
+    env = dict(os.environ)
+    local_bin = str(Path.home() / ".local/bin")
+    if local_bin not in env.get("PATH", ""):
+        env["PATH"] = f"{local_bin}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    try:
+        subprocess.Popen(
+            ["/bin/sh", "-c", expanded],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
+def _osd(title: str, body: str = "") -> None:
+    try:
+        subprocess.Popen(
+            [
+                "notify-send", "-a", "awnix-stratagem", "-t", "1400",
+                "-h", "string:x-canonical-private-synchronous:stratagem",
+                title, body,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
+def _toggle_existing_instance() -> bool:
+    """If another awnix-stratagem HUD is already open, close it cleanly (toggle behavior)."""
+    try:
+        if PID_FILE.is_file():
+            pid = int(PID_FILE.read_text(encoding="utf-8").strip() or "0")
+            if pid > 1 and pid != os.getpid():
+                os.kill(pid, signal.SIGTERM)
+                PID_FILE.unlink(missing_ok=True)
+                return True
+    except (ProcessLookupError, ValueError):
+        PID_FILE.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return False
+
+
+CSS = b"""
+window, .background {
+    background-color: transparent;
+    background-image: none;
+}
+.st-shell {
+    background-color: #07080B;
+    border: 1.5px solid #00E5FF;
+    border-radius: 14px;
+    padding: 12px 16px 14px 16px;
+    margin: 12px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.85);
+}
+.st-shell.miss {
+    border-color: #FB7185;
+}
+.st-shell.deploy {
+    border-color: #4ADE80;
+}
+.st-shell.caps-latched {
+    border-color: #FACC15;
+}
+.st-title {
+    font-family: "JetBrains Mono", "Inter", monospace;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 1.2px;
+    color: #00E5FF;
+}
+.st-bank-tab {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+    color: #64748B;
+    background-color: #0C0E13;
+    border: 1px solid #1E293B;
+    border-radius: 6px;
+    padding: 2px 8px;
+    min-height: 22px;
+}
+.st-bank-tab.active {
+    color: #07080B;
+    background-color: #00E5FF;
+    border-color: #00E5FF;
+}
+.st-bank-tab.active.spirits {
+    background-color: #FACC15;
+    border-color: #FACC15;
+}
+.st-bank-tab.active.tactical {
+    background-color: #C084FC;
+    border-color: #C084FC;
+}
+.st-bank-tab.active.capture {
+    background-color: #FB7185;
+    border-color: #FB7185;
+}
+.st-mod-pill {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9px;
+    font-weight: 700;
+    color: #64748B;
+    background-color: #0C0E13;
+    border: 1px solid #1E293B;
+    border-radius: 5px;
+    padding: 2px 6px;
+}
+.st-mod-pill.on {
+    color: #07080B;
+    background-color: #FACC15;
+    border-color: #FACC15;
+}
+.st-input-strip {
+    background-color: #0C0E13;
+    border: 1px solid #1E293B;
+    border-radius: 9px;
+    padding: 6px 12px;
+    min-height: 30px;
+}
+.st-input-text {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 16px;
+    font-weight: 800;
+    letter-spacing: 4px;
+    color: #00E5FF;
+}
+.st-input-text.miss {
+    color: #FB7185;
+}
+.st-input-text.deploy {
+    color: #4ADE80;
+}
+.st-input-hint {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10.5px;
+    color: #64748B;
+}
+.st-row {
+    background-color: #0C0E13;
+    border: 1px solid #1B2436;
+    border-radius: 8px;
+    padding: 5px 10px;
+    min-width: 280px;
+}
+.st-row.matched {
+    border-color: rgba(0, 229, 255, 0.55);
+    background-color: #0D1622;
+}
+.st-row.dimmed {
+    opacity: 0.28;
+}
+.st-row.deployed {
+    border-color: #4ADE80;
+    background-color: #0C2318;
+}
+.st-row-ico {
+    font-size: 14px;
+    min-width: 20px;
+}
+.st-row-lbl {
+    font-family: "Inter", sans-serif;
+    font-size: 12px;
+    font-weight: 700;
+    color: #F1F5F9;
+}
+.st-row-hk {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9px;
+    color: #64748B;
+}
+.st-seq {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 14px;
+    font-weight: 800;
+    letter-spacing: 2px;
+}
+.st-foot {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+    color: #64748B;
+}
+"""
+
+
+def _run_ui(initial_bank: Optional[str] = None, seed_dir: Optional[str] = None) -> int:
+    if _toggle_existing_instance():
+        return 0
+
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        try:
+            ctypes.CDLL("libgtk4-layer-shell.so", mode=ctypes.RTLD_GLOBAL)
+        except OSError:
+            pass
+
+    import gi
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as ls
+    except Exception:
+        ls = None
+
+    manifest = load_stratagem_manifest()
+    engine = StratagemEngine(
+        manifest=manifest,
+        active_bank=initial_bank if initial_bank in BANK_ORDER else "command",
+        manual_bank=initial_bank if initial_bank in BANK_ORDER else None,
+    )
+    PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.stratagem.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a: Any) -> None:
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 120
+        )
+
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("AitherOS Stratagem Caller")
+        win.set_decorated(False)
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(win)
+            ls.set_namespace(win, "awnix-stratagem")
+            ls.set_layer(win, ls.Layer.OVERLAY)
+            ls.set_anchor(win, ls.Edge.BOTTOM, True)
+            ls.set_margin(win, ls.Edge.BOTTOM, 70)
+            ls.set_exclusive_zone(win, 0)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.EXCLUSIVE)
+
+        shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        shell.add_css_class("st-shell")
+
+        # Header row: Title + Bank Tabs + Caps-Lock Latch Pill
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        title_l = Gtk.Label(label="⚡ STRATAGEM CALLER")
+        title_l.add_css_class("st-title")
+        title_l.set_xalign(0.0)
+        hdr.append(title_l)
+
+        bank_btns: Dict[str, Gtk.Button] = {}
+        bank_meta = {str(b["id"]): b for b in (manifest.get("banks") or [])}
+        for bid in BANK_ORDER:
+            bm = bank_meta.get(bid, {"label": bid.upper()})
+            btn = Gtk.Button(label=str(bm.get("label") or bid.upper()))
+            btn.add_css_class("st-bank-tab")
+            btn.add_css_class(bid)
+            btn.set_can_focus(False)
+            btn.connect("clicked", lambda *_, b_id=bid: _select_bank(b_id))
+            hdr.append(btn)
+            bank_btns[bid] = btn
+
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        hdr.append(spacer)
+
+        caps_pill = Gtk.Label(label="CAPS: OFF")
+        caps_pill.add_css_class("st-mod-pill")
+        hdr.append(caps_pill)
+        shell.append(hdr)
+
+        # Live Arrow Sequence Strip
+        inp_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        inp_box.add_css_class("st-input-strip")
+        inp_lbl = Gtk.Label(label="")
+        inp_lbl.add_css_class("st-input-text")
+        inp_lbl.set_xalign(0.0)
+        inp_lbl.set_hexpand(True)
+        inp_hint = Gtk.Label(label="Punch Arrows or WASD · Tab Bank · CapsLock Latch · Esc Close")
+        inp_hint.add_css_class("st-input-hint")
+        inp_box.append(inp_lbl)
+        inp_box.append(inp_hint)
+        shell.append(inp_box)
+
+        # 2-column tactical grid of stratagems
+        grid = Gtk.Grid()
+        grid.set_column_spacing(8)
+        grid.set_row_spacing(6)
+        grid.set_column_homogeneous(True)
+        shell.append(grid)
+
+        foot = Gtk.Label(label="Arrows/WASD: Command · Shift/CapsLock: Spirits · Ctrl: Tactical · Alt: Capture · Click any row to deploy")
+        foot.add_css_class("st-foot")
+        foot.set_xalign(0.0)
+        shell.append(foot)
+
+        win.set_child(shell)
+
+        ui_state: Dict[str, Any] = {
+            "caps_on": False,
+            "flash": "",  # "" | "miss" | "deploy"
+            "deployed_id": "",
+            "deployed_label": "",
+            "close_timer": 0,
+        }
+
+        def _render() -> None:
+            for cls in ("miss", "deploy", "caps-latched"):
+                shell.remove_css_class(cls)
+                inp_lbl.remove_css_class(cls)
+            if ui_state["flash"] == "miss":
+                shell.add_css_class("miss")
+                inp_lbl.add_css_class("miss")
+            elif ui_state["flash"] == "deploy":
+                shell.add_css_class("deploy")
+                inp_lbl.add_css_class("deploy")
+            elif ui_state["caps_on"]:
+                shell.add_css_class("caps-latched")
+
+            if ui_state["caps_on"]:
+                caps_pill.set_text("CAPS LOCK: LATCHED (MULTI-CALL)")
+                caps_pill.add_css_class("on")
+            else:
+                caps_pill.set_text("CAPS: OFF")
+                caps_pill.remove_css_class("on")
+
+            for bid, bbtn in bank_btns.items():
+                if bid == engine.active_bank:
+                    bbtn.add_css_class("active")
+                else:
+                    bbtn.remove_css_class("active")
+
+            if ui_state["flash"] == "deploy":
+                inp_lbl.set_text(f"✓ DEPLOYED: {ui_state['deployed_label'].upper()}")
+                inp_hint.set_text("CAPS LATCHED — punch next code" if ui_state["caps_on"] else "Executing…")
+            elif ui_state["flash"] == "miss":
+                inp_lbl.set_text("✕ INVALID SEQUENCE — RESET")
+                inp_hint.set_text("Try again")
+            elif engine.buffer:
+                inp_lbl.set_text(" ".join(ARROW_GLYPH[d] for d in engine.buffer))
+                inp_hint.set_text(f"{len(engine.candidates())} matching · BackSpace undo")
+            else:
+                bm = bank_meta.get(engine.active_bank, {})
+                inp_lbl.set_text("↑ ↓ ← →")
+                inp_hint.set_text(f"[{bm.get('label', engine.active_bank.upper())}] {bm.get('badge', '')}")
+
+            # Rebuild tactical 2-column grid
+            child = grid.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                grid.remove(child)
+                child = nxt
+
+            items = engine.bank_items()
+            buf = engine.buffer
+            n = len(buf)
+            # Sort matching candidates to the top when typing
+            def _sort_key(it: Dict[str, Any]) -> Tuple[int, str]:
+                seq = [str(x).upper() for x in (it.get("seq") or [])]
+                matched = (n == 0) or (seq[:n] == buf)
+                return (0 if matched else 1, str(it.get("label") or ""))
+
+            ordered = sorted(items, key=_sort_key)
+            for idx, item in enumerate(ordered):
+                seq = [str(x).upper() for x in (item.get("seq") or [])]
+                is_deployed = (ui_state["flash"] == "deploy" and item.get("id") == ui_state["deployed_id"])
+                is_matched = (n > 0 and seq[:n] == buf)
+                is_dimmed = (n > 0 and not is_matched and not is_deployed)
+
+                row_btn = Gtk.Button()
+                row_btn.add_css_class("st-row")
+                row_btn.set_can_focus(False)
+                if is_deployed:
+                    row_btn.add_css_class("deployed")
+                elif is_matched:
+                    row_btn.add_css_class("matched")
+                elif is_dimmed:
+                    row_btn.add_css_class("dimmed")
+
+                rb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                ico_l = Gtk.Label()
+                ico_l.add_css_class("st-row-ico")
+                col_hex = str(item.get("color") or "#00E5FF")
+                ico_l.set_markup(f"<span foreground='{col_hex}'>{GLib.markup_escape_text(str(item.get('icon') or '⚡'))}</span>")
+                rb.append(ico_l)
+
+                meta_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+                meta_col.set_hexpand(True)
+                nl = Gtk.Label(label=str(item.get("label") or ""))
+                nl.add_css_class("st-row-lbl")
+                nl.set_xalign(0.0)
+                meta_col.append(nl)
+                hk_parts = [p for p in (str(item.get("hotkey") or ""), str(item.get("gesture") or "")) if p]
+                if hk_parts:
+                    hl = Gtk.Label(label=" · ".join(hk_parts))
+                    hl.add_css_class("st-row-hk")
+                    hl.set_xalign(0.0)
+                    meta_col.append(hl)
+                rb.append(meta_col)
+
+                # Arrow sequence with per-arrow cyan progress highlight!
+                arrow_spans: List[str] = []
+                for ai, a_dir in enumerate(seq):
+                    glyph = ARROW_GLYPH.get(a_dir, a_dir)
+                    if is_deployed:
+                        arrow_spans.append(f"<span foreground='#4ADE80'>{glyph}</span>")
+                    elif is_matched and ai < n:
+                        arrow_spans.append(f"<span foreground='#00E5FF'>{glyph}</span>")
+                    elif is_matched and ai == n:
+                        arrow_spans.append(f"<span foreground='#F8FAFC'>{glyph}</span>")
+                    else:
+                        arrow_spans.append(f"<span foreground='#64748B'>{glyph}</span>")
+                sl = Gtk.Label()
+                sl.add_css_class("st-seq")
+                sl.set_markup(" ".join(arrow_spans))
+                rb.append(sl)
+
+                row_btn.set_child(rb)
+                row_btn.set_tooltip_text(f"{item.get('label')} — {item.get('desc', '')}\nCode: {format_seq(seq)}")
+                row_btn.connect("clicked", lambda *_, it=item: _deploy_item(it))
+                grid.attach(row_btn, idx % 2, idx // 2, 1, 1)
+
+        def _deploy_item(item: Dict[str, Any]) -> None:
+            ui_state["flash"] = "deploy"
+            ui_state["deployed_id"] = str(item.get("id") or "")
+            ui_state["deployed_label"] = str(item.get("label") or "")
+            _render()
+            cmd = str(item.get("cmd") or "")
+            if cmd:
+                _launch_stratagem(cmd)
+            _osd(f"⚡ {item.get('label', 'Stratagem')}", f"{format_seq(item.get('seq') or [])} deployed")
+            if ui_state["caps_on"]:
+                # Caps Lock Latched: stay open for rapid follow-up calls!
+                def _clear_deploy() -> bool:
+                    ui_state["flash"] = ""
+                    ui_state["deployed_id"] = ""
+                    _render()
+                    return False
+                GLib.timeout_add(360, _clear_deploy)
+            else:
+                GLib.timeout_add(220, lambda: (a.quit(), False)[1])
+
+        def _select_bank(bid: str) -> None:
+            if bid in BANK_ORDER:
+                engine.active_bank = bid
+                engine.manual_bank = bid
+                engine.reset()
+                ui_state["flash"] = ""
+                _render()
+
+        key_ctrl = Gtk.EventControllerKey.new()
+        KEY_DIR = {
+            Gdk.KEY_Up: "U", Gdk.KEY_w: "U", Gdk.KEY_W: "U",
+            Gdk.KEY_Down: "D", Gdk.KEY_s: "D", Gdk.KEY_S: "D",
+            Gdk.KEY_Left: "L", Gdk.KEY_a: "L", Gdk.KEY_A: "L",
+            Gdk.KEY_Right: "R", Gdk.KEY_d: "R", Gdk.KEY_D: "R",
+        }
+
+        def _on_key(_ctrl: Any, keyval: int, _kc: int, state_mask: Gdk.ModifierType) -> bool:
+            caps_now = bool(state_mask & Gdk.ModifierType.LOCK_MASK)
+            # If user just pressed Caps_Lock itself, flip preview state immediately
+            if keyval == Gdk.KEY_Caps_Lock:
+                ui_state["caps_on"] = not caps_now
+                if ui_state["caps_on"] and engine.manual_bank is None:
+                    engine.active_bank = "spirits"
+                elif not ui_state["caps_on"] and engine.manual_bank is None:
+                    engine.active_bank = "command"
+                engine.reset()
+                _render()
+                return True
+
+            ui_state["caps_on"] = caps_now
+            if keyval == Gdk.KEY_Escape:
+                a.quit()
+                return True
+            if keyval in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab):
+                step = -1 if (keyval == Gdk.KEY_ISO_Left_Tab or bool(state_mask & Gdk.ModifierType.SHIFT_MASK)) else 1
+                engine.cycle_bank(step)
+                ui_state["flash"] = ""
+                _render()
+                return True
+            if keyval == Gdk.KEY_BackSpace:
+                engine.backspace()
+                ui_state["flash"] = ""
+                _render()
+                return True
+
+            d = KEY_DIR.get(keyval)
+            if not d:
+                return False
+
+            shift = bool(state_mask & Gdk.ModifierType.SHIFT_MASK)
+            ctrl = bool(state_mask & Gdk.ModifierType.CONTROL_MASK)
+            alt = bool(state_mask & Gdk.ModifierType.ALT_MASK)
+            res = engine.push(d, shift=shift, ctrl=ctrl, alt=alt, caps_lock=caps_now)
+            if res.status == "deploy" and res.deployed is not None:
+                _deploy_item(res.deployed)
+            elif res.status == "miss":
+                ui_state["flash"] = "miss"
+                _render()
+                def _clear_miss() -> bool:
+                    if ui_state["flash"] == "miss":
+                        ui_state["flash"] = ""
+                        _render()
+                    return False
+                GLib.timeout_add(200, _clear_miss)
+            else:
+                ui_state["flash"] = ""
+                _render()
+            return True
+
+        key_ctrl.connect("key-pressed", _on_key)
+        win.add_controller(key_ctrl)
+
+        if seed_dir and seed_dir.upper() in ARROW_GLYPH:
+            engine.push(seed_dir.upper())
+
+        _render()
+        win.present()
+
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    finally:
+        try:
+            if PID_FILE.is_file() and PID_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                PID_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return 0
+
+
+def run_self_test() -> int:
+    manifest = load_stratagem_manifest()
+    strats = manifest.get("stratagems") or []
+    assert len(strats) >= 20, f"expected >=20 stratagems, got {len(strats)}"
+    errs = validate_prefix_free(strats)
+    assert not errs, f"prefix collisions found: {errs}"
+
+    eng = StratagemEngine(manifest=manifest)
+    # 1. Exact sequence deploys Call AitherChat (U R D D D)
+    for d in ("U", "R", "D", "D"):
+        r = eng.push(d)
+        assert r.status == "progress", f"expected progress on {d}, got {r}"
+    r_final = eng.push("D")
+    assert r_final.status == "deploy" and r_final.deployed and r_final.deployed["id"] == "call_aitherchat"
+
+    # 2. Wrong arrow triggers miss & resets cleanly
+    eng.push("U")
+    r_miss = eng.push("U")
+    r_miss2 = eng.push("U")
+    assert r_miss2.status == "miss" and eng.buffer == []
+
+    # 3. Caps Lock / Shift switches to spirits bank and deploys Atlas (U U R)
+    assert eng.push("U", caps_lock=True).bank == "spirits"
+    eng.push("U", caps_lock=True)
+    r_atlas = eng.push("R", caps_lock=True)
+    assert r_atlas.status == "deploy" and r_atlas.deployed and r_atlas.deployed["id"] == "spirit_atlas"
+
+    # 4. Ctrl switches to tactical bank and deploys Dock (D D)
+    assert eng.push("D", ctrl=True).bank == "tactical"
+    r_dock = eng.push("D", ctrl=True)
+    assert r_dock.status == "deploy" and r_dock.deployed and r_dock.deployed["id"] == "tac_dock"
+
+    # 5. Alt switches to capture bank and deploys Record (L D R U)
+    for d in ("L", "D", "R"):
+        assert eng.push(d, alt=True).bank == "capture"
+    r_rec = eng.push("U", alt=True)
+    assert r_rec.status == "deploy" and r_rec.deployed and r_rec.deployed["id"] == "cap_record"
+
+    print(f"awnix-stratagem --self-test: PASS ({len(strats)} prefix-free stratagems across 4 banks)")
+    return 0
+
+
+def main(argv: Sequence[str]) -> int:
+    ap = argparse.ArgumentParser(description="AitherOS Helldivers-style Arrow-Key Stratagem Caller")
+    ap.add_argument("--bank", choices=BANK_ORDER, default=None, help="Initial stratagem bank")
+    ap.add_argument("--seed", default=None, help="Optional initial arrow direction (U/D/L/R)")
+    ap.add_argument("--self-test", action="store_true", help="Run offline prefix-free & engine checks")
+    args = ap.parse_args(list(argv[1:]))
+    if args.self_test:
+        return run_self_test()
+    return _run_ui(initial_bank=args.bank, seed_dir=args.seed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

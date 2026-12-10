@@ -268,7 +268,7 @@ class Harness:
         self.tmp = tempfile.mkdtemp(prefix="awnix-console-selftest-")
         t = Path(self.tmp)
         for d in ("etc", "run/awnix", "run/awnix-console", "tls", "static", "bin",
-                  "setupapi/awnix_setup", "lib/console.d", "share", "state"):
+                  "setupapi/awnix_setup", "lib/console.d", "share", "state", "userhome"):
             (t / d).mkdir(parents=True, exist_ok=True)
         self.scenario = t / "scenario.json"
         self.log = t / "stub.log"
@@ -301,7 +301,8 @@ class Harness:
             surfaces_override.write_text(json.dumps(synthetic_surfaces(
                 _read_matrix(BOOTC_DIR / "awnix-surfaces.yaml")), indent=2), encoding="utf-8")
         for name in ("aitheros", "awnix-update", "awnix-component", "awnix-setup",
-                     "systemd-run"):
+                     "systemd-run", "awnix-timezone", "awnix-scroll", "awnix-voice",
+                     "awnix-voice-ctl", "awnix-posture"):
             self._stub(name)  # awnix-endpoints deliberately absent -> 501 leg
         s = Settings(
             setup_marker=str(t / "etc" / "setup.json"),
@@ -326,6 +327,7 @@ class Harness:
             issue_helper=str(t / "bin" / "no-issue-helper"),
             setup_api_path=str(t / "setupapi"),
             tool_path=str(t / "bin"),
+            desktop_home=str(t / "userhome"),
             child_env={"AWNIX_STUB_SCENARIO": str(self.scenario),
                        "AWNIX_STUB_LOG": str(self.log)},
         )
@@ -563,6 +565,186 @@ def self_test(profile: str = "awnix") -> int:
               st == 200 and calls and "--no-block" in calls[-1], (st, calls))
         st, body, _ = h.request("POST", "/api/appliance/actions/endpoints-probe", {})
         check("action whose binary is absent -> 501", st == 501, st)
+
+        # desktop settings (F25 scroll, F28 voice, F30 timezone, F33 posture)
+        h.scen({
+            "awnix-timezone get": {"stdout": {"timezone": "UTC"}},
+            "awnix-timezone list": {"stdout": {"timezones": ["UTC", "America/Los_Angeles"]}},
+            "awnix-scroll get --json": {"stdout": {"mode": "traditional", "natural_scroll": False}},
+            "awnix-posture status --json": {
+                "stdout": {
+                    "ok": True,
+                    "posture": "fleet-multi",
+                    "state_file": "/tmp/active-posture.json",
+                    "router_env": "/tmp/router-posture.env",
+                    "protected_endpoints": ["127.0.0.1:8092"],
+                    "state": {},
+                }
+            },
+            "awnix-posture devices": {
+                "stdout": {
+                    "ok": True,
+                    "probe_ms": 15,
+                    "gpus": [
+                        {
+                            "kind": "nvidia",
+                            "name": "NVIDIA GeForce RTX 5070",
+                            "vram_mb": 8192,
+                            "bus_id": "0000:c2:00.0",
+                        }
+                    ],
+                    "endpoints": [
+                        {
+                            "host": "192.168.1.112",
+                            "port": 8095,
+                            "role": "dgx-spark-bonsai",
+                            "online": True,
+                            "protected": False,
+                            "models": ["bonsai-27b"],
+                        },
+                        {
+                            "host": "192.168.1.112",
+                            "port": 8114,
+                            "role": "dgx-spark-deepseek",
+                            "online": False,
+                            "protected": False,
+                            "models": [],
+                        },
+                    ],
+                    "mesh_peers": [
+                        {
+                            "name": "atlas-5090",
+                            "ip": "10.77.0.2",
+                            "gpu": "RTX 5090 32G",
+                            "status": "online",
+                        }
+                    ],
+                    "protected_endpoints": ["127.0.0.1:8092"],
+                }
+            },
+            "awnix-posture list": {"stdout": "dual-spirit\nfleet-multi\nquiet"},
+        })
+        st, body, _ = h.request("GET", "/api/desktop/settings")
+        node_names = [n.get("name") for n in body.get("posture", {}).get("nodes", [])]
+        check("desktop settings snapshot -> 200 with posture devices",
+              st == 200 and body["timezone"]["current"] == "UTC"
+              and body["scroll"]["mode"] == "traditional"
+              and body["posture"]["current"] == "fleet-multi"
+              and "NVIDIA GeForce RTX 5070 [0000:c2:00.0]" in node_names
+              and "dgx-spark-bonsai" in node_names
+              and "atlas-5090" in node_names
+              and "dgx-spark-deepseek" not in node_names, (st, body))
+        st, _, _ = h.request("POST", "/api/desktop/settings",
+                             {"section": "timezone", "timezone": "../etc/passwd"})
+        check("desktop settings refuses path-traversal timezone (422)", st == 422, st)
+        st, body, _ = h.request("POST", "/api/desktop/settings",
+                                {"section": "timezone", "timezone": "America/Los_Angeles"})
+        check("desktop settings timezone update -> 200",
+              st == 200 and body.get("timezone") == "America/Los_Angeles", (st, body))
+        st, body, _ = h.request("POST", "/api/desktop/settings",
+                                {"section": "scroll", "mode": "natural"})
+        check("desktop settings scroll update -> 200",
+              st == 200 and body.get("mode") == "natural", (st, body))
+        st, _, _ = h.request("POST", "/api/desktop/settings",
+                             {"section": "voice", "engine": "local",
+                              "voice": "local:aither", "speed": True, "exaggeration": False})
+        check("desktop settings voice refuses boolean speed/exaggeration (422)", st == 422, st)
+
+        # Pre-seed voice.json with existing URLs/schema to verify merge + 0o600 preservation
+        uhome = Path(h.settings.desktop_home)
+        awnix_vcfg = uhome / ".config" / "awnix" / "voice.json"
+        aither_vcfg = uhome / ".config" / "aither" / "voice.json"
+        awnix_vcfg.parent.mkdir(parents=True, exist_ok=True)
+        awnix_vcfg.write_text(json.dumps({
+            "schema": 1,
+            "aither_voice_url": "http://127.0.0.1:8084",
+            "tts_url": "http://127.0.0.1:8084/v1/audio/speech",
+            "stt_url": "http://127.0.0.1:8085/v1/audio/transcriptions",
+        }), encoding="utf-8")
+
+        import base64
+        wav_b64 = base64.b64encode(b"RIFF\x24\x00\x00\x00WAVEfmt \x00\x00\x00\x00").decode("ascii")
+        ogg_b64 = base64.b64encode(b"OggS\x00\x02\x00\x00\x00\x00\x00\x00").decode("ascii")
+        st, _, _ = h.request("POST", "/api/desktop/voice-ref",
+                             {"filename": "sample.ogg", "data_b64": ogg_b64})
+        check("desktop voice-ref refuses unsupported .ogg extension -> 422", st == 422, st)
+        st, body, _ = h.request("POST", "/api/desktop/voice-ref",
+                                {"filename": "sample.wav", "data_b64": wav_b64})
+        ref_dest = uhome / ".local" / "share" / "awnix" / "voice" / "ref_clips" / "sample.wav"
+        check("desktop voice-ref upload valid WAV -> 200 into ref_clips/",
+              st == 200 and "sample.wav" in body.get("reference_clips", [])
+              and ref_dest.is_file(), (st, body))
+        bad_b64 = base64.b64encode(b"NOTAUDIO12345678").decode("ascii")
+        st, _, _ = h.request("POST", "/api/desktop/voice-ref",
+                             {"filename": "bad.wav", "data_b64": bad_b64})
+        check("desktop voice-ref refuses non-audio payload -> 422", st == 422, st)
+
+        st, body, _ = h.request("POST", "/api/desktop/settings",
+                                {"section": "voice", "engine": "custom",
+                                 "voice": "custom:sample", "speed": 1.15,
+                                 "exaggeration": 0.6, "reference_clip": "sample.wav"})
+        check("desktop settings voice custom engine + clip save -> 200",
+              st == 200 and body.get("voice", {}).get("engine") == "custom"
+              and body.get("voice", {}).get("reference_clip") == "sample.wav", (st, body))
+
+        saved_awnix = json.loads(awnix_vcfg.read_text(encoding="utf-8"))
+        saved_aither = json.loads(aither_vcfg.read_text(encoding="utf-8"))
+        check("voice.json preserves existing URLs/schema and 0o600 mode",
+              saved_awnix.get("aither_voice_url") == "http://127.0.0.1:8084"
+              and saved_awnix.get("tts_url") == "http://127.0.0.1:8084/v1/audio/speech"
+              and saved_awnix.get("stt_url") == "http://127.0.0.1:8085/v1/audio/transcriptions"
+              and saved_awnix.get("ref_clip") == str(ref_dest)
+              and saved_aither.get("aither_voice_url") == "http://127.0.0.1:8084"
+              and (awnix_vcfg.stat().st_mode & 0o777) == 0o600
+              and (aither_vcfg.stat().st_mode & 0o777) == 0o600,
+              (saved_awnix, oct(awnix_vcfg.stat().st_mode)))
+
+        st, body, _ = h.request("POST", "/api/desktop/settings",
+                                {"section": "voice", "engine": "chatterbox",
+                                 "voice": "chatterbox:aither", "speed": 1.0,
+                                 "exaggeration": 0.5, "reference_clip": ""})
+        cleared_awnix = json.loads(awnix_vcfg.read_text(encoding="utf-8"))
+        check("desktop settings voice clears ref_clip when empty",
+              st == 200 and cleared_awnix.get("ref_clip") == "", (st, cleared_awnix))
+
+        ctl_fail_key = ("awnix-voice-ctl set --engine chatterbox --voice chatterbox:aither "
+                        "--speed 1.0 --exaggeration 0.5 --ref-clip  --user --json")
+        h.scen({ctl_fail_key: {"exit": 1, "stdout": {"ok": False, "error": "rejected"}}})
+        st, _, _ = h.request("POST", "/api/desktop/settings",
+                             {"section": "voice", "engine": "chatterbox",
+                              "voice": "chatterbox:aither", "speed": 1.0,
+                              "exaggeration": 0.5, "reference_clip": ""})
+        check("desktop settings voice propagates awnix-voice-ctl exit 1 -> 422", st == 422, st)
+
+        if os.geteuid() == 0:
+            anc_home = Path(h.tmp) / "fresh_anc_home"
+            anc_home.mkdir()
+            anc_dest = anc_home / ".local" / "share" / "awnix" / "voice" / "ref_clips" / "t.wav"
+            srvmod.Handler._write_user_file(anc_dest, b"RIFF\x00\x00\x00\x00WAVE", 1000, 1000, 0o600)
+            anc_dirs = [
+                anc_home / ".local",
+                anc_home / ".local" / "share",
+                anc_home / ".local" / "share" / "awnix",
+                anc_home / ".local" / "share" / "awnix" / "voice",
+                anc_home / ".local" / "share" / "awnix" / "voice" / "ref_clips",
+            ]
+            check("_write_user_file chowns all newly created ancestors to uid/gid",
+                  all(d.stat().st_uid == 1000 and d.stat().st_gid == 1000 for d in anc_dirs)
+                  and anc_dest.stat().st_uid == 1000,
+                  [d.stat().st_uid for d in anc_dirs])
+
+        st, body, _ = h.request("POST", "/api/desktop/settings",
+                                {"section": "posture", "posture": "dual-spirit"})
+        check("desktop settings posture apply -> 200",
+              st == 200 and body.get("posture") == "dual-spirit", (st, body))
+        if os.geteuid() == 0:
+            saved_dh = h.settings.desktop_home
+            h.settings.desktop_home = None
+            st, _, _ = h.request("POST", "/api/desktop/settings",
+                                 {"section": "scroll", "mode": "traditional"})
+            check("desktop settings refuses root/unattributed peer (403)", st == 403, st)
+            h.settings.desktop_home = saved_dh
+        h.scen({})
 
         # loopback bearer (the awkit-backend proxy)
         tok = authmod.read_secret(h.settings.console_token)

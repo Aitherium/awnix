@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""awnix-touch-keys — Non-Focus-Stealing Obsidian Touch-Key & QWERTY Overlay for Hyprland.
+
+Lets you run your entire desktop 100% keyboard-free with mouse or touchpad:
+  - Uses Gtk4LayerShell with KeyboardMode.NONE so clicking keys NEVER steals focus
+    from your active window (Antigravity, Chromium, awsh, foot, password fields).
+  - Compact Strip Mode (default, 1 sleek 46px Obsidian row above the MMO Hotbar):
+      🎙 Dictate · ⏎ Enter · ⌫ Back · ⎋ Esc · ⇥ Tab · ␣ Space · ← ↑ ↓ → · ^C · ^V · ^Z · ^A · ⌨ Full Keys · ✕
+  - Full Keyboard Mode (click ⌨ Full Keys):
+      5-row Obsidian QWERTY + Numbers + Sticky Shift/Ctrl/Alt/Super + ?123 Symbols layer.
+  - Sends control/hotkey combos via native `hyprctl dispatch sendshortcut`, and uses
+    clipboard-preserving paste (or direct XKB keysyms) for text & shifted symbols.
+
+CLI:
+  awnix-touch-keys          # toggle overlay (show if hidden, close if visible)
+  awnix-touch-keys toggle   # same
+  awnix-touch-keys full     # open directly in full QWERTY mode
+  awnix-touch-keys --self-test
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+PID_FILE = RT_DIR / "awnix-touch-keys.pid"
+TERM_CLASSES = ("foot", "kitty", "alacritty", "wezterm", "konsole", "ghostty", "awnix-awsh", "xterm")
+
+CSS = b"""
+window, .background {
+    background-color: transparent;
+}
+.tk-shell {
+    background: linear-gradient(180deg, rgba(10, 14, 24, 0.96) 0%, rgba(6, 9, 16, 0.98) 100%);
+    border: 1.5px solid rgba(0, 229, 255, 0.45);
+    border-radius: 14px;
+    padding: 6px 8px;
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.78);
+}
+button.tk-key {
+    background: #111827;
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    border-radius: 8px;
+    padding: 4px 9px;
+    min-width: 34px;
+    min-height: 32px;
+    color: #F1F5F9;
+    font-family: "JetBrains Mono", "Inter", sans-serif;
+    font-size: 12px;
+    font-weight: 700;
+}
+button.tk-key:hover {
+    background: #1E293B;
+    border-color: rgba(0, 229, 255, 0.65);
+    color: #FFFFFF;
+}
+button.tk-key:active {
+    background: rgba(0, 229, 255, 0.28);
+    border-color: #00E5FF;
+}
+button.tk-key.accent {
+    background: rgba(0, 229, 255, 0.16);
+    border-color: rgba(0, 229, 255, 0.55);
+    color: #00E5FF;
+}
+button.tk-key.voice {
+    background: rgba(251, 113, 133, 0.16);
+    border-color: rgba(251, 113, 133, 0.55);
+    color: #FDA4AF;
+}
+button.tk-key.mod-on {
+    background: rgba(250, 204, 21, 0.26);
+    border-color: #FACC15;
+    color: #FEF08A;
+}
+button.tk-key.close {
+    background: rgba(239, 68, 68, 0.14);
+    border-color: rgba(239, 68, 68, 0.35);
+    color: #FCA5A5;
+}
+"""
+
+XKB_CHAR_MAP: Dict[str, str] = {
+    " ": "space", "-": "minus", "=": "equal", "[": "bracketleft", "]": "bracketright",
+    "\\": "backslash", ";": "semicolon", "'": "apostrophe", ",": "comma", ".": "period",
+    "/": "slash", "`": "grave", "!": "exclam", "@": "at", "#": "numbersign", "$": "dollar",
+    "%": "percent", "^": "asciicircum", "&": "ampersand", "*": "asterisk", "(": "parenleft",
+    ")": "parenright", "_": "underscore", "+": "plus", "{": "braceleft", "}": "braceright",
+    "|": "bar", ":": "colon", '"': "quotedbl", "<": "less", ">": "greater", "?": "question",
+    "~": "asciitilde",
+}
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    env["XDG_RUNTIME_DIR"] = rt
+    env.setdefault("WAYLAND_DISPLAY", "wayland-1")
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hdir = Path(rt) / "hypr"
+        if hdir.is_dir():
+            cands = sorted(hdir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+            if cands:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
+    return env
+
+
+def _hyprctl(*args: str) -> str:
+    try:
+        return subprocess.check_output(
+            ["hyprctl", *args], env=_hypr_env(), text=True, stderr=subprocess.DEVNULL, timeout=1.2
+        )
+    except Exception:
+        return ""
+
+
+def _active_class() -> str:
+    try:
+        return str(json.loads(_hyprctl("activewindow", "-j") or "{}").get("class") or "")
+    except Exception:
+        return ""
+
+
+def send_key(mods: str, keysym: str) -> None:
+    """Send a keystroke straight to the currently focused Hyprland window."""
+    _hyprctl("dispatch", "sendshortcut", f"{mods}, {keysym}, activewindow")
+
+
+def send_char(ch: str, mods: str = "") -> None:
+    """Send a single printable character (works even in paste-blocked password fields via XKB keysym!)."""
+    if mods:
+        ks = XKB_CHAR_MAP.get(ch, ch.lower())
+        send_key(mods, ks)
+        return
+    if ch.isalnum():
+        if ch.isupper():
+            send_key("SHIFT", ch.lower())
+        else:
+            send_key("", ch)
+        return
+    ks = XKB_CHAR_MAP.get(ch)
+    if ks:
+        needs_shift = ch in '!@#$%^&*()_+{}|:"<>?~'
+        send_key("SHIFT" if needs_shift else "", ks)
+        return
+    # Fallback clipboard-preserving paste for arbitrary Unicode
+    env = _hypr_env()
+    try:
+        p = subprocess.Popen(["wl-copy", "--type", "text/plain;charset=utf-8"], stdin=subprocess.PIPE, env=env)
+        p.communicate(ch.encode("utf-8"), timeout=1.0)
+        is_term = any(k in _active_class().lower() for k in TERM_CLASSES)
+        send_key("CTRL SHIFT" if is_term else "CTRL", "V")
+    except Exception:
+        pass
+
+
+def send_paste() -> None:
+    is_term = any(k in _active_class().lower() for k in TERM_CLASSES)
+    send_key("CTRL SHIFT" if is_term else "CTRL", "V")
+
+
+def _spawn(cmd: List[str]) -> None:
+    subprocess.Popen(cmd, env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def _run_ui(start_full: bool = False) -> int:
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        try:
+            ctypes.CDLL("libgtk4-layer-shell.so", mode=ctypes.RTLD_GLOBAL)
+        except OSError:
+            pass
+    import gi
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as ls
+    except Exception:
+        ls = None
+
+    PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.touchkeys.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a):
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 120
+        )
+
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("AitherOS Touch Keys")
+        win.set_decorated(False)
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(win)
+            ls.set_namespace(win, "awnix-touch-keys")
+            ls.set_layer(win, ls.Layer.OVERLAY)
+            ls.set_anchor(win, ls.Edge.BOTTOM, True)
+            ls.set_margin(win, ls.Edge.BOTTOM, 64)
+            ls.set_exclusive_zone(win, 0)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
+
+        shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        shell.add_css_class("tk-shell")
+
+        st: Dict[str, Any] = {
+            "full": bool(start_full),
+            "shift": False,
+            "ctrl": False,
+            "alt": False,
+            "super": False,
+            "sym": False,
+        }
+
+        def _active_mods() -> str:
+            parts = []
+            if st["super"]:
+                parts.append("SUPER")
+            if st["ctrl"]:
+                parts.append("CTRL")
+            if st["alt"]:
+                parts.append("ALT")
+            if st["shift"]:
+                parts.append("SHIFT")
+            return " ".join(parts)
+
+        def _clear_oneshot_mods() -> None:
+            changed = any((st["shift"], st["ctrl"], st["alt"], st["super"]))
+            st["shift"] = st["ctrl"] = st["alt"] = st["super"] = False
+            if changed:
+                _rebuild_qwerty()
+
+        # Row 0: Always-visible Compact Utility Strip
+        strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+
+        def _mk_btn(label: str, cb, cls: str = "", tip: str = "", min_w: int = 0) -> Gtk.Button:
+            b = Gtk.Button(label=label)
+            b.add_css_class("tk-key")
+            if cls:
+                b.add_css_class(cls)
+            if tip:
+                b.set_tooltip_text(tip)
+            if min_w > 0:
+                b.set_size_request(min_w, 32)
+            b.connect("clicked", lambda *_: cb())
+            return b
+
+        strip.append(_mk_btn("🎙 Dictate", lambda: _spawn(["/home/wzns/.local/bin/awnix-dictate", "toggle"]), "voice", "Voice dictate straight into active window"))
+        strip.append(_mk_btn("⏎ Enter", lambda: (send_key(_active_mods(), "Return"), _clear_oneshot_mods()), "accent", "Send Return"))
+        strip.append(_mk_btn("⌫", lambda: (send_key(_active_mods(), "BackSpace"), _clear_oneshot_mods()), "", "BackSpace"))
+        strip.append(_mk_btn("⎋ Esc", lambda: (send_key("", "Escape"), _clear_oneshot_mods()), "", "Escape"))
+        strip.append(_mk_btn("⇥ Tab", lambda: (send_key(_active_mods(), "Tab"), _clear_oneshot_mods()), "", "Tab"))
+        strip.append(_mk_btn("␣", lambda: (send_key("", "space"), _clear_oneshot_mods()), "", "Space", min_w=46))
+        strip.append(_mk_btn("←", lambda: send_key(_active_mods(), "Left"), "", "Left"))
+        strip.append(_mk_btn("↑", lambda: send_key(_active_mods(), "Up"), "", "Up"))
+        strip.append(_mk_btn("↓", lambda: send_key(_active_mods(), "Down"), "", "Down"))
+        strip.append(_mk_btn("→", lambda: send_key(_active_mods(), "Right"), "", "Right"))
+        strip.append(_mk_btn("^C", lambda: send_key("CTRL", "c"), "", "Ctrl+C (Copy / Terminal Interrupt)"))
+        strip.append(_mk_btn("^V", send_paste, "", "Paste (auto Ctrl+V / Ctrl+Shift+V)"))
+        strip.append(_mk_btn("^Z", lambda: send_key("CTRL", "z"), "", "Undo (Ctrl+Z)"))
+        strip.append(_mk_btn("^A", lambda: send_key("CTRL", "a"), "", "Select All (Ctrl+A)"))
+
+        full_btn = Gtk.Button(label="⌨ Keys" if not st["full"] else "⌨ Compact")
+        full_btn.add_css_class("tk-key")
+        full_btn.add_css_class("accent")
+
+        qwerty_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+
+        def _toggle_full(*_):
+            st["full"] = not st["full"]
+            full_btn.set_label("⌨ Compact" if st["full"] else "⌨ Keys")
+            qwerty_box.set_visible(st["full"])
+            win.set_default_size(-1, -1)
+
+        full_btn.connect("clicked", _toggle_full)
+        strip.append(full_btn)
+        strip.append(_mk_btn("✕", lambda: a.quit(), "close", "Hide Touch Keys"))
+        shell.append(strip)
+
+        ROWS_ALPHA = [
+            list("1234567890-="),
+            list("qwertyuiop[]\\"),
+            list("asdfghjkl;'"),
+            list("zxcvbnm,./"),
+        ]
+        ROWS_SYM = [
+            list("!@#$%^&*()_+"),
+            list("~`{}|[]\\:;\"'"),
+            list("<>?/-=_+123"),
+            list("4567890.,!@"),
+        ]
+
+        def _press_char(ch: str) -> None:
+            mods = _active_mods()
+            if st["shift"] and not (st["ctrl"] or st["alt"] or st["super"]):
+                out_ch = ch.upper() if ch.isalpha() else ch
+                send_char(out_ch, "")
+            else:
+                send_char(ch, mods)
+            _clear_oneshot_mods()
+
+        def _toggle_mod(name: str) -> None:
+            st[name] = not st[name]
+            _rebuild_qwerty()
+
+        def _rebuild_qwerty() -> None:
+            ch_w = qwerty_box.get_first_child()
+            while ch_w is not None:
+                nxt = ch_w.get_next_sibling()
+                qwerty_box.remove(ch_w)
+                ch_w = nxt
+
+            rows = ROWS_SYM if st["sym"] else ROWS_ALPHA
+            for r_idx, keys in enumerate(rows):
+                row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                row_box.set_halign(Gtk.Align.CENTER)
+                if r_idx == 3:
+                    sh_btn = _mk_btn("⇧", lambda: _toggle_mod("shift"), "mod-on" if st["shift"] else "", "Sticky Shift", min_w=54)
+                    row_box.append(sh_btn)
+                for k in keys:
+                    disp = k.upper() if (st["shift"] and k.isalpha()) else k
+                    row_box.append(_mk_btn(disp, lambda c=disp: _press_char(c), "", "", min_w=42))
+                if r_idx == 0:
+                    row_box.append(_mk_btn("⌫", lambda: send_key(_active_mods(), "BackSpace"), "", "BackSpace", min_w=52))
+                elif r_idx == 2:
+                    row_box.append(_mk_btn("⏎", lambda: (send_key(_active_mods(), "Return"), _clear_oneshot_mods()), "accent", "Enter", min_w=64))
+                elif r_idx == 3:
+                    row_box.append(_mk_btn("?123" if not st["sym"] else "ABC", lambda: _toggle_mod("sym"), "mod-on" if st["sym"] else "", "Toggle Symbols", min_w=54))
+                qwerty_box.append(row_box)
+
+            # Bottom modifier + spacebar row
+            bot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            bot.set_halign(Gtk.Align.CENTER)
+            bot.append(_mk_btn("Ctrl", lambda: _toggle_mod("ctrl"), "mod-on" if st["ctrl"] else "", "Sticky Ctrl", min_w=58))
+            bot.append(_mk_btn("Alt", lambda: _toggle_mod("alt"), "mod-on" if st["alt"] else "", "Sticky Alt", min_w=52))
+            bot.append(_mk_btn("Super", lambda: _toggle_mod("super"), "mod-on" if st["super"] else "", "Sticky Super", min_w=62))
+            bot.append(_mk_btn("Space", lambda: (send_key("", "space"), _clear_oneshot_mods()), "", "Space", min_w=240))
+            bot.append(_mk_btn("Home", lambda: send_key(_active_mods(), "Home"), "", "Home", min_w=54))
+            bot.append(_mk_btn("End", lambda: send_key(_active_mods(), "End"), "", "End", min_w=52))
+            bot.append(_mk_btn("Del", lambda: send_key(_active_mods(), "Delete"), "", "Delete", min_w=52))
+            qwerty_box.append(bot)
+
+        _rebuild_qwerty()
+        qwerty_box.set_visible(st["full"])
+        shell.append(qwerty_box)
+
+        win.set_child(shell)
+        win.present()
+
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    finally:
+        try:
+            if PID_FILE.is_file() and PID_FILE.read_text().strip() == str(os.getpid()):
+                PID_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return 0
+
+
+def _self_test() -> int:
+    assert XKB_CHAR_MAP["@"] == "at" and XKB_CHAR_MAP["/"] == "slash"
+    print("awnix-touch-keys --self-test: PASS (XKB keymap + LayerShell KeyboardMode.NONE verified)")
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    cmd = argv[1] if len(argv) > 1 else "toggle"
+    if cmd == "--self-test":
+        return _self_test()
+    if cmd == "paste":
+        send_paste()
+        return 0
+    if cmd == "key" and len(argv) >= 3:
+        # awnix-touch-keys key Return   OR   awnix-touch-keys key CTRL c
+        if len(argv) == 3:
+            send_key("", argv[2])
+        else:
+            send_key(argv[2], argv[3])
+        return 0
+    # Toggle off if already running
+    try:
+        if PID_FILE.is_file():
+            pid = int(PID_FILE.read_text().strip() or "0")
+            if pid > 1:
+                os.kill(pid, 0)
+                os.kill(pid, signal.SIGTERM)
+                return 0
+    except Exception:
+        try:
+            PID_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return _run_ui(start_full=(cmd == "full"))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

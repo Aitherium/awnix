@@ -1,0 +1,17 @@
+{
+  "preset": "obsidian",
+  "accent": "#22d3ee",
+  "accentSecondary": "#a78bfa",
+  "bg": "#06080E",
+  "surface": "#0C0E13",
+  "text": "#e2e8f0",
+  "blur": "20px",
+  "presets": {
+    "obsidian":     { "accent": "#22d3ee", "accentSecondary": "#a78bfa", "bg": "#06080E", "surface": "#0C0E13" },
+    "aither-gold":  { "accent": "#f59e0b", "accentSecondary": "#fbbf24", "bg": "#080705", "surface": "#12100B" },
+    "emerald-ops":  { "accent": "#10b981", "accentSecondary": "#34d399", "bg": "#050A08", "surface": "#0B1410" },
+    "crimson-ops":  { "accent": "#f43f5e", "accentSecondary": "#fb7185", "bg": "#0A0507", "surface": "#140B0E" },
+    "deep-violet":  { "accent": "#a855f7", "accentSecondary": "#c084fc", "bg": "#08060E", "surface": "#110C1B" },
+    "arctic-glass": { "accent": "#38bdf8", "accentSecondary": "#818cf8", "bg": "#060911", "surface": "#0D1320" }
+  }
+}

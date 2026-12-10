@@ -1,0 +1,15 @@
+[Unit]
+Description=AitherOS Endpoint Management Daemon (device heartbeat + remote support)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/awnix/endpoint.env
+ExecStart=/usr/bin/env adk node beat --daemon
+Restart=always
+RestartSec=15
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,510 @@
+#!/usr/bin/python3
+"""awnix-stage -- Aitherium Obsidian Stage Manager, Desktop Minimap & Vim Window Switcher.
+
+Controls (zero mouse required):
+  a s d f g h j k l ;   instant jump & focus window
+  Up / Down             select window
+  Enter                 focus selected window
+  H / L                 snap selected window Left / Right 50%
+  F                     toggle fullscreen on selected window
+  M                     move selected window to Stage Shelf (special:minimized)
+  U                     toggle Stage Shelf (special:minimized)
+  X                     close selected window
+  1..9                  jump to workspace 1..9
+  Space                 open Aither Command Wheel (awnix-palette --radial)
+  Esc / q               dismiss
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List
+
+PID_FILE = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "awnix-stage.pid"
+JUMP_KEYS = "asdfghjkl;qwertyuiop"
+
+
+def hypr_json(cmd: str) -> Any:
+    try:
+        out = subprocess.check_output(["hyprctl", cmd, "-j"], text=True, timeout=2.0)
+        return json.loads(out)
+    except Exception:
+        return []
+
+
+def hypr_dispatch(*args: str) -> None:
+    subprocess.run(
+        ["hyprctl", "dispatch", *args],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def snap_active(side: str) -> None:
+    """Snap focused window left/right/max/center (works for tiled or floating windows)."""
+    if side == "max":
+        hypr_dispatch("fullscreen", "1")
+        return
+    if side == "center":
+        hypr_dispatch("setfloating", "active")
+        hypr_dispatch("resizeactive", "exact", "72%", "78%")
+        hypr_dispatch("centerwindow")
+        return
+    if side in ("left", "right"):
+        mons = hypr_json("monitors") or []
+        mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
+        if not mon:
+            hypr_dispatch("movewindow", "l" if side == "left" else "r")
+            return
+        scale = float(mon.get("scale") or 1.0)
+        mw = int(float(mon.get("width", 1920)) / scale)
+        mh = int(float(mon.get("height", 1200)) / scale)
+        top_r, bot_r = 34, 42
+        gap = 8
+        avail_h = max(300, mh - top_r - bot_r - gap * 2)
+        half_w = max(320, (mw - gap * 3) // 2)
+        x = gap if side == "left" else (gap * 2 + half_w)
+        y = top_r + gap
+        hypr_dispatch("setfloating", "active")
+        hypr_dispatch("resizeactive", "exact", str(half_w), str(avail_h))
+        hypr_dispatch("moveactive", "exact", str(x), str(y))
+
+
+def collect_state() -> Dict[str, Any]:
+    clients = hypr_json("clients") or []
+    workspaces = hypr_json("workspaces") or []
+    active_ws = hypr_json("activeworkspace") or {}
+    filtered = []
+    for c in clients:
+        if not c.get("mapped"):
+            continue
+        title = (c.get("title") or "").strip()
+        cls = (c.get("class") or "").strip()
+        if cls in ("awnix-stage", "com.aitherium.awnix.stage") or title in (
+            "Aither spirit",
+            "Aither spirit trail",
+        ):
+            continue
+        filtered.append(c)
+    filtered.sort(
+        key=lambda c: (
+            c.get("focusHistoryID", 999),
+            c.get("workspace", {}).get("id", 99),
+        )
+    )
+    return {"clients": filtered, "workspaces": workspaces, "active_ws": active_ws}
+
+
+def toggle_existing() -> bool:
+    if PID_FILE.exists():
+        try:
+            pid = int(PID_FILE.read_text().strip())
+            if pid > 0 and pid != os.getpid():
+                os.kill(pid, signal.SIGTERM)
+                PID_FILE.unlink(missing_ok=True)
+                return True
+        except Exception:
+            PID_FILE.unlink(missing_ok=True)
+    return False
+
+
+CSS = """
+window {
+  background-color: rgba(7, 8, 11, 0.94);
+  color: #E6EDF3;
+  font-family: "Inter", "JetBrains Mono", sans-serif;
+}
+.stage-frame {
+  background-color: #0C0E13;
+  border: 1px solid rgba(0, 229, 255, 0.35);
+  border-radius: 14px;
+  padding: 18px 20px;
+}
+.stage-title {
+  color: #00E5FF;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 1.5px;
+}
+.stage-hint {
+  color: #8B949E;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+}
+.ws-pill {
+  background-color: #121620;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  padding: 6px 12px;
+  color: #C9D1D9;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+}
+.ws-pill.active {
+  border-color: #00E5FF;
+  background-color: rgba(0, 229, 255, 0.12);
+  color: #00E5FF;
+}
+.win-row {
+  background-color: #11151E;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.win-row.selected {
+  border-color: #00E5FF;
+  background-color: rgba(0, 229, 255, 0.10);
+}
+.jump-badge {
+  background-color: #00E5FF;
+  color: #07080B;
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-family: "JetBrains Mono", monospace;
+  font-weight: 800;
+  font-size: 12px;
+}
+.win-title {
+  color: #F0F6FC;
+  font-weight: 600;
+  font-size: 13px;
+}
+.win-meta {
+  color: #8B949E;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+}
+.act-btn {
+  background-color: #161B26;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 6px;
+  padding: 3px 8px;
+  color: #C9D1D9;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10px;
+}
+.act-btn:hover {
+  border-color: #00E5FF;
+  color: #00E5FF;
+}
+"""
+
+
+def run_gui() -> int:
+    if toggle_existing():
+        return 0
+    PID_FILE.write_text(str(os.getpid()))
+
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, Gtk
+
+    use_layer = False
+    LayerShell = None
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as _LS
+
+        LayerShell = _LS
+        use_layer = bool(LayerShell.is_supported())
+    except Exception:
+        LayerShell = None
+
+    state = collect_state()
+    clients: List[Dict[str, Any]] = state["clients"]
+    active_ws_id = state["active_ws"].get("id", 1)
+    selected_idx = [0]
+    row_widgets: List[Any] = []
+
+    app = Gtk.Application(application_id="com.aitherium.awnix.stage")
+
+    def cleanup_and_quit(win: Any) -> None:
+        PID_FILE.unlink(missing_ok=True)
+        win.close()
+        app.quit()
+
+    def focus_client(win: Any, c: Dict[str, Any]) -> None:
+        addr = c.get("address")
+        ws = c.get("workspace", {})
+        ws_name = str(ws.get("name") or "")
+        if ws_name.startswith("special:"):
+            hypr_dispatch("movetoworkspace", f"{active_ws_id},address:{addr}")
+        if addr:
+            hypr_dispatch("focuswindow", f"address:{addr}")
+        cleanup_and_quit(win)
+
+    def act_on_selected(
+        win: Any, action: str, client_override: Dict[str, Any] | None = None
+    ) -> None:
+        if not clients and client_override is None:
+            return
+        c = client_override or clients[max(0, min(selected_idx[0], len(clients) - 1))]
+        addr = c.get("address")
+        if not addr:
+            return
+        if action == "focus":
+            focus_client(win, c)
+            return
+        hypr_dispatch("focuswindow", f"address:{addr}")
+        if action in ("left", "right", "max", "center"):
+            snap_active(action)
+        elif action == "stage":
+            hypr_dispatch("movetoworkspacesilent", f"special:minimized,address:{addr}")
+        elif action == "close":
+            hypr_dispatch("closewindow", f"address:{addr}")
+        cleanup_and_quit(win)
+
+    def on_activate(a: Any) -> None:
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+        win = Gtk.ApplicationWindow(application=a, title="Aither Stage Manager")
+        win.set_default_size(940, 580)
+        win.set_decorated(False)
+        if use_layer and LayerShell is not None:
+            LayerShell.init_for_window(win)
+            LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
+            LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE)
+            LayerShell.set_namespace(win, "awnix-stage")
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        outer.add_css_class("stage-frame")
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        lbl = Gtk.Label(label="STAGE MANAGER & DESKTOP MINIMAP")
+        lbl.add_css_class("stage-title")
+        lbl.set_hexpand(True)
+        lbl.set_halign(Gtk.Align.START)
+        hint = Gtk.Label(
+            label="a-l jump · Up/Down · H/L snap · F max · M stage · X close · 1-9 ws · Esc"
+        )
+        hint.add_css_class("stage-hint")
+        hdr.append(lbl)
+        hdr.append(hint)
+        outer.append(hdr)
+
+        ws_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        ws_counts: Dict[str, int] = {}
+        for c in clients:
+            wn = str(
+                c.get("workspace", {}).get("name")
+                or c.get("workspace", {}).get("id")
+                or "1"
+            )
+            ws_counts[wn] = ws_counts.get(wn, 0) + 1
+        for ws_num in range(1, 7):
+            cnt = ws_counts.get(str(ws_num), 0)
+            btn = Gtk.Button(label=f"[{ws_num}] WS {ws_num}" + (f" ({cnt})" if cnt else ""))
+            btn.add_css_class("ws-pill")
+            if ws_num == active_ws_id:
+                btn.add_css_class("active")
+            btn.connect(
+                "clicked",
+                lambda _b, n=ws_num: (
+                    hypr_dispatch("workspace", str(n)),
+                    cleanup_and_quit(win),
+                ),
+            )
+            ws_box.append(btn)
+        staged_cnt = ws_counts.get("special:minimized", 0)
+        shelf_btn = Gtk.Button(label=f"[U] Staged ({staged_cnt})")
+        shelf_btn.add_css_class("ws-pill")
+        shelf_btn.connect(
+            "clicked",
+            lambda _b: (
+                hypr_dispatch("togglespecialworkspace", "minimized"),
+                cleanup_and_quit(win),
+            ),
+        )
+        ws_box.append(shelf_btn)
+        outer.append(ws_box)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+
+        if not clients:
+            empty = Gtk.Label(
+                label="No open windows — press Space for Aither Launcher or Super+A for awsh"
+            )
+            empty.add_css_class("stage-hint")
+            empty.set_margin_top(30)
+            list_box.append(empty)
+        else:
+            for idx, c in enumerate(clients):
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                row.add_css_class("win-row")
+                if idx == 0:
+                    row.add_css_class("selected")
+                key_ch = JUMP_KEYS[idx] if idx < len(JUMP_KEYS) else str(idx)
+                badge = Gtk.Label(label=key_ch.upper())
+                badge.add_css_class("jump-badge")
+                row.append(badge)
+
+                info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                info.set_hexpand(True)
+                t_lbl = Gtk.Label(
+                    label=(c.get("title") or c.get("class") or "Window")[:72]
+                )
+                t_lbl.add_css_class("win-title")
+                t_lbl.set_halign(Gtk.Align.START)
+                ws_name = str(
+                    c.get("workspace", {}).get("name")
+                    or c.get("workspace", {}).get("id")
+                    or "?"
+                )
+                cls_name = c.get("class") or ""
+                flt = " · float" if c.get("floating") else " · tile"
+                m_lbl = Gtk.Label(label=f"ws:{ws_name} · {cls_name}{flt}")
+                m_lbl.add_css_class("win-meta")
+                m_lbl.set_halign(Gtk.Align.START)
+                info.append(t_lbl)
+                info.append(m_lbl)
+
+                focus_btn = Gtk.Button()
+                focus_btn.set_child(info)
+                focus_btn.set_hexpand(True)
+                focus_btn.add_css_class("flat")
+                focus_btn.connect("clicked", lambda _b, item=c: focus_client(win, item))
+                row.append(focus_btn)
+
+                for lbl_txt, act in (
+                    ("Left", "left"),
+                    ("Right", "right"),
+                    ("Max", "max"),
+                    ("Stage", "stage"),
+                    ("x", "close"),
+                ):
+                    ab = Gtk.Button(label=lbl_txt)
+                    ab.add_css_class("act-btn")
+                    ab.connect(
+                        "clicked",
+                        lambda _b, item=c, ac=act: act_on_selected(win, ac, item),
+                    )
+                    row.append(ab)
+
+                list_box.append(row)
+                row_widgets.append(row)
+
+        scroll.set_child(list_box)
+        outer.append(scroll)
+        win.set_child(outer)
+
+        def refresh_sel() -> None:
+            for i, rw in enumerate(row_widgets):
+                if i == selected_idx[0]:
+                    rw.add_css_class("selected")
+                else:
+                    rw.remove_css_class("selected")
+
+        key_ctrl = Gtk.EventControllerKey()
+
+        def on_key(_ctrl: Any, keyval: int, _kc: int, state_mask: Any) -> bool:
+            name = Gdk.keyval_name(keyval) or ""
+            shift = bool(state_mask & Gdk.ModifierType.SHIFT_MASK)
+            if name in ("Escape", "q"):
+                cleanup_and_quit(win)
+                return True
+            if name in ("Return", "KP_Enter"):
+                act_on_selected(win, "focus")
+                return True
+            if name == "Down":
+                if clients:
+                    selected_idx[0] = (selected_idx[0] + 1) % len(clients)
+                    refresh_sel()
+                return True
+            if name == "Up":
+                if clients:
+                    selected_idx[0] = (selected_idx[0] - 1) % len(clients)
+                    refresh_sel()
+                return True
+            if shift and name == "H":
+                act_on_selected(win, "left")
+                return True
+            if shift and name == "L":
+                act_on_selected(win, "right")
+                return True
+            if shift and name == "F":
+                act_on_selected(win, "max")
+                return True
+            if shift and name == "M":
+                act_on_selected(win, "stage")
+                return True
+            if shift and name == "U":
+                hypr_dispatch("togglespecialworkspace", "minimized")
+                cleanup_and_quit(win)
+                return True
+            if shift and name == "X":
+                act_on_selected(win, "close")
+                return True
+            if name == "space":
+                cleanup_and_quit(win)
+                hypr_dispatch("exec", "awnix-palette --radial")
+                return True
+            if len(name) == 1 and name in "123456789":
+                hypr_dispatch("workspace", name)
+                cleanup_and_quit(win)
+                return True
+            if not shift:
+                ch = ";" if name == "semicolon" else name.lower()
+                if len(ch) == 1 and ch in JUMP_KEYS:
+                    idx = JUMP_KEYS.index(ch)
+                    if idx < len(clients):
+                        focus_client(win, clients[idx])
+                        return True
+            return False
+
+        key_ctrl.connect("key-pressed", on_key)
+        win.add_controller(key_ctrl)
+        win.present()
+
+    app.connect("activate", on_activate)
+    signal.signal(
+        signal.SIGTERM, lambda *_: (PID_FILE.unlink(missing_ok=True), sys.exit(0))
+    )
+    try:
+        return app.run(None)
+    finally:
+        PID_FILE.unlink(missing_ok=True)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="awnix-stage Stage Manager & Window Snapper")
+    ap.add_argument("--snap", choices=("left", "right", "max", "center"))
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args()
+    if args.self_test:
+        st = collect_state()
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "windows": len(st["clients"]),
+                    "workspaces": len(st["workspaces"]),
+                    "active_ws": st["active_ws"].get("id"),
+                }
+            )
+        )
+        return 0
+    if args.snap:
+        snap_active(args.snap)
+        return 0
+    return run_gui()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

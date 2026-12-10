@@ -113,6 +113,9 @@ class Paths:
         self.python = e.get("AWNIX_PYTHON") or "/usr/bin/python3.11"
         self.awpack = e.get("AWNIX_AWPACK") or "awpack"
         self.awpack_shelf = e.get("AWPACK_SHELF") or "/usr/share/awpack/packs"
+        self.awpack_config = p("AWPACK_CONFIG", "/etc/aither/awpack.yaml")
+        self.awpack_user_config = p("AWPACK_USER_CONFIG", str(Path.home() / ".config/aither/awpack.yaml"))
+        self.ui_bin_dir = p("AWNIX_UI_BIN_DIR", str(Path.home() / ".local/bin"))
         dirs = e.get("AWNIX_BAKED_BIN_DIRS")
         self.baked_bin_dirs = tuple(dirs.split(os.pathsep)) if dirs else BAKED_BIN_DIRS
         udirs = e.get("AWNIX_SYSTEMD_UNIT_DIRS")
@@ -1192,9 +1195,88 @@ class Tool:
         return self._res(cid, kind, "installed", version=st["version"], pin=prev,
                          previous_pin=old, reason="rolled back")
 
+    # awpack policy + .dev-override guard -------------------------------------
+    def _load_awpack_policy(self) -> dict | None:
+        """Load /etc/aither/awpack.yaml overlaid by ~/.config/aither/awpack.yaml."""
+        merged: dict = {}
+        loaded = False
+        for cfg_path in (self.paths.awpack_config, self.paths.awpack_user_config):
+            if not cfg_path or not cfg_path.is_file():
+                continue
+            raw = cfg_path.read_text(encoding="utf-8")
+            doc = None
+            try:
+                import yaml  # type: ignore
+                doc = yaml.safe_load(raw)
+            except Exception:
+                try:
+                    doc = json.loads(raw)
+                except Exception:
+                    doc = None
+            if not isinstance(doc, dict):
+                continue
+            loaded = True
+            for k, v in doc.items():
+                if k == "subscriptions" and isinstance(v, dict) and isinstance(merged.get(k), dict):
+                    sub = dict(merged[k])
+                    sub.update(v)
+                    if isinstance(merged[k].get("overrides"), dict) and isinstance(v.get("overrides"), dict):
+                        ov = dict(merged[k]["overrides"])
+                        ov.update(v["overrides"])
+                        sub["overrides"] = ov
+                    merged[k] = sub
+                elif k == "holds" and isinstance(v, dict) and isinstance(merged.get(k), dict):
+                    h = dict(merged[k])
+                    h.update(v)
+                    merged[k] = h
+                else:
+                    merged[k] = v
+        return merged if loaded else None
+
+    @staticmethod
+    def _awpack_kind(comp_kind: str) -> str:
+        k = (comp_kind or "").strip().lower()
+        if k in ("os-image", "kernel", "engine", "model", "service", "brick", "ui", "toolpack", "skillpack", "agent", "stack"):
+            return k
+        if k == "pack":
+            return "toolpack"
+        return "service"
+
+    def _awpack_decision(self, cid: str, comp_kind: str, policy: dict | None) -> dict:
+        if not policy:
+            return {"subscribed": True, "held": False, "auto_apply": "apply", "channel": "stable"}
+        aw_kind = self._awpack_kind(comp_kind)
+        subs = policy.get("subscriptions") if isinstance(policy.get("subscriptions"), dict) else {}
+        inc = list(subs.get("include") if isinstance(subs.get("include"), list) else ["*"])
+        exc = list(subs.get("exclude") if isinstance(subs.get("exclude"), list) else [])
+        ov = subs.get("overrides") if isinstance(subs.get("overrides"), dict) else {}
+        holds = policy.get("holds") if isinstance(policy.get("holds"), dict) else {}
+        cands = (cid, f"kind:{aw_kind}", "*")
+        subscribed = any(c in inc for c in cands) and not any(c in exc for c in cands)
+        held = cid in holds or f"kind:{aw_kind}" in holds
+        eff_aa = str(policy.get("auto_apply") or "stage")
+        eff_ch = str(policy.get("default_channel") or "stable")
+        for sel in (f"kind:{aw_kind}", cid):
+            if isinstance(ov.get(sel), dict):
+                if ov[sel].get("auto_apply"):
+                    eff_aa = str(ov[sel]["auto_apply"])
+                if ov[sel].get("channel"):
+                    eff_ch = str(ov[sel]["channel"])
+        return {"subscribed": subscribed, "held": held, "auto_apply": eff_aa, "channel": eff_ch}
+
+    def _has_dev_override(self, row: dict) -> bool:
+        """Protect local developer overrides (e.g. ~/.local/bin/.dev-override) for UI bundles."""
+        if self._awpack_kind(str(row.get("kind") or "")) != "ui":
+            return False
+        marker = str(row.get("dev_override_marker") or ".dev-override")
+        target = Path(os.path.expanduser(str(row.get("target_path") or self.paths.ui_bin_dir)))
+        return (target / marker).exists()
+
     # sync --------------------------------------------------------------------
     def sync(self) -> tuple[int, list[dict]]:
-        """Re-align installed components to this image's lock (after bootc up/rollback)."""
+        """Re-align installed components to this image's lock (after bootc up/rollback),
+        respecting /etc/aither/awpack.yaml subscriptions, holds, auto_apply, and .dev-override."""
+        policy = self._load_awpack_policy()
         out = []
         for cid, st in sorted(self.state["components"].items()):
             if st.get("status") != "installed":
@@ -1208,6 +1290,27 @@ class Tool:
             if row.get("pin") == st.get("pin"):
                 out.append(self._res(cid, row["kind"], "installed", version=st.get("version", ""),
                                      pin=st["pin"], previous_pin=self._previous(st)))
+                continue
+            if self._has_dev_override(row):
+                out.append(self._res(cid, row["kind"], "installed", version=st.get("version", ""),
+                                     pin=st.get("pin", ""),
+                                     reason="skipped: .dev-override present; kept"))
+                continue
+            decision = self._awpack_decision(cid, str(row.get("kind") or ""), policy)
+            if not decision["subscribed"]:
+                out.append(self._res(cid, row["kind"], "installed", version=st.get("version", ""),
+                                     pin=st.get("pin", ""),
+                                     reason="awpack unsubscribed; kept"))
+                continue
+            if decision["held"]:
+                out.append(self._res(cid, row["kind"], "installed", version=st.get("version", ""),
+                                     pin=st.get("pin", ""),
+                                     reason="awpack held; kept"))
+                continue
+            if decision["auto_apply"] in ("notify", "manual"):
+                out.append(self._res(cid, row["kind"], "installed", version=st.get("version", ""),
+                                     pin=st.get("pin", ""),
+                                     reason=f"awpack auto_apply={decision['auto_apply']}: update available, awaiting pull"))
                 continue
             if not entitled(row, self.lic):
                 out.append(self._res(cid, row["kind"], "needs-license", pin=st.get("pin", ""),
@@ -1703,6 +1806,38 @@ def self_test() -> int:
         # a bundle: one install = every member, endpoints written, undo on failure
         bad_ok = _bundle_self_test(tmp / "bundle", chk)
         chk(bad_ok, "bundle self-test ran")
+
+        # awpack.yaml policy (opt-out, hold, notify) and .dev-override protection
+        p6 = _fixture(tmp / "awpack_pol", [prow], None, baked, wheels)
+        Path(p6.awpack).write_text("", encoding="utf-8")
+        p6.awpack_config = tmp / "awpack_pol" / "awpack.yaml"
+        p6.awpack_user_config = tmp / "awpack_pol" / "user-awpack.yaml"
+        fr6 = FakeRunner()
+        rc, _ = Tool(p6, fr6).install(["persona"])
+        chk(rc == 0, "awpack policy fixture install -> ok")
+        lock6 = json.loads(p6.lock.read_text(encoding="utf-8"))
+        lock6["components"] = [dict(prow, pin="c" * 40)]
+        p6.lock.write_text(json.dumps(lock6), encoding="utf-8")
+        p6.awpack_config.write_text(json.dumps({
+            "schema_version": 1, "profile": "garg", "auto_apply": "notify",
+            "subscriptions": {"include": ["kind:toolpack"], "exclude": []}, "holds": {}
+        }), encoding="utf-8")
+        rc, res = Tool(p6, fr6).sync()
+        chk(rc == 0 and res[0]["pin"] == "a" * 40 and "notify" in res[0]["reason"],
+            "awpack auto_apply=notify keeps current pin and reports update available")
+        p6.awpack_config.write_text(json.dumps({
+            "schema_version": 1, "profile": "aitherium-fleet", "auto_apply": "apply",
+            "subscriptions": {"include": ["*"], "exclude": []}, "holds": {"persona": "*"}
+        }), encoding="utf-8")
+        rc, res = Tool(p6, fr6).sync()
+        chk(rc == 0 and res[0]["pin"] == "a" * 40 and "held" in res[0]["reason"],
+            "awpack hold prevents sync from moving pinned component")
+        ui_dir = tmp / "awpack_pol" / "ui_bin"
+        ui_dir.mkdir(parents=True, exist_ok=True)
+        (ui_dir / ".dev-override").write_text("local dev\n", encoding="utf-8")
+        t_ui = Tool(p6, fr6)
+        chk(t_ui._has_dev_override({"kind": "ui", "target_path": str(ui_dir)}),
+            ".dev-override marker detected for ui bundle")
 
         # missing lock -> 2
         empty = Paths({**{k: v for k, v in os.environ.items()},

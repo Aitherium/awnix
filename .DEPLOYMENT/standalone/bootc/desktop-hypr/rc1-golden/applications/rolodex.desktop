@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Rolodex
+GenericName=Favorites & Synced App Deck
+Comment=Your account-synced Play, Create & Ops deck across Onyx Zero, Living Desktop & Android
+Exec=/home/wzns/.local/bin/awnix-palette --rolodex
+Icon=bookmarks
+Terminal=false
+Categories=Utility;System;
+Keywords=rolodex;favorites;bookmarks;deck;apps;games;studios;

@@ -1,0 +1,1302 @@
+#!/usr/bin/env python3
+"""awnix-console-ui — AitherOS Obsidian Control Center (http://127.0.0.1:9444).
+
+Replaces the barebones :9443 HTML console with a sleek Obsidian Glass Command Center
+integrating:
+  - Live Hardware & RTX 5070 Telemetry
+  - AitherMesh Fleet Pulse (pulse.aitherium.com/status + aithermesh-pulse-beat.timer)
+  - Aither Remote Control Tunnel (awnix-rc / a30.link) + Tailscale AitherMesh live probes
+  - Voice & Fairy Stack (:10004 Whisper, :8195 STT shim, hands-free fairy voice, :47931)
+  - Full transparent proxy to https://127.0.0.1:9443/api/* (Overview, Desktop, License, Updates, Endpoints)
+  - Interactive MMO Hotbar, Draw-to-Type & 8-Way Gesture quick reference
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import ssl
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+HOST = os.environ.get("AWNIX_CONSOLE_UI_HOST", "127.0.0.1")
+PORT = int(os.environ.get("AWNIX_CONSOLE_UI_PORT", "9444"))
+CONSOLE_BACKEND = "https://127.0.0.1:9443"
+PULSE_URL = "https://pulse.aitherium.com/status"
+
+
+def _read_tailnet_roster() -> dict:
+    """Every enrolled tailnet device, with live parallel TCP probes (:22 :443 :8001 :8310)."""
+    import concurrent.futures as _cf
+    import socket as _sock
+    import subprocess as _sp
+    try:
+        raw = _sp.check_output(["tailscale", "status", "--json"], text=True, stderr=_sp.DEVNULL, timeout=3)
+        st = json.loads(raw)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "peers": []}
+    nodes = [dict(st.get("Self") or {}, _self=True)] + list((st.get("Peer") or {}).values())
+
+    def _tcp(ip: str, port: int) -> bool:
+        try:
+            with _sock.create_connection((ip, port), timeout=0.9):
+                return True
+        except OSError:
+            return False
+
+    peers = []
+    jobs = {}
+    with _cf.ThreadPoolExecutor(max_workers=16) as ex:
+        for n in nodes:
+            ip = (n.get("TailscaleIPs") or [""])[0]
+            p = {"host": n.get("HostName") or "?", "ip": ip, "os": n.get("OS") or "",
+                 "online": bool(n.get("Online")), "self": bool(n.get("_self")), "ports": {}}
+            peers.append(p)
+            if ip and not p["self"]:
+                for port in (22, 443, 8001, 8310):
+                    jobs[ex.submit(_tcp, ip, port)] = (p, port)
+        for fut, (p, port) in jobs.items():
+            p["ports"][str(port)] = fut.result()
+    return {"ok": True, "peers": peers}
+TOKEN_FILE = Path.home() / ".aither/harness_token"
+
+# Strictly non-guarded user units that are safe to restart from the Control Center
+SAFE_RESTART_UNITS = {
+    "awnix-gestures.service",
+    "awnix-stt-shim.service",
+    "awnix-fairy-voice.service",
+    "awnix-rc.service",
+    "awnix-voice-remote.service",
+}
+
+TRACKED_USER_UNITS = [
+    ("awnix-model.service", "Local LLM Engine — Bonsai 2.5 / awzeal (:10000)", False),
+    ("awnix-stt.service", "Warm Local Whisper STT (:10004)", False),
+    ("awnix-stt-shim.service", "awdesk Local STT Shim (:8195)", True),
+    ("awnix-fairy-voice.service", "Hands-Free Fairy Voice Auto-Listener", True),
+    ("awnix-gestures.service", "8-Way Multi-Touch Gesture Daemon", True),
+    ("awnix-rc.service", "Aither Remote Control Tunnel (a30.link)", True),
+    ("awnix-voice-remote.service", "Phone/Watch Voice Remote (:9448)", True),
+    ("awsh-agent.service", "Local awsh Agent Daemon (:10001)", False),
+    ("awsh-harness.service", "Local awsh Harness Daemon (:10002)", False),
+    ("aithermesh-pulse-beat.timer", "Fleet Pulse Heartbeat Timer (30s)", False),
+    ("aitheros-addon-darkmatter-engine.service", "Darkmatter Engine Addon (GHCR)", False),
+    ("aitheros-addon-eusyra-relay.service", "Eusyra Relay Addon (GHCR)", False),
+]
+
+SSL_NO_VERIFY = ssl._create_unverified_context()
+
+
+def _read_token() -> str:
+    try:
+        return TOKEN_FILE.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+
+
+def _http_get_json(url: str, headers: Optional[Dict[str, str]] = None, timeout: float = 2.5) -> Tuple[int, Any]:
+    try:
+        req = urllib.request.Request(url, headers=headers or {"Accept": "application/json", "User-Agent": "awnix-console-ui/1.0"})
+        ctx = SSL_NO_VERIFY if url.startswith("https://127.0.0.1") else None
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+            return r.status, json.loads(r.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read().decode("utf-8", errors="replace"))
+        except Exception:
+            body = {"error": f"HTTP {e.code}"}
+        return e.code, body
+    except Exception as exc:
+        return 0, {"error": str(exc)[:140]}
+
+
+def _tcp_probe(ip: str, port: int, timeout: float = 0.6) -> Dict[str, Any]:
+    t0 = time.monotonic()
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((ip, port))
+        ms = round((time.monotonic() - t0) * 1000.0, 1)
+        return {"port": port, "open": True, "ms": ms}
+    except Exception:
+        return {"port": port, "open": False, "ms": None}
+    finally:
+        s.close()
+
+
+def _read_hardware() -> Dict[str, Any]:
+    hw: Dict[str, Any] = {
+        "host": socket.gethostname(),
+        "load": ["0", "0", "0"],
+        "ram_used_gb": 0.0,
+        "ram_tot_gb": 0.0,
+        "ram_pct": 0,
+        "gpu_name": "RTX 5070",
+        "vram_used_mb": 0,
+        "vram_tot_mb": 0,
+        "gpu_util": 0,
+        "gpu_temp": 0,
+        "bat_pct": None,
+        "bat_status": "AC",
+        "uptime_s": 0,
+    }
+    try:
+        hw["load"] = Path("/proc/loadavg").read_text().split()[:3]
+    except Exception:
+        pass
+    try:
+        hw["uptime_s"] = int(float(Path("/proc/uptime").read_text().split()[0]))
+    except Exception:
+        pass
+    try:
+        mem: Dict[str, int] = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            p = line.split()
+            if len(p) >= 2:
+                mem[p[0].rstrip(":")] = int(p[1])
+        tot = mem.get("MemTotal", 0)
+        avail = mem.get("MemAvailable", mem.get("MemFree", 0))
+        used = max(0, tot - avail)
+        hw["ram_tot_gb"] = round(tot / (1024 * 1024), 1)
+        hw["ram_used_gb"] = round(used / (1024 * 1024), 1)
+        hw["ram_pct"] = int(round((used / tot) * 100)) if tot else 0
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"],
+            text=True, stderr=subprocess.DEVNULL, timeout=1.5,
+        ).strip()
+        if out:
+            cols = [c.strip() for c in out.splitlines()[0].split(",")]
+            if len(cols) >= 5:
+                hw["gpu_name"] = cols[0].replace("NVIDIA GeForce ", "")
+                hw["vram_used_mb"] = int(float(cols[1]))
+                hw["vram_tot_mb"] = int(float(cols[2]))
+                hw["gpu_util"] = int(float(cols[3]))
+                hw["gpu_temp"] = int(float(cols[4]))
+    except Exception:
+        pass
+    try:
+        for bat in Path("/sys/class/power_supply").glob("BAT*"):
+            hw["bat_pct"] = int((bat / "capacity").read_text().strip())
+            hw["bat_status"] = (bat / "status").read_text().strip()
+            break
+    except Exception:
+        pass
+    return hw
+
+
+def _read_local_llm() -> Dict[str, Any]:
+    out: Dict[str, Any] = {"ok": False, "health": None, "models": [], "posture": None}
+    code_h, h = _http_get_json("http://127.0.0.1:10000/health", timeout=1.2)
+    if code_h == 200 and isinstance(h, dict):
+        out["ok"] = True
+        out["health"] = h
+    code_m, m = _http_get_json("http://127.0.0.1:10000/v1/models", timeout=1.2)
+    if code_m == 200 and isinstance(m, dict):
+        out["models"] = [
+            {
+                "id": row.get("id"),
+                "vision": bool((row.get("capabilities") or {}).get("vision")),
+                "ctx": row.get("max_model_len") or (row.get("meta") or {}).get("n_ctx"),
+                "modalities": row.get("input_modalities") or [],
+            }
+            for row in (m.get("data") or [])
+            if isinstance(row, dict)
+        ]
+    try:
+        pf = Path.home() / ".config/aither/active-posture.json"
+        if pf.is_file():
+            out["posture"] = json.loads(pf.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return out
+
+
+def _read_services() -> List[Dict[str, Any]]:
+    rows = []
+    for unit, desc, can_restart in TRACKED_USER_UNITS:
+        try:
+            st = subprocess.check_output(
+                ["systemctl", "--user", "show", unit, "-p", "ActiveState", "-p", "SubState", "--value"],
+                text=True, stderr=subprocess.DEVNULL, timeout=1.2,
+            ).splitlines()
+            active = st[0] if len(st) > 0 else "unknown"
+            sub = st[1] if len(st) > 1 else ""
+        except Exception:
+            active, sub = "unknown", ""
+        rows.append({
+            "unit": unit,
+            "desc": desc,
+            "active": active,
+            "sub": sub,
+            "can_restart": can_restart,
+        })
+    return rows
+
+
+def _read_mesh_and_tunnel(live_probe: bool = False) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "tailscale": {"ok": False, "self": None, "peers": []},
+        "rc_tunnel": {"ok": False, "data": None},
+        "local_ports": [],
+    }
+    # 1) Tailscale mesh snapshot + optional live TCP probes
+    try:
+        raw = subprocess.check_output(["tailscale", "status", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=2.0)
+        ts = json.loads(raw)
+        me = ts.get("Self") or {}
+        out["tailscale"]["ok"] = True
+        out["tailscale"]["self"] = {
+            "host": me.get("HostName"),
+            "ips": me.get("TailscaleIPs") or [],
+            "online": bool(me.get("Online")),
+        }
+        peers = []
+        for p in (ts.get("Peer") or {}).values():
+            ips = p.get("TailscaleIPs") or []
+            ip4 = next((x for x in ips if "." in x), "")
+            peers.append({
+                "host": p.get("HostName"),
+                "ip": ip4,
+                "online_reported": bool(p.get("Online")),
+                "cur_addr": p.get("CurAddr") or "",
+                "os": p.get("OS") or "",
+                "probes": [],
+            })
+        if live_probe and peers:
+            with ThreadPoolExecutor(max_workers=12) as ex:
+                futs = []
+                for p in peers:
+                    if p["ip"]:
+                        for port in (22, 8001, 8310, 443):
+                            futs.append((p, ex.submit(_tcp_probe, p["ip"], port, 0.7)))
+                for p, fut in futs:
+                    p["probes"].append(fut.result())
+            for p in peers:
+                p["live_reachable"] = any(pr["open"] for pr in p["probes"])
+        out["tailscale"]["peers"] = peers
+    except Exception as exc:
+        out["tailscale"]["error"] = str(exc)[:120]
+
+    # 2) Aither Remote Control Tunnel (awnix-rc / a30.link)
+    tok = _read_token()
+    if tok:
+        for port in (8362, 10002):
+            code, data = _http_get_json(f"http://127.0.0.1:{port}/rc/status", headers={"Authorization": f"Bearer {tok}"}, timeout=1.5)
+            if code == 200 and isinstance(data, dict):
+                out["rc_tunnel"] = {"ok": True, "port": port, "data": data}
+                break
+    if not out["rc_tunnel"]["ok"]:
+        try:
+            st = subprocess.check_output(["systemctl", "--user", "is-active", "awnix-rc.service"], text=True, stderr=subprocess.DEVNULL).strip()
+            out["rc_tunnel"]["service_state"] = st
+        except Exception:
+            pass
+
+    # 3) Local loopback service probes
+    checks = [
+        ("Local LLM · Bonsai", 10000),
+        ("Whisper STT + TTS", 10004),
+        ("awdesk STT Shim", 8195),
+        ("awsh Agent", 10001),
+        ("awsh Harness", 10002),
+        ("awdesk Harness", 8362),
+        ("awdesk Fairies", 47931),
+        ("Window Bridge", 47935),
+        ("Voice Remote", 9448),
+        ("Appliance Console", 9443),
+    ]
+    with ThreadPoolExecutor(max_workers=9) as ex:
+        futs = [(name, port, ex.submit(_tcp_probe, "127.0.0.1", port, 0.35)) for name, port in checks]
+        for name, port, fut in futs:
+            r = fut.result()
+            out["local_ports"].append({"name": name, "port": port, "up": r["open"], "ms": r["ms"]})
+    return out
+
+
+def _hypr_env() -> Dict[str, str]:
+    """Build an environment with live HYPRLAND_INSTANCE_SIGNATURE & WAYLAND_DISPLAY."""
+    env = dict(os.environ)
+    uid = os.getuid()
+    runtime = Path(env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}")
+    env.setdefault("XDG_RUNTIME_DIR", str(runtime))
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr_dir = runtime / "hypr"
+        if hypr_dir.is_dir():
+            sigs = sorted(
+                (p for p in hypr_dir.iterdir() if p.is_dir() and (p / ".socket.sock").exists()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if sigs:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = sigs[0].name
+    if not env.get("WAYLAND_DISPLAY"):
+        for sock in sorted(runtime.glob("wayland-*")):
+            if not sock.name.endswith(".lock"):
+                env["WAYLAND_DISPLAY"] = sock.name
+                break
+    return env
+
+
+def _read_postures() -> Dict[str, Any]:
+    """Read available postures and active posture via awnix-posture."""
+    postures: List[Dict[str, Any]] = []
+    protected: List[str] = ["127.0.0.1:8092"]
+    active = "dual-spirit"
+    try:
+        raw = subprocess.check_output(["awnix-posture", "list", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=3.0)
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            postures = parsed.get("postures") or []
+            protected = parsed.get("protected_endpoints") or protected
+    except Exception:
+        postures = [
+            {"id": "dual-spirit", "label": "Dual Spirit", "summary": "Host 5090 (:8092 protected) + Aither on Spark/local"},
+            {"id": "fleet-multi", "label": "Fleet Multi", "summary": "Hot Bonsai 2.5 + multi-specialist Spark suite"},
+            {"id": "heavy-moe", "label": "Heavy MoE", "summary": "DeepSeek-V4-Flash across Spark + RPC (:50054)"},
+            {"id": "creator", "label": "Creator", "summary": "Media/image/voice headroom + lightweight Bonsai"},
+            {"id": "quiet", "label": "Quiet", "summary": "Park local model service (leaves :8092 protected)"},
+        ]
+    try:
+        pf = Path.home() / ".config/aither/active-posture.json"
+        if pf.is_file():
+            d = json.loads(pf.read_text(encoding="utf-8"))
+            if d.get("posture"):
+                active = str(d["posture"])
+    except Exception:
+        pass
+    return {"ok": True, "active": active, "postures": postures, "protected_endpoints": protected}
+
+
+HTML_PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>AitherOS Control Center · awnix0</title>
+<style>
+:root {
+  --bg: #07080B;
+  --surface: rgba(12, 14, 19, 0.86);
+  --surface-2: rgba(17, 20, 27, 0.90);
+  --surface-hover: rgba(255, 255, 255, 0.045);
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --accent: #38BDF8;
+  --accent-dim: rgba(56, 189, 248, 0.12);
+  --accent-border: rgba(56, 189, 248, 0.34);
+  --ok: #34D399;
+  --ok-dim: rgba(52, 211, 153, 0.10);
+  --warn: #FBBF24;
+  --warn-dim: rgba(251, 191, 36, 0.10);
+  --err: #F87171;
+  --err-dim: rgba(248, 113, 113, 0.10);
+  --text: #F1F5F9;
+  --text-2: #CBD5E1;
+  --muted: #64748B;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Inter", system-ui, -apple-system, sans-serif;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow: hidden;
+  color-scheme: dark;
+  -webkit-font-smoothing: antialiased;
+}
+/* Strict Obsidian dark scrollbars — never native white */
+* { scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.16) transparent; }
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius: 999px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.28); }
+
+.mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace; }
+.app { display: grid; grid-template-columns: 220px 1fr; height: 100vh; }
+
+/* Left Glass Rail */
+.side {
+  background: rgba(9, 10, 14, 0.94);
+  border-right: 1px solid var(--border);
+  padding: 14px 10px;
+  display: flex; flex-direction: column; gap: 3px;
+  backdrop-filter: blur(20px);
+}
+.brand {
+  display: flex; align-items: center; gap: 10px;
+  padding: 6px 8px 14px; border-bottom: 1px solid var(--border); margin-bottom: 8px;
+}
+.orb {
+  width: 30px; height: 30px; border-radius: 7px;
+  background: rgba(255,255,255,0.04);
+  border: 1px solid var(--border-strong);
+  display: grid; place-items: center;
+  color: var(--text); font-weight: 700; font-size: 12px; letter-spacing: 0.4px;
+}
+.brand-title { font-weight: 600; font-size: 13.5px; letter-spacing: -0.1px; color: var(--text); }
+.brand-sub { font-size: 10.5px; color: var(--muted); }
+
+.nav-btn {
+  display: flex; align-items: center; gap: 9px; width: 100%;
+  background: transparent; border: 1px solid transparent; border-radius: 7px;
+  padding: 8px 10px; color: #94A3B8; cursor: pointer; text-align: left;
+  font-size: 12.5px; font-weight: 500; transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+.nav-btn:hover { background: var(--surface-hover); color: var(--text); }
+.nav-btn.active {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--border-strong);
+  color: var(--text);
+  font-weight: 600;
+}
+.nav-btn .ni { opacity: 0.72; width: 14px; text-align: center; font-size: 12px; }
+.nav-btn.active .ni { color: var(--accent); opacity: 1; }
+
+.side-foot {
+  margin-top: auto; padding-top: 12px; border-top: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 4px; font-size: 10.5px; color: var(--muted);
+  padding-left: 6px; padding-right: 6px;
+}
+
+/* Main Workspace */
+.main { display: flex; flex-direction: column; min-width: 0; height: 100vh; background: var(--bg); }
+.topbar {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+  padding: 12px 20px; border-bottom: 1px solid var(--border);
+  background: rgba(10, 12, 16, 0.82); backdrop-filter: blur(18px);
+}
+.page-title { font-size: 15px; font-weight: 600; letter-spacing: -0.2px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 8px; border-radius: 5px; font-size: 11px; font-weight: 500;
+  border: 1px solid var(--border); background: rgba(255,255,255,0.03); color: #94A3B8;
+}
+.pill.ok { border-color: rgba(52,211,153,0.28); color: var(--ok); background: var(--ok-dim); }
+.pill.cyan { border-color: var(--accent-border); color: var(--accent); background: var(--accent-dim); }
+.pill.warn { border-color: rgba(251,191,36,0.28); color: var(--warn); background: var(--warn-dim); }
+.pill.err { border-color: rgba(248,113,113,0.28); color: var(--err); background: var(--err-dim); }
+
+.content { flex: 1; overflow-y: auto; padding: 18px 20px 32px; }
+.grid { display: grid; gap: 12px; }
+.g-4 { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
+.g-3 { grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); }
+.g-2 { grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); }
+
+/* DarkGlass Surface Cards — zero rainbow borders */
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+  backdrop-filter: blur(16px);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.03);
+}
+.k { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); font-weight: 600; }
+.v { font-size: 20px; font-weight: 600; letter-spacing: -0.3px; margin: 4px 0 2px; color: var(--text); }
+.sub { font-size: 11.5px; color: #94A3B8; }
+
+.bar { height: 4px; background: rgba(255,255,255,0.07); border-radius: 99px; overflow: hidden; margin-top: 10px; }
+.bar > i { display: block; height: 100%; border-radius: 99px; background: rgba(241, 245, 249, 0.72); transition: width 240ms ease; }
+.bar.accent > i { background: var(--accent); }
+.bar.green > i { background: var(--ok); }
+
+/* Crisp Obsidian Controls */
+.btn {
+  background: rgba(255,255,255,0.035);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  border-radius: 7px; padding: 6px 11px; font-size: 12px; font-weight: 500;
+  cursor: pointer; transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+.btn:hover:not(:disabled) { background: rgba(255,255,255,0.08); border-color: var(--border-strong); color: #fff; }
+.btn:disabled { opacity: 0.45; cursor: default; }
+.btn.primary {
+  background: var(--accent-dim);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+.btn.primary:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.20);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #E0F2FE;
+}
+
+/* Inline Posture Switcher */
+.posture-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.posture-card {
+  text-align: left;
+  background: rgba(255,255,255,0.025);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 11px;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: all 120ms ease;
+}
+.posture-card:hover:not(:disabled) {
+  background: rgba(255,255,255,0.06);
+  border-color: var(--border-strong);
+}
+.posture-card.active {
+  background: var(--accent-dim);
+  border-color: var(--accent-border);
+}
+.posture-card:disabled { opacity: 0.55; cursor: wait; }
+.posture-name {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  font-size: 12px; font-weight: 600; color: var(--text);
+}
+.posture-card.active .posture-name { color: var(--accent); }
+.posture-desc { font-size: 11px; color: var(--muted); margin-top: 3px; line-height: 1.35; }
+
+.row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.wrap { display: flex; flex-wrap: wrap; gap: 7px; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid rgba(255,255,255,0.06); font-size: 12px; }
+th { color: var(--muted); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.6px; font-weight: 600; }
+input.inp {
+  background: rgba(7, 8, 11, 0.9); border: 1px solid var(--border-strong); border-radius: 7px;
+  padding: 7px 10px; color: var(--text); font-size: 12.5px; width: 250px;
+}
+input.inp:focus { outline: none; border-color: var(--accent); }
+pre.json {
+  background: #06070A; border: 1px solid var(--border); border-radius: 8px;
+  padding: 11px; overflow: auto; max-height: 360px; font-size: 11.5px; color: #94A3B8;
+}
+.section-title { font-size: 11px; font-weight: 600; letter-spacing: 0.8px; text-transform: uppercase; color: var(--muted); margin: 18px 0 9px; }
+.tab-pane { display: none; }
+.tab-pane.active { display: block; }
+
+/* Status Toast */
+#toast {
+  position: fixed; right: 20px; bottom: 20px; z-index: 9999;
+  background: rgba(12, 14, 19, 0.96);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  padding: 9px 14px; border-radius: 8px; font-size: 12px;
+  box-shadow: 0 10px 30px rgba(0,0,0,0.6);
+  backdrop-filter: blur(14px);
+  opacity: 0; transform: translateY(8px); pointer-events: none;
+  transition: opacity 160ms ease, transform 160ms ease;
+}
+#toast.show { opacity: 1; transform: translateY(0); }
+#toast.ok { border-color: rgba(52,211,153,0.4); color: var(--ok); }
+#toast.err { border-color: rgba(248,113,113,0.4); color: var(--err); }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand">
+      <div class="orb">Ai</div>
+      <div>
+        <div class="brand-title">Aither Console</div>
+        <div class="brand-sub mono" id="host-badge">awnix · detecting…</div>
+      </div>
+    </div>
+    <button class="nav-btn active" data-tab="overview"><span class="ni">◈</span> Overview</button>
+    <button class="nav-btn" data-tab="pulse"><span class="ni">●</span> Fleet Pulse</button>
+    <button class="nav-btn" data-tab="tunnel"><span class="ni">⇄</span> Tunnel &amp; Mesh</button>
+    <button class="nav-btn" data-tab="services"><span class="ni">⚙</span> Services &amp; Voice</button>
+    <button class="nav-btn" data-tab="appliance"><span class="ni">▣</span> Appliance (:9443)</button>
+    <button class="nav-btn" data-tab="hotkeys"><span class="ni">⌘</span> MMO Bar &amp; Gestures</button>
+    <div class="side-foot mono">
+      <div>STT :10004 · Shim :8195</div>
+      <div id="sync-ts">Updating…</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="page-title">
+        <span id="page-hdr">Overview</span>
+        <span class="pill ok" id="hdr-pulse-pill">● Pulse Live</span>
+        <span class="pill cyan" id="hdr-mesh-pill">● Mesh …</span>
+      </div>
+      <div class="wrap">
+        <button class="btn" onclick="refreshAll(true)">↻ Live Probe</button>
+        <button class="btn primary" onclick="triggerAction('draw-type')">Aa Draw-to-Type</button>
+        <button class="btn" onclick="triggerAction('voice')">◉ Voice</button>
+        <button class="btn" onclick="window.open('https://pulse.aitherium.com/','_blank')">↗ Pulse Web</button>
+      </div>
+    </header>
+
+    <div class="content">
+      <!-- OVERVIEW -->
+      <section class="tab-pane active" id="tab-overview">
+        <div class="grid g-4" id="hw-cards"></div>
+        <div class="section-title">Local LLM Engine · Bonsai 2.5 &amp; Active Posture</div>
+        <div id="llm-hero"></div>
+        <div class="section-title">Live Loopback Stack &amp; Voice / Fairy Endpoints</div>
+        <div class="grid g-3" id="port-cards"></div>
+        <div class="section-title">Quick Launch &amp; Desktop Controls</div>
+        <div class="card">
+          <div class="wrap">
+            <button class="btn primary" onclick="triggerAction('chat')">◉ Open Full Aither Chat</button>
+            <button class="btn primary" onclick="triggerAction('media-director')">✦ Live Voice Media Director</button>
+            <button class="btn" onclick="triggerAction('decisions')">🔔 Decisions Inbox</button>
+            <button class="btn" onclick="triggerAction('radial')">❂ Fairy Radial</button>
+            <button class="btn" onclick="triggerAction('stage')">⊞ Stage Manager</button>
+            <button class="btn" onclick="triggerAction('shell-toggle')">⇄ Toggle Shell / Desktop</button>
+            <button class="btn" onclick="triggerAction('power')">⚡ Power &amp; Wake-on-LAN</button>
+            <button class="btn" onclick="triggerAction('voice-remote-qr')">📱 Voice Remote QR (:9448)</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- FLEET PULSE -->
+      <section class="tab-pane" id="tab-pulse">
+        <div class="row" style="margin-bottom:12px;">
+          <div class="sub">Real-time multi-host telemetry from <span class="mono">https://pulse.aitherium.com/status</span></div>
+          <button class="btn primary" onclick="refreshAll(false)">↻ Refresh Pulse</button>
+        </div>
+        <div class="grid g-2" id="pulse-hosts"></div>
+      </section>
+
+      <!-- TUNNEL & MESH -->
+      <section class="tab-pane" id="tab-tunnel">
+        <div class="grid g-2">
+          <div class="card accent-cyan">
+            <div class="row">
+              <div>
+                <div class="k">Aither Remote Control Tunnel</div>
+                <div class="v" id="rc-state">Checking…</div>
+              </div>
+              <button class="btn" onclick="restartUnit('awnix-rc.service')">↻ Restart Tunnel</button>
+            </div>
+            <pre class="json mono" id="rc-json" style="margin-top:10px;max-height:200px;">Loading…</pre>
+          </div>
+          <div class="card accent-violet">
+            <div class="row">
+              <div>
+                <div class="k">AitherMesh Tailnet Node</div>
+                <div class="v mono" id="ts-self-ip">—</div>
+              </div>
+              <button class="btn primary" onclick="refreshAll(true)">⚡ Live TCP Probe Peers</button>
+            </div>
+            <div class="sub" id="ts-self-sub" style="margin-top:6px;">rtx5070-awnix0 · Tailscale</div>
+          </div>
+        </div>
+        <div class="section-title">AitherMesh Fleet Peers (Live TCP :22 / :8001 / :8310 / :443)</div>
+        <div class="grid g-2" id="mesh-peers"></div>
+      </section>
+
+      <!-- SERVICES & VOICE -->
+      <section class="tab-pane" id="tab-services">
+        <div class="card accent-cyan" style="margin-bottom:14px;">
+          <div class="row" style="margin-bottom:8px;">
+            <div>
+              <div class="k">Local LLM Engine Swapper (:10000 · On-Demand)</div>
+              <div class="sub" id="model-lane-sub">Loading local model lanes…</div>
+            </div>
+            <button class="btn" onclick="loadModelLanes()">↻ Refresh</button>
+          </div>
+          <div class="wrap" id="model-lane-btns"></div>
+        </div>
+        <div class="card">
+          <table>
+            <thead><tr><th>Unit</th><th>Role</th><th>Status</th><th>Action</th></tr></thead>
+            <tbody id="svc-rows"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- APPLIANCE CONSOLE (:9443 PROXY) -->
+      <section class="tab-pane" id="tab-appliance">
+        <div class="card accent-amber" id="console-auth-card" style="margin-bottom:14px;">
+          <div class="row">
+            <div>
+              <div class="k">Appliance Console Bridge (https://127.0.0.1:9443)</div>
+              <div class="sub" id="console-auth-status">Checking session…</div>
+            </div>
+            <div class="wrap">
+              <input class="inp mono" id="console-code" placeholder="Console code (sudo awnix console code)" />
+              <button class="btn primary" onclick="consoleLogin()">Sign In</button>
+              <button class="btn" onclick="loadAppliance()">↻ Load Data</button>
+            </div>
+          </div>
+        </div>
+        <div class="grid g-2" id="appliance-panes">
+          <div class="card">
+            <div class="row"><div class="k">Overview &amp; Desktop Settings</div><button class="btn" onclick="consoleAction('update-check')">Check Updates</button></div>
+            <pre class="json mono" id="ap-overview">Sign in with console code to load :9443 admin data.</pre>
+          </div>
+          <div class="card">
+            <div class="row"><div class="k">Endpoints &amp; License</div><button class="btn" onclick="consoleAction('endpoints-probe')">Probe Endpoints</button></div>
+            <pre class="json mono" id="ap-endpoints">—</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- HOTKEYS & GESTURES -->
+      <section class="tab-pane" id="tab-hotkeys">
+        <div class="grid g-2">
+          <div class="card accent-cyan">
+            <div class="k" style="margin-bottom:8px;">3-Layer MMO Hotbar &amp; Keyboard Shortcuts</div>
+            <table>
+              <tr><td class="mono">Super + F1..F10</td><td>Trigger active MMO bar slots 1–10</td></tr>
+              <tr><td class="mono">Super + F11 / F12</td><td>Cycle MMO Layers (1 APPS · 2 DOCK · 3 SKILL)</td></tr>
+              <tr><td class="mono">Super + Shift + ↓ / ↑</td><td>Dock active window to MMO bar / Recall</td></tr>
+              <tr><td class="mono">Super + Ctrl + Arrows / Enter</td><td>Move gold cursor &amp; trigger slot</td></tr>
+              <tr><td class="mono">Super + D</td><td>1:1 Touchpad Draw-to-Type HUD</td></tr>
+              <tr><td class="mono">Super + C</td><td>Open Full Aither Chat</td></tr>
+              <tr><td class="mono">Super + ,</td><td>Open this Aither Control Center</td></tr>
+            </table>
+          </div>
+          <div class="card accent-violet">
+            <div class="k" style="margin-bottom:8px;">8-Way Multi-Touch Trackpad Gestures</div>
+            <table>
+              <tr><td class="mono">2F Scroll on MMO Bar</td><td>Cycle MMO Layers 1 ↔ 2 ↔ 3</td></tr>
+              <tr><td class="mono">3F Left / Right</td><td>Switch Desktops (smooth 1:1)</td></tr>
+              <tr><td class="mono">3F Up / Down</td><td>Stage Manager / Dock Window → MMO Bar</td></tr>
+              <tr><td class="mono">3F Diag UR / UL</td><td>Recall Docked Window / Full Chat</td></tr>
+              <tr><td class="mono">3F Diag DR / DL</td><td>MMO Next / Prev Layer</td></tr>
+              <tr><td class="mono">4F Left / Right</td><td>Carry Active App → Prev / Next Desktop</td></tr>
+              <tr><td class="mono">4F Up / Down</td><td>Radial Constellation / Shell ⇄ Desktop</td></tr>
+              <tr><td class="mono">4F Diag UL / UR</td><td>Snap Left / Right Half</td></tr>
+              <tr><td class="mono">4F Diag DL / DR</td><td>Toggle Left Rail / Toggle awconnect</td></tr>
+              <tr><td class="mono">3F Hold / 4F Hold</td><td>Voice Talk / Draw-to-Type HUD</td></tr>
+              <tr><td class="mono">3F Pinch / 4F Pinch</td><td>Max &amp; Float / SysHUD &amp; Freeze Snip</td></tr>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<script>
+const titles = {
+  overview: 'Overview', pulse: 'AitherMesh Fleet Pulse', tunnel: 'Tunnel & AitherMesh',
+  services: 'Services & Voice Stack', appliance: 'Appliance Console (:9443)', hotkeys: 'MMO Bar, Hotkeys & Gestures'
+};
+document.querySelectorAll('.nav-btn').forEach(b => {
+  b.addEventListener('click', () => {
+    document.querySelectorAll('.nav-btn').forEach(x => x.classList.remove('active'));
+    document.querySelectorAll('.tab-pane').forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    const t = b.dataset.tab;
+    document.getElementById('tab-' + t).classList.add('active');
+    document.getElementById('page-hdr').textContent = titles[t] || t;
+    if (t === 'appliance') loadAppliance();
+  });
+});
+
+async function refreshAll(liveProbe = false) {
+  try {
+    const r = await fetch('/api/snapshot' + (liveProbe ? '?probe=1' : ''));
+    const d = await r.json();
+    renderSnapshot(d);
+    document.getElementById('sync-ts').textContent = 'Synced ' + new Date().toLocaleTimeString();
+  } catch (e) {
+    document.getElementById('sync-ts').textContent = 'Sync error';
+  }
+}
+
+function renderSnapshot(d) {
+  const hw = d.hardware || {};
+  const vramPct = hw.vram_tot_mb ? Math.round((hw.vram_used_mb / hw.vram_tot_mb) * 100) : 0;
+  document.getElementById('hw-cards').innerHTML = `
+    <div class="card">
+      <div class="k">GPU · ${hw.gpu_name || 'RTX 5070'}</div>
+      <div class="v mono">${(hw.vram_used_mb/1024).toFixed(1)} / ${(hw.vram_tot_mb/1024).toFixed(0)} GB</div>
+      <div class="sub">${hw.gpu_util}% util · ${hw.gpu_temp}°C</div>
+      <div class="bar accent"><i style="width:${Math.min(100, vramPct)}%"></i></div>
+    </div>
+    <div class="card">
+      <div class="k">Memory &amp; Load</div>
+      <div class="v mono">${hw.ram_used_gb} / ${hw.ram_tot_gb} GB</div>
+      <div class="sub">${hw.ram_pct}% RAM · load ${(hw.load||[]).join(' ')}</div>
+      <div class="bar"><i style="width:${Math.min(100, hw.ram_pct)}%"></i></div>
+    </div>
+    <div class="card">
+      <div class="k">Power &amp; Uptime</div>
+      <div class="v mono">${hw.bat_pct != null ? hw.bat_pct + '%' : 'AC'}</div>
+      <div class="sub">${hw.bat_status} · up ${Math.floor((hw.uptime_s||0)/60)}m</div>
+      <div class="bar green"><i style="width:${hw.bat_pct != null ? hw.bat_pct : 100}%"></i></div>
+    </div>
+    <div class="card">
+      <div class="k">Voice &amp; Fairy Decisions</div>
+      <div class="v mono">${(d.decisions && d.decisions.waiting != null) ? d.decisions.waiting + ' waiting' : '0 waiting'}</div>
+      <div class="sub">Hands-free STT :10004 + Shim :8195</div>
+    </div>
+  `;
+
+  const llm = d.llm || {};
+  const lh = llm.health || {};
+  const lc = lh.compute || {};
+  const lp = llm.posture || {};
+  const activePosture = (lp.posture || (d.postures && d.postures.active) || 'dual-spirit');
+  const postureList = (d.postures && d.postures.postures) || [];
+  const modelIds = (llm.models || []).map(m => m.id).filter(Boolean);
+  const primaryModel = modelIds.find(id => id.includes('2.5')) || lh.model || modelIds[0] || 'offline';
+  const tps = lc.batch1_decode_tps_p50 ? lc.batch1_decode_tps_p50.toFixed(1) + ' tok/s' : '—';
+  const ttft = lc.batch1_ttft_ms_p50 ? lc.batch1_ttft_ms_p50.toFixed(0) + ' ms TTFT' : '—';
+  const ggufMb = lc.gguf_bytes ? (lc.gguf_bytes / (1024*1024)).toFixed(0) + ' MB GGUF' : '';
+  const postureCards = postureList.map(p => {
+    const isAct = p.id === activePosture;
+    const isBusy = window._switchingPosture === p.id;
+    return `
+      <button class="posture-card ${isAct ? 'active' : ''}" ${window._switchingPosture ? 'disabled' : ''} onclick="applyPosture('${p.id}')">
+        <div class="posture-name">
+          <span>${p.label || p.id}</span>
+          <span class="mono" style="font-size:10px;opacity:${isAct ? '1' : '0.55'}">${isBusy ? 'APPLYING…' : (isAct ? '● ACTIVE' : p.id)}</span>
+        </div>
+        <div class="posture-desc">${p.summary || ''}</div>
+      </button>`;
+  }).join('');
+  document.getElementById('llm-hero').innerHTML = `
+    <div class="card">
+      <div class="row" style="flex-wrap:wrap;align-items:flex-start;">
+        <div>
+          <div class="k">LOCAL MODEL (:10000) · ${lh.engine || 'awzeal-core'} · POSTURE: ${activePosture.toUpperCase()}</div>
+          <div class="v mono" style="font-size:19px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;">
+            <span>${primaryModel}</span>
+            <span class="pill ${llm.ok ? 'ok' : 'err'}">${llm.ok ? '● LOADED' : '○ OFFLINE'}</span>
+            ${lh.vision ? '<span class="pill cyan">Vision</span>' : ''}
+            <span class="pill mono">${tps}</span>
+            <span class="pill mono">${ttft}</span>
+          </div>
+          <div class="sub mono" style="margin-top:5px;">
+            ctx ${lh.n_ctx || '?'} · slots ${lc.slots_active ?? 0}/${lc.slots_total ?? '?'} · ${ggufMb}
+          </div>
+        </div>
+        <div class="wrap">
+          <button class="btn primary" onclick="togglePosturePicker()">⇄ Switch Posture</button>
+          <button class="btn" onclick="triggerAction('awsh')">Open awsh</button>
+        </div>
+      </div>
+      <div class="posture-grid" id="posture-grid" style="${window._postureOpen === false ? 'display:none;' : ''}">
+        ${postureCards}
+      </div>
+    </div>
+  `;
+
+  const ports = (d.mesh && d.mesh.local_ports) || [];
+  document.getElementById('port-cards').innerHTML = ports.map(p => `
+    <div class="card">
+      <div class="row">
+        <div>
+          <div style="font-weight:700">${p.name}</div>
+          <div class="sub mono">127.0.0.1:${p.port}</div>
+        </div>
+        <span class="pill ${p.up ? 'ok' : 'err'}">${p.up ? '● UP' + (p.ms != null ? ' ' + p.ms + 'ms' : '') : '○ DOWN'}</span>
+      </div>
+    </div>
+  `).join('');
+
+  // Pulse
+  const hosts = (d.pulse && d.pulse.hosts) || [];
+  document.getElementById('hdr-pulse-pill').textContent = hosts.length ? `● Pulse (${hosts.length} hosts)` : '○ Pulse offline';
+  document.getElementById('pulse-hosts').innerHTML = hosts.length ? hosts.map(h => {
+    const pct = h.units_total ? Math.round((h.units_active / h.units_total) * 100) : 0;
+    const notable = (h.notable || []).slice(0, 6).map(x => `<div class="mono" style="font-size:11px;color:#FACC15">• ${x}</div>`).join('');
+    return `
+      <div class="card ${h.stale ? 'accent-amber' : 'accent-green'}">
+        <div class="row">
+          <div>
+            <div style="font-size:15px;font-weight:800">${h.host}</div>
+            <div class="sub mono">load ${h.load || '?'} · booted ${h.booted_at || '?'}</div>
+          </div>
+          <span class="pill ${h.stale ? 'warn' : 'ok'}">${h.units_active}/${h.units_total} active · ${h.age_s ?? 0}s ago</span>
+        </div>
+        <div class="bar green"><i style="width:${pct}%"></i></div>
+        ${notable ? '<div style="margin-top:10px">' + notable + '</div>' : '<div class="sub" style="margin-top:8px;color:#4ADE80">All tracked units nominal</div>'}
+      </div>
+    `;
+  }).join('') : '<div class="card">Unable to reach pulse.aitherium.com/status</div>';
+
+  // Full AitherMesh tailnet roster (every enrolled device, live TCP-probed)
+  const tn = d.tailnet || {};
+  const peers = tn.peers || [];
+  const pulseNames = new Set(hosts.map(h => String(h.host || '').toLowerCase()));
+  const rosterHtml = `
+    <div class="card" style="grid-column:1/-1">
+      <div class="row"><div style="font-size:15px;font-weight:800">Tailnet Roster · ${peers.length} enrolled device(s)</div>
+      <span class="pill ${tn.ok ? 'ok' : 'err'}">${tn.ok ? 'tailscale status live' : (tn.error || 'tailscale unavailable')}</span></div>
+      ${peers.map(p => {
+        const open = Object.entries(p.ports || {}).filter(([k, v]) => v).map(([k]) => ':' + k).join(' ');
+        const reach = p.self || p.online || open;
+        const inPulse = pulseNames.has(String(p.host || '').toLowerCase());
+        return `<div class="row" style="padding:7px 0;border-top:1px solid rgba(255,255,255,0.06)">
+          <div><b>${p.host}</b> <span class="sub mono">${p.ip} · ${p.os || '?'}${p.self ? ' · this node' : ''}</span></div>
+          <div><span class="pill ${reach ? 'ok' : 'err'}">${reach ? '● reachable' : '○ unreachable'} ${open}</span>
+          <span class="pill ${inPulse ? 'ok' : 'warn'}">${inPulse ? 'pulse beat' : 'no pulse beat'}</span></div></div>`;
+      }).join('')}
+      <div class="sub" style="margin-top:8px">Devices not listed here (e.g. phones, tablets, Steam Deck, Optiplex) are not enrolled in this tailnet — join them with <span class="mono">tailscale up --login-server https://mesh.aitherium.com</span>.</div>
+    </div>`;
+  document.getElementById('pulse-hosts').innerHTML += rosterHtml;
+
+  // Tunnel & Mesh
+  const rc = (d.mesh && d.mesh.rc_tunnel) || {};
+  document.getElementById('rc-state').textContent = rc.ok ? '● Connected' : (rc.service_state || 'Active');
+  document.getElementById('rc-json').textContent = JSON.stringify(rc.data || rc, null, 2);
+
+  const ts = (d.mesh && d.mesh.tailscale) || {};
+  if (ts.self) {
+    const ip = (ts.self.ips || [])[0] || '';
+    document.getElementById('ts-self-ip').textContent = ip || ts.self.host;
+    document.getElementById('ts-self-sub').textContent = `${ts.self.host} · Online=${ts.self.online}`;
+    document.getElementById('host-badge').textContent = `${hw.host} · ${ip}`;
+    document.getElementById('hdr-mesh-pill').textContent = `● Mesh ${ip}`;
+  }
+  const meshPeers = ts.peers || [];
+  document.getElementById('mesh-peers').innerHTML = meshPeers.map(p => {
+    const probes = (p.probes || []).map(pr =>
+      `<span class="pill ${pr.open ? 'ok' : ''}" style="font-size:10px">:${pr.port} ${pr.open ? pr.ms+'ms' : '—'}</span>`
+    ).join(' ');
+    const badge = p.probes && p.probes.length
+      ? (p.live_reachable ? '<span class="pill ok">● LIVE REACHABLE</span>' : '<span class="pill warn">○ NO OPEN PROBE PORTS</span>')
+      : (p.online_reported ? '<span class="pill cyan">Tailscale Online</span>' : '<span class="pill">Click Live Probe</span>');
+    return `
+      <div class="card">
+        <div class="row">
+          <div>
+            <div style="font-weight:800;font-size:14px">${p.host}</div>
+            <div class="sub mono">${p.ip} · ${p.os} ${p.cur_addr ? '· ' + p.cur_addr : ''}</div>
+          </div>
+          ${badge}
+        </div>
+        ${probes ? '<div class="wrap" style="margin-top:10px">' + probes + '</div>' : ''}
+      </div>
+    `;
+  }).join('');
+
+  // Services
+  document.getElementById('svc-rows').innerHTML = (d.services || []).map(s => {
+    const cls = s.active === 'active' ? 'ok' : (s.active === 'activating' ? 'warn' : 'err');
+    const act = s.can_restart
+      ? `<button class="btn" onclick="restartUnit('${s.unit}')">↻ Restart</button>`
+      : `<span class="sub">guarded / read-only</span>`;
+    return `<tr>
+      <td class="mono">${s.unit}</td>
+      <td>${s.desc}</td>
+      <td><span class="pill ${cls}">${s.active}${s.sub ? ' ('+s.sub+')' : ''}</span></td>
+      <td>${act}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function loadModelLanes() {
+  try {
+    const r = await fetch('/api/model-lane');
+    const d = await r.json();
+    const box = document.getElementById('model-lane-btns');
+    const sub = document.getElementById('model-lane-sub');
+    if (!box || !Array.isArray(d.lanes)) return;
+    const act = d.lanes.find(x => x.active);
+    sub.textContent = act ? ('Active: ' + act.label + ' — ' + act.detail) : ('Active lane: ' + d.active);
+    box.innerHTML = d.lanes.map(l => {
+      const cls = l.active ? 'btn primary' : 'btn';
+      const badge = l.active ? ' ● LIVE' : (l.ready ? '' : (l.downloading ? (' ⏳ ' + l.size_gib + ' GiB…') : ' (not on disk)'));
+      const dis = (!l.ready || l.active) ? 'disabled' : '';
+      return '<button class="' + cls + '" ' + dis + ' onclick="switchModelLane(\'' + l.id + '\')" title="' + l.detail + '">' + l.label + badge + '</button>';
+    }).join(' ');
+  } catch (e) {}
+}
+async function switchModelLane(lane) {
+  const sub = document.getElementById('model-lane-sub');
+  if (sub) sub.textContent = 'Swapping awnix-model.service to ' + lane + '…';
+  await fetch('/api/model-lane', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({lane})});
+  setTimeout(() => { loadModelLanes(); if (typeof refreshAll === 'function') refreshAll(false); }, 1800);
+}
+window.addEventListener('DOMContentLoaded', () => { setTimeout(loadModelLanes, 300); });
+function showToast(msg, cls = '') {
+  let t = document.getElementById('toast');
+  if (!t) {
+    t = document.createElement('div');
+    t.id = 'toast';
+    document.body.appendChild(t);
+  }
+  t.className = 'show ' + cls;
+  t.textContent = msg;
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => { t.className = ''; }, 3600);
+}
+window._postureOpen = true;
+window._switchingPosture = null;
+function togglePosturePicker() {
+  window._postureOpen = !window._postureOpen;
+  const g = document.getElementById('posture-grid');
+  if (g) g.style.display = window._postureOpen ? 'grid' : 'none';
+}
+async function applyPosture(id) {
+  if (window._switchingPosture) return;
+  window._switchingPosture = id;
+  showToast('Applying posture: ' + id + '…');
+  try {
+    const r = await fetch('/api/posture', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({posture: id}),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (r.ok && d.ok) {
+      showToast('Posture active: ' + (d.posture || id), 'ok');
+    } else {
+      showToast('Posture switch failed: ' + (d.error || ('HTTP ' + r.status)), 'err');
+    }
+  } catch (e) {
+    showToast('Posture switch error: ' + e, 'err');
+  } finally {
+    window._switchingPosture = null;
+    refreshAll(false);
+  }
+}
+async function restartUnit(unit) {
+  const r = await fetch('/api/restart-unit', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({unit})});
+  showToast(r.ok ? ('Restarting ' + unit) : ('Failed to restart ' + unit), r.ok ? 'ok' : 'err');
+  setTimeout(() => refreshAll(false), 700);
+}
+async function triggerAction(action) {
+  const r = await fetch('/api/action', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action})});
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || !d.ok) {
+    showToast('Action failed: ' + (d.error || action), 'err');
+  } else {
+    showToast('Launched: ' + action, 'ok');
+  }
+}
+async function consoleLogin() {
+  const code = document.getElementById('console-code').value.trim();
+  const r = await fetch('/console-api/login', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({code})});
+  document.getElementById('console-auth-status').textContent = r.ok ? '● Signed into :9443 Appliance Console' : 'Sign-in failed (HTTP ' + r.status + ')';
+  if (r.ok) loadAppliance();
+}
+async function loadAppliance() {
+  const s = await fetch('/console-api/session');
+  const sj = await s.json().catch(() => ({}));
+  if (s.ok && sj.authenticated) {
+    document.getElementById('console-auth-status').textContent = '● Authenticated on https://127.0.0.1:9443';
+    const [ov, ds, ep, lic] = await Promise.all([
+      fetch('/console-api/appliance/overview').then(r => r.json()).catch(() => ({})),
+      fetch('/console-api/desktop/settings').then(r => r.json()).catch(() => ({})),
+      fetch('/console-api/appliance/endpoints').then(r => r.json()).catch(() => ({})),
+      fetch('/console-api/appliance/license').then(r => r.json()).catch(() => ({})),
+    ]);
+    document.getElementById('ap-overview').textContent = JSON.stringify({overview: ov, desktop: ds}, null, 2);
+    document.getElementById('ap-endpoints').textContent = JSON.stringify({endpoints: ep, license: lic}, null, 2);
+  } else {
+    document.getElementById('console-auth-status').textContent = 'Not signed in — enter code from `sudo awnix console code`';
+  }
+}
+async function consoleAction(name) {
+  const r = await fetch('/console-api/appliance/actions/' + name, {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  const txt = await r.text();
+  document.getElementById('ap-endpoints').textContent = txt;
+}
+
+refreshAll(true);
+setInterval(() => refreshAll(false), 12000);
+</script>
+</body>
+</html>
+"""
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_args) -> None:
+        return
+
+    def _send(self, code: int, body: bytes, ctype: str, extra_headers: Optional[List[Tuple[str, str]]] = None) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _proxy_console(self, method: str) -> None:
+        sub = self.path[len("/console-api"):]
+        url = f"{CONSOLE_BACKEND}/api{sub}"
+        ln = int(self.headers.get("Content-Length") or "0")
+        body = self.rfile.read(ln) if ln > 0 else None
+        hdrs = {
+            "Accept": "application/json",
+            "Origin": CONSOLE_BACKEND,
+        }
+        if self.headers.get("Content-Type"):
+            hdrs["Content-Type"] = self.headers["Content-Type"]
+        if self.headers.get("Cookie"):
+            hdrs["Cookie"] = self.headers["Cookie"]
+        req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=8.0, context=SSL_NO_VERIFY) as r:
+                raw = r.read()
+                extra = []
+                for sc in r.headers.get_all("Set-Cookie") or []:
+                    # Strip Secure flag on loopback http://127.0.0.1:9444 so session cookie persists
+                    extra.append(("Set-Cookie", sc.replace("; Secure", "").replace("; secure", "")))
+                self._send(r.status, raw, r.headers.get("Content-Type") or "application/json", extra)
+        except urllib.error.HTTPError as e:
+            self._send(e.code, e.read(), "application/json")
+        except Exception as exc:
+            self._send(502, json.dumps({"error": str(exc)}).encode("utf-8"), "application/json")
+
+    def do_GET(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/index.html"):
+            self._send(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if path == "/health":
+            self._send(200, b'{"ok":true,"service":"awnix-console-ui"}', "application/json")
+            return
+        if path == "/api/model-lane":
+            try:
+                out = subprocess.check_output(["/usr/bin/python3", str(Path.home() / "awzeal-omni/awzeal_local_lane.py"), "status"], text=True, timeout=4)
+                self._send(200, out.encode("utf-8"), "application/json")
+            except Exception as exc:
+                self._send(500, json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"), "application/json")
+            return
+        if path == "/api/postures":
+            self._send(200, json.dumps(_read_postures()).encode("utf-8"), "application/json")
+            return
+        if path == "/api/snapshot":
+            live_probe = "probe=1" in self.path
+            _, pulse = _http_get_json(PULSE_URL, timeout=3.5)
+            _, decisions = _http_get_json("http://127.0.0.1:47931/decisions", timeout=1.2)
+            snap = {
+                "hardware": _read_hardware(),
+                "llm": _read_local_llm(),
+                "postures": _read_postures(),
+                "pulse": pulse if isinstance(pulse, dict) else {},
+                "tailnet": _read_tailnet_roster(),
+                "decisions": decisions if isinstance(decisions, dict) else {},
+                "mesh": _read_mesh_and_tunnel(live_probe=live_probe),
+                "services": _read_services(),
+            }
+            self._send(200, json.dumps(snap).encode("utf-8"), "application/json")
+            return
+        if path.startswith("/console-api/"):
+            self._proxy_console("GET")
+            return
+        self._send(404, b'{"error":"not found"}', "application/json")
+
+    def do_POST(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path.startswith("/console-api/"):
+            self._proxy_console("POST")
+            return
+        ln = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(min(ln, 8192)) if ln > 0 else b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+        except Exception:
+            data = {}
+
+        if path == "/api/model-lane":
+            lane = str(data.get("lane") or "").strip()
+            try:
+                p_res = subprocess.run(["/usr/bin/python3", str(Path.home() / "awzeal-omni/awzeal_local_lane.py"), "use", lane], capture_output=True, text=True, timeout=8)
+                code = 200 if p_res.returncode == 0 else 409
+                body = (p_res.stdout or json.dumps({"ok": False, "error": p_res.stderr})).encode("utf-8")
+                self._send(code, body, "application/json")
+            except Exception as exc:
+                self._send(500, json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"), "application/json")
+            return
+
+        if path == "/api/restart-unit":
+            unit = str(data.get("unit") or "")
+            if unit not in SAFE_RESTART_UNITS:
+                self._send(403, b'{"ok":false,"error":"unit is read-only / guarded"}', "application/json")
+                return
+            subprocess.Popen(["systemctl", "--user", "restart", unit], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._send(200, b'{"ok":true}', "application/json")
+            return
+
+        if path == "/api/posture":
+            name = str(data.get("posture") or "").strip()
+            if not name or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-_" for c in name):
+                self._send(400, b'{"ok":false,"error":"invalid posture name"}', "application/json")
+                return
+            try:
+                p_res = subprocess.run(
+                    ["awnix-posture", "apply", name, "--json"],
+                    capture_output=True, text=True, timeout=25, env=_hypr_env(),
+                )
+                if p_res.returncode == 0:
+                    try:
+                        payload = json.loads(p_res.stdout.strip() or "{}")
+                        if isinstance(payload, dict):
+                            payload.setdefault("ok", True)
+                            payload.setdefault("posture", name)
+                        else:
+                            payload = {"ok": True, "posture": name}
+                    except Exception:
+                        payload = {"ok": True, "posture": name, "raw": p_res.stdout.strip()[:240]}
+                    self._send(200, json.dumps(payload).encode("utf-8"), "application/json")
+                else:
+                    err = (p_res.stderr or p_res.stdout or f"exit {p_res.returncode}").strip()[:240]
+                    self._send(409, json.dumps({"ok": False, "error": err}).encode("utf-8"), "application/json")
+            except Exception as exc:
+                self._send(500, json.dumps({"ok": False, "error": str(exc)[:200]}).encode("utf-8"), "application/json")
+            return
+
+        if path == "/api/action":
+            act = str(data.get("action") or "")
+            local_bin = str(Path.home() / ".local/bin")
+            cmd_map = {
+                "draw-type": f"{local_bin}/awnix-draw-type",
+                "voice": f"{local_bin}/awnix-voice toggle",
+                "chat": "chromium-browser --app=https://app.aitherium.com/workspace/chats",
+                "files": f"{local_bin}/awnix-strata-files",
+                "media-director": f"{local_bin}/awnix-media-director",
+                "decisions": "chromium-browser --app=https://app.aitherium.com/decide",
+                "radial": f'sh -c \'printf "toggle\\n" | socat -T 0.1 - "UNIX-CONNECT:${{XDG_RUNTIME_DIR:-/tmp}}/awnix-radial.sock" >/dev/null 2>&1 || "{local_bin}/awnix-radial"\'',
+                "stage": f"{local_bin}/awnix-stage",
+                "shell-toggle": f"{local_bin}/awnix-shell-mode toggle",
+                "power": f"{local_bin}/awnix-power settings",
+                "posture": "awnix-posture pick",
+                "awsh": "foot --app-id=awnix-awsh --title=awsh -e awsh",
+                "voice-remote-qr": "foot --app-id=awnix-float --title=awnix-voice-phone -e awnix-desktop-run 'awnix-voice-remote --qr; echo; read -r -p \"Press Enter to close \" _'",
+            }
+            cmd = cmd_map.get(act)
+            if cmd:
+                env = _hypr_env()
+                if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+                    self._send(503, b'{"ok":false,"error":"Hyprland session not detected"}', "application/json")
+                    return
+                res = subprocess.run(["hyprctl", "dispatch", "exec", cmd], capture_output=True, text=True, timeout=4, env=env)
+                if res.returncode == 0:
+                    self._send(200, b'{"ok":true}', "application/json")
+                else:
+                    err = (res.stderr or res.stdout or f"hyprctl exit {res.returncode}").strip()[:200]
+                    self._send(500, json.dumps({"ok": False, "error": err}).encode("utf-8"), "application/json")
+                return
+            self._send(400, b'{"ok":false,"error":"unknown action"}', "application/json")
+            return
+
+        self._send(404, b'{"error":"not found"}', "application/json")
+
+
+def main() -> int:
+    ThreadingHTTPServer.allow_reuse_address = True
+    srv = ThreadingHTTPServer((HOST, PORT), _Handler)
+    print(f"[awnix-console-ui] serving AitherOS Control Center on http://{HOST}:{PORT}", flush=True)
+    srv.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

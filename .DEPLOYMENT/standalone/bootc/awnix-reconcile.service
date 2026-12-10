@@ -1,0 +1,21 @@
+# awnix-reconcile.service -- Day 2: pull the workspace's desired state and apply it.
+#
+# `awnix enroll reconcile` applies a CLOSED schema (lane, awsettings keys, a STAGED bootc
+# image), health-checks it, and restores config when the check fails. It also finishes the
+# enrollment of a box that is linked but never enrolled (it was offline at first boot).
+# Exit 2 = offline / could not judge: local state is kept and the timer tries again.
+[Unit]
+Description=Workspace desired-state reconcile (awnix enroll reconcile)
+Documentation=man:awnix-enroll(8)
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/usr/libexec/awnix/awnix-enroll
+ConditionPathExists=|/etc/awnix/workspace.json
+ConditionPathExists=|/etc/awnix/link.token
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/awnix/awnix-enroll reconcile --quiet --auto
+SuccessExitStatus=2 3
+TimeoutStartSec=1900
+PrivateTmp=yes

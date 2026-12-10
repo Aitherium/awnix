@@ -268,14 +268,9 @@ START=$(date +%s)
 # The failure is expensive rather than loud: it arrives four minutes in, after the
 # 20-minute layer build has already succeeded, and it names a hostname owned by
 # somebody else.
-APPARMOR_OPT=()
-if [ -d /sys/kernel/security/apparmor ]; then
-  APPARMOR_OPT=(--security-opt apparmor=unconfined)
-fi
 podman run --rm --privileged \
   --network=host \
   --security-opt label=type:unconfined_t \
-  "${APPARMOR_OPT[@]}" \
   -v /var/lib/containers/storage:/var/lib/containers/storage \
   -v "$OUT":/output \
   "${CFG_MOUNT[@]}" \

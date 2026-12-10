@@ -1,0 +1,14 @@
+[Unit]
+Description=AitherOS llama.cpp RPC backend (multi-node DeepSeek pooling on :50054)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=LD_LIBRARY_PATH=/opt/bonsai/cuda:/usr/local/cuda/lib64:/usr/lib64
+ExecStart=/bin/sh -c 'if [ -x /opt/bonsai/cuda/ggml-rpc-server ] && [ -e /dev/nvidiactl ]; then export LD_LIBRARY_PATH=/opt/bonsai/cuda${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}; exec /opt/bonsai/cuda/ggml-rpc-server -H 0.0.0.0 -p 50054 -t 16; fi; bin=$(find /opt/bonsai/bin -name ggml-rpc-server -type f | head -1); dir=$(dirname "$bin"); export LD_LIBRARY_PATH="$dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; exec "$bin" -H 0.0.0.0 -p 50054 -t 16'
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

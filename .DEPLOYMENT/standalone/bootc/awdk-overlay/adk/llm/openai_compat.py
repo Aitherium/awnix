@@ -1,0 +1,837 @@
+"""OpenAI-compatible LLM provider — works with OpenAI, vLLM, LM Studio, llama.cpp, Groq, Together."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+from typing import AsyncIterator
+
+import httpx
+
+from adk._tls import ssl_context
+
+logger = logging.getLogger("adk.llm.openai")
+
+
+def _scheduler_metadata(base_url: str, extra: object = None) -> dict | None:
+    """Routing hints for AitherOS MicroScheduler, or None for any other server.
+
+    ``ADK_SCHEDULER_METADATA`` is a JSON object (e.g. ``{"priority": "user", "source":
+    "desk:awsh"}``) merged with a caller's ``metadata=`` kwarg. Only sent when the target is
+    the scheduler (``:8150`` / ``microscheduler`` in the URL): a cloud OpenAI-compatible API
+    may reject an unknown ``metadata`` field. Why: the awsh daemon's calls carried no
+    priority, so the scheduler read the owner's own chat as AGENT background work and
+    queued it behind agents (2026-10-30: "hey" took 174-241 s; the scheduler answers a
+    user-priority "hi" in 0.7 s).
+    """
+    url = (base_url or "").lower()
+    if ":8150" not in url and "microscheduler" not in url:
+        return None
+    md: dict = {}
+    raw = os.environ.get("ADK_SCHEDULER_METADATA", "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            logger.warning("ADK_SCHEDULER_METADATA is not JSON; ignored")
+        else:
+            if isinstance(parsed, dict):
+                md.update(parsed)
+            else:
+                logger.warning("ADK_SCHEDULER_METADATA is not a JSON object; ignored")
+    if isinstance(extra, dict):
+        md.update(extra)
+    return md or None
+
+
+def _chat_template_kwargs() -> dict | None:
+    """Optional server-side chat-template kwargs (vLLM), e.g. disabling Qwen3
+    thinking mode: set ADK_CHAT_TEMPLATE_KWARGS='{"enable_thinking": false}'.
+    Without this, thinking-tuned models can burn the whole max_tokens budget on
+    reasoning and return an EMPTY content string."""
+    raw = os.getenv("ADK_CHAT_TEMPLATE_KWARGS", "").strip()
+    if not raw:
+        return None
+    try:
+        val = json.loads(raw)
+        return val if isinstance(val, dict) else None
+    except Exception:  # noqa: BLE001
+        logger.warning("ADK_CHAT_TEMPLATE_KWARGS is not valid JSON; ignoring")
+        return None
+
+_MAX_RETRIES = 3
+
+
+def _retry_budget() -> tuple[int, float]:
+    """(attempts, floor seconds) read at CALL time so a run can be told to WAIT for a
+    busy lane instead of dying. Measured 2026-09-21: a 27B lane with two slots held by
+    other callers answers 502 for 20-60 s at a time, and 3 attempts at 2 s / 4 s turned an
+    11-instance benchmark into UNJUDGED rows. ``ADK_LLM_MAX_RETRIES`` (default 3) and
+    ``ADK_LLM_RETRY_WAIT_S`` (default 0 = exponential 2^n capped at 30 s) size the wait;
+    a Retry-After header still wins. Both are clamped so a typo cannot hang a run."""
+    try:
+        attempts = int(os.environ.get("ADK_LLM_MAX_RETRIES", "") or _MAX_RETRIES)
+    except ValueError:
+        attempts = _MAX_RETRIES
+    try:
+        floor = float(os.environ.get("ADK_LLM_RETRY_WAIT_S", "") or 0)
+    except ValueError:
+        floor = 0.0
+    return max(1, min(attempts, 30)), max(0.0, min(floor, 120.0))
+
+
+# Transient statuses worth retrying: rate limit (429), Anthropic "overloaded"
+# (529), and gateway/server blips (500/502/503/504, 408). A single upstream
+# hiccup shouldn't kill a whole research run.
+_RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504, 529})
+
+# A context overflow is DETERMINISTIC: the same request will overflow the same slot
+# on every retry. Measured 2026-09-21 (Bonsai 2 on a 16,384 slot behind the fleet
+# scheduler): llama.cpp answered 400 "request (17415 tokens) exceeds the available
+# context size (16384 tokens)", the scheduler relayed it as a 502, and the client
+# retried it twelve times at 20-30 s -- eight minutes per instance spent re-sending
+# a prompt that could not fit, then a dead instance. The BODY names the class.
+_OVERFLOW_MARKERS = (
+    "exceeds the available context size",
+    "exceeds context limit",
+    "maximum context length",
+    "context_length_exceeded",
+    "exceed_context",
+    "context window",
+)
+_OVERFLOW_TOKENS = re.compile(
+    r"request \((\d+) tokens\)|Prompt \((\d+) tokens\)|(\d+) tokens\b.*?exceeds",
+    re.I,
+)
+_OVERFLOW_LIMIT = re.compile(
+    r"context size \((\d+) tokens\)|maximum context length is (\d+)|context limit \((\d+)\)",
+    re.I,
+)
+
+
+class ContextOverflowError(httpx.HTTPStatusError):
+    """The provider refused the request because the PROMPT does not fit the slot.
+    Subclasses ``HTTPStatusError`` so existing handlers keep working; carries what the
+    body said so the loop can size its compaction instead of guessing."""
+
+    def __init__(self, message: str, *, request, response,
+                 requested_tokens: int = 0, limit_tokens: int = 0):
+        super().__init__(message, request=request, response=response)
+        self.requested_tokens = requested_tokens
+        self.limit_tokens = limit_tokens
+
+
+#: The local model server the kit's own ``local`` backend preset dials.
+LOCAL_MODEL_URL = "https://127.0.0.1:8150/v1"
+
+
+def backend_unreachable_message(endpoint: str) -> str:
+    """One line: the endpoint that did not answer and how to point at the local one."""
+    base = str(endpoint or "").split("/chat/completions")[0].rstrip("/")
+    if base == LOCAL_MODEL_URL:
+        return (f"Model backend unreachable: nothing answered at {base}. Start the local "
+                "model server, or choose another backend: adk backend guide")
+    return (f"Model backend unreachable: nothing answered at {base}. Start that server, "
+            f"or point at the local model server: adk backend set vllm --base-url "
+            f"{LOCAL_MODEL_URL} (or set AITHER_LLM_BACKEND=vllm "
+            f"AITHER_LLM_BASE_URL={LOCAL_MODEL_URL})")
+
+
+class LLMBackendUnreachable(httpx.ConnectError):
+    """Nothing is listening at the configured model endpoint.
+
+    Subclasses ``httpx.ConnectError`` so every existing handler and the retry
+    ladder keep working; ``str(exc)`` is the one-line message a CLI prints
+    instead of a transport traceback, and ``endpoint`` is the URL that was tried.
+    """
+
+    def __init__(self, endpoint: str, *, request=None):
+        super().__init__(backend_unreachable_message(endpoint), request=request)
+        self.endpoint = str(endpoint or "")
+
+
+def _overflow_from_body(body: str) -> tuple[bool, int, int]:
+    """(is_overflow, requested_tokens, limit_tokens) from a provider/gateway body."""
+    low = (body or "").lower()
+    if not any(m in low for m in _OVERFLOW_MARKERS):
+        return False, 0, 0
+    req = 0
+    m = _OVERFLOW_TOKENS.search(body or "")
+    if m:
+        req = int(next(g for g in m.groups() if g))
+    lim = 0
+    m = _OVERFLOW_LIMIT.search(body or "")
+    if m:
+        lim = int(next(g for g in m.groups() if g))
+    return True, req, lim
+
+
+def _body_of(resp: "httpx.Response") -> str:
+    try:
+        return (resp.text or "").strip()
+    except Exception:  # noqa: BLE001 - a body we cannot read is an empty body
+        return ""
+
+
+def request_shape(payload: dict) -> list[dict]:
+    """The REDACTED shape of a chat payload: per message its role, content length,
+    reasoning_content length, tool-call count and tool_call_id -- never the text.
+    This is what a provider's refusal is about (\"reasoning_content must be passed
+    back\" names a message, not a word), and it can be written to disk safely."""
+    out: list[dict] = []
+    for m in payload.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        out.append({
+            "role": m.get("role"),
+            "content_len": len(c) if isinstance(c, str) else (len(c) if isinstance(c, list) else 0),
+            "reasoning_len": len(m.get("reasoning_content") or ""),
+            "tool_calls": len(m.get("tool_calls") or []),
+            "tool_call_id": m.get("tool_call_id") or "",
+        })
+    return out
+
+
+def dump_refusal(payload: dict, resp: "httpx.Response") -> "str | None":
+    """With ``ADK_LLM_DUMP_DIR`` set, write ``{status, body[:2000], model, shape}`` for a
+    4xx/5xx so a refusal twenty minutes into a run can be read instead of guessed at.
+    Returns the path written, or None. Never raises; never writes message text."""
+    d = os.environ.get("ADK_LLM_DUMP_DIR", "").strip()
+    if not d:
+        return None
+    try:
+        import pathlib as _pathlib
+        import time as _t
+        _pathlib.Path(d).mkdir(parents=True, exist_ok=True)
+        path = _pathlib.Path(d) / f"refusal-{_t.strftime('%Y%m%d-%H%M%S')}-{resp.status_code}.json"
+        body = ""
+        try:
+            body = (resp.text or "")[:2000]
+        except Exception:  # noqa: BLE001 - a body we cannot read is an empty body
+            body = ""
+        path.write_text(json.dumps({
+            "status": resp.status_code, "body": body,
+            "model": payload.get("model"), "tools": len(payload.get("tools") or []),
+            "shape": request_shape(payload),
+        }, indent=1), encoding="utf-8")
+        return str(path)
+    except Exception:  # noqa: BLE001 - diagnostics must never mask the real error
+        return None
+
+
+def _ensure_ok(resp: "httpx.Response") -> None:
+    """Raise on a 4xx/5xx, but INCLUDE the provider's response body in the message.
+
+    ``resp.raise_for_status()`` discards the body, so an OpenAI-compatible 400
+    ("This model's maximum context length is …", "Invalid 'messages': …") becomes
+    an opaque ``Client error '400 Bad Request'`` with no cause. We re-raise the
+    same ``httpx.HTTPStatusError`` type (so existing ``except`` blocks keep
+    working) enriched with what the provider actually said.
+    """
+    if resp.status_code < 400:
+        return
+    body = ""
+    try:
+        body = (resp.text or "").strip()
+    except Exception:  # noqa: BLE001 - never let error-reporting mask the real error
+        body = ""
+    msg = f"{resp.status_code} {resp.reason_phrase} for {resp.request.url}"
+    if body:
+        msg += f"\nProvider response: {body[:1200]}"
+    overflow, req_tokens, lim_tokens = _overflow_from_body(body)
+    if overflow:
+        raise ContextOverflowError(msg, request=resp.request, response=resp,
+                                   requested_tokens=req_tokens, limit_tokens=lim_tokens)
+    raise httpx.HTTPStatusError(msg, request=resp.request, response=resp)
+
+
+def _demote_nonleading_system(dicts: list[dict]) -> list[dict]:
+    """Normalize leading/non-leading ``system`` messages via :func:`normalize_system_messages`."""
+    return normalize_system_messages(dicts)
+
+from .base import (
+    BatchRequest,
+    LLMProvider,
+    LLMResponse,
+    Message,
+    ProviderCapabilities,
+    StreamChunk,
+    ToolCall,
+    _timer,
+    has_text_tool_call,
+    messages_to_dicts,
+    normalize_system_messages,
+)
+
+
+def _content_or_reasoning(msg: dict) -> str:
+    """Message text, falling back to the reasoning channel when ``content`` is empty.
+
+    A thinking-tuned model can spend its entire ``max_tokens`` budget inside the
+    reasoning channel and return ``content: null`` with the text in ``reasoning``
+    (renamed from ``reasoning_content`` in vLLM >= 0.8 — both are checked).
+    Measured live 2026-07-26 against qwen3.6-27B-NVFP4 on a DGX Spark: a
+    ``max_tokens=200`` request came back with ``completion_tokens=200``,
+    ``finish_reason="length"`` and ``content=None``.
+
+    Returning "" in that case is a SILENT NO-OP — the caller sees a successful
+    200 with an empty answer and nothing to trace. Preferring the reasoning text
+    over nothing keeps the failure visible and the answer usable. Callers that
+    need the two separated should read ``msg`` directly.
+
+    The durable server-side fix is ``chat_template_kwargs={"enable_thinking":
+    false}`` (see ``_chat_template_kwargs`` / ``ctk_by_model``); this is the
+    fail-safe for every backend that is not configured that way.
+    """
+    content = (msg.get("content") or "").strip()
+    if content:
+        return msg.get("content") or ""
+    return (msg.get("reasoning_content") or msg.get("reasoning") or "") or ""
+
+
+def _read_cached_tokens(usage: dict) -> int:
+    """Pull the cached-prompt-token count out of an OpenAI-compatible usage block.
+
+    OpenAI nests it as ``prompt_tokens_details.cached_tokens``; DeepSeek reports
+    ``prompt_cache_hit_tokens`` at the top level. Both are automatic server-side
+    caches — we don't request them, we just surface the savings to the meter.
+    """
+    details = usage.get("prompt_tokens_details") or {}
+    return int(
+        details.get("cached_tokens", 0)
+        or usage.get("prompt_cache_hit_tokens", 0)
+        or 0
+    )
+
+
+_DEFAULT_TIMEOUT_S = 120.0
+
+
+def _resolve_timeout(timeout: float | None) -> float:
+    """An explicit timeout wins; else ``AITHER_LLM_TIMEOUT`` (seconds); else 120 s.
+
+    A server whose model lane is contended (a GPU job holding the card) needs a
+    longer read timeout than an interactive client, and must get it from its unit
+    file rather than from a code patch.
+    """
+    if timeout is not None:
+        return float(timeout)
+    raw = os.environ.get("AITHER_LLM_TIMEOUT", "").strip()
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError:
+            logger.warning("AITHER_LLM_TIMEOUT=%r is not a number; using %.0f s",
+                           raw, _DEFAULT_TIMEOUT_S)
+        else:
+            if value > 0:
+                return value
+            logger.warning("AITHER_LLM_TIMEOUT=%r must be positive; using %.0f s",
+                           raw, _DEFAULT_TIMEOUT_S)
+    return _DEFAULT_TIMEOUT_S
+
+
+class OpenAIProvider(LLMProvider):
+    """OpenAI-compatible API client. Works with any endpoint that speaks the OpenAI format."""
+
+    def __init__(
+        self,
+        base_url: str = "https://api.openai.com/v1",
+        api_key: str = "",
+        default_model: str = "gpt-4o-mini",
+        timeout: float | None = None,
+        ctk_by_model: dict[str, dict] | None = None,
+        verify: "bool | str | None" = None,
+    ):
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.default_model = default_model
+        self._timeout = _resolve_timeout(timeout)
+        # TLS verify= for the httpx client. None -> httpx default (system trust),
+        # correct for public providers (openai.com/together/groq). For a self-hosted
+        # endpoint served over https with the internal AitherNet CA (e.g. Genesis on
+        # :8001), the caller passes tls_verify() so the internal cert is trusted.
+        # Harmless on plain-http localhost endpoints (httpx ignores verify for http).
+        self._verify = verify
+        # Per-model chat_template_kwargs: keys are case-insensitive substrings of
+        # a model id (e.g. "qwen" -> {"enable_thinking": False}). Resolved per
+        # call so a qwen reasoning model and a gemma vision model on the SAME
+        # provider (the gateway serves both) get different template args, instead
+        # of one global ADK_CHAT_TEMPLATE_KWARGS env applied to every request.
+        self._ctk_by_model = {k.lower(): v for k, v in (ctk_by_model or {}).items()}
+
+    def _resolve_ctk(self, model: str | None) -> dict | None:
+        """chat_template_kwargs for this model: the per-model map wins, else the
+        global ADK_CHAT_TEMPLATE_KWARGS env (back-compat)."""
+        if self._ctk_by_model and model:
+            ml = model.lower()
+            for key, ctk in self._ctk_by_model.items():
+                if key in ml:
+                    return ctk
+        return _chat_template_kwargs()
+
+    def _headers(self) -> dict[str, str]:
+        h: dict[str, str] = {"Content-Type": "application/json"}
+        if self.api_key:
+            h["Authorization"] = f"Bearer {self.api_key}"
+            # Aitherium identity keys (aither_...) also send X-API-Key, matching
+            # the gateway/MCP auth contract (adk/mcp.py MCPAuth.headers). Tenant
+            # scoping is enforced server-side from the key (HMAC), not a client
+            # header. Non-aither keys (openai/deepseek) are unaffected.
+            if self.api_key.startswith("aither_"):
+                h["X-API-Key"] = self.api_key
+        return h
+
+    def _client(self) -> httpx.AsyncClient:
+        kw: dict = {"timeout": self._timeout, "headers": self._headers()}
+        kw["verify"] = ssl_context(True if self._verify is None else self._verify)
+        return httpx.AsyncClient(**kw)
+
+    def capabilities(self) -> ProviderCapabilities:
+        # OpenAI/DeepSeek/Together cache stable prefixes automatically (no request
+        # flag); local OpenAI-compatible engines (vLLM/LM Studio) just report 0.
+        # Batch API is supported (cloud providers); local engines gracefully fall back.
+        return ProviderCapabilities(prompt_cache="automatic", batch=True)
+
+    async def chat(
+        self,
+        messages: list[Message],
+        model: str | None = None,
+        temperature: float = 0.7,
+        max_tokens: int = 4096,
+        tools: list[dict] | None = None,
+        tool_choice: str | dict | None = None,
+        top_p: float | None = None,
+        repetition_penalty: float | None = None,
+        cache: bool = False,
+        **kwargs,
+    ) -> LLMResponse:
+        # `cache` is a no-op on the request for this family (prompt caching is
+        # automatic server-side); we still surface cache reads in the response.
+        model = model or self.default_model
+        payload: dict = {
+            "model": model,
+            "messages": _demote_nonleading_system(messages_to_dicts(messages)),
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if tools:
+            payload["tools"] = tools
+        if tool_choice is not None and tools:
+            payload["tool_choice"] = tool_choice
+        if top_p is not None:
+            payload["top_p"] = top_p
+        if repetition_penalty is not None:
+            # OpenAI uses frequency_penalty; vLLM accepts repetition_penalty
+            payload["frequency_penalty"] = repetition_penalty - 1.0  # normalize: 1.3 -> 0.3
+        _ctk = self._resolve_ctk(model)
+        if _ctk:
+            payload["chat_template_kwargs"] = _ctk
+        _md = _scheduler_metadata(self.base_url, kwargs.get("metadata"))
+        if _md:
+            payload["metadata"] = _md
+
+        start = _timer()
+        async with self._client() as client:
+            resp = await self._post_with_retry(
+                client, f"{self.base_url}/chat/completions", payload
+            )
+            data = resp.json()
+
+        latency = _timer() - start
+        choice = data.get("choices", [{}])[0]
+        msg = choice.get("message", {})
+        usage = data.get("usage", {})
+
+        tool_calls = []
+        for tc in msg.get("tool_calls", []):
+            fn = tc.get("function", {})
+            args = fn.get("arguments", "{}")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    logger.warning("tool %s: arguments are not JSON: %r",
+                                   fn.get("name", ""), args[:400])
+                    args = {}
+            tool_calls.append(ToolCall(
+                id=tc.get("id", ""),
+                name=fn.get("name", ""),
+                arguments=args,
+            ))
+
+        reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "") or ""
+        if tool_calls:
+            # A tool round: content is legitimately empty and the reasoning must
+            # travel back on the assistant turn as reasoning_content (DeepSeek
+            # v4-pro refuses the next round without it, 2026-09-21). Promoting it
+            # into content here would send it back in the wrong field.
+            content = msg.get("content") or ""
+        else:
+            content = _content_or_reasoning(msg)
+
+        # Hermes XML fallback: if model emitted <tool_call> tags in content
+        # but no structured tool_calls, parse them from text (a closing tag
+        # alone counts: small models lose the opener, see base.py)
+        if not tool_calls and has_text_tool_call(content):
+            from .base import extract_tool_calls_from_text
+            fallback_calls, content = extract_tool_calls_from_text(content)
+            if fallback_calls:
+                tool_calls = fallback_calls
+        # A small model that writes the call as the WHOLE reply, bare JSON, no tags
+        # (Bonsai-1.7B, base.whole_reply_tool_call): a call, not text for the user.
+        if not tool_calls and tools and content:
+            from .base import offered_tool_names, whole_reply_tool_call
+            whole = whole_reply_tool_call(content, offered_tool_names(tools))
+            if whole is not None:
+                tool_calls, content = [whole], ""
+
+        cache_read = _read_cached_tokens(usage)
+        return LLMResponse(
+            content=content,
+            model=data.get("model", model),
+            tokens_used=usage.get("total_tokens", 0),
+            prompt_tokens=usage.get("prompt_tokens", 0),
+            completion_tokens=usage.get("completion_tokens", 0),
+            latency_ms=latency,
+            tool_calls=tool_calls,
+            cache_status="hit" if cache_read else "",
+            cache_read_tokens=cache_read,
+            finish_reason=choice.get("finish_reason", "stop"),
+            reasoning=reasoning,
+        )
+
+    async def chat_stream(
+        self,
+        messages: list[Message],
+        model: str | None = None,
+        temperature: float = 0.7,
+        max_tokens: int = 4096,
+        tools: list[dict] | None = None,
+        tool_choice: str | dict | None = None,
+        top_p: float | None = None,
+        repetition_penalty: float | None = None,
+        **kwargs,
+    ) -> AsyncIterator[StreamChunk]:
+        model = model or self.default_model
+        payload: dict = {
+            "model": model,
+            "messages": _demote_nonleading_system(messages_to_dicts(messages)),
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+        if tools:
+            payload["tools"] = tools
+        if tool_choice is not None and tools:
+            payload["tool_choice"] = tool_choice
+        if top_p is not None:
+            payload["top_p"] = top_p
+        if repetition_penalty is not None:
+            payload["frequency_penalty"] = repetition_penalty - 1.0
+        _ctk = self._resolve_ctk(model)
+        if _ctk:
+            payload["chat_template_kwargs"] = _ctk
+        _md = _scheduler_metadata(self.base_url, kwargs.get("metadata"))
+        if _md:
+            payload["metadata"] = _md
+
+        async with self._client() as client:
+            async with client.stream(
+                "POST", f"{self.base_url}/chat/completions", json=payload
+            ) as resp:
+                if resp.status_code >= 400:
+                    await resp.aread()  # body isn't loaded in stream mode until read
+                    _ensure_ok(resp)
+                # Streaming counterpart of _content_or_reasoning: a thinking model
+                # can emit only reasoning deltas and never a single content token,
+                # which streams as a perfectly successful EMPTY answer. Buffer the
+                # reasoning and flush it as content iff the stream ends having
+                # produced no content at all.
+                saw_content = False
+                reasoning_buf: list[str] = []
+                async for line in resp.aiter_lines():
+                    line = line.strip()
+                    if not line or not line.startswith("data: "):
+                        continue
+                    data_str = line[6:]
+                    if data_str == "[DONE]":
+                        if not saw_content and reasoning_buf:
+                            yield StreamChunk(
+                                content="".join(reasoning_buf), model=model
+                            )
+                        yield StreamChunk(done=True, model=model)
+                        return
+                    data = json.loads(data_str)
+                    # Some AitherOS backends (MicroScheduler's /v1 facade, Genesis)
+                    # answer stream=true with AitherOS-typed SSE events
+                    # ({"type": "token", "t": ...}) instead of OpenAI chunks
+                    # ({"choices": [{"delta": ...}]}). Parsing only the OpenAI
+                    # shape turns such a stream into a perfectly silent EMPTY
+                    # answer — zero chunks, no error, every probe green. Accept
+                    # both dialects; "thinking"/other typed events are skipped.
+                    if "choices" not in data and "type" in data:
+                        ev = data.get("type")
+                        if ev == "token":
+                            t = data.get("t") or data.get("text") or ""
+                            if t:
+                                saw_content = True
+                                yield StreamChunk(content=t, model=data.get("model", model))
+                        elif ev == "answer" and not saw_content:
+                            ans = data.get("answer") or ""
+                            if ans:
+                                saw_content = True
+                                yield StreamChunk(content=ans, model=data.get("model", model))
+                        elif ev == "complete":
+                            yield StreamChunk(done=True, model=data.get("model", model))
+                            return
+                        elif ev == "error":
+                            raise RuntimeError(
+                                f"provider stream error: {data.get('error') or data}"
+                            )
+                        continue
+                    choice = data.get("choices", [{}])[0]
+                    delta = choice.get("delta", {})
+                    chunk_content = delta.get("content", "") or ""
+                    if chunk_content:
+                        saw_content = True
+                    else:
+                        _r = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                        if _r:
+                            reasoning_buf.append(_r)
+                    _finished = choice.get("finish_reason") is not None
+                    # Flush the rescue BEFORE the terminal chunk so consumers that
+                    # stop reading at done=True still receive the text.
+                    if _finished and not saw_content and reasoning_buf:
+                        yield StreamChunk(
+                            content="".join(reasoning_buf),
+                            model=data.get("model", model),
+                        )
+                        reasoning_buf.clear()
+                    yield StreamChunk(
+                        content=chunk_content,
+                        done=_finished,
+                        model=data.get("model", model),
+                    )
+
+    async def _post_with_retry(
+        self, client: httpx.AsyncClient, url: str, payload: dict
+    ) -> httpx.Response:
+        """POST with retry on transient errors (429 + 5xx). Honors Retry-After,
+        else exponential backoff. Surfaces the provider body on the final failure.
+        """
+        resp = None
+        max_retries, floor = _retry_budget()
+        for attempt in range(1, max_retries + 1):
+            try:
+                resp = await client.post(url, json=payload)
+            except httpx.TransportError as exc:
+                # A refused/reset/timed-out connection is the SAME transient as a 502
+                # (measured 2026-09-21: a scheduler restart mid-run answered
+                # "All connection attempts failed" and, unretried, killed the instance).
+                if attempt == max_retries:
+                    if isinstance(exc, httpx.ConnectError):
+                        # Refused on every attempt: name the endpoint and the remedy
+                        # (measured 2026-11-12: a default run ended in a bare
+                        # "httpx.ConnectError: All connection attempts failed").
+                        raise LLMBackendUnreachable(
+                            url, request=getattr(exc, "_request", None)) from exc
+                    raise
+                wait = min(max(floor, min(2 ** attempt, 30)), 120)
+                logger.warning(
+                    "Transient %s from %s — retrying in %ds (%d/%d)...",
+                    type(exc).__name__, url, wait, attempt, max_retries,
+                )
+                await asyncio.sleep(wait)
+                continue
+            if resp.status_code not in _RETRYABLE_STATUS:
+                if resp.status_code >= 400:
+                    dump_refusal(payload, resp)
+                _ensure_ok(resp)   # 2xx returns; non-retryable 4xx raises with body
+                return resp
+            if _overflow_from_body(_body_of(resp))[0]:
+                _ensure_ok(resp)   # deterministic: a 5xx wrapping an overflow is not transient
+                return resp
+            if attempt == max_retries:
+                break  # exhausted — fall through and raise with body
+            retry_after = resp.headers.get("retry-after", "")
+            try:
+                wait = int(retry_after) if retry_after else max(floor, min(2 ** attempt, 30))
+            except (ValueError, TypeError):
+                wait = max(floor, min(2 ** attempt, 30))
+            wait = min(wait, 120)  # cap at 2 minutes
+            logger.warning(
+                "Transient %s from %s — retrying in %ds (%d/%d)...",
+                resp.status_code, url, wait, attempt, max_retries,
+            )
+            await asyncio.sleep(wait)
+        if resp is not None and resp.status_code >= 400:
+            dump_refusal(payload, resp)
+        _ensure_ok(resp)   # all retries exhausted — raise with the provider's body
+        return resp
+
+    async def list_models(self) -> list[str]:
+        async with self._client() as client:
+            try:
+                resp = await client.get(f"{self.base_url}/models")
+                resp.raise_for_status()
+                data = resp.json()
+            except (httpx.HTTPStatusError, json.JSONDecodeError):
+                return []
+        return [m["id"] for m in data.get("data", [])]
+
+    async def health_check(self) -> bool:
+        """Fast connectivity check — uses a 5s timeout instead of the default 120s."""
+        try:
+            kw: dict = {"timeout": 5.0, "headers": self._headers()}
+            kw["verify"] = ssl_context(True if self._verify is None else self._verify)
+            async with httpx.AsyncClient(**kw) as client:
+                resp = await client.get(f"{self.base_url}/models")
+                return resp.status_code == 200
+        except Exception:
+            return False
+
+    async def submit_batch(self, requests: list[BatchRequest]) -> str:
+        """Submit a batch of requests to OpenAI /v1/batches API.
+
+        Local OpenAI-compatible engines (vLLM, LM Studio) don't have /v1/batches
+        endpoint — they raise NotImplementedError on 404, allowing batch_runner
+        to fall back to concurrent chat().
+        """
+        # Build JSONL payload: one request per line
+        lines = []
+        for req in requests:
+            request_obj = {
+                "custom_id": req.custom_id,
+                "method": "POST",
+                "url": "/v1/chat/completions",
+                "body": {
+                    "model": req.model or self.default_model,
+                    "messages": _demote_nonleading_system(messages_to_dicts(req.messages)),
+                    "temperature": req.temperature,
+                    "max_tokens": req.max_tokens,
+                }
+            }
+            if req.tools:
+                request_obj["body"]["tools"] = req.tools
+            lines.append(json.dumps(request_obj))
+
+        jsonl_content = "\n".join(lines)
+
+        # Upload JSONL file
+        async with self._client() as client:
+            resp = await client.post(
+                f"{self.base_url}/files",
+                files={"file": ("batch.jsonl", jsonl_content, "application/json")},
+            )
+            _ensure_ok(resp)
+            file_data = resp.json()
+            file_id = file_data.get("id", "")
+
+            # Create batch
+            batch_payload = {
+                "input_file_id": file_id,
+                "endpoint": "/v1/chat/completions",
+                "completion_window": "24h",
+            }
+            resp = await self._post_with_retry(
+                client, f"{self.base_url}/batches", batch_payload
+            )
+            batch_data = resp.json()
+
+        return batch_data.get("id", "")
+
+    async def poll_batch(self, batch_id: str) -> str:
+        """Poll status of a batch."""
+        async with self._client() as client:
+            resp = await client.get(
+                f"{self.base_url}/batches/{batch_id}",
+                headers=self._headers(),
+            )
+            if resp.status_code == 404:
+                raise NotImplementedError("Batch endpoint not found (local engine?)")
+            resp.raise_for_status()
+            data = resp.json()
+        return data.get("status", "unknown")
+
+    async def fetch_batch_results(self, batch_id: str) -> list[LLMResponse]:
+        """Fetch results of a completed batch."""
+        async with self._client() as client:
+            resp = await client.get(
+                f"{self.base_url}/batches/{batch_id}",
+                headers=self._headers(),
+            )
+            if resp.status_code == 404:
+                raise NotImplementedError("Batch endpoint not found (local engine?)")
+            resp.raise_for_status()
+            batch_data = resp.json()
+
+            output_file_id = batch_data.get("output_file_id")
+            if not output_file_id:
+                return []
+
+            # Download output file
+            resp = await client.get(
+                f"{self.base_url}/files/{output_file_id}/content",
+                headers=self._headers(),
+            )
+            resp.raise_for_status()
+
+        # Parse JSONL results
+        results: dict[str, LLMResponse] = {}
+        for line in resp.text.strip().split("\n"):
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            custom_id = item.get("custom_id", "")
+            result = item.get("result", {})
+            body = result.get("body", {})
+
+            # Handle error responses
+            if "error" in body:
+                results[custom_id] = LLMResponse(
+                    content="",
+                    finish_reason="error",
+                )
+                continue
+
+            choice = (body.get("choices", [{}]) or [{}])[0]
+            msg = choice.get("message", {})
+            usage = body.get("usage", {})
+
+            tool_calls = []
+            for tc in msg.get("tool_calls", []):
+                fn = tc.get("function", {})
+                args = fn.get("arguments", "{}")
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except json.JSONDecodeError:
+                        args = {}
+                tool_calls.append(ToolCall(
+                    id=tc.get("id", ""),
+                    name=fn.get("name", ""),
+                    arguments=args,
+                ))
+
+            content = _content_or_reasoning(msg)
+            cache_read = _read_cached_tokens(usage)
+            resp_obj = LLMResponse(
+                content=content,
+                model=body.get("model", ""),
+                tokens_used=usage.get("total_tokens", 0),
+                prompt_tokens=usage.get("prompt_tokens", 0),
+                completion_tokens=usage.get("completion_tokens", 0),
+                tool_calls=tool_calls,
+                cache_status="hit" if cache_read else "",
+                cache_read_tokens=cache_read,
+                finish_reason=choice.get("finish_reason", "stop"),
+            )
+            results[custom_id] = resp_obj
+
+        # Return results in sorted order by custom_id
+        return [results[cid] for cid in sorted(results.keys()) if cid in results]

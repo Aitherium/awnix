@@ -15,6 +15,17 @@ if [ "$mode" = region ]; then
 elif [ "$mode" = full ]; then
     grim "$f" && wl-copy -t image/png < "$f" && note "Screenshot" "$f"
 elif [ "$mode" = edit ]; then
+    swappy_dir="${XDG_CONFIG_HOME:-$HOME/.config}/swappy"
+    swappy_cfg="$swappy_dir/config"
+    if [ ! -f "$swappy_cfg" ]; then
+        mkdir -p "$swappy_dir"
+        if [ -f /etc/xdg/swappy/config ]; then
+            cp /etc/xdg/swappy/config "$swappy_cfg" 2>/dev/null || true
+        fi
+        if [ ! -f "$swappy_cfg" ]; then
+            printf '[Default]\nsave_dir=%s\nsave_filename_format=%%Y-%%m-%%d_%%H-%%M-%%S.png\nshow_panel=true\nearly_exit=true\n' "$dir" > "$swappy_cfg"
+        fi
+    fi
     g=$(slurp) || exit 1
     grim -g "$g" - | swappy -f - -o "$f"
 elif [ "$mode" = text ]; then

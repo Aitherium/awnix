@@ -1,0 +1,2519 @@
+#!/usr/bin/python3
+"""awnix-palette -- Aitherium Obsidian radial & searchable command launcher (Alt+Space).
+
+Modeled on awdesk's launcher-core / launcher-window / quick-menu:
+  - Searchable command palette (default): instant fuzzy search, grouped results capped at
+    5 (+N more), prefixes `>` (command), `?` (Ask Aither), `@` (Spirit), and top quick
+    launch tiles for Files, Bash, PowerShell (pwsh), Ask, Vision, OmniVision, Voice,
+    Browser, Posture, Scroll, and Settings.
+  - Circular radial ring (`--radial` or Tab): 10 clockwise slices with deadZonePx=36
+    center cancel hub, touchpad pointer angle tracking, scroll wheel, and arrow keys.
+
+Note: Fedora 42 packages python3-gobject for /usr/bin/python3 (3.13). GTK4 is imported
+lazily so `--self-test` runs 100% headless with zero display dependencies.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shlex
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+CAP = 5
+DEAD_ZONE_PX = 36.0
+RING_SIZE = 420
+RING_RADIUS = 146.0
+SLICE_RADIUS = 37.0
+
+RADIAL_GLYPH_FONT = "Symbols Nerd Font Mono, Font Awesome 6 Free, Sans 15"
+RADIAL_LABEL_FONT = "Inter, Noto Sans, Sans Bold 9"
+RADIAL_HUB_FONT = "Inter, Noto Sans, Sans Bold 10"
+
+TERMINAL_WINDOW_CLASSES = frozenset(
+    {
+        "foot",
+        "footclient",
+        "awnix-awsh",
+        "awnix-pwsh",
+        "awnix-float",
+        "kitty",
+        "alacritty",
+        "wezterm",
+        "org.wezfurlong.wezterm",
+        "gnome-terminal",
+        "konsole",
+        "xterm",
+    }
+)
+
+OBSIDIAN = {
+    "deep": "#07080B",
+    "surface": "#0C0E13",
+    "elevated": "#141824",
+    "border": "#1E2433",
+    "accent": "#00E5FF",
+    "accent_alt": "#7C4DFF",
+    "good": "#4ADE80",
+    "warn": "#F59E0B",
+    "fg": "#E8F0F8",
+    "muted": "#8A94B0",
+}
+
+PREFIXES = {
+    ">": "command",
+    "?": "ask",
+    "@": "spirit",
+}
+
+PREFIX_LABELS = {
+    "all": "Everything",
+    "command": "> Run command",
+    "ask": "? Ask Aither",
+    "spirit": "@ Spirit",
+}
+
+RADIAL_RINGS: List[Dict[str, Any]] = [
+    {
+        "id": "core",
+        "label": "Core",
+        "slices": [
+            {"id": "files", "short": "Files", "label": "Files (Thunar)", "glyph": "\U000f024b", "cmd": "thunar"},
+            {"id": "bash", "short": "Bash", "label": "Terminal (bash)", "glyph": "\U000f018d", "cmd": "foot"},
+            {"id": "pwsh", "short": "pwsh", "label": "Terminal (PowerShell 7)", "glyph": "\U000f0a0a", "cmd": "foot --app-id=awnix-pwsh --title=pwsh -e pwsh"},
+            {"id": "ask", "short": "Ask", "label": "Ask Aither (awsh)", "glyph": "\U000f0b79", "cmd": "foot --app-id=awnix-awsh --title=awsh -e awsh"},
+            {"id": "browser", "short": "Browser", "label": "AitherBrowser", "glyph": "\U000f059f", "cmd": "awnix-browser"},
+            {"id": "clipboard", "short": "Clip", "label": "Clipboard History (Super+V)", "glyph": "\U000f014c", "cmd": "awnix-palette --clipboard"},
+            {"id": "notes", "short": "Notes", "label": "Scratchpad & Notes", "glyph": "\U000f03eb", "cmd": "awnix-palette --notes"},
+            {"id": "settings", "short": "Settings", "label": "Settings (:9443)", "glyph": "\U000f0493", "cmd": "awnix-settings"},
+            {"id": "lock", "short": "Lock", "label": "Lock Screen", "glyph": "\U000f033e", "cmd": "awnix-lock"},
+        ],
+    },
+    {
+        "id": "desktop-ai",
+        "label": "Desktop & AI",
+        "slices": [
+            {"id": "vision", "short": "Vision", "label": "Vision (Region Capture)", "glyph": "\U000f0208", "cmd": "awnix-vision region"},
+            {"id": "omni", "short": "Omni", "label": "OmniVision (Watch Toggle)", "glyph": "\U000f02fd", "cmd": "awnix-vision watch-toggle"},
+            {"id": "voice", "short": "Voice", "label": "Voice STT/TTS (Alt+V)", "glyph": "\U000f036c", "cmd": "awnix-voice toggle"},
+            {"id": "posture", "short": "Posture", "label": "Switch Model Posture", "glyph": "\U000f09d1", "cmd": "awnix-posture pick"},
+            {"id": "display", "short": "Display", "label": "Display & UI Scale", "glyph": "\U000f0379", "cmd": "awnix-display"},
+            {"id": "scroll", "short": "Scroll", "label": "Toggle Scroll Direction", "glyph": "\U000f0374", "cmd": "awnix-scroll toggle"},
+            {"id": "living", "short": "Living", "label": "Living Desktop (aitherium.com/os)", "glyph": "\U000f01a8", "cmd": "awnix-browser https://aitherium.com/os/"},
+            {"id": "openaw", "short": "openAW", "label": "openAW (www.openaw.org)", "glyph": "\U000f0219", "cmd": "awnix-browser https://www.openaw.org"},
+        ],
+    },
+]
+
+RADIAL_SLICES: List[Dict[str, str]] = [
+    sl for ring in RADIAL_RINGS for sl in ring["slices"]
+]
+
+QUICK_CONTROLS: List[Dict[str, str]] = [
+    {"id": "ctrl-files", "title": "Files (Thunar)", "subtitle": "Browse local files and downloads (Super+E)", "group": "Quick Controls", "kind": "action", "cmd": "thunar"},
+    {"id": "ctrl-bash", "title": "Terminal (bash)", "subtitle": "Open foot terminal running bash (Super+Enter)", "group": "Quick Controls", "kind": "action", "cmd": "foot"},
+    {"id": "ctrl-pwsh", "title": "Terminal (PowerShell 7 pwsh)", "subtitle": "Open foot terminal running pwsh (Super+Shift+Enter)", "group": "Quick Controls", "kind": "action", "cmd": "foot --app-id=awnix-pwsh --title=pwsh -e pwsh"},
+    {"id": "ctrl-ask", "title": "Ask Aither (awsh)", "subtitle": "Interactive local agent shell (Super+A)", "group": "Quick Controls", "kind": "agent", "cmd": "foot --app-id=awnix-awsh --title=awsh -e awsh"},
+    {"id": "ctrl-vision", "title": "Vision: Screen Region + Bonsai 2.5", "subtitle": "Capture screen region and inspect (Alt+Shift+V)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-vision region"},
+    {"id": "ctrl-omni", "title": "OmniVision: Toggle Watch Mode", "subtitle": "Continuous screen & webcam awareness (Alt+O)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-vision watch-toggle"},
+    {"id": "ctrl-voice", "title": "Voice: Listen / Transcribe (Alt+V)", "subtitle": "Toggle hands-free voice input", "group": "Quick Controls", "kind": "action", "cmd": "awnix-voice toggle"},
+    {"id": "ctrl-voice-pick", "title": "Voice: Quick Switch Persona", "subtitle": "Pick local or Chatterbox-Turbo voice", "group": "Quick Controls", "kind": "action", "cmd": "awnix-voice pick-voice"},
+    {"id": "ctrl-voice-settings", "title": "Voice: Choose & Fine-Tune Voice", "subtitle": "Switch local vs Chatterbox-Turbo, speed & reference clip (:9443)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-settings"},
+    {"id": "ctrl-browser", "title": "Browser: AitherBrowser (Chromium)", "subtitle": "Open AitherBrowser with awconnect & dark mode (Super+B)", "group": "Quick Controls", "kind": "web", "cmd": "awnix-browser"},
+    {"id": "ctrl-display", "title": "Display & UI Scale", "subtitle": "Monitor resolution, refresh rate, and HiDPI UI scale (awnix-display)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-display"},
+    {"id": "ctrl-scroll", "title": "Scroll: Toggle Traditional / Natural", "subtitle": "Switch touchpad scroll direction (fingers up = page up)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-scroll toggle"},
+    {"id": "ctrl-posture", "title": "Posture: Switch Mesh Model Posture", "subtitle": "Switch dual-spirit / fleet-multi / heavy-moe / creator / quiet (Super+F8)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-posture pick"},
+    {"id": "ctrl-living", "title": "Living Desktop (aitherium.com/os)", "subtitle": "Open AitherOS Living Desktop in AitherBrowser (Super+Shift+D)", "group": "Quick Controls", "kind": "web", "cmd": "awnix-browser https://aitherium.com/os/"},
+    {"id": "ctrl-openaw", "title": "openAW (https://www.openaw.org)", "subtitle": "Open openAW agentic collaboration platform in AitherBrowser", "group": "Quick Controls", "kind": "web", "cmd": "awnix-browser https://www.openaw.org"},
+    {"id": "ctrl-aionyn", "title": "Aionyn (https://aionyn.com)", "subtitle": "Open Aionyn in AitherBrowser with AitherIdentity SSO", "group": "Quick Controls", "kind": "web", "cmd": "awnix-browser https://aionyn.com"},
+    {"id": "ctrl-settings", "title": "Desktop & Appliance Settings (:9443)", "subtitle": "Scroll, Timezone, Voice, Posture, Updates & License (Super+,)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-settings"},
+    {"id": "ctrl-clipboard", "title": "Clipboard History (Super+V)", "subtitle": "Browse, search, pin, and paste Wayland clipboard history", "group": "Quick Controls", "kind": "action", "cmd": "awnix-palette --clipboard"},
+    {"id": "ctrl-notes", "title": "Scratchpad & Quick Notes (Super+Shift+N)", "subtitle": "Persistent local Markdown scratchpad and quick notes", "group": "Quick Controls", "kind": "action", "cmd": "awnix-palette --notes"},
+    {"id": "ctrl-lock", "title": "Lock Screen", "subtitle": "Lock the Wayland session (Super+Alt+L)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-lock"},
+]
+
+
+def slice_angle(index: int, count: int) -> float:
+    """Slice centre angle in degrees: index 0 at top (-90 deg), clockwise."""
+    n = max(0, int(count))
+    if n <= 0:
+        return -90.0
+    i = int(index) % n
+    return -90.0 + (360.0 * i) / n
+
+
+def normalize_angle(deg: float) -> float:
+    return float(deg) % 360.0
+
+
+def slice_index_at(
+    x: float,
+    y: float,
+    cx: float,
+    cy: float,
+    count: int,
+    *,
+    dead_zone: float = DEAD_ZONE_PX,
+) -> Optional[int]:
+    """Return slice index for pointer (x, y) around (cx, cy), or None in dead zone."""
+    n = max(0, int(count))
+    if n <= 0:
+        return None
+    dx = float(x) - float(cx)
+    dy = float(y) - float(cy)
+    if math.hypot(dx, dy) <= max(0.0, float(dead_zone)):
+        return None
+    from_top = normalize_angle(math.degrees(math.atan2(dy, dx)) + 90.0)
+    return int(round((from_top * n) / 360.0)) % n
+
+
+class RotaryMomentumPhysics:
+    """Damped rotary momentum + magnetic snap-to-detent for multi-ring wheel."""
+
+    def __init__(
+        self,
+        detent_count: int,
+        *,
+        gain: float = 0.20,
+        max_speed: float = 0.65,
+        friction: float = 0.86,
+        snap_threshold: float = 0.025,
+        spring_k: float = 0.22,
+        spring_damp: float = 0.78,
+    ) -> None:
+        self.detent_count = max(1, int(detent_count))
+        self.gain = float(gain)
+        self.max_speed = float(max_speed)
+        self.friction = float(friction)
+        self.snap_threshold = float(snap_threshold)
+        self.spring_k = float(spring_k)
+        self.spring_damp = float(spring_damp)
+        self.position: float = 0.0
+        self.velocity: float = 0.0
+        self.settled: bool = True
+
+    @property
+    def active_index(self) -> int:
+        return int(round(self.position)) % self.detent_count
+
+    def set_detent(self, index: int) -> None:
+        self.position = float(int(index) % self.detent_count)
+        self.velocity = 0.0
+        self.settled = True
+
+    def step_discrete(self, direction: int) -> int:
+        step = 1 if direction > 0 else (-1 if direction < 0 else 0)
+        if step == 0:
+            return self.active_index
+        self.position = float(round(self.position) + step)
+        self.velocity = 0.0
+        self.settled = True
+        return self.active_index
+
+    def add_scroll(self, delta: float) -> None:
+        if not math.isfinite(delta) or delta == 0.0:
+            return
+        vel = self.velocity + float(delta) * self.gain
+        self.velocity = max(-self.max_speed, min(self.max_speed, vel))
+        self.settled = False
+
+    def tick(self, dt_ms: float = 16.0) -> bool:
+        steps = max(0.25, min(3.0, float(dt_ms) / 16.0))
+        self.position += self.velocity * steps
+        self.velocity *= self.friction ** steps
+        if abs(self.velocity) < self.snap_threshold:
+            target = float(round(self.position))
+            err = target - self.position
+            self.velocity = (
+                self.velocity + self.spring_k * err
+            ) * (self.spring_damp ** steps)
+            self.position += self.velocity * steps
+            if abs(target - self.position) < 0.005 and abs(self.velocity) < 0.005:
+                self.position = target
+                self.velocity = 0.0
+                self.settled = True
+                return True
+        self.settled = False
+        return False
+
+
+def parse_query(text: str) -> Tuple[str, str]:
+    raw = (text or "").strip()
+    if raw[:1] in PREFIXES:
+        return PREFIXES[raw[:1]], raw[1:].strip()
+    return "all", raw
+
+
+def fuzzy_score(term: str, title: str, subtitle: str = "") -> int:
+    """Higher is better; 0 means no match."""
+    q = (term or "").strip().lower()
+    if not q:
+        return 1
+    t = title.lower()
+    s = subtitle.lower()
+    hay = f"{t} {s}"
+    if t == q:
+        return 1000
+    if t.startswith(q):
+        return 800 - len(t)
+    idx = t.find(q)
+    if idx >= 0:
+        return 600 - idx * 4 - len(t)
+    if q in hay:
+        return 400 - len(t)
+    # Ordered subsequence match
+    ti = 0
+    gaps = 0
+    for ch in q:
+        pos = t.find(ch, ti)
+        if pos < 0:
+            return 0
+        gaps += pos - ti
+        ti = pos + 1
+    return max(10, 250 - gaps * 3 - len(t))
+
+
+def cap_groups(groups: Sequence[Dict[str, Any]], cap: int = CAP) -> List[Dict[str, Any]]:
+    limit = max(1, int(cap))
+    out: List[Dict[str, Any]] = []
+    for g in groups:
+        items = list(g.get("items") or [])
+        if not items:
+            continue
+        shown = items[:limit]
+        out.append({
+            "id": str(g.get("id") or ""),
+            "label": str(g.get("label") or g.get("id") or ""),
+            "total": len(items),
+            "items": items,
+            "shown": shown,
+            "more": max(0, len(items) - len(shown)),
+        })
+    return out
+
+
+def _desktop_pkg_path() -> Optional[Path]:
+    for cand in (
+        Path("/usr/lib/awnix-desktop"),
+        Path(__file__).resolve().parent.parent,
+    ):
+        if (cand / "awnix_desktop" / "__init__.py").is_file():
+            return cand
+    return None
+
+
+def load_bindings_items(bindings_path: Optional[Path] = None) -> List[Dict[str, str]]:
+    pkg = _desktop_pkg_path()
+    if pkg is None:
+        return []
+    if str(pkg) not in sys.path:
+        sys.path.insert(0, str(pkg))
+    try:
+        from awnix_desktop import keys as keys_mod  # noqa: PLC0415
+    except Exception:
+        return []
+    src = bindings_path
+    if src is None:
+        installed = Path("/usr/share/awnix/desktop/bindings.toml")
+        repo_copy = Path(__file__).resolve().parent.parent / "bindings.toml"
+        src = installed if installed.is_file() else repo_copy
+    if not src.is_file():
+        return []
+    try:
+        entries = keys_mod.load_entries(src)
+    except Exception:
+        return []
+    items: List[Dict[str, str]] = []
+    for e in entries:
+        if e.get("menu") is False:
+            continue
+        pretty = keys_mod._pretty_keys(e.get("keys"))
+        group = str(e.get("group") or "Keybindings")
+        items.append({
+            "id": f"bind:{e['id']}",
+            "title": str(e.get("desc") or e["id"]),
+            "subtitle": f"[{pretty}]  #{e['id']}" if pretty else f"#{e['id']}",
+            "group": "Keybindings" if group not in ("System", "Themes", "Capture") else group,
+            "kind": "keybind",
+            "dispatch": str(e.get("dispatch") or "exec"),
+            "cmd": str(e.get("cmd") or ""),
+        })
+    return items
+
+
+def load_desktop_apps(app_dirs: Optional[Sequence[Path]] = None) -> List[Dict[str, str]]:
+    dirs = list(app_dirs) if app_dirs is not None else [
+        Path.home() / ".local" / "share" / "applications",
+        Path("/usr/share/applications"),
+    ]
+    seen: set[str] = set()
+    apps: List[Dict[str, str]] = []
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.desktop")):
+            if p.name in seen:
+                continue
+            seen.add(p.name)
+            try:
+                text = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            in_main = False
+            fields: Dict[str, str] = {}
+            for ln in text.splitlines():
+                s = ln.strip()
+                if not s or s.startswith("#"):
+                    continue
+                if s.startswith("["):
+                    in_main = s == "[Desktop Entry]"
+                    continue
+                if in_main and "=" in s:
+                    k, _, v = s.partition("=")
+                    fields.setdefault(k.strip(), v.strip())
+            if fields.get("NoDisplay", "").lower() == "true" or fields.get("Hidden", "").lower() == "true":
+                continue
+            name = fields.get("Name") or p.stem
+            exe = fields.get("Exec") or ""
+            if not exe:
+                continue
+            # Strip desktop entry field codes (%u, %U, %f, %F, etc.)
+            try:
+                toks = [tok for tok in shlex.split(exe) if not tok.startswith("%")]
+            except ValueError:
+                continue
+            cleaned = shlex.join(toks) if toks else ""
+            if not cleaned:
+                continue
+            if fields.get("Terminal", "").lower() == "true":
+                cleaned = f"foot -e {cleaned}"
+            apps.append({
+                "id": f"app:{p.stem}",
+                "title": name,
+                "subtitle": fields.get("Comment") or fields.get("GenericName") or p.stem,
+                "group": "Apps",
+                "kind": "app",
+                "dispatch": "exec",
+                "cmd": cleaned,
+            })
+    return apps
+
+
+def build_catalog(
+    *,
+    bindings_path: Optional[Path] = None,
+    app_dirs: Optional[Sequence[Path]] = None,
+) -> List[Dict[str, str]]:
+    items: List[Dict[str, str]] = []
+    for q in QUICK_CONTROLS:
+        items.append({**q, "dispatch": "exec"})
+    items.extend(load_desktop_apps(app_dirs))
+    items.extend(load_bindings_items(bindings_path))
+    return items
+
+
+def search_grouped(
+    query: str,
+    catalog: Sequence[Dict[str, str]],
+    *,
+    cap: int = CAP,
+) -> Tuple[str, str, List[Dict[str, Any]]]:
+    mode, term = parse_query(query)
+    if mode in ("command", "ask", "spirit"):
+        return mode, term, []
+    buckets: Dict[str, List[Tuple[int, Dict[str, str]]]] = {}
+    order = ("Quick Controls", "Apps", "Keybindings", "Capture", "Themes", "System")
+    for item in catalog:
+        score = fuzzy_score(term, item["title"], item.get("subtitle", ""))
+        if score <= 0:
+            continue
+        grp = item.get("group") or "Actions"
+        buckets.setdefault(grp, []).append((score, item))
+    ordered_groups = list(order) + [g for g in sorted(buckets) if g not in order]
+    raw_groups: List[Dict[str, Any]] = []
+    for grp in ordered_groups:
+        rows = buckets.get(grp)
+        if not rows:
+            continue
+        rows.sort(key=lambda pair: (-pair[0], pair[1]["title"].lower()))
+        raw_groups.append({
+            "id": grp.lower().replace(" ", "-"),
+            "label": grp,
+            "items": [r[1] for r in rows],
+        })
+    return mode, term, cap_groups(raw_groups, cap=cap)
+
+
+def internal_mode_for_cmd(cmd: str) -> Optional[str]:
+    """Return internal palette page if cmd targets awnix-palette mode switching."""
+    try:
+        toks = shlex.split((cmd or "").strip())
+    except ValueError:
+        return None
+    if not toks or Path(toks[0]).name != "awnix-palette":
+        return None
+    flags = set(toks[1:])
+    if flags == {"--clipboard"}:
+        return "clipboard"
+    if flags == {"--notes"}:
+        return "notes"
+    if flags == {"--radial"}:
+        return "radial"
+    if not flags:
+        return "search"
+    return None
+
+
+def resolve_palette_activation(item: Dict[str, str]) -> Tuple[str, Optional[str]]:
+    """Resolve an item activation to ('switch', page) in-process or ('exec', None) external."""
+    if item.get("dispatch", "exec") == "exec":
+        target = internal_mode_for_cmd(item.get("cmd", ""))
+        if target is not None:
+            return ("switch", target)
+    return ("exec", None)
+
+
+def run_item(item: Dict[str, str]) -> int:
+    dispatch = item.get("dispatch", "exec")
+    cmd = item.get("cmd", "")
+    if dispatch == "exec":
+        argv = ["sh", "-c", cmd]
+    else:
+        argv = ["hyprctl", "dispatch", dispatch] + ([cmd] if cmd else [])
+    subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return 0
+
+
+def ask_local_model(prompt: str) -> str:
+    port = os.environ.get("AWNIX_MODEL_PORT", "10000")
+    url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    payload = {
+        "model": "bonsai-selfhost",
+        "messages": [
+            {"role": "system", "content": "You are Aither on awnix. Answer concisely in plain text."},
+            {"role": "user", "content": prompt},
+        ],
+        "max_tokens": 240,
+        "temperature": 0.2,
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        msg = (data.get("choices") or [{}])[0].get("message") or {}
+        return (msg.get("content") or "").strip() or "(empty reply)"
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError) as exc:
+        return f"Local model on :{port} did not answer ({exc}). Use Super+A for awsh."
+
+
+def read_theme_palette() -> Dict[str, str]:
+    pal = dict(OBSIDIAN)
+    awkit_css = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "awnix" / "theme" / "awkit.css"
+    if awkit_css.is_file():
+        try:
+            text = awkit_css.read_text(encoding="utf-8", errors="replace")
+            for ln in text.splitlines():
+                if "--accent-primary:" in ln:
+                    val = ln.split(":", 1)[1].strip().rstrip(";")
+                    if val.startswith("#") and len(val) == 7:
+                        pal["accent"] = val
+        except OSError:
+            pass
+    return pal
+
+
+def vim_nav_step(
+    key: str,
+    *,
+    ctrl: bool = False,
+    shift: bool = False,
+    cur_idx: Optional[int],
+    selectable: Sequence[int],
+    typing_in_entry: bool = True,
+    pending_g: bool = False,
+) -> Tuple[Optional[int], bool, bool]:
+    """Resolve Vim/readline list navigation without stealing search-entry typing.
+
+    Returns ``(target_index_or_none, next_pending_g, handled)``.
+    """
+    rows = list(selectable)
+    if not rows:
+        return None, False, False
+
+    def _step(delta: int) -> int:
+        if cur_idx in rows:
+            pos = rows.index(cur_idx)
+            return rows[(pos + delta) % len(rows)]
+        return rows[0] if delta >= 0 else rows[-1]
+
+    k = (key or "").strip()
+    kl = k.lower()
+    if ctrl and kl in ("n", "j"):
+        return _step(1), False, True
+    if ctrl and kl in ("p", "k"):
+        return _step(-1), False, True
+    if k in ("Down", "KP_Down"):
+        return _step(1), False, True
+    if k in ("Up", "KP_Up"):
+        return _step(-1), False, True
+
+    if typing_in_entry:
+        return None, False, False
+
+    if kl == "j":
+        return _step(1), False, True
+    if kl == "k":
+        return _step(-1), False, True
+    if k == "G" or (shift and kl == "g"):
+        return rows[-1], False, True
+    if kl == "g" and not shift:
+        if pending_g:
+            return rows[0], False, True
+        return None, True, True
+    return None, False, False
+
+
+def _clipboard_module() -> Any:
+    """Load sibling or installed awnix-clipboard module without side effects."""
+    import importlib.machinery
+    import importlib.util
+
+    for cand in (
+        Path(__file__).resolve().parent / "awnix-clipboard",
+        Path("/usr/bin/awnix-clipboard"),
+    ):
+        if cand.is_file():
+            loader = importlib.machinery.SourceFileLoader("awnix_clipboard_mod", str(cand))
+            spec = importlib.util.spec_from_loader("awnix_clipboard_mod", loader)
+            if spec is not None:
+                mod = importlib.util.module_from_spec(spec)
+                prev_dont_write = sys.dont_write_bytecode
+                sys.dont_write_bytecode = True
+                try:
+                    loader.exec_module(mod)
+                finally:
+                    sys.dont_write_bytecode = prev_dont_write
+                return mod
+    raise FileNotFoundError("awnix-clipboard script not found")
+
+
+def clipboard_paste_shortcut(active_window_json: Optional[str] = None) -> str:
+    """Return Hyprland sendshortcut spec for pasting into the active window."""
+    raw = active_window_json
+    if raw is None:
+        if shutil.which("hyprctl") and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            try:
+                raw = subprocess.check_output(
+                    ["hyprctl", "activewindow", "-j"],
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=1.5,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                raw = ""
+        else:
+            raw = ""
+    cls = ""
+    if raw and raw.strip():
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                cls = str(data.get("class") or "").strip().lower()
+        except Exception:
+            cls = ""
+    if cls in TERMINAL_WINDOW_CLASSES:
+        return "CTRL SHIFT, V, activewindow"
+    return "CTRL, V, activewindow"
+
+
+def paste_into_active_window(
+    *,
+    delay_s: float = 0.08,
+    active_window_json: Optional[str] = None,
+    dispatch_fn: Optional[Any] = None,
+) -> bool:
+    """Wait briefly for focus return and dispatch Hyprland paste shortcut."""
+    if delay_s > 0:
+        time.sleep(float(delay_s))
+    shortcut = clipboard_paste_shortcut(active_window_json=active_window_json)
+    if dispatch_fn is not None:
+        dispatch_fn(["sendshortcut", shortcut])
+        return True
+    if not shutil.which("hyprctl") or not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return False
+    res = subprocess.run(
+        ["hyprctl", "dispatch", "sendshortcut", shortcut],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=2.0,
+    )
+    return res.returncode == 0
+
+
+def clipboard_db_signature(
+    cmod: Any, data_dir: Optional[Path] = None
+) -> Tuple[int, int, float, int]:
+    """Return (mtime_ns, row_count, max_updated_at, max_id) for clipboard history DB."""
+    try:
+        dbp = Path(cmod.db_path(data_dir))
+        if not dbp.is_file():
+            return (0, 0, 0.0, 0)
+        mtime_ns = dbp.stat().st_mtime_ns
+        conn = sqlite3.connect(str(dbp), timeout=1.5)
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*), COALESCE(MAX(updated_at), 0.0), COALESCE(MAX(id), 0) "
+                "FROM history"
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return (int(mtime_ns), 0, 0.0, 0)
+        return (int(mtime_ns), int(row[0]), float(row[1]), int(row[2]))
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return (0, 0, 0.0, 0)
+
+
+def _load_pangocairo() -> Tuple[Any, Any]:
+    """Import Pango and PangoCairo lazily, returning (None, None) when unavailable."""
+    try:
+        import gi  # type: ignore[import-not-found]
+
+        gi.require_version("Pango", "1.0")
+        gi.require_version("PangoCairo", "1.0")
+        from gi.repository import Pango, PangoCairo  # type: ignore[import-not-found]
+
+        return Pango, PangoCairo
+    except Exception:
+        return None, None
+
+
+def pango_has_font_family(family: str) -> bool:
+    """Return True if PangoCairo font map contains the given font family name."""
+    _pango, pango_cairo = _load_pangocairo()
+    if pango_cairo is None:
+        return False
+    try:
+        fm = pango_cairo.font_map_get_default()
+        target = family.strip().lower()
+        return any(str(f.get_name() or "").strip().lower() == target for f in fm.list_families())
+    except Exception:
+        return False
+
+
+def check_radial_glyphs_pango(glyphs: Sequence[str]) -> List[str]:
+    """Return any glyphs that PangoCairo cannot resolve (empty if PangoCairo unavailable)."""
+    pango, pango_cairo = _load_pangocairo()
+    if pango is None or pango_cairo is None:
+        return []
+    try:
+        ctx = pango_cairo.font_map_get_default().create_context()
+        layout = pango.Layout.new(ctx)
+        layout.set_font_description(pango.FontDescription.from_string(RADIAL_GLYPH_FONT))
+        unknown: List[str] = []
+        for g in glyphs:
+            layout.set_text(str(g), -1)
+            if layout.get_unknown_glyphs_count() > 0:
+                unknown.append(str(g))
+        return unknown
+    except Exception:
+        return []
+
+
+def draw_fallback_vector_icon(cr: Any, slice_id: str, cx: float, cy: float) -> None:
+    """Draw a crisp geometric Cairo vector icon when PangoCairo/Nerd Font is absent."""
+    cr.save()
+    cr.set_line_width(1.6)
+    if slice_id == "files":
+        cr.rectangle(cx - 8.0, cy - 5.0, 16.0, 11.0)
+        cr.move_to(cx - 8.0, cy - 5.0)
+        cr.line_to(cx - 3.0, cy - 8.0)
+        cr.line_to(cx + 2.0, cy - 5.0)
+    elif slice_id in ("bash", "pwsh"):
+        cr.rectangle(cx - 8.0, cy - 6.0, 16.0, 12.0)
+        cr.move_to(cx - 5.0, cy - 2.0)
+        cr.line_to(cx - 1.5, cy + 0.5)
+        cr.line_to(cx - 5.0, cy + 3.0)
+        cr.move_to(cx, cy + 3.0)
+        cr.line_to(cx + 5.0, cy + 3.0)
+    elif slice_id in ("browser", "living", "openaw"):
+        cr.arc(cx, cy, 7.5, 0, math.tau)
+        cr.move_to(cx - 7.5, cy)
+        cr.line_to(cx + 7.5, cy)
+        cr.move_to(cx, cy - 7.5)
+        cr.line_to(cx, cy + 7.5)
+    elif slice_id == "clipboard":
+        cr.rectangle(cx - 6.0, cy - 6.0, 12.0, 14.0)
+        cr.rectangle(cx - 3.0, cy - 8.0, 6.0, 3.0)
+    elif slice_id == "notes":
+        cr.rectangle(cx - 6.5, cy - 7.0, 13.0, 14.0)
+        cr.move_to(cx - 3.5, cy - 2.0)
+        cr.line_to(cx + 3.5, cy - 2.0)
+        cr.move_to(cx - 3.5, cy + 2.0)
+        cr.line_to(cx + 3.5, cy + 2.0)
+    elif slice_id == "lock":
+        cr.rectangle(cx - 6.0, cy - 1.0, 12.0, 8.0)
+        cr.arc(cx, cy - 1.0, 4.0, math.pi, math.tau)
+    elif slice_id in ("vision", "omni"):
+        cr.move_to(cx - 9.0, cy)
+        cr.curve_to(cx - 4.0, cy - 6.0, cx + 4.0, cy - 6.0, cx + 9.0, cy)
+        cr.curve_to(cx + 4.0, cy + 6.0, cx - 4.0, cy + 6.0, cx - 9.0, cy)
+        cr.move_to(cx + 2.5, cy)
+        cr.arc(cx, cy, 2.5, 0, math.tau)
+    elif slice_id == "voice":
+        cr.rectangle(cx - 3.0, cy - 7.0, 6.0, 9.0)
+        cr.move_to(cx - 6.0, cy + 1.0)
+        cr.arc(cx, cy + 1.0, 6.0, 0, math.pi)
+        cr.move_to(cx, cy + 7.0)
+        cr.line_to(cx, cy + 9.5)
+    else:
+        cr.arc(cx, cy, 6.5, 0, math.tau)
+        cr.move_to(cx + 2.5, cy)
+        cr.arc(cx, cy, 2.5, 0, math.tau)
+    cr.stroke()
+    cr.restore()
+
+
+def _palette_pid_path() -> Path:
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-palette.pid"
+
+
+def _palette_client_state(
+    pid: int,
+    *,
+    clients_json: Optional[str] = None,
+) -> Optional[Dict[str, str]]:
+    """Inspect Hyprland clients for a running palette window (address, workspace)."""
+    raw = clients_json
+    if raw is None:
+        if not shutil.which("hyprctl"):
+            return None
+        try:
+            raw = subprocess.check_output(
+                ["hyprctl", "clients", "-j"],
+                text=True,
+                timeout=1.5,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            return None
+    try:
+        clients = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(clients, list):
+        return None
+    for c in clients:
+        if not isinstance(c, dict):
+            continue
+        cls = str(c.get("class") or "").lower()
+        cpid = c.get("pid")
+        if cpid == pid or cls in ("com.aitherium.awnix.palette", "awnix-palette"):
+            ws_name = str(((c.get("workspace") or {}) if isinstance(c.get("workspace"), dict) else {}).get("name") or "")
+            addr = str(c.get("address") or "")
+            return {"address": addr, "workspace": ws_name}
+    return None
+
+
+def _active_workspace_id(active_ws_json: Optional[str] = None) -> str:
+    raw = active_ws_json
+    if raw is None and shutil.which("hyprctl"):
+        try:
+            raw = subprocess.check_output(
+                ["hyprctl", "activeworkspace", "-j"],
+                text=True,
+                timeout=1.5,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            raw = None
+    if raw:
+        try:
+            d = json.loads(raw)
+            if isinstance(d, dict) and d.get("id") is not None:
+                return str(d["id"])
+        except Exception:
+            pass
+    return "e+0"
+
+
+def toggle_existing_palette(
+    pid_path: Optional[Path] = None,
+    *,
+    start_mode: str = "search",
+    kill_fn: Optional[Any] = None,
+    proc_root: Optional[Path] = None,
+    clients_json: Optional[str] = None,
+    active_ws_json: Optional[str] = None,
+    dispatch_fn: Optional[Any] = None,
+) -> bool:
+    """Toggle a live awnix-palette, or replace it when switching to --clipboard/--notes.
+
+    Returns True when the caller should exit (existing instance restored or dismissed),
+    or False when the caller should proceed to open the requested view.
+    """
+    p = pid_path or _palette_pid_path()
+    if not p.is_file():
+        return False
+    try:
+        pid = int(p.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        p.unlink(missing_ok=True)
+        return False
+    if pid <= 0 or pid == os.getpid():
+        return False
+    cmd_path = (proc_root or Path("/proc")) / str(pid) / "cmdline"
+    if cmd_path.exists():
+        try:
+            cmdline = cmd_path.read_bytes().decode("utf-8", "replace")
+            if "awnix-palette" not in cmdline:
+                p.unlink(missing_ok=True)
+                return False
+        except OSError:
+            pass
+
+    replace_mode = start_mode in ("clipboard", "notes")
+    if not replace_mode:
+        client = _palette_client_state(pid, clients_json=clients_json)
+        if client is not None and client.get("workspace") == "special:minimized":
+            ws_id = _active_workspace_id(active_ws_json)
+            addr = client.get("address") or ""
+            target = (
+                f"address:{addr}"
+                if addr
+                else "class:^(com\\.aitherium\\.awnix\\.palette|awnix-palette)$"
+            )
+
+            def _run_dispatch(*args: str) -> None:
+                if dispatch_fn is not None:
+                    dispatch_fn(list(args))
+                elif shutil.which("hyprctl"):
+                    subprocess.run(
+                        ["hyprctl", "dispatch", *args],
+                        check=False,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+
+            _run_dispatch("movetoworkspace", f"{ws_id},{target}")
+            _run_dispatch("focuswindow", target)
+            return True
+
+    killer = kill_fn or os.kill
+    try:
+        killer(pid, signal.SIGTERM)
+        if replace_mode and kill_fn is None:
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                except OSError:
+                    break
+                time.sleep(0.02)
+        p.unlink(missing_ok=True)
+        return False if replace_mode else True
+    except ProcessLookupError:
+        p.unlink(missing_ok=True)
+        return False
+    except OSError:
+        return False
+
+
+def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
+    initial_page = "radial" if start_radial else (start_mode if start_mode in ("search", "radial", "clipboard", "notes") else "search")
+    try:
+        import gi  # type: ignore[import-not-found]
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk, Gio, GLib, Gtk  # type: ignore[import-not-found]
+        Pango, PangoCairo = _load_pangocairo()
+    except Exception as exc:
+        if shutil.which("awnix-keys"):
+            return subprocess.run(
+                ["awnix-keys", "menu"],
+                env={**os.environ, "AWNIX_KEYS_FUZZEL": "1"},
+                check=False,
+            ).returncode
+        print(f"awnix-palette: GTK4 unavailable: {exc}", file=sys.stderr)
+        return 1
+
+    if toggle_existing_palette(start_mode=initial_page):
+        return 0
+    pid_file = _palette_pid_path()
+    try:
+        pid_file.parent.mkdir(parents=True, exist_ok=True)
+        pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    except OSError:
+        pass
+
+    GLib.set_prgname("awnix-palette")
+    GLib.set_application_name("Aither Launcher")
+    pal = read_theme_palette()
+    catalog = build_catalog()
+
+    css = f"""
+    window.awnix-palette-win {{
+        background: transparent;
+    }}
+    .obsidian-card {{
+        background-color: rgba(7, 8, 11, 0.96);
+        border: 1px solid {pal['border']};
+        border-radius: 14px;
+        color: {pal['fg']};
+        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72);
+    }}
+    .obsidian-titlebar {{
+        background-color: {pal['surface']};
+        border-bottom: 1px solid {pal['border']};
+        border-top-left-radius: 14px;
+        border-top-right-radius: 14px;
+        padding: 6px 12px;
+    }}
+    .obsidian-win-title {{
+        color: {pal['fg']};
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.4px;
+    }}
+    .obsidian-win-btn {{
+        background-color: {pal['elevated']};
+        color: {pal['muted']};
+        border: 1px solid {pal['border']};
+        border-radius: 6px;
+        padding: 2px 9px;
+        min-height: 22px;
+        font-size: 12px;
+        font-weight: 700;
+    }}
+    .obsidian-win-btn:hover {{
+        border-color: {pal['accent']};
+        color: {pal['accent']};
+    }}
+    .obsidian-top {{
+        background-color: {pal['surface']};
+        border-bottom: 1px solid {pal['border']};
+        padding: 10px 14px;
+    }}
+    .obsidian-chip {{
+        background-color: rgba(0, 229, 255, 0.12);
+        color: {pal['accent']};
+        border: 1px solid rgba(0, 229, 255, 0.35);
+        border-radius: 999px;
+        padding: 3px 10px;
+        font-size: 11px;
+        font-weight: 600;
+    }}
+    .obsidian-mode-btn {{
+        background-color: {pal['elevated']};
+        color: {pal['fg']};
+        border: 1px solid {pal['border']};
+        border-radius: 8px;
+        padding: 4px 10px;
+        font-size: 11px;
+    }}
+    .obsidian-mode-btn:hover {{
+        border-color: {pal['accent']};
+        color: {pal['accent']};
+    }}
+    entry.obsidian-entry {{
+        background: transparent;
+        border: none;
+        box-shadow: none;
+        color: {pal['fg']};
+        font-size: 17px;
+        caret-color: {pal['accent']};
+    }}
+    .quick-strip {{
+        padding: 8px 12px;
+        border-bottom: 1px solid {pal['border']};
+        background-color: rgba(12, 14, 19, 0.88);
+    }}
+    button.quick-tile {{
+        background-color: {pal['elevated']};
+        color: {pal['fg']};
+        border: 1px solid {pal['border']};
+        border-radius: 8px;
+        padding: 5px 9px;
+        font-size: 12px;
+    }}
+    button.quick-tile:hover {{
+        border-color: {pal['accent']};
+        background-color: rgba(0, 229, 255, 0.14);
+        color: {pal['accent']};
+    }}
+    .group-head {{
+        color: {pal['muted']};
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 1px;
+        padding: 8px 12px 2px 12px;
+    }}
+    row.palette-row {{
+        padding: 6px 12px;
+        margin: 1px 8px;
+        border-radius: 8px;
+    }}
+    row.palette-row:selected {{
+        background-color: rgba(0, 229, 255, 0.16);
+        border: 1px solid rgba(0, 229, 255, 0.45);
+    }}
+    .row-title {{
+        color: {pal['fg']};
+        font-size: 13px;
+        font-weight: 600;
+    }}
+    .row-sub {{
+        color: {pal['muted']};
+        font-size: 11px;
+    }}
+    .obsidian-output {{
+        background-color: {pal['deep']};
+        border: 1px solid {pal['border']};
+        border-radius: 8px;
+        padding: 10px;
+        margin: 8px 12px;
+        color: {pal['fg']};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 12px;
+    }}
+    .obsidian-foot {{
+        padding: 7px 14px;
+        border-top: 1px solid {pal['border']};
+        color: {pal['muted']};
+        font-size: 11px;
+    }}
+    .ring-pill {{
+        background-color: {pal['elevated']};
+        color: {pal['muted']};
+        border: 1px solid {pal['border']};
+        border-radius: 999px;
+        padding: 2px 9px;
+        font-size: 11px;
+        font-weight: 600;
+    }}
+    .ring-pill-active {{
+        background-color: rgba(0, 229, 255, 0.16);
+        color: {pal['accent']};
+        border: 1px solid rgba(0, 229, 255, 0.55);
+        border-radius: 999px;
+        padding: 2px 9px;
+        font-size: 11px;
+        font-weight: 700;
+    }}
+    .clip-paned > separator {{
+        background-color: {pal['border']};
+        min-width: 2px;
+    }}
+    .clip-preview-pane {{
+        padding: 8px 10px;
+        background-color: rgba(12, 14, 19, 0.72);
+    }}
+    """
+
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css.encode("utf-8"))
+    display = Gdk.Display.get_default()
+    if display is not None:
+        Gtk.StyleContext.add_provider_for_display(
+            display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+    app = Gtk.Application(
+        application_id="com.aitherium.awnix.palette",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+    active_win: List[Optional[Gtk.ApplicationWindow]] = [None]
+
+    def on_activate(gtk_app: Gtk.Application) -> None:
+        if active_win[0] is not None:
+            active_win[0].close()
+            active_win[0] = None
+            return
+        win = Gtk.ApplicationWindow(application=gtk_app)
+        active_win[0] = win
+        win.add_css_class("awnix-palette-win")
+        win.set_title("Aither Launcher")
+        win.set_decorated(False)
+        win.set_resizable(True)
+        win.set_default_size(1040, 560)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        outer.add_css_class("obsidian-card")
+        outer.set_hexpand(True)
+        outer.set_vexpand(True)
+
+        title_handle = Gtk.WindowHandle()
+        title_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        title_bar.add_css_class("obsidian-titlebar")
+        title_lbl = Gtk.Label(label="◆ Aither Launcher", xalign=0.0)
+        title_lbl.add_css_class("obsidian-win-title")
+        title_lbl.set_hexpand(True)
+        min_btn = Gtk.Button(label="—")
+        min_btn.add_css_class("obsidian-win-btn")
+        min_btn.set_tooltip_text("Minimize to tray/special workspace")
+        close_btn = Gtk.Button(label="×")
+        close_btn.add_css_class("obsidian-win-btn")
+        close_btn.set_tooltip_text("Close (Esc)")
+
+        def minimize_window(_b: Any = None) -> None:
+            if shutil.which("hyprctl"):
+                res = subprocess.run(
+                    [
+                        "hyprctl",
+                        "dispatch",
+                        "movetoworkspacesilent",
+                        "special:minimized,class:^(com\\.aitherium\\.awnix\\.palette|awnix-palette)$",
+                    ],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if res.returncode == 0:
+                    return
+            win.minimize()
+
+        min_btn.connect("clicked", minimize_window)
+        close_btn.connect("clicked", lambda _b: win.close())
+        title_bar.append(title_lbl)
+        title_bar.append(min_btn)
+        title_bar.append(close_btn)
+        title_handle.set_child(title_bar)
+        outer.append(title_handle)
+
+        stack = Gtk.Stack()
+        stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        stack.set_transition_duration(90)
+        stack.set_vexpand(True)
+        stack.set_hexpand(True)
+
+        # ---- Searchable Palette Page (Left of non-overlapping split) ----
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        card.set_size_request(540, 480)
+        card.set_hexpand(True)
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        top.add_css_class("obsidian-top")
+        chip = Gtk.Label(label=PREFIX_LABELS["all"])
+        chip.add_css_class("obsidian-chip")
+        entry = Gtk.Entry()
+        entry.add_css_class("obsidian-entry")
+        entry.set_hexpand(True)
+        entry.set_placeholder_text("Search Files, Terminal (bash/pwsh), apps, keys — > cmd · ? ask · @ spirit")
+        radial_btn = Gtk.Button(label="Radial (Tab)")
+        radial_btn.add_css_class("obsidian-mode-btn")
+        clip_nav_btn = Gtk.Button(label="Clipboard")
+        clip_nav_btn.add_css_class("obsidian-mode-btn")
+        notes_nav_btn = Gtk.Button(label="Notes")
+        notes_nav_btn.add_css_class("obsidian-mode-btn")
+        top.append(chip)
+        top.append(entry)
+        top.append(clip_nav_btn)
+        top.append(notes_nav_btn)
+        top.append(radial_btn)
+        card.append(top)
+
+        # Prominent Quick-Launch Strip (Files, Bash, pwsh, Ask, Vision, Omni, Voice, Browser, Posture, Settings)
+        strip = Gtk.FlowBox()
+        strip.add_css_class("quick-strip")
+        strip.set_selection_mode(Gtk.SelectionMode.NONE)
+        strip.set_max_children_per_line(10)
+        strip.set_min_children_per_line(5)
+        strip.set_column_spacing(6)
+        strip.set_row_spacing(6)
+        def dispatch_palette_item(item: Dict[str, str]) -> None:
+            action, target = resolve_palette_activation(item)
+            if action == "switch" and target is not None:
+                switch_page(target)
+                return
+            run_item(item)
+            win.close()
+
+        for sl in RADIAL_SLICES:
+            b = Gtk.Button(label=f"{sl['glyph']} {sl['short']}")
+            b.add_css_class("quick-tile")
+            b.set_tooltip_text(sl["label"])
+            b.connect(
+                "clicked",
+                lambda _btn, cmd=sl["cmd"]: dispatch_palette_item(
+                    {"dispatch": "exec", "cmd": cmd}
+                ),
+            )
+            strip.append(b)
+        card.append(strip)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_vexpand(True)
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        listbox = Gtk.ListBox()
+        listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        scrolled.set_child(listbox)
+        card.append(scrolled)
+
+        output_lbl = Gtk.Label(label="")
+        output_lbl.add_css_class("obsidian-output")
+        output_lbl.set_wrap(True)
+        output_lbl.set_xalign(0.0)
+        output_lbl.set_selectable(True)
+        output_lbl.set_visible(False)
+        card.append(output_lbl)
+
+        foot = Gtk.Label(
+            label="Ctrl+N/P or ↑↓ move · Esc normal (j/k/gg/G) · Enter run · Tab radial · > cmd · ? ask · @ spirit"
+        )
+        foot.add_css_class("obsidian-foot")
+        foot.set_xalign(0.0)
+        card.append(foot)
+
+        expanded: set[str] = set()
+        row_actions: List[Dict[str, Any]] = []
+
+        def populate() -> None:
+            nonlocal row_actions
+            while True:
+                child = listbox.get_first_child()
+                if child is None:
+                    break
+                listbox.remove(child)
+            row_actions = []
+            mode, term, groups = search_grouped(entry.get_text(), catalog)
+            chip.set_text(PREFIX_LABELS.get(mode, PREFIX_LABELS["all"]))
+            if mode in ("command", "ask", "spirit"):
+                prompt_hint = {
+                    "command": f"Press Enter to run `{term or '...'}` in foot (or awsh)",
+                    "ask": f"Press Enter to ask local Bonsai: {term or '...'}",
+                    "spirit": f"Press Enter to send to Spirit / awsh: {term or '...'}",
+                }[mode]
+                r = Gtk.ListBoxRow()
+                r.add_css_class("palette-row")
+                lbl = Gtk.Label(label=prompt_hint, xalign=0.0)
+                lbl.add_css_class("row-title")
+                r.set_child(lbl)
+                listbox.append(r)
+                row_actions.append({"kind": "prefix", "mode": mode, "term": term})
+                listbox.select_row(r)
+                return
+
+            first_selectable = None
+            for grp in groups:
+                hdr = Gtk.ListBoxRow()
+                hdr.set_selectable(False)
+                hdr.set_activatable(False)
+                hlbl = Gtk.Label(label=f"{grp['label'].upper()} ({grp['total']})", xalign=0.0)
+                hlbl.add_css_class("group-head")
+                hdr.set_child(hlbl)
+                listbox.append(hdr)
+                row_actions.append({"kind": "header"})
+
+                is_exp = grp["id"] in expanded
+                items = grp["items"] if is_exp else grp["shown"]
+                for item in items:
+                    r = Gtk.ListBoxRow()
+                    r.add_css_class("palette-row")
+                    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                    t = Gtk.Label(label=item["title"], xalign=0.0)
+                    t.add_css_class("row-title")
+                    s = Gtk.Label(label=item.get("subtitle", ""), xalign=0.0)
+                    s.add_css_class("row-sub")
+                    box.append(t)
+                    if item.get("subtitle"):
+                        box.append(s)
+                    r.set_child(box)
+                    listbox.append(r)
+                    row_actions.append({"kind": "item", "item": item})
+                    if first_selectable is None:
+                        first_selectable = r
+
+                if grp["more"] > 0 and not is_exp:
+                    r = Gtk.ListBoxRow()
+                    r.add_css_class("palette-row")
+                    mlbl = Gtk.Label(label=f"+{grp['more']} more {grp['label'].lower()}", xalign=0.5)
+                    mlbl.add_css_class("row-sub")
+                    r.set_child(mlbl)
+                    listbox.append(r)
+                    row_actions.append({"kind": "more", "group_id": grp["id"]})
+            if first_selectable is not None:
+                listbox.select_row(first_selectable)
+
+        def activate_row(row: Optional[Gtk.ListBoxRow]) -> None:
+            if row is None:
+                return
+            idx = row.get_index()
+            if idx < 0 or idx >= len(row_actions):
+                return
+            act = row_actions[idx]
+            if act["kind"] == "more":
+                expanded.add(act["group_id"])
+                populate()
+            elif act["kind"] == "item":
+                dispatch_palette_item(act["item"])
+            elif act["kind"] == "prefix":
+                mode, term = act["mode"], act["term"]
+                if not term:
+                    return
+                if mode == "command":
+                    run_item({"dispatch": "exec", "cmd": f"foot -e awnix-desktop-run {shlex.quote(term)}"})
+                    win.close()
+                elif mode == "spirit":
+                    run_item({"dispatch": "exec", "cmd": f"foot --app-id=awnix-awsh --title=awsh -e awsh {shlex.quote(term)}"})
+                    win.close()
+                elif mode == "ask":
+                    output_lbl.set_text("Asking local Bonsai 2.5...")
+                    output_lbl.set_visible(True)
+
+                    def worker() -> None:
+                        ans = ask_local_model(term)
+                        GLib.idle_add(lambda: (output_lbl.set_text(ans), False)[1])
+
+                    threading.Thread(target=worker, daemon=True).start()
+
+        listbox.connect("row-activated", lambda _lb, row: activate_row(row))
+        entry.connect("changed", lambda _e: populate())
+        entry.connect("activate", lambda _e: activate_row(listbox.get_selected_row()))
+
+        # ---- Radial Ring Panel (Right of non-overlapping split or standalone) ----
+        radial_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        radial_box.add_css_class("obsidian-card")
+        radial_box.set_size_request(RING_SIZE + 24, RING_SIZE + 88)
+
+        rhead = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        rhead.add_css_class("obsidian-top")
+        rtitle = Gtk.Label(label="Control Wheel")
+        rtitle.set_hexpand(True)
+        rtitle.set_xalign(0.0)
+        ring_pills: List[Gtk.Button] = []
+        ring_physics = RotaryMomentumPhysics(len(RADIAL_RINGS))
+        tick_id: List[int] = [0]
+        last_frame_us: List[int] = [0]
+
+        def current_ring_slices() -> List[Dict[str, str]]:
+            return RADIAL_RINGS[ring_physics.active_index]["slices"]
+
+        def refresh_ring_pills() -> None:
+            active = ring_physics.active_index
+            rlabel = RADIAL_RINGS[active]["label"]
+            rtitle.set_text(f"Wheel · {rlabel} ({active + 1}/{len(RADIAL_RINGS)})")
+            for ri, btn in enumerate(ring_pills):
+                if ri == active:
+                    btn.remove_css_class("ring-pill")
+                    btn.add_css_class("ring-pill-active")
+                else:
+                    btn.remove_css_class("ring-pill-active")
+                    btn.add_css_class("ring-pill")
+
+        for ri, ring_def in enumerate(RADIAL_RINGS):
+            pbtn = Gtk.Button(label=f"{ri + 1} · {ring_def['label']}")
+            pbtn.add_css_class("ring-pill")
+
+            def _select_ring(_b: Any, idx: int = ri) -> None:
+                ring_physics.set_detent(idx)
+                hot_idx[0] = 0
+                refresh_ring_pills()
+                area.queue_draw()
+
+            pbtn.connect("clicked", _select_ring)
+            ring_pills.append(pbtn)
+            rhead.append(pbtn)
+
+        search_btn = Gtk.Button(label="← Back")
+        search_btn.add_css_class("obsidian-mode-btn")
+        rhead.append(search_btn)
+        radial_box.append(rhead)
+
+        area = Gtk.DrawingArea()
+        area.set_content_width(RING_SIZE)
+        area.set_content_height(RING_SIZE)
+        hot_idx: List[Optional[int]] = [0]
+
+        def _draw_pango_text(
+            cr: Any, text: str, font_str: str, x: float, y: float, *, center_y: bool = False
+        ) -> bool:
+            if Pango is None or PangoCairo is None:
+                return False
+            layout = PangoCairo.create_layout(cr)
+            layout.set_font_description(Pango.FontDescription.from_string(font_str))
+            layout.set_text(text, -1)
+            if layout.get_unknown_glyphs_count() > 0:
+                return False
+            _ink, log = layout.get_pixel_extents()
+            ty = y - (log.y + log.height / 2.0) if center_y else y
+            cr.move_to(x - (log.x + log.width / 2.0), ty)
+            PangoCairo.show_layout(cr, layout)
+            return True
+
+        def draw_ring(_area: Gtk.DrawingArea, cr: Any, width: int, height: int) -> None:
+            cx, cy = width / 2.0, height / 2.0
+            slices = current_ring_slices()
+            n = len(slices)
+            if hot_idx[0] is not None and hot_idx[0] >= n:
+                hot_idx[0] = 0
+            phase_deg = (ring_physics.position - round(ring_physics.position)) * 28.0
+
+            # Outer ring backdrop
+            cr.arc(cx, cy, RING_RADIUS + SLICE_RADIUS + 14.0, 0, math.tau)
+            cr.set_source_rgba(0.047, 0.055, 0.075, 0.96)
+            cr.fill_preserve()
+            cr.set_source_rgba(0.118, 0.141, 0.200, 1.0)
+            cr.set_line_width(1.5)
+            cr.stroke()
+
+            # Inner track
+            cr.arc(cx, cy, RING_RADIUS, 0, math.tau)
+            cr.set_source_rgba(0.0, 0.898, 1.0, 0.14)
+            cr.set_line_width(1.0)
+            cr.stroke()
+
+            # Center Search Hub
+            cr.arc(cx, cy, DEAD_ZONE_PX + 10.0, 0, math.tau)
+            if hot_idx[0] is not None:
+                cr.set_source_rgba(0.0, 0.898, 1.0, 0.14)
+                cr.fill_preserve()
+                cr.set_source_rgba(0.0, 0.898, 1.0, 0.72)
+            else:
+                cr.set_source_rgba(0.078, 0.094, 0.141, 0.92)
+                cr.fill_preserve()
+                cr.set_source_rgba(0.0, 0.898, 1.0, 0.45)
+            cr.set_line_width(1.5)
+            cr.stroke()
+
+            hub_text = (
+                slices[hot_idx[0]]["short"]
+                if hot_idx[0] is not None and n > 0
+                else "Search"
+            )
+            cr.set_source_rgba(0.91, 0.94, 0.97, 1.0)
+            if not _draw_pango_text(cr, hub_text, RADIAL_HUB_FONT, cx, cy - 2.0, center_y=True):
+                cr.select_font_face("Sans", 0, 1)
+                cr.set_font_size(12.0)
+                ext = cr.text_extents(hub_text)
+                cr.move_to(cx - ext.width / 2.0, cy + ext.height / 2.0)
+                cr.show_text(hub_text)
+
+            for idx, sl in enumerate(slices):
+                ang = math.radians(slice_angle(idx, n) + phase_deg)
+                sx = cx + RING_RADIUS * math.cos(ang)
+                sy = cy + RING_RADIUS * math.sin(ang)
+                is_hot = hot_idx[0] == idx
+                cr.arc(sx, sy, SLICE_RADIUS, 0, math.tau)
+                if is_hot:
+                    cr.set_source_rgba(0.0, 0.898, 1.0, 0.22)
+                    cr.fill_preserve()
+                    cr.set_source_rgba(0.0, 0.898, 1.0, 0.95)
+                    cr.set_line_width(2.0)
+                else:
+                    cr.set_source_rgba(0.078, 0.094, 0.141, 0.95)
+                    cr.fill_preserve()
+                    cr.set_source_rgba(0.118, 0.141, 0.200, 1.0)
+                    cr.set_line_width(1.2)
+                cr.stroke()
+
+                if is_hot:
+                    cr.set_source_rgba(0.0, 0.898, 1.0, 1.0)
+                else:
+                    cr.set_source_rgba(0.91, 0.94, 0.97, 1.0)
+                if not _draw_pango_text(cr, sl["glyph"], RADIAL_GLYPH_FONT, sx, sy - 20.0):
+                    draw_fallback_vector_icon(cr, sl["id"], sx, sy - 8.0)
+
+                cr.set_source_rgba(0.91, 0.94, 0.97, 1.0)
+                if not _draw_pango_text(cr, sl["short"], RADIAL_LABEL_FONT, sx, sy + 5.0):
+                    cr.select_font_face("Sans", 0, 1)
+                    cr.set_font_size(11.0)
+                    lext = cr.text_extents(sl["short"])
+                    cr.move_to(sx - lext.width / 2.0, sy + 16.0)
+                    cr.show_text(sl["short"])
+
+            # Ring indicator dots below center hub
+            dot_gap = 12.0
+            total_w = (len(RADIAL_RINGS) - 1) * dot_gap
+            for ri in range(len(RADIAL_RINGS)):
+                dx_dot = cx - total_w / 2.0 + ri * dot_gap
+                dy_dot = cy + 26.0
+                cr.arc(dx_dot, dy_dot, 3.2 if ri == ring_physics.active_index else 2.2, 0, math.tau)
+                if ri == ring_physics.active_index:
+                    cr.set_source_rgba(0.0, 0.898, 1.0, 0.95)
+                else:
+                    cr.set_source_rgba(0.54, 0.58, 0.69, 0.45)
+                cr.fill()
+
+        area.set_draw_func(draw_ring)
+
+        motion = Gtk.EventControllerMotion()
+
+        def on_motion(_ctrl: Any, x: float, y: float) -> None:
+            w = area.get_width() or RING_SIZE
+            h = area.get_height() or RING_SIZE
+            hot_idx[0] = slice_index_at(x, y, w / 2.0, h / 2.0, len(current_ring_slices()))
+            area.queue_draw()
+
+        motion.connect("motion", on_motion)
+        area.add_controller(motion)
+
+        click = Gtk.GestureClick()
+
+        def on_click(_g: Any, _n_press: int, x: float, y: float) -> None:
+            w = area.get_width() or RING_SIZE
+            h = area.get_height() or RING_SIZE
+            slices = current_ring_slices()
+            idx = slice_index_at(x, y, w / 2.0, h / 2.0, len(slices))
+            if idx is None:
+                switch_page("search")
+                return
+            dispatch_palette_item({"dispatch": "exec", "cmd": slices[idx]["cmd"]})
+
+        click.connect("pressed", on_click)
+        area.add_controller(click)
+
+        scroll_ctrl = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.BOTH_AXES)
+
+        def _on_wheel_frame(_widget: Any, frame_clock: Any) -> bool:
+            now_us = frame_clock.get_frame_time()
+            dt_ms = 16.0 if not last_frame_us[0] else max(4.0, (now_us - last_frame_us[0]) / 1000.0)
+            last_frame_us[0] = now_us
+            settled = ring_physics.tick(dt_ms)
+            refresh_ring_pills()
+            area.queue_draw()
+            if settled:
+                tick_id[0] = 0
+                last_frame_us[0] = 0
+                return GLib.SOURCE_REMOVE
+            return GLib.SOURCE_CONTINUE
+
+        def on_scroll(ctrl: Any, dx: float, dy: float) -> bool:
+            unit = ctrl.get_unit()
+            delta = dy if abs(dy) >= abs(dx) else dx
+            if unit == Gdk.ScrollUnit.WHEEL:
+                if tick_id[0]:
+                    area.remove_tick_callback(tick_id[0])
+                    tick_id[0] = 0
+                    last_frame_us[0] = 0
+                ring_physics.step_discrete(1 if delta > 0 else -1)
+                refresh_ring_pills()
+                area.queue_draw()
+                return True
+            ring_physics.add_scroll(delta)
+            if not tick_id[0]:
+                last_frame_us[0] = 0
+                tick_id[0] = area.add_tick_callback(_on_wheel_frame)
+            return True
+
+        scroll_ctrl.connect("scroll", on_scroll)
+        area.add_controller(scroll_ctrl)
+        refresh_ring_pills()
+
+        radial_box.append(area)
+        rfoot = Gtk.Label(label="Two-finger scroll cycles rings · Click center Search hub · Tab toggle")
+        rfoot.add_css_class("obsidian-foot")
+        rfoot.set_xalign(0.0)
+        radial_box.append(rfoot)
+
+        # ---- Clipboard History Page ----
+        clip_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        clip_box.add_css_class("obsidian-card")
+        clip_box.set_size_request(760, 500)
+
+        chead = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        chead.add_css_class("obsidian-top")
+        c_chip = Gtk.Label(label="Clipboard")
+        c_chip.add_css_class("obsidian-chip")
+        c_entry = Gtk.Entry()
+        c_entry.add_css_class("obsidian-entry")
+        c_entry.set_hexpand(True)
+        c_entry.set_placeholder_text("Filter clipboard history — Enter copies selected item")
+        c_back_btn = Gtk.Button(label="← Back")
+        c_back_btn.add_css_class("obsidian-mode-btn")
+        c_notes_btn = Gtk.Button(label="Notes")
+        c_notes_btn.add_css_class("obsidian-mode-btn")
+        c_clear_btn = Gtk.Button(label="Clear")
+        c_clear_btn.add_css_class("obsidian-mode-btn")
+        c_search_btn = Gtk.Button(label="Launcher")
+        c_search_btn.add_css_class("obsidian-mode-btn")
+        chead.append(c_back_btn)
+        chead.append(c_chip)
+        chead.append(c_entry)
+        chead.append(c_notes_btn)
+        chead.append(c_clear_btn)
+        chead.append(c_search_btn)
+        clip_box.append(chead)
+
+        c_paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        c_paned.add_css_class("clip-paned")
+        c_paned.set_vexpand(True)
+        c_paned.set_hexpand(True)
+        c_paned.set_position(360)
+
+        c_scrolled = Gtk.ScrolledWindow()
+        c_scrolled.set_vexpand(True)
+        c_scrolled.set_size_request(300, 320)
+        c_scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        c_list = Gtk.ListBox()
+        c_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        c_scrolled.set_child(c_list)
+        c_paned.set_start_child(c_scrolled)
+
+        c_preview_pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        c_preview_pane.add_css_class("clip-preview-pane")
+        c_preview_pane.set_size_request(340, 320)
+
+        c_prev_meta = Gtk.Label(label="Select a clipboard item to preview", xalign=0.0)
+        c_prev_meta.add_css_class("row-sub")
+        c_preview_pane.append(c_prev_meta)
+
+        c_prev_scroll = Gtk.ScrolledWindow()
+        c_prev_scroll.set_vexpand(True)
+        c_prev_scroll.set_hexpand(True)
+        c_prev_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        c_prev_view = Gtk.TextView()
+        c_prev_view.set_editable(False)
+        c_prev_view.set_cursor_visible(False)
+        c_prev_view.set_monospace(True)
+        c_prev_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        c_prev_view.add_css_class("obsidian-output")
+        c_prev_scroll.set_child(c_prev_view)
+        c_preview_pane.append(c_prev_scroll)
+
+        c_prev_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        c_prev_copy_btn = Gtk.Button(label="Copy (Enter)")
+        c_prev_copy_btn.add_css_class("obsidian-mode-btn")
+        c_prev_pin_btn = Gtk.Button(label="Pin")
+        c_prev_pin_btn.add_css_class("obsidian-mode-btn")
+        c_prev_del_btn = Gtk.Button(label="Del")
+        c_prev_del_btn.add_css_class("obsidian-mode-btn")
+        c_prev_close_btn = Gtk.Button(label="Close")
+        c_prev_close_btn.add_css_class("obsidian-mode-btn")
+        c_prev_actions.append(c_prev_copy_btn)
+        c_prev_actions.append(c_prev_pin_btn)
+        c_prev_actions.append(c_prev_del_btn)
+        c_prev_actions.append(c_prev_close_btn)
+        c_preview_pane.append(c_prev_actions)
+
+        c_paned.set_end_child(c_preview_pane)
+        clip_box.append(c_paned)
+
+        c_foot = Gtk.Label(
+            label="Alt+← Back · Ctrl+N/P or j/k/gg/G select · Enter copy · Esc close · Notes for scratchpad"
+        )
+        c_foot.add_css_class("obsidian-foot")
+        c_foot.set_xalign(0.0)
+        clip_box.append(c_foot)
+
+        clip_rows: List[Dict[str, Any]] = []
+        selected_clip_item: List[Optional[Dict[str, Any]]] = [None]
+        clip_watch_id: List[int] = [0]
+        clip_file_mon: List[Any] = [None]
+        clip_mon_pending: List[bool] = [False]
+        last_clip_sig: List[Any] = [None]
+
+        def update_clip_preview(item: Optional[Dict[str, Any]]) -> None:
+            selected_clip_item[0] = item
+            buf = c_prev_view.get_buffer()
+            if item is None:
+                c_prev_meta.set_text("No clipboard item selected")
+                buf.set_text("")
+                c_prev_pin_btn.set_label("Pin")
+                return
+            content = str(item.get("content") or "")
+            pinned_tag = "Pinned" if item.get("pinned") else "History"
+            c_prev_meta.set_text(
+                f"#{item['id']} · {len(content)} chars · {pinned_tag}"
+            )
+            buf.set_text(content)
+            c_prev_pin_btn.set_label("Unpin" if item.get("pinned") else "Pin")
+
+        def _stop_clip_watch() -> None:
+            if clip_watch_id[0]:
+                try:
+                    GLib.source_remove(clip_watch_id[0])
+                except Exception:
+                    pass
+                clip_watch_id[0] = 0
+            if clip_file_mon[0] is not None:
+                try:
+                    clip_file_mon[0].cancel()
+                except Exception:
+                    pass
+                clip_file_mon[0] = None
+            clip_mon_pending[0] = False
+
+        def copy_clip_item(item: Optional[Dict[str, Any]]) -> None:
+            if item is None:
+                return
+            _stop_clip_watch()
+            content = str(item.get("content") or "")
+            disp = Gdk.Display.get_default()
+            if disp is not None:
+                try:
+                    disp.get_clipboard().set(content)
+                except Exception:
+                    pass
+            _clipboard_module().copy_entry(int(item["id"]))
+            if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+                try:
+                    subprocess.Popen(
+                        [sys.executable, str(Path(__file__).resolve()), "--auto-paste"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                except OSError:
+                    pass
+            win.close()
+
+        def populate_clipboard(preserve_selection: bool = False) -> None:
+            nonlocal clip_rows
+            prev_id = selected_clip_item[0]["id"] if selected_clip_item[0] is not None else None
+            while True:
+                ch = c_list.get_first_child()
+                if ch is None:
+                    break
+                c_list.remove(ch)
+            clip_rows = []
+            try:
+                cmod = _clipboard_module()
+                last_clip_sig[0] = clipboard_db_signature(cmod)
+                rows = cmod.list_history(query=c_entry.get_text(), limit=80)
+            except Exception:
+                rows = []
+            if not rows:
+                r = Gtk.ListBoxRow()
+                r.set_selectable(False)
+                lbl = Gtk.Label(
+                    label="Clipboard history is empty — copy text anywhere in Wayland.",
+                    xalign=0.0,
+                )
+                lbl.add_css_class("row-sub")
+                r.set_child(lbl)
+                c_list.append(r)
+                update_clip_preview(None)
+                return
+            first_row = None
+            match_row = None
+            match_item = None
+            for item in rows:
+                r = Gtk.ListBoxRow()
+                r.add_css_class("palette-row")
+                row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                txt_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                txt_box.set_hexpand(True)
+                pin_prefix = "[PIN] " if item.get("pinned") else ""
+                tl = Gtk.Label(label=f"{pin_prefix}{item.get('preview', '')}", xalign=0.0)
+                tl.add_css_class("row-title")
+                sl = Gtk.Label(label=f"#{item['id']} · {len(item.get('content', ''))} chars", xalign=0.0)
+                sl.add_css_class("row-sub")
+                txt_box.append(tl)
+                txt_box.append(sl)
+                pin_b = Gtk.Button(label="Unpin" if item.get("pinned") else "Pin")
+                pin_b.add_css_class("obsidian-mode-btn")
+                del_b = Gtk.Button(label="Del")
+                del_b.add_css_class("obsidian-mode-btn")
+
+                def _do_pin(_btn: Any, eid: int = int(item["id"])) -> None:
+                    _clipboard_module().toggle_pin(eid)
+                    populate_clipboard(preserve_selection=True)
+
+                def _do_del(_btn: Any, eid: int = int(item["id"])) -> None:
+                    _clipboard_module().delete_entry(eid)
+                    populate_clipboard(preserve_selection=False)
+
+                pin_b.connect("clicked", _do_pin)
+                del_b.connect("clicked", _do_del)
+                row_box.append(txt_box)
+                row_box.append(pin_b)
+                row_box.append(del_b)
+                r.set_child(row_box)
+                c_list.append(r)
+                clip_rows.append(item)
+                if first_row is None:
+                    first_row = r
+                if preserve_selection and prev_id is not None and item.get("id") == prev_id:
+                    match_row = r
+                    match_item = item
+            if match_row is not None and match_item is not None:
+                c_list.select_row(match_row)
+                update_clip_preview(match_item)
+            elif first_row is not None:
+                c_list.select_row(first_row)
+                update_clip_preview(clip_rows[0])
+
+        def _poll_clipboard() -> bool:
+            if logical_page[0] != "clipboard":
+                clip_watch_id[0] = 0
+                return GLib.SOURCE_REMOVE
+            try:
+                sig = clipboard_db_signature(_clipboard_module())
+            except Exception:
+                return GLib.SOURCE_CONTINUE
+            if sig != last_clip_sig[0]:
+                populate_clipboard(preserve_selection=False)
+            return GLib.SOURCE_CONTINUE
+
+        def _start_clip_watch() -> None:
+            _stop_clip_watch()
+            clip_watch_id[0] = GLib.timeout_add(700, _poll_clipboard)
+            try:
+                db_f = Gio.File.new_for_path(str(_clipboard_module().db_path()))
+                mon = db_f.monitor_file(Gio.FileMonitorFlags.NONE, None)
+
+                def _on_db_changed(_m: Any, _f: Any, _of: Any, _ev: Any) -> None:
+                    if logical_page[0] != "clipboard" or clip_mon_pending[0]:
+                        return
+                    clip_mon_pending[0] = True
+
+                    def _refresh_idle() -> bool:
+                        clip_mon_pending[0] = False
+                        if logical_page[0] == "clipboard":
+                            try:
+                                sig = clipboard_db_signature(_clipboard_module())
+                            except Exception:
+                                return GLib.SOURCE_REMOVE
+                            if sig != last_clip_sig[0]:
+                                populate_clipboard(preserve_selection=False)
+                        return GLib.SOURCE_REMOVE
+
+                    GLib.idle_add(_refresh_idle)
+
+                mon.connect("changed", _on_db_changed)
+                clip_file_mon[0] = mon
+            except Exception:
+                clip_file_mon[0] = None
+
+        def on_clip_row_selected(_lb: Any, row: Optional[Gtk.ListBoxRow]) -> None:
+            if row is None:
+                update_clip_preview(None)
+                return
+            idx = row.get_index()
+            if 0 <= idx < len(clip_rows):
+                update_clip_preview(clip_rows[idx])
+            else:
+                update_clip_preview(None)
+
+        def activate_clip_row(row: Optional[Gtk.ListBoxRow]) -> None:
+            if row is None:
+                return
+            idx = row.get_index()
+            if 0 <= idx < len(clip_rows):
+                copy_clip_item(clip_rows[idx])
+
+        c_list.connect("row-selected", on_clip_row_selected)
+        c_list.connect("row-activated", lambda _lb, row: activate_clip_row(row))
+        c_entry.connect("changed", lambda _e: populate_clipboard())
+        c_entry.connect("activate", lambda _e: activate_clip_row(c_list.get_selected_row()))
+        c_prev_copy_btn.connect("clicked", lambda _b: copy_clip_item(selected_clip_item[0]))
+        c_prev_pin_btn.connect(
+            "clicked",
+            lambda _b: (
+                _clipboard_module().toggle_pin(int(selected_clip_item[0]["id"])),
+                populate_clipboard(),
+            )
+            if selected_clip_item[0] is not None
+            else None,
+        )
+        c_prev_del_btn.connect(
+            "clicked",
+            lambda _b: (
+                _clipboard_module().delete_entry(int(selected_clip_item[0]["id"])),
+                populate_clipboard(),
+            )
+            if selected_clip_item[0] is not None
+            else None,
+        )
+        c_prev_close_btn.connect("clicked", lambda _b: win.close())
+        c_clear_btn.connect(
+            "clicked",
+            lambda _b: (_clipboard_module().clear_history(keep_pinned=True), populate_clipboard()),
+        )
+
+        # ---- Persistent Scratchpad / Notes Page ----
+        notes_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        notes_box.add_css_class("obsidian-card")
+        notes_box.set_size_request(760, 500)
+
+        nhead = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        nhead.add_css_class("obsidian-top")
+        n_chip = Gtk.Label(label="Scratchpad")
+        n_chip.add_css_class("obsidian-chip")
+        n_status = Gtk.Label(label="~/.local/share/awnix/notes/scratchpad.md")
+        n_status.add_css_class("row-sub")
+        n_status.set_hexpand(True)
+        n_status.set_xalign(0.0)
+        n_back_btn = Gtk.Button(label="← Back")
+        n_back_btn.add_css_class("obsidian-mode-btn")
+        n_copy_btn = Gtk.Button(label="Copy")
+        n_copy_btn.add_css_class("obsidian-mode-btn")
+        n_save_btn = Gtk.Button(label="Save")
+        n_save_btn.add_css_class("obsidian-mode-btn")
+        n_clip_btn = Gtk.Button(label="Clipboard")
+        n_clip_btn.add_css_class("obsidian-mode-btn")
+        n_search_btn = Gtk.Button(label="Launcher")
+        n_search_btn.add_css_class("obsidian-mode-btn")
+        nhead.append(n_back_btn)
+        nhead.append(n_chip)
+        nhead.append(n_status)
+        nhead.append(n_copy_btn)
+        nhead.append(n_save_btn)
+        nhead.append(n_clip_btn)
+        nhead.append(n_search_btn)
+        notes_box.append(nhead)
+
+        n_scroll = Gtk.ScrolledWindow()
+        n_scroll.set_vexpand(True)
+        n_view = Gtk.TextView()
+        n_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        n_view.add_css_class("obsidian-output")
+        n_scroll.set_child(n_view)
+        notes_box.append(n_scroll)
+
+        n_foot = Gtk.Label(label="Persistent scratchpad (~/.local/share/awnix/notes/) · ← Back (Alt+←) · Esc saves & closes")
+        n_foot.add_css_class("obsidian-foot")
+        n_foot.set_xalign(0.0)
+        notes_box.append(n_foot)
+
+        def load_notes_ui() -> None:
+            try:
+                buf = n_view.get_buffer()
+                buf.set_text(_clipboard_module().load_scratchpad())
+            except Exception:
+                pass
+
+        def save_notes_ui() -> None:
+            try:
+                buf = n_view.get_buffer()
+                start_it, end_it = buf.get_bounds()
+                txt = buf.get_text(start_it, end_it, True)
+                _clipboard_module().save_scratchpad(txt)
+                n_status.set_text("Saved scratchpad.md")
+            except Exception as exc:
+                n_status.set_text(f"Save error: {exc}")
+
+        n_save_btn.connect("clicked", lambda _b: save_notes_ui())
+        n_copy_btn.connect("clicked", lambda _b: (save_notes_ui(), _clipboard_module().copy_text(_clipboard_module().load_scratchpad())))
+
+        split_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=24)
+        split_box.set_hexpand(True)
+        split_box.set_vexpand(True)
+        split_box.append(card)
+        split_box.append(radial_box)
+
+        stack.add_named(split_box, "workspace")
+        stack.add_named(clip_box, "clipboard")
+        stack.add_named(notes_box, "notes")
+
+        prev_page = ["search"]
+        logical_page = ["search"]
+
+        def switch_page(target: str) -> None:
+            if logical_page[0] in ("search", "radial") and target in ("clipboard", "notes"):
+                prev_page[0] = logical_page[0]
+            logical_page[0] = target
+            if target != "clipboard":
+                _stop_clip_watch()
+            if target == "radial":
+                stack.set_visible_child_name("workspace")
+                card.set_visible(False)
+                radial_box.set_visible(True)
+                search_btn.set_label("Search (Tab)")
+                win.set_default_size(RING_SIZE + 56, RING_SIZE + 116)
+                if shutil.which("hyprctl") and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+                    subprocess.Popen(
+                        ["hyprctl", "dispatch", "centerwindow"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+            elif target == "clipboard":
+                stack.set_visible_child_name("clipboard")
+                win.set_default_size(880, 540)
+                populate_clipboard()
+                _start_clip_watch()
+                c_entry.grab_focus()
+            elif target == "notes":
+                stack.set_visible_child_name("notes")
+                win.set_default_size(780, 520)
+                load_notes_ui()
+                n_view.grab_focus()
+            else:
+                stack.set_visible_child_name("workspace")
+                card.set_visible(True)
+                radial_box.set_visible(True)
+                search_btn.set_label("Wheel Only (Tab)")
+                win.set_default_size(1040, 560)
+                entry.grab_focus()
+
+        def toggle_mode() -> None:
+            switch_page("search" if logical_page[0] == "radial" else "radial")
+
+        radial_btn.connect("clicked", lambda _b: toggle_mode())
+        search_btn.connect("clicked", lambda _b: toggle_mode())
+        clip_nav_btn.connect("clicked", lambda _b: switch_page("clipboard"))
+        notes_nav_btn.connect("clicked", lambda _b: switch_page("notes"))
+        c_back_btn.connect("clicked", lambda _b: switch_page(prev_page[0]))
+        c_notes_btn.connect("clicked", lambda _b: switch_page("notes"))
+        c_search_btn.connect("clicked", lambda _b: switch_page("search"))
+        n_back_btn.connect("clicked", lambda _b: (save_notes_ui(), switch_page(prev_page[0])))
+        n_clip_btn.connect("clicked", lambda _b: (save_notes_ui(), switch_page("clipboard")))
+        n_search_btn.connect("clicked", lambda _b: (save_notes_ui(), switch_page("search")))
+
+        key_ctrl = Gtk.EventControllerKey()
+        vim_state = {"pending_g": False}
+
+        def on_key(_c: Any, keyval: int, _keycode: int, state: int) -> bool:
+            page = logical_page[0]
+            ctrl_held = bool(state & Gdk.ModifierType.CONTROL_MASK)
+            alt_held = bool(state & Gdk.ModifierType.ALT_MASK)
+            shift_held = bool(state & Gdk.ModifierType.SHIFT_MASK)
+            kname = Gdk.keyval_name(keyval) or ""
+
+            if page in ("clipboard", "notes") and (
+                (alt_held and keyval == Gdk.KEY_Left)
+                or (
+                    keyval == Gdk.KEY_BackSpace
+                    and ((page == "clipboard" and not c_entry.has_focus()) or (page == "notes" and not n_view.has_focus()))
+                )
+            ):
+                if page == "notes":
+                    save_notes_ui()
+                switch_page(prev_page[0])
+                return True
+
+            if keyval == Gdk.KEY_Escape:
+                if page == "search" and entry.has_focus() and entry.get_text():
+                    vim_state["pending_g"] = False
+                    listbox.grab_focus()
+                    return True
+                if page == "clipboard" and c_entry.has_focus() and c_entry.get_text():
+                    vim_state["pending_g"] = False
+                    c_list.grab_focus()
+                    return True
+                if page == "notes":
+                    save_notes_ui()
+                win.close()
+                return True
+            if keyval == Gdk.KEY_Tab and page in ("search", "radial"):
+                vim_state["pending_g"] = False
+                toggle_mode()
+                return True
+            if page == "radial":
+                slices = current_ring_slices()
+                cur = 0 if hot_idx[0] is None else hot_idx[0]
+                if keyval in (Gdk.KEY_Right, Gdk.KEY_Down) or (ctrl_held and kname.lower() in ("n", "j")) or kname in ("j", "l"):
+                    hot_idx[0] = (cur + 1) % len(slices)
+                    area.queue_draw()
+                    return True
+                if keyval in (Gdk.KEY_Left, Gdk.KEY_Up) or (ctrl_held and kname.lower() in ("p", "k")) or kname in ("k", "h"):
+                    hot_idx[0] = (cur - 1) % len(slices)
+                    area.queue_draw()
+                    return True
+                if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                    if hot_idx[0] is not None and 0 <= hot_idx[0] < len(slices):
+                        dispatch_palette_item(
+                            {"dispatch": "exec", "cmd": slices[hot_idx[0]]["cmd"]}
+                        )
+                    else:
+                        win.close()
+                    return True
+                return False
+            if page == "clipboard":
+                selectable = list(range(len(clip_rows)))
+                sel = c_list.get_selected_row()
+                cur_i = sel.get_index() if sel is not None else None
+                tgt, next_g, handled = vim_nav_step(
+                    kname,
+                    ctrl=ctrl_held,
+                    shift=shift_held,
+                    cur_idx=cur_i,
+                    selectable=selectable,
+                    typing_in_entry=c_entry.has_focus(),
+                    pending_g=vim_state["pending_g"],
+                )
+                vim_state["pending_g"] = next_g
+                if handled:
+                    if tgt is not None:
+                        row = c_list.get_row_at_index(tgt)
+                        if row is not None:
+                            c_list.select_row(row)
+                    return True
+                if not c_entry.has_focus() and kname == "slash":
+                    c_entry.grab_focus()
+                    return True
+                return False
+            if page == "search":
+                selectable = [i for i, act in enumerate(row_actions) if act.get("kind") != "header"]
+                sel = listbox.get_selected_row()
+                cur_i = sel.get_index() if sel is not None else None
+                tgt, next_g, handled = vim_nav_step(
+                    kname,
+                    ctrl=ctrl_held,
+                    shift=shift_held,
+                    cur_idx=cur_i,
+                    selectable=selectable,
+                    typing_in_entry=entry.has_focus(),
+                    pending_g=vim_state["pending_g"],
+                )
+                vim_state["pending_g"] = next_g
+                if handled:
+                    if tgt is not None:
+                        row = listbox.get_row_at_index(tgt)
+                        if row is not None:
+                            listbox.select_row(row)
+                    return True
+                if not entry.has_focus() and kname == "slash":
+                    entry.grab_focus()
+                    return True
+            return False
+
+        key_ctrl.connect("key-pressed", on_key)
+        win.add_controller(key_ctrl)
+        win.connect("close-request", lambda _w: (_stop_clip_watch(), False)[1])
+
+        populate()
+        outer.append(stack)
+        win.set_child(outer)
+        win.present()
+        switch_page(initial_page)
+
+    app.connect("activate", on_activate)
+    try:
+        return app.run([])
+    finally:
+        try:
+            if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def self_test() -> int:
+    # 1. Geometry parity with awdesk launcher-core.cjs
+    assert slice_angle(0, 10) == -90.0
+    assert slice_angle(5, 10) == 90.0
+    assert slice_index_at(200, 200, 200, 200, 10) is None  # center dead zone
+    assert slice_index_at(215, 215, 200, 200, 10) is None  # inside 36px dead zone
+    assert slice_index_at(236.0, 200, 200, 200, 10) is None  # exact dead zone boundary (<= 36px)
+    assert slice_index_at(236.1, 200, 200, 200, 10) is not None  # outside 36px dead zone
+    assert slice_index_at(200, 100, 200, 200, 10) == 0     # top -> slice 0
+    assert slice_index_at(300, 200, 200, 200, 4) == 1      # right -> slice 1
+    assert slice_index_at(200, 300, 200, 200, 4) == 2      # bottom -> slice 2
+    assert slice_index_at(100, 200, 200, 200, 4) == 3      # left -> slice 3
+
+    # 2. Radial primary slices include Files, Bash, pwsh, Ask, Vision, Omni, Voice, Browser, Posture, Settings
+    ids = [s["id"] for s in RADIAL_SLICES]
+    for req in ("files", "bash", "pwsh", "ask", "vision", "omni", "voice", "browser", "posture", "settings"):
+        assert req in ids, f"missing radial slice {req}"
+
+    # 3. Prefix parsing & grouped search capping at 5 + "+N more"
+    assert parse_query("> awsh status") == ("command", "awsh status")
+    assert parse_query("? what GPU is this") == ("ask", "what GPU is this")
+    assert parse_query("@aither check logs") == ("spirit", "aither check logs")
+    assert parse_query("pwsh") == ("all", "pwsh")
+
+    with tempfile.TemporaryDirectory(prefix="awnix-palette-test-") as td:
+        app_dir = Path(td)
+        for i in range(7):
+            (app_dir / f"test{i}.desktop").write_text(
+                f"[Desktop Entry]\nType=Application\nName=Test App {i}\nExec=true\n",
+                encoding="utf-8",
+            )
+        cat = build_catalog(app_dirs=[app_dir])
+        mode, term, groups = search_grouped("Test App", cat)
+        assert mode == "all" and term == "Test App"
+        apps_g = next(g for g in groups if g["id"] == "apps")
+        assert len(apps_g["shown"]) == 5 and apps_g["more"] == 2 and apps_g["total"] == 7
+
+        _, _, pw_groups = search_grouped("pwsh", cat)
+        assert any(
+            it["id"] == "ctrl-pwsh"
+            for g in pw_groups
+            for it in g["items"]
+        )
+
+        # 4. Malformed .desktop Exec= skips gracefully; spaced Exec= preserves quoting
+        (app_dir / "bad_quote.desktop").write_text(
+            '[Desktop Entry]\nType=Application\nName=Broken Quote\nExec="unterminated %U\n',
+            encoding="utf-8",
+        )
+        (app_dir / "spaced_exec.desktop").write_text(
+            '[Desktop Entry]\nType=Application\nName=Spaced App\nExec="/opt/My App/bin/run" --flag %U\n',
+            encoding="utf-8",
+        )
+        apps = load_desktop_apps([app_dir])
+        app_map = {a["id"]: a for a in apps}
+        assert "app:bad_quote" not in app_map
+        assert "app:spaced_exec" in app_map
+        assert shlex.split(app_map["app:spaced_exec"]["cmd"]) == ["/opt/My App/bin/run", "--flag"]
+
+        # 5. _run_gtk fallback sets AWNIX_KEYS_FUZZEL=1 to prevent recursion with awnix-keys
+        bin_dir = app_dir / "bin"
+        bin_dir.mkdir()
+        marker = app_dir / "fuzzel_env.txt"
+        stub = bin_dir / "awnix-keys"
+        stub.write_text(
+            f"#!/bin/sh\nprintf '%s' \"${{AWNIX_KEYS_FUZZEL:-}}\" > {shlex.quote(str(marker))}\nexit 42\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        old_path = os.environ.get("PATH", "")
+        had_gi = "gi" in sys.modules
+        old_gi = sys.modules.get("gi")
+        try:
+            os.environ["PATH"] = f"{bin_dir}:{old_path}"
+            sys.modules["gi"] = None  # type: ignore[assignment]
+            rc = _run_gtk(start_radial=False)
+            assert rc == 42, f"expected 42, got {rc}"
+            assert marker.read_text(encoding="utf-8") == "1"
+        finally:
+            os.environ["PATH"] = old_path
+            if had_gi:
+                sys.modules["gi"] = old_gi
+            else:
+                sys.modules.pop("gi", None)
+
+    # 6. F34 clipboard history + scratchpad/notes mode headless coverage
+    assert any(q["id"] == "ctrl-clipboard" for q in QUICK_CONTROLS)
+    assert any(q["id"] == "ctrl-notes" for q in QUICK_CONTROLS)
+    cmod = _clipboard_module()
+    with tempfile.TemporaryDirectory(prefix="awnix-palette-clip-") as ctd:
+        dd = Path(ctd)
+        eid = cmod.store_text("palette-clipboard-entry", data_dir=dd)
+        assert eid is not None
+        assert any(r["content"] == "palette-clipboard-entry" for r in cmod.list_history(data_dir=dd))
+        cmod.save_scratchpad("palette scratchpad note", data_dir=dd)
+        assert "palette scratchpad note" in cmod.load_scratchpad(data_dir=dd)
+
+    # 7. F36 Vim list navigation (`j`/`k`/`Ctrl+n`/`Ctrl+p`/`gg`/`G`) without hijacking typing
+    sel_rows = [1, 2, 4, 5]
+    assert vim_nav_step("j", cur_idx=1, selectable=sel_rows, typing_in_entry=True) == (None, False, False)
+    assert vim_nav_step("n", ctrl=True, cur_idx=1, selectable=sel_rows, typing_in_entry=True) == (2, False, True)
+    assert vim_nav_step("p", ctrl=True, cur_idx=2, selectable=sel_rows, typing_in_entry=True) == (1, False, True)
+    assert vim_nav_step("j", cur_idx=2, selectable=sel_rows, typing_in_entry=False) == (4, False, True)
+    assert vim_nav_step("k", cur_idx=4, selectable=sel_rows, typing_in_entry=False) == (2, False, True)
+    assert vim_nav_step("G", shift=True, cur_idx=1, selectable=sel_rows, typing_in_entry=False) == (5, False, True)
+    tgt1, pg1, h1 = vim_nav_step("g", cur_idx=4, selectable=sel_rows, typing_in_entry=False, pending_g=False)
+    assert (tgt1, pg1, h1) == (None, True, True)
+    tgt2, pg2, h2 = vim_nav_step("g", cur_idx=4, selectable=sel_rows, typing_in_entry=False, pending_g=pg1)
+    assert (tgt2, pg2, h2) == (1, False, True)
+
+    # 8. F40 single-instance toggle_existing_palette()
+    with tempfile.TemporaryDirectory(prefix="awnix-palette-pid-") as ptd:
+        pf = Path(ptd) / "awnix-palette.pid"
+        fake_proc = Path(ptd) / "proc"
+        (fake_proc / "987654").mkdir(parents=True)
+        (fake_proc / "987654" / "cmdline").write_bytes(b"python3\x00/usr/bin/awnix-palette\x00")
+        pf.write_text("987654\n", encoding="utf-8")
+        killed: List[Tuple[int, int]] = []
+        assert toggle_existing_palette(pf, kill_fn=lambda pid, sig: killed.append((pid, sig)), proc_root=fake_proc) is True
+        assert killed == [(987654, signal.SIGTERM)]
+        assert not pf.exists()
+        assert toggle_existing_palette(pf) is False
+
+        # 9. F45 minimized palette restores to active workspace instead of killing
+        pf.write_text("987654\n", encoding="utf-8")
+        dispatched: List[List[str]] = []
+        min_clients = json.dumps([
+            {
+                "address": "0xdeadbeef",
+                "pid": 987654,
+                "class": "com.aitherium.awnix.palette",
+                "workspace": {"name": "special:minimized"},
+            }
+        ])
+        killed2: List[Tuple[int, int]] = []
+        assert (
+            toggle_existing_palette(
+                pf,
+                kill_fn=lambda pid, sig: killed2.append((pid, sig)),
+                proc_root=fake_proc,
+                clients_json=min_clients,
+                active_ws_json='{"id": 3}',
+                dispatch_fn=lambda cmd: dispatched.append(cmd),
+            )
+            is True
+        )
+        assert killed2 == [] and pf.exists()
+        assert dispatched == [
+            ["movetoworkspace", "3,address:0xdeadbeef"],
+            ["focuswindow", "address:0xdeadbeef"],
+        ]
+        # Active-workspace palette dismisses via SIGTERM
+        vis_clients = json.dumps([
+            {
+                "address": "0xdeadbeef",
+                "pid": 987654,
+                "class": "com.aitherium.awnix.palette",
+                "workspace": {"name": "3"},
+            }
+        ])
+        assert (
+            toggle_existing_palette(
+                pf,
+                kill_fn=lambda pid, sig: killed2.append((pid, sig)),
+                proc_root=fake_proc,
+                clients_json=vis_clients,
+            )
+            is True
+        )
+        assert killed2 == [(987654, signal.SIGTERM)] and not pf.exists()
+
+        # 9b. Mode-switch --clipboard / --notes replaces live instance instead of self-canceling
+        assert resolve_palette_activation({"dispatch": "exec", "cmd": "awnix-palette --clipboard"}) == (
+            "switch",
+            "clipboard",
+        )
+        assert resolve_palette_activation({"dispatch": "exec", "cmd": "awnix-palette --notes"}) == (
+            "switch",
+            "notes",
+        )
+        assert resolve_palette_activation({"dispatch": "exec", "cmd": "thunar"}) == ("exec", None)
+        pf.write_text("987654\n", encoding="utf-8")
+        killed3: List[Tuple[int, int]] = []
+        assert (
+            toggle_existing_palette(
+                pf,
+                start_mode="clipboard",
+                kill_fn=lambda pid, sig: killed3.append((pid, sig)),
+                proc_root=fake_proc,
+            )
+            is False
+        )
+        assert killed3 == [(987654, signal.SIGTERM)] and not pf.exists()
+
+    # 10. F43 + F49 + F53 multi-ring RADIAL_RINGS & RotaryMomentumPhysics wrap/snap
+    assert len(RADIAL_RINGS) >= 2
+    assert any(q["id"] == "ctrl-display" for q in QUICK_CONTROLS)
+    assert "display" in ids
+    phys = RotaryMomentumPhysics(len(RADIAL_RINGS))
+    assert phys.active_index == 0
+    assert phys.step_discrete(-1) == len(RADIAL_RINGS) - 1  # backward wrap
+    assert phys.step_discrete(1) == 0  # forward wrap
+    phys.add_scroll(3.0)
+    assert 0.0 < phys.velocity <= phys.max_speed  # low-gain + clamped
+    settled = False
+    for _ in range(180):
+        if phys.tick(16.0):
+            settled = True
+            break
+    assert settled is True and phys.velocity == 0.0
+    assert phys.position == float(round(phys.position))
+
+    # 11. F63 clipboard paste shortcut, DB signature & auto-paste dispatch
+    assert clipboard_paste_shortcut('{"class": "foot"}') == "CTRL SHIFT, V, activewindow"
+    assert clipboard_paste_shortcut('{"class": "awnix-awsh"}') == "CTRL SHIFT, V, activewindow"
+    assert clipboard_paste_shortcut('{"class": "awnix-pwsh"}') == "CTRL SHIFT, V, activewindow"
+    assert clipboard_paste_shortcut('{"class": "chromium"}') == "CTRL, V, activewindow"
+    assert clipboard_paste_shortcut("") == "CTRL, V, activewindow"
+    auto_dispatched: List[List[str]] = []
+    assert (
+        paste_into_active_window(
+            delay_s=0.0,
+            active_window_json='{"class": "foot"}',
+            dispatch_fn=lambda cmd: auto_dispatched.append(cmd),
+        )
+        is True
+    )
+    assert auto_dispatched == [["sendshortcut", "CTRL SHIFT, V, activewindow"]]
+    with tempfile.TemporaryDirectory(prefix="awnix-palette-sig-") as std:
+        sdir = Path(std)
+        cmod.store_text("alpha", data_dir=sdir)
+        sig1 = clipboard_db_signature(cmod, data_dir=sdir)
+        time.sleep(0.01)
+        cmod.store_text("beta", data_dir=sdir)
+        sig2 = clipboard_db_signature(cmod, data_dir=sdir)
+        assert sig2 != sig1 and sig2[1] == 2 and sig2[3] == 2
+        time.sleep(0.01)
+        cmod.store_text("alpha", data_dir=sdir)
+        sig3 = clipboard_db_signature(cmod, data_dir=sdir)
+        assert sig3 != sig2 and sig3[2] > sig2[2]
+
+    # 12. F65 PangoCairo radial glyph check
+    _pango, pango_cairo = _load_pangocairo()
+    if pango_cairo is not None:
+        assert check_radial_glyphs_pango(["A", "B"]) == []
+        if pango_has_font_family("Symbols Nerd Font Mono"):
+            assert check_radial_glyphs_pango([s["glyph"] for s in RADIAL_SLICES]) == []
+
+    print("awnix-palette self-test: PASS")
+    return 0
+
+
+def headless_search(query: str) -> List[Dict[str, str]]:
+    """Return matching launcher items ranked with core Quick Controls & slices first."""
+    _, term = parse_query(query)
+    cat = build_catalog()
+    scored: List[Tuple[int, int, Dict[str, str]]] = []
+    for item in cat:
+        score = fuzzy_score(term, item["title"], item.get("subtitle", ""))
+        if score <= 0:
+            continue
+        is_core = 0 if item.get("group") == "Quick Controls" else 1
+        scored.append((-score, is_core, item))
+    scored.sort(key=lambda row: (row[0], row[1], row[2]["title"].lower()))
+    return [row[2] for row in scored]
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="awnix-palette")
+    ap.add_argument("--radial", action="store_true", help="open directly in radial ring mode")
+    ap.add_argument("--clipboard", action="store_true", help="open directly in clipboard history view")
+    ap.add_argument("--notes", action="store_true", help="open directly in scratchpad & notes view")
+    ap.add_argument("--auto-paste", action="store_true", help="paste into previously active window")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--print-actions", action="store_true")
+    ap.add_argument("--list", action="store_true", help="list radial slices and quick actions")
+    ap.add_argument("--search", default=None, help="run headless fuzzy search and print matches")
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return self_test()
+    if args.auto_paste:
+        return 0 if paste_into_active_window() else 1
+    if args.clipboard and args.list:
+        cmod = _clipboard_module()
+        print(json.dumps(cmod.list_history(limit=50), indent=2))
+        return 0
+    if args.notes and args.list:
+        cmod = _clipboard_module()
+        print(json.dumps({"scratchpad": cmod.load_scratchpad(), "notes": cmod.list_notes()}, indent=2))
+        return 0
+    if args.print_actions:
+        print(json.dumps({"radial": RADIAL_SLICES, "quick": QUICK_CONTROLS}, indent=2))
+        return 0
+    if args.list:
+        for s in RADIAL_SLICES:
+            print(f"{s['short']}\t{s['label']}\t{s['cmd']}")
+        for q in QUICK_CONTROLS:
+            print(f"{q['title']}\t{q['cmd']}")
+        return 0
+    if args.search is not None:
+        for item in headless_search(args.search):
+            print(f"{item['title']}\t{item['subtitle']}\t{item['cmd']}")
+        return 0
+    mode = "clipboard" if args.clipboard else ("notes" if args.notes else ("radial" if args.radial else "search"))
+    return _run_gtk(start_radial=args.radial, start_mode=mode)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

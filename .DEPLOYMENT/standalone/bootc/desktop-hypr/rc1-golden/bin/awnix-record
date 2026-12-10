@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""
+awnix-record — Headless Wayland Screen Recorder & Top-Bar Indicator Controller for awnix.
+
+Replaces Kooha's centered floating timer window (which records itself!) with:
+  1. Headless `wf-recorder` / `gpu-screen-recorder` / `wl-screenrec` whenever available
+     (zero foreground window; writes MP4 to ~/Videos/Recordings/).
+  2. Automatic off-screen hiding fallback when only Flatpak Kooha (`io.github.seadve.Kooha`)
+     is present: watches for recording start (window shrinks to timer pill or PipeWire
+     screencast stream starts) and immediately moves Kooha to `special:record` so it
+     never sits in the middle of the canvas.
+  3. Live Waybar top-bar indicator (`custom/record`, RTMIN+12): invisible when idle,
+     shows `● REC MM:SS · Stop` while recording; clicking stops & finalizes cleanly.
+
+CLI:
+  awnix-record                 # toggle start/stop (or launch Kooha + auto-hide watcher)
+  awnix-record start [--region]
+  awnix-record stop
+  awnix-record status [--waybar]
+  awnix-record --watch-kooha
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+STATE_FILE = RT_DIR / "awnix-record.json"
+OUT_DIR = Path.home() / "Videos" / "Recordings"
+WAYBAR_SIGNAL = 12  # pkill -RTMIN+12 waybar
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", str(RT_DIR))
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr_dir = RT_DIR / "hypr"
+        if hypr_dir.is_dir():
+            for child in sorted(hypr_dir.iterdir()):
+                if child.is_dir():
+                    env["HYPRLAND_INSTANCE_SIGNATURE"] = child.name
+                    break
+    return env
+
+
+def _hyprctl(*args: str) -> str:
+    try:
+        return subprocess.check_output(
+            ["hyprctl", *args],
+            env=_hypr_env(),
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+    except Exception:
+        return ""
+
+
+def _signal_waybar() -> None:
+    subprocess.run(["pkill", f"-RTMIN+{WAYBAR_SIGNAL}", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def _notify(title: str, body: str) -> None:
+    subprocess.run(
+        ["notify-send", "-a", "awnix-record", "-t", "3500", title, body],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _read_state() -> Optional[Dict[str, Any]]:
+    if not STATE_FILE.is_file():
+        return None
+    try:
+        st = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(st, dict):
+            return None
+        backend = str(st.get("backend") or "")
+        pid = int(st.get("pid") or 0)
+        if backend == "kooha":
+            if _find_kooha_client() is None and not _pid_alive(pid):
+                STATE_FILE.unlink(missing_ok=True)
+                return None
+            return st
+        if not _pid_alive(pid):
+            STATE_FILE.unlink(missing_ok=True)
+            return None
+        return st
+    except Exception:
+        return None
+
+
+def _write_state(st: Dict[str, Any]) -> None:
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st), encoding="utf-8")
+    tmp.replace(STATE_FILE)
+    _signal_waybar()
+
+
+def _clear_state() -> None:
+    STATE_FILE.unlink(missing_ok=True)
+    _signal_waybar()
+
+
+def _find_kooha_client() -> Optional[Dict[str, Any]]:
+    try:
+        for c in json.loads(_hyprctl("clients", "-j") or "[]"):
+            cls = str(c.get("class") or "").lower()
+            title = str(c.get("title") or "").lower()
+            if "kooha" in cls or title == "kooha" or "kooha" in title:
+                return c
+    except Exception:
+        pass
+    return None
+
+
+def _has_screencast_stream() -> bool:
+    """Detect an active PipeWire/portal screen-capture stream (Kooha recording started)."""
+    try:
+        out = subprocess.check_output(
+            ["pw-cli", "ls", "Node"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        ).lower()
+        return "xdg-desktop-portal" in out and ("screencast" in out or "kooha" in out)
+    except Exception:
+        return False
+
+
+def _start_headless(region: bool = False) -> Optional[Dict[str, Any]]:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    outfile = str(OUT_DIR / f"awnix-{ts}.mp4")
+    geom = ""
+    if region and shutil.which("slurp"):
+        try:
+            geom = subprocess.check_output(["slurp"], env=_hypr_env(), text=True, timeout=60).strip()
+            if not geom:
+                return None
+        except Exception:
+            return None
+
+    if shutil.which("wf-recorder"):
+        cmd: List[str] = ["wf-recorder", "-f", outfile]
+        if geom:
+            cmd.extend(["-g", geom])
+        proc = subprocess.Popen(cmd, env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return {"backend": "wf-recorder", "pid": proc.pid, "started_at": time.time(), "output": outfile}
+
+    if shutil.which("gpu-screen-recorder"):
+        cmd = ["gpu-screen-recorder", "-w", "screen", "-f", "60", "-o", outfile]
+        proc = subprocess.Popen(cmd, env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return {"backend": "gpu-screen-recorder", "pid": proc.pid, "started_at": time.time(), "output": outfile}
+
+    if shutil.which("wl-screenrec"):
+        cmd = ["wl-screenrec", "-f", outfile]
+        if geom:
+            cmd.extend(["-g", geom])
+        proc = subprocess.Popen(cmd, env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return {"backend": "wl-screenrec", "pid": proc.pid, "started_at": time.time(), "output": outfile}
+
+    return None
+
+
+def _watch_kooha(initial_pid: int = 0) -> int:
+    """Watch Kooha and auto-hide its floating timer window to special:record as soon as recording starts."""
+    deadline = time.monotonic() + 300.0
+    saw_window = False
+    max_h = 0
+    hidden = False
+
+    while time.monotonic() < deadline:
+        client = _find_kooha_client()
+        if client is None:
+            if saw_window:
+                _clear_state()
+                return 0
+            time.sleep(0.3)
+            continue
+
+        saw_window = True
+        addr = str(client.get("address") or "")
+        sz = client.get("size") or [0, 0]
+        w, h = int(sz[0]), int(sz[1])
+        if h > max_h:
+            max_h = h
+        ws_name = str((client.get("workspace") or {}).get("name") or "")
+
+        # Kooha shrinks dramatically when switching from its pre-record setup UI (~350-460px tall)
+        # into its compact recording timer pill (~120-210px tall), AND opens a PipeWire screencast node.
+        shrunk_to_timer = (max_h >= 280 and 0 < h <= max_h - 60) or (0 < h <= 210 and w <= 340)
+        recording_active = shrunk_to_timer or _has_screencast_stream()
+
+        if recording_active and not hidden:
+            hidden = True
+            if addr and ws_name != "special:record":
+                _hyprctl("dispatch", "movetoworkspacesilent", f"special:record,address:{addr}")
+            _write_state({
+                "backend": "kooha",
+                "pid": int(client.get("pid") or initial_pid or 0),
+                "address": addr,
+                "started_at": time.time(),
+                "output": str(Path.home() / "Videos"),
+            })
+            _notify("Screen recording active", "Kooha hidden off-canvas — click ● REC Stop in top bar to finish.")
+            # Continue monitoring until Kooha closes or recording stops.
+            deadline = time.monotonic() + 7200.0
+        elif hidden and addr and ws_name != "special:record":
+            # If user manually stopped or Kooha reopened its save/done dialog, clear recording state.
+            if not _has_screencast_stream() and h >= 260:
+                _clear_state()
+                return 0
+
+        time.sleep(0.45)
+
+    return 0
+
+
+def _start_kooha(extra_args: List[str]) -> int:
+    existing = _find_kooha_client()
+    if existing:
+        addr = str(existing.get("address") or "")
+        if addr:
+            _hyprctl("dispatch", "focuswindow", f"address:{addr}")
+        return 0
+    proc = subprocess.Popen(
+        ["flatpak", "run", "io.github.seadve.Kooha", *extra_args],
+        env=_hypr_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "--watch-kooha", str(proc.pid)],
+        env=_hypr_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return 0
+
+
+def _cmd_stop() -> int:
+    st = _read_state()
+    if not st:
+        # Also rescue any hidden Kooha window if state file was already gone.
+        c = _find_kooha_client()
+        if c and str((c.get("workspace") or {}).get("name") or "") == "special:record":
+            ws = _hyprctl("activeworkspace", "-j")
+            wid = 1
+            try:
+                wid = int(json.loads(ws or "{}").get("id") or 1)
+            except Exception:
+                pass
+            _hyprctl("dispatch", "movetoworkspace", f"{wid},address:{c.get('address')}")
+        _clear_state()
+        return 0
+
+    backend = str(st.get("backend") or "")
+    pid = int(st.get("pid") or 0)
+    outfile = str(st.get("output") or "")
+
+    if backend in ("wf-recorder", "gpu-screen-recorder", "wl-screenrec"):
+        if _pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGINT)
+            except OSError:
+                pass
+            for _ in range(30):
+                if not _pid_alive(pid):
+                    break
+                time.sleep(0.15)
+        _clear_state()
+        _notify("Recording saved", outfile or str(OUT_DIR))
+        return 0
+
+    if backend == "kooha":
+        c = _find_kooha_client()
+        addr = str((c or {}).get("address") or st.get("address") or "")
+        if addr:
+            # Trigger Kooha's built-in Ctrl+R stop shortcut cleanly while still off-canvas,
+            # then restore its window to the active workspace so the user sees the saved clip notification.
+            _hyprctl("dispatch", "sendshortcut", f"CTRL,R,address:{addr}")
+            time.sleep(0.6)
+            ws_id = 1
+            try:
+                ws_id = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
+            except Exception:
+                pass
+            _hyprctl("dispatch", "movetoworkspacesilent", f"{ws_id},address:{addr}")
+        _clear_state()
+        _notify("Recording stopped", "Saved via Kooha to ~/Videos")
+        return 0
+
+    _clear_state()
+    return 0
+
+
+def _cmd_status(waybar: bool = False) -> int:
+    st = _read_state()
+    if not st:
+        if waybar:
+            print(json.dumps({"text": "", "class": "idle"}))
+        else:
+            print(json.dumps({"recording": False}))
+        return 0
+    elapsed = max(0, int(time.time() - float(st.get("started_at") or time.time())))
+    mm, ss = divmod(elapsed, 60)
+    if waybar:
+        print(json.dumps({
+            "text": f"● REC {mm:02d}:{ss:02d} · Stop",
+            "tooltip": f"Recording via {st.get('backend')} — click to stop and save",
+            "class": "recording",
+        }))
+    else:
+        print(json.dumps({"recording": True, "elapsed_s": elapsed, **st}))
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    cmd = argv[1] if len(argv) > 1 else "toggle"
+    if cmd == "--watch-kooha":
+        pid = int(argv[2]) if len(argv) > 2 and argv[2].isdigit() else 0
+        return _watch_kooha(pid)
+    if cmd == "status":
+        return _cmd_status(waybar="--waybar" in argv)
+    if cmd == "stop":
+        return _cmd_stop()
+    if cmd in ("toggle", "start", "region"):
+        if cmd == "toggle" and _read_state() is not None:
+            return _cmd_stop()
+        region = cmd == "region" or "--region" in argv
+        st = _start_headless(region=region)
+        if st is not None:
+            _write_state(st)
+            _notify("Screen recording started", f"Headless ({st['backend']}) — click ● REC Stop in top bar")
+            return 0
+        return _start_kooha([])
+    # Unknown flags passed directly through to Kooha fallback
+    return _start_kooha(argv[1:])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

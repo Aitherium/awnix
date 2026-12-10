@@ -94,7 +94,7 @@ RUN set -eu; \
     manifest="$(mktemp)" && \
     curl -fsSL --retry 3 --retry-delay 5 -o "$manifest" \
       "https://raw.githubusercontent.com/actions/python-versions/main/versions-manifest.json" && \
-    for series in 3.10 3.11 3.12; do \
+    for series in 3.10 3.11 3.12 3.14; do \
       asset_url="$(grep -oE "https://[^\"]*python-${series}\.[0-9]+-linux-24\.04-${PY_ARCH}\.tar\.gz" "$manifest" \
         | sort -V | tail -1)"; \
       [ -n "$asset_url" ] || { echo "awnix-runner: no linux-24.04-${PY_ARCH} python ${series} build published" >&2; exit 1; }; \

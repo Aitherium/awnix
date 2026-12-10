@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Dark Matters
+GenericName=The Lattice Realm — 3D RPG
+Comment=Play Dark Matters (local :8799 on Onyx Zero or fleet 5090 host)
+Exec=/home/wzns/.local/bin/awnix-open-app https://aitherium.com/?app=darkmatters
+Icon=applications-games
+Terminal=false
+Categories=Game;
+Keywords=dark;matters;darkmatters;rpg;game;lattice;3d;

@@ -1,0 +1,5 @@
+# SHA-256-pinned OTA supply-chain wheels baked into awnix base images.
+# Installed via `pip install --no-deps --require-hashes` (runtime deps pyyaml,
+# cryptography, and awseal are already baked by Containerfile.awnix).
+awpack @ https://github.com/Aitherium/aitherkvcache/releases/download/awpack-v1/awpack-0.1.0-py3-none-any.whl --hash=sha256:5c3e8a71253b71406fb6a13bf325a40ace40df9ae381d03d4226c6cb605274d1
+awpatch @ https://github.com/Aitherium/aitherkvcache/releases/download/awpack-v1/awpatch-0.1.0-py3-none-any.whl --hash=sha256:82d9409fd2e41cab5ae12fbffcdd4f03bdd2a35db5717a0da0674aedb51a10c4

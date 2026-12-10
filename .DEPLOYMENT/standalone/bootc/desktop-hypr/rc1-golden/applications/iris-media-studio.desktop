@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Iris Media Studio
+GenericName=Media Forge & Creative Studio (:8786)
+Comment=Generate, Gallery, Characters, Film & Audio — powered by Iris (:8786)
+Exec=/home/wzns/.local/bin/awnix-open-app https://app.aitherium.com/studio?mode=media&embed=1&host=os
+Icon=applications-multimedia
+Terminal=false
+Categories=Graphics;AudioVideo;
+Keywords=iris;media;mediaforge;studio;comfyui;image;video;film;

@@ -1,0 +1,15 @@
+# awnix-reconcile.timer -- poll the workspace's desired state. The workspace's own
+# interval_min is advisory (the control plane is polled at most this often); an unenrolled,
+# unlinked box pays nothing: the service condition fails and nothing runs.
+[Unit]
+Description=Workspace desired-state reconcile timer (awnix enroll reconcile)
+Documentation=man:awnix-enroll(8)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=15min
+RandomizedDelaySec=120
+Unit=awnix-reconcile.service
+
+[Install]
+WantedBy=timers.target

@@ -83,10 +83,23 @@ case "${1:-}" in
         echo "Sign in to an Aitherium account (optional -- this machine works without one)."
         echo "A code and a link follow; open the link in a browser and enter the code."
         echo
-        adk login || { echo; echo "Not signed in. Everything keeps working offline."; exit 1; }
+        # Strip the desktop's loopback-only offline overrides (awsh-offline.sh exports
+        # AITHER_OFFLINE=1 and AITHER_CLOUD_IDENTITY_URL=http://127.0.0.1:8115) so an
+        # explicit user sign-in actually reaches idp.aitherium.com instead of failing fast.
+        env -u AITHER_OFFLINE -u AITHER_CLOUD_URL -u AITHER_CLOUD_MCP_URL -u AITHER_CLOUD_IDENTITY_URL \
+            adk login || { echo; echo "Not signed in. Everything keeps working offline."; exit 1; }
+        if [ -x /usr/libexec/awnix/awnix-awsh ]; then
+            /usr/libexec/awnix/awnix-awsh first-run --quiet >/dev/null 2>&1 || true
+        fi
+        systemctl --user restart awsh-agent.service awnix-rc.service >/dev/null 2>&1 || true
         notify-send -a awnix -t 4000 "Account" "Signed in" >/dev/null 2>&1 || true ;;
     logout)
-        adk logout ;;
+        env -u AITHER_OFFLINE -u AITHER_CLOUD_URL -u AITHER_CLOUD_MCP_URL -u AITHER_CLOUD_IDENTITY_URL \
+            adk logout
+        if [ -x /usr/libexec/awnix/awnix-awsh ]; then
+            /usr/libexec/awnix/awnix-awsh first-run --quiet >/dev/null 2>&1 || true
+        fi
+        systemctl --user restart awsh-agent.service >/dev/null 2>&1 || true ;;
     --self-test)
         self_test; exit $? ;;
     *)

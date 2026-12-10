@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# awnix-kids-draw — Standalone launcher for the Touch + ELAN Stylus "Bring My Drawing to Life" app (:9446/draw).
+set -euo pipefail
+
+MC_URL="http://127.0.0.1:9446"
+DRAW_URL="${MC_URL}/draw"
+
+if ! curl -fsS --max-time 1 "${MC_URL}/health" >/dev/null 2>&1; then
+    systemctl --user start awnix-mission-control.service >/dev/null 2>&1 || true
+    for _ in $(seq 1 15); do
+        curl -fsS --max-time 1 "${MC_URL}/health" >/dev/null 2>&1 && break
+        sleep 0.25
+    done
+fi
+
+OPEN_APP="${HOME}/.local/bin/awnix-open-app"
+if [ -x "$OPEN_APP" ]; then
+    exec "$OPEN_APP" "$DRAW_URL"
+fi
+
+exec chromium-browser \
+    --ozone-platform=wayland \
+    --disable-pinch \
+    --class="awnix-app-kids-draw" \
+    --app="$DRAW_URL" \
+    --window-size=1360,880

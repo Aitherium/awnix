@@ -17,6 +17,8 @@ FROM localhost/awnix-hypr:latest
 
 ARG AWNIX_REQUIRE_SIGNED=0
 ARG TARGETARCH
+ARG PRISM_RELEASE=prism-b12128-d7b2896
+ARG NVIDIA_DRIVER_VERSION=615.71.10-1.el10
 
 # ── Networking, Wi-Fi 7 firmware (mt7925e), SSH, and Tailscale ────────────────
 # DGX Spark uses MediaTek MT7925 (14c3:7925, driver mt7925e) for Wi-Fi 7 and
@@ -41,6 +43,7 @@ RUN case "${TARGETARCH:-$(uname -m)}" in \
     esac; \
     curl -fsSL -o /etc/yum.repos.d/cuda-rhel10.repo \
         "https://developer.download.nvidia.com/compute/cuda/repos/rhel10/${CUDA_REPO_ARCH}/cuda-rhel10.repo" && \
+    { [ "$(ls -1 /usr/lib/modules | wc -l)" -eq 1 ] || { echo "awnix-hypr-gpu: expected exactly 1 kernel dir in /usr/lib/modules" >&2; exit 1; }; } && \
     KVER="$(ls /usr/lib/modules | head -n1)" && \
     KARCH="${KVER##*.}" && \
     KBASE="${KVER%.*}" && \
@@ -53,7 +56,10 @@ RUN case "${TARGETARCH:-$(uname -m)}" in \
             "https://kojipkgs.fedoraproject.org/packages/kernel/${KUP}/${KREL}/${KARCH}/kernel-devel-matched-${KVER}.rpm") && \
     dnf install -y --disablerepo=updates-archive --setopt=install_weak_deps=False \
         dkms gcc make elfutils-libelf-devel openssl mokutil xz zstd \
-        nvidia-driver nvidia-driver-cuda nvidia-driver-libs kmod-nvidia-open-dkms \
+        "nvidia-driver-${NVIDIA_DRIVER_VERSION}" \
+        "nvidia-driver-cuda-${NVIDIA_DRIVER_VERSION}" \
+        "nvidia-driver-libs-${NVIDIA_DRIVER_VERSION}" \
+        "kmod-nvidia-open-dkms-${NVIDIA_DRIVER_VERSION}" \
         cuda-toolkit \
     && dnf clean all
 
@@ -71,7 +77,9 @@ RUN --mount=type=secret,id=awnix-mok-key,target=/run/secrets/awnix-mok-key \
     chmod 0755 /usr/libexec/awnix/sign-nvidia-kmods && \
     AWNIX_REQUIRE_SIGNED="${AWNIX_REQUIRE_SIGNED}" /usr/libexec/awnix/sign-nvidia-kmods && \
     rm -f /usr/libexec/awnix/sign-nvidia-kmods && \
-    test -s /usr/share/awnix/secureboot/kmod-manifest.json
+    test -s /usr/share/awnix/secureboot/kmod-manifest.json && \
+    rm -rf /var/lib/dkms && \
+    systemctl mask dkms.service
 
 # Secure Boot CLI + status unit
 COPY awnix-secureboot.py /usr/libexec/awnix/awnix-secureboot
@@ -90,13 +98,143 @@ RUN curl -fsSL -o /etc/yum.repos.d/nvidia-container-toolkit.repo \
     mkdir -p /etc/cdi && \
     nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml 2>/dev/null || true
 
-# Wayland / Hyprland NVIDIA environment defaults
-RUN mkdir -p /etc/environment.d && \
+# Blacklist nouveau/nova_core + hybrid AMD+NVIDIA safe modprobe/kargs + ensure sysusers on bootc switch + rebuild initramfs
+RUN mkdir -p /usr/lib/modprobe.d /usr/lib/bootc/kargs.d /usr/lib/dracut/dracut.conf.d \
+             /usr/lib/systemd/system/nvidia-persistenced.service.d && \
+    rm -f /usr/lib/modules-load.d/awnix-nvidia.conf && \
+    printf 'blacklist nouveau\nblacklist nova_core\noptions nouveau modeset=0\n' \
+        > /usr/lib/modprobe.d/blacklist-nouveau.conf && \
+    case "${TARGETARCH:-$(uname -m)}" in \
+      amd64|x86_64) \
+        printf 'options nvidia-drm modeset=0 fbdev=0\noptions nvidia NVreg_EnableS0ixPowerManagement=0 NVreg_PreserveVideoMemoryAllocations=0\n' \
+            > /usr/lib/modprobe.d/zz-awnix-nvidia-hybrid.conf ;; \
+      arm64|aarch64) \
+        printf 'options nvidia-drm modeset=1 fbdev=0\n' \
+            > /usr/lib/modprobe.d/zz-awnix-nvidia-hybrid.conf ;; \
+    esac && \
+    printf 'kargs = ["modprobe.blacklist=nouveau", "rd.driver.blacklist=nouveau", "rd.driver.blacklist=nova-core"]\n' \
+        > /usr/lib/bootc/kargs.d/10-awnix-nvidia.toml && \
+    printf 'omit_drivers+=" nouveau nova_core nvidia nvidia_drm nvidia_modeset nvidia_uvm nvidia_peermem "\n' \
+        > /usr/lib/dracut/dracut.conf.d/99-awnix-nvidia.conf && \
+    printf '[Service]\nExecStartPre=+/usr/bin/systemd-sysusers /usr/lib/sysusers.d/nvidia-persistenced.conf\n' \
+        > /usr/lib/systemd/system/nvidia-persistenced.service.d/10-awnix-sysusers.conf && \
+    { [ "$(ls -1 /usr/lib/modules | wc -l)" -eq 1 ] || { echo "awnix-hypr-gpu: expected exactly 1 kernel dir in /usr/lib/modules" >&2; exit 1; }; } && \
+    KVER="$(ls /usr/lib/modules | head -n1)" && \
+    mkdir -p /tmp/dracut && \
+    dracut --reproducible --no-hostonly --add ostree --tmpdir /tmp/dracut --force \
+        --kver "${KVER}" "/usr/lib/modules/${KVER}/initramfs.img" && \
+    rm -rf /tmp/dracut && \
+    test -s "/usr/lib/modules/${KVER}/initramfs.img"
+
+# PrismML CUDA 13.3 binaries on x86_64 (/opt/bonsai/cuda/{llama-server,ggml-rpc-server}),
+# preserving /opt/bonsai/bin Vulkan fallback for non-NVIDIA and arm64 systems.
+RUN set -eu; \
+    case "${TARGETARCH:-$(uname -m)}" in \
+      amd64|x86_64) \
+        mkdir -p /opt/bonsai/cuda /tmp/cuda-llama; \
+        curl -fsSL -o /tmp/llama-cuda.tar.gz \
+            "https://github.com/PrismML-Eng/llama.cpp/releases/download/${PRISM_RELEASE}/llama-${PRISM_RELEASE}-bin-linux-cuda-13.3-x64.tar.gz"; \
+        tar -xzf /tmp/llama-cuda.tar.gz -C /tmp/cuda-llama; \
+        rm -f /tmp/llama-cuda.tar.gz; \
+        sdir="$(dirname "$(find /tmp/cuda-llama -name llama-server -type f | head -n1)")"; \
+        test -n "$sdir" && test -d "$sdir"; \
+        cp -a "$sdir"/. /opt/bonsai/cuda/; \
+        rm -rf /tmp/cuda-llama; \
+        chmod 0755 /opt/bonsai/cuda/llama-server /opt/bonsai/cuda/ggml-rpc-server; \
+        test -x /opt/bonsai/cuda/llama-server && test -x /opt/bonsai/cuda/ggml-rpc-server ;; \
+      arm64|aarch64) \
+        echo "awnix-hypr-gpu: skipping x64 PrismML CUDA tarball on arm64" ;; \
+    esac
+
+# Aither Zeal (awzeal) CUDA 13 runtime + Python dependencies (optional build context `awzeal`)
+RUN dnf install -y --setopt=install_weak_deps=False python3-numpy python3-pillow && \
+    dnf clean all
+COPY --from=awzeal . /tmp/awzeal-src
+RUN set -eu; \
+    if [ -f /tmp/awzeal-src/awzeal_serve.py ]; then \
+      mkdir -p /opt/awzeal/portable /opt/awzeal/out-bonsai; \
+      cp /tmp/awzeal-src/awzeal_serve.py /opt/awzeal/awzeal_serve.py; \
+      cp /tmp/awzeal-src/awzeal_plane.py /opt/awzeal/awzeal_plane.py; \
+      if [ -f /tmp/awzeal-src/awzeal_embed_engine.py ]; then \
+        cp /tmp/awzeal-src/awzeal_embed_engine.py /opt/awzeal/awzeal_embed_engine.py; \
+      fi; \
+      cp /tmp/awzeal-src/*.cu /opt/awzeal/; \
+      chmod 0644 /opt/awzeal/*.py /opt/awzeal/*.cu; \
+      cp /tmp/awzeal-src/portable/bonsai.c /tmp/awzeal-src/portable/bonsai.h /tmp/awzeal-src/portable/unicode_flags.h /opt/awzeal/portable/; \
+      case "${TARGETARCH:-$(uname -m)}" in \
+        amd64|x86_64) \
+          CFLAGS_ARCH="-mavx2 -mfma -mf16c"; \
+          NVCC_GENCODE="-gencode arch=compute_89,code=sm_89 -gencode arch=compute_120,code=sm_120" ;; \
+        arm64|aarch64) \
+          CFLAGS_ARCH=""; \
+          NVCC_GENCODE="-gencode arch=compute_121,code=sm_121" ;; \
+        *) echo "awnix-hypr-gpu: unsupported arch ${TARGETARCH:-$(uname -m)}" >&2; exit 1 ;; \
+      esac; \
+      gcc -O3 ${CFLAGS_ARCH} -shared -fPIC /opt/awzeal/portable/bonsai.c -lm -o /opt/awzeal/out-bonsai/libawzeal_bonsai.so; \
+      NVCC="$(command -v nvcc || ls -d /usr/local/cuda*/bin/nvcc /usr/local/cuda/bin/nvcc 2>/dev/null | head -n1)"; \
+      test -x "$NVCC" || { echo "FATAL: nvcc not found" >&2; exit 1; }; \
+      "$NVCC" -O3 -shared -allow-unsupported-compiler -Xcompiler -fPIC ${NVCC_GENCODE} \
+          -I/tmp/awzeal-src /tmp/awzeal-src/awzeal_cuda_hooks.cu -lcublas \
+          -o /opt/awzeal/out-bonsai/libawzeal_cuda.so; \
+      if [ -f /tmp/awzeal-src/awzeal_embed.cu ]; then \
+        "$NVCC" -O3 -shared -allow-unsupported-compiler -Xcompiler -fPIC ${NVCC_GENCODE} \
+            -I/tmp/awzeal-src /tmp/awzeal-src/awzeal_embed.cu -lcublas -ldl \
+            -o /opt/awzeal/out-bonsai/libawzeal_embed.so; \
+        chmod 0755 /opt/awzeal/out-bonsai/libawzeal_embed.so; \
+        ! ldd /opt/awzeal/out-bonsai/libawzeal_embed.so | grep -q 'not found'; \
+      fi; \
+      ldconfig; \
+      printf '#!/bin/sh\nexec /usr/bin/python3 /opt/awzeal/awzeal_serve.py "$@"\n' > /usr/bin/awzeal-serve; \
+      chmod 0755 /usr/bin/awzeal-serve /opt/awzeal/out-bonsai/libawzeal_bonsai.so /opt/awzeal/out-bonsai/libawzeal_cuda.so; \
+      ! ldd /opt/awzeal/out-bonsai/libawzeal_bonsai.so /opt/awzeal/out-bonsai/libawzeal_cuda.so | grep -q 'not found'; \
+      /usr/bin/python3 -c "import ctypes, numpy, PIL; ctypes.CDLL('/opt/awzeal/out-bonsai/libawzeal_bonsai.so'); ctypes.CDLL('/opt/awzeal/out-bonsai/libawzeal_cuda.so'); print('AWZEAL_CUDA_LOAD_OK')"; \
+      /usr/bin/awzeal-serve --help >/dev/null; \
+    fi; \
+    rm -rf /tmp/awzeal-src
+
+# Guard Wayland NVIDIA env defaults: only set LIBVA/GLX NVIDIA overrides on arm64 (GB10),
+# never globally on x86_64 hybrid AMD+NVIDIA laptops where amdgpu drives Hyprland display.
+# Static Node v22.14.0 is baked in desktop-open, so no NODE_OPTIONS segmenter shim is needed.
+RUN mkdir -p /etc/environment.d /etc/profile.d /usr/local/bin && \
+    case "${TARGETARCH:-$(uname -m)}" in \
+      arm64|aarch64) \
+        printf '%s\n' \
+            'LIBVA_DRIVER_NAME=nvidia' \
+            '__GLX_VENDOR_LIBRARY_NAME=nvidia' \
+            'NVD_BACKEND=direct' \
+            > /etc/environment.d/50-nvidia-wayland.conf ;; \
+      *) \
+        rm -f /etc/environment.d/50-nvidia-wayland.conf ;; \
+    esac && \
+    printf '%s\n' '#!/bin/sh' 'exec sudo -n chvt 1' > /usr/local/bin/gui && \
+    printf '%s\n' '#!/bin/sh' 'exec sudo -n chvt 2' > /usr/local/bin/tty-mode && \
+    printf '%s\n' '#!/bin/sh' 'exec hyprctl dispatch exit' > /usr/local/bin/exit-hypr && \
+    chmod 0755 /usr/local/bin/gui /usr/local/bin/tty-mode /usr/local/bin/exit-hypr && \
     printf '%s\n' \
-        'LIBVA_DRIVER_NAME=nvidia' \
-        '__GLX_VENDOR_LIBRARY_NAME=nvidia' \
-        'NVD_BACKEND=direct' \
-        > /etc/environment.d/50-nvidia-wayland.conf && \
+        'case "$(tty 2>/dev/null)" in' \
+        '  /dev/tty[2-9]*) echo "awnix: Hyprland desktop is on tty1 -- type '\''gui'\'' or press Ctrl+Alt+F1 to return." ;;' \
+        'esac' \
+        > /etc/profile.d/99-awnix-tty-hint.sh && \
+    chmod 0644 /etc/profile.d/99-awnix-tty-hint.sh
+
+# Bake v1.0.0 aw* bricks + GHCR update channel metadata (awnix-hypr-gpu)
+COPY awnix-signers.conf /usr/share/awnix/signers.conf
+RUN set -eu; \
+    python3 -m pip install --no-cache-dir \
+        "git+https://github.com/Aitherium/awpack.git@v1.0.0" \
+        "git+https://github.com/Aitherium/awrepl.git@v1.0.0" \
+        "git+https://github.com/Aitherium/awseal.git@v1.0.0" \
+        "git+https://github.com/Aitherium/awrecover.git@v1.0.0" \
+        "git+https://github.com/Aitherium/awtunnel.git@v1.0.0" \
+        "git+https://github.com/Aitherium/awscreen.git@v1.2.1" && \
+    python3 -c "import awpack, awrepl, awseal, awrecover, awtunnel, awscreen; print('AW_V1_BRICKS_OK')" && \
+    command -v awpack >/dev/null && awpack --version && \
+    awsh --version | grep -qx 'awsh 2\.0\.1' && \
+    sed -i 's/\r$//' /usr/share/awnix/signers.conf && \
+    mkdir -p /usr/lib/awnix && \
+    printf 'AWNIX_VARIANT=awnix-hypr-gpu\nAWNIX_IMAGE_REPO=ghcr.io/aitherium/awnix-hypr-gpu\nAWNIX_BUILD_EPOCH=%s\n' "$(date +%s)" \
+        > /usr/lib/awnix/release.env && \
+    systemctl enable awnix-update.timer && \
     bootc container lint
 
 LABEL com.aitheros.layer="awnix-hypr-gpu" \

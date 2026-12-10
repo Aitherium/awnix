@@ -1,0 +1,953 @@
+#!/usr/bin/python3.11
+"""awnix-bio-auth -- Out-of-band biometric voice-passphrase + webcam face verification for swaylock."""
+from __future__ import annotations
+
+import argparse
+import base64
+import difflib
+import hashlib
+import hmac
+import json
+import math
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+import zlib
+from pathlib import Path
+from typing import Any
+
+
+def config_path() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return Path(os.environ.get("AWNIX_BIO_CONFIG", str(base / "awnix" / "bio-auth.json")))
+
+
+def face_ref_path() -> Path:
+    base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    return Path(os.environ.get("AWNIX_BIO_FACE_REF", str(base / "awnix" / "bio" / "face_ref.jpg")))
+
+
+def default_camera(override: str | None = None) -> str:
+    return override or os.environ.get("AWNIX_CAMERA_DEVICE") or os.environ.get("AWNIX_CAMERA") or "/dev/video0"
+
+
+def vision_url() -> str:
+    port = os.environ.get("AWNIX_MODEL_PORT", "10000")
+    return os.environ.get("AWNIX_VISION_URL", f"http://127.0.0.1:{port}")
+
+
+def normalize_tokens(text: str) -> list[str]:
+    return [tok for tok in re.findall(r"[a-z0-9]+", (text or "").lower()) if tok]
+
+
+def hash_passphrase(phrase: str, salt: str | None = None) -> tuple[str, str]:
+    s = salt or secrets.token_hex(16)
+    norm = " ".join(normalize_tokens(phrase))
+    digest = hashlib.sha256(f"{s}:{norm}".encode("utf-8")).hexdigest()
+    return s, digest
+
+
+def verify_passphrase_match(spoken: str, enrolled: dict[str, Any]) -> bool:
+    norm_tokens = normalize_tokens(spoken)
+    if not norm_tokens:
+        return False
+    salt = str(enrolled.get("salt") or "")
+    expected_hash = str(enrolled.get("passphrase_sha256") or "")
+    _, got_hash = hash_passphrase(spoken, salt)
+    if expected_hash and hmac.compare_digest(got_hash, expected_hash):
+        return True
+    expected_tokens = enrolled.get("tokens") or []
+    if not expected_tokens:
+        return False
+    # Allow minor Whisper punctuation/article variance only when >=85% tokens match in order.
+    exp_list = [str(t) for t in expected_tokens]
+    ratio = difflib.SequenceMatcher(None, exp_list, norm_tokens).ratio()
+    return ratio >= 0.85
+
+
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+def _png_is_dark(raw: bytes) -> bool | None:
+    """Decode RGB/RGBA/Grayscale/Indexed PNG in pure stdlib with full row unfiltering."""
+    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return None
+    pos = 8
+    width = height = bit_depth = color_type = interlace = None
+    idat = bytearray()
+    plte = b""
+    while pos + 8 <= len(raw):
+        length = struct.unpack(">I", raw[pos:pos + 4])[0]
+        ctype = raw[pos + 4:pos + 8]
+        if pos + 12 + length > len(raw):
+            return True
+        data = raw[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR" and len(data) >= 13:
+            width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(">IIBBBBB", data[:13])
+        elif ctype == b"PLTE":
+            plte = data
+        elif ctype == b"IDAT":
+            idat.extend(data)
+        elif ctype == b"IEND":
+            break
+    if not width or not height or bit_depth != 8 or interlace not in (0, None):
+        return None
+    bpp_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    bpp = bpp_map.get(color_type if color_type is not None else -1)
+    if not bpp:
+        return None
+    if color_type == 3 and not plte:
+        return True
+    try:
+        decomp = zlib.decompress(bytes(idat))
+    except zlib.error:
+        return True
+    row_bytes = width * bpp
+    stride = 1 + row_bytes
+    if len(decomp) < stride * height:
+        return True
+
+    prev_row = bytearray(row_bytes)
+    samples: list[int] = []
+    step_y = max(1, height // 16)
+    step_px = max(1, width // 16)
+    for y in range(height):
+        off = y * stride
+        ftype = decomp[off]
+        src = decomp[off + 1:off + stride]
+        recon = bytearray(row_bytes)
+        if ftype == 0:
+            recon[:] = src
+        elif ftype == 1:
+            for i in range(row_bytes):
+                left = recon[i - bpp] if i >= bpp else 0
+                recon[i] = (src[i] + left) & 0xFF
+        elif ftype == 2:
+            for i in range(row_bytes):
+                recon[i] = (src[i] + prev_row[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(row_bytes):
+                left = recon[i - bpp] if i >= bpp else 0
+                recon[i] = (src[i] + ((left + prev_row[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(row_bytes):
+                left = recon[i - bpp] if i >= bpp else 0
+                up = prev_row[i]
+                up_left = prev_row[i - bpp] if i >= bpp else 0
+                recon[i] = (src[i] + _paeth(left, up, up_left)) & 0xFF
+        else:
+            return True
+
+        if y % step_y == 0:
+            for px in range(0, width, step_px):
+                idx = px * bpp
+                if color_type in (2, 6):
+                    samples.append(max(recon[idx:idx + 3]))
+                elif color_type in (0, 4):
+                    samples.append(recon[idx])
+                elif color_type == 3:
+                    p_off = recon[idx] * 3
+                    if p_off + 3 <= len(plte):
+                        samples.append(max(plte[p_off:p_off + 3]))
+                    else:
+                        return True
+        prev_row = recon
+
+    if not samples:
+        return True
+    avg = sum(samples) / len(samples)
+    peak = max(samples)
+    return avg < 14.0 and peak < 24
+
+
+def _ppm_is_dark(raw: bytes) -> bool | None:
+    """Decode Netpbm P5 (grayscale) or P6 (RGB) binary frames in pure stdlib."""
+    if not (raw.startswith(b"P5") or raw.startswith(b"P6")):
+        return None
+    channels = 3 if raw[:2] == b"P6" else 1
+    n = len(raw)
+    pos = 2
+    tokens: list[int] = []
+    while len(tokens) < 3 and pos < n:
+        ch = raw[pos:pos + 1]
+        if ch in b" \t\r\n":
+            pos += 1
+            continue
+        if ch == b"#":
+            nl = raw.find(b"\n", pos)
+            pos = n if nl < 0 else nl + 1
+            continue
+        end = pos
+        while end < n and raw[end:end + 1] not in b" \t\r\n#":
+            end += 1
+        try:
+            tokens.append(int(raw[pos:end].decode("ascii")))
+        except ValueError:
+            return True
+        pos = end
+    if len(tokens) < 3 or pos >= n or raw[pos:pos + 1] not in b" \t\r\n":
+        return True
+    pos += 1
+    width, height, maxval = tokens
+    if width <= 0 or height <= 0 or maxval <= 0 or maxval > 65535:
+        return True
+    bps = 2 if maxval > 255 else 1
+    expected = width * height * channels * bps
+    raster = raw[pos:]
+    if len(raster) < expected:
+        return True
+
+    samples: list[float] = []
+    step_y = max(1, height // 16)
+    step_x = max(1, width // 16)
+    scale = 255.0 / float(maxval)
+    for y in range(0, height, step_y):
+        row_off = y * width * channels * bps
+        for x in range(0, width, step_x):
+            off = row_off + x * channels * bps
+            if bps == 1:
+                val = max(raster[off:off + channels])
+            else:
+                val = max(
+                    int.from_bytes(raster[off + c * 2:off + c * 2 + 2], "big")
+                    for c in range(channels)
+                )
+            samples.append(val * scale)
+    if not samples:
+        return True
+    avg = sum(samples) / len(samples)
+    peak = max(samples)
+    return avg < 14.0 and peak < 24
+
+
+def _jpeg_has_valid_structure(raw: bytes) -> bool:
+    return (
+        len(raw) >= 128
+        and raw.startswith(b"\xff\xd8\xff")
+        and b"\xff\xda" in raw
+        and b"\xff\xd9" in raw
+        and raw.find(b"\xff\xda") < raw.rfind(b"\xff\xd9")
+    )
+
+
+def _jpeg_baseline_is_dark(raw: bytes) -> bool | None:
+    """Decode baseline JPEG (SOF0/SOF1) Y-channel DC luminance in pure stdlib."""
+    if not _jpeg_has_valid_structure(raw):
+        return True
+    pos = 2
+    n = len(raw)
+    qtables: dict[int, int] = {}
+    huff_dc: dict[int, dict[tuple[int, int], int]] = {}
+    huff_ac: dict[int, dict[tuple[int, int], int]] = {}
+    width = height = 0
+    comps: dict[int, tuple[int, int, int]] = {}
+    restart_interval = 0
+    scan_comps: list[tuple[int, int, int]] = []
+    scan_pos = -1
+
+    while pos + 2 <= n:
+        if raw[pos] != 0xFF:
+            return None
+        while pos < n and raw[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            break
+        marker = raw[pos]
+        pos += 1
+        if marker in (0xD8, 0xD9, 0x00, 0x01) or (0xD0 <= marker <= 0xD7):
+            if marker == 0xD9:
+                break
+            continue
+        if pos + 2 > n:
+            return True
+        seg_len = struct.unpack(">H", raw[pos:pos + 2])[0]
+        if seg_len < 2 or pos + seg_len > n:
+            return True
+        seg = raw[pos + 2:pos + seg_len]
+        pos += seg_len
+
+        if marker == 0xDB:  # DQT
+            sp = 0
+            while sp < len(seg):
+                pq_tq = seg[sp]
+                sp += 1
+                pq, tq = pq_tq >> 4, pq_tq & 0xF
+                sz = 64 * (2 if pq else 1)
+                if sp + sz > len(seg):
+                    return True
+                q0 = struct.unpack(">H", seg[sp:sp + 2])[0] if pq else seg[sp]
+                qtables[tq] = max(1, q0)
+                sp += sz
+        elif marker in (0xC0, 0xC1):  # SOF0 / SOF1
+            if len(seg) < 6:
+                return True
+            prec, height, width, nf = struct.unpack(">BHHB", seg[:6])
+            if prec != 8 or width <= 0 or height <= 0 or len(seg) < 6 + nf * 3:
+                return None
+            for i in range(nf):
+                cid, hv, tq = seg[6 + i * 3:9 + i * 3]
+                comps[cid] = (hv >> 4, hv & 0xF, tq)
+        elif marker == 0xC2:  # Progressive JPEG: delegate to PIL/ffmpeg
+            return None
+        elif marker == 0xC4:  # DHT
+            sp = 0
+            while sp + 17 <= len(seg):
+                tc_th = seg[sp]
+                counts = seg[sp + 1:sp + 17]
+                sp += 17
+                total = sum(counts)
+                if sp + total > len(seg):
+                    return True
+                vals = seg[sp:sp + total]
+                sp += total
+                table: dict[tuple[int, int], int] = {}
+                code = 0
+                vi = 0
+                for bits in range(1, 17):
+                    for _ in range(counts[bits - 1]):
+                        table[(bits, code)] = vals[vi]
+                        vi += 1
+                        code += 1
+                    code <<= 1
+                if (tc_th >> 4) == 0:
+                    huff_dc[tc_th & 0xF] = table
+                else:
+                    huff_ac[tc_th & 0xF] = table
+        elif marker == 0xDD and len(seg) >= 2:
+            restart_interval = struct.unpack(">H", seg[:2])[0]
+        elif marker == 0xDA:  # SOS
+            if not seg or len(seg) < 1 + seg[0] * 2 + 3:
+                return True
+            ns = seg[0]
+            for i in range(ns):
+                cs = seg[1 + i * 2]
+                td_ta = seg[2 + i * 2]
+                scan_comps.append((cs, td_ta >> 4, td_ta & 0xF))
+            scan_pos = pos
+            break
+
+    if scan_pos < 0 or not width or not height or not scan_comps or not comps:
+        return None
+    max_h = max(h for h, _, _ in comps.values())
+    max_v = max(v for _, v, _ in comps.values())
+    if max_h <= 0 or max_v <= 0:
+        return None
+
+    y_cid = scan_comps[0][0]
+    if y_cid not in comps:
+        return None
+    q0 = qtables.get(comps[y_cid][2], 1)
+
+    bit_buf = 0
+    bit_cnt = 0
+    cur = scan_pos
+
+    def _next_byte() -> int | None:
+        nonlocal cur
+        while cur < n:
+            b = raw[cur]
+            cur += 1
+            if b == 0xFF:
+                if cur >= n:
+                    return None
+                nb = raw[cur]
+                if nb == 0x00:
+                    cur += 1
+                    return 0xFF
+                if nb == 0xFF:
+                    continue
+                if 0xD0 <= nb <= 0xD7:
+                    cur += 1
+                    return -2  # RST marker
+                return -1  # EOI or next marker
+            return b
+        return None
+
+    def _read_bits(k: int) -> int | None:
+        nonlocal bit_buf, bit_cnt
+        while bit_cnt < k:
+            nb = _next_byte()
+            if nb is None or nb < 0:
+                return None
+            bit_buf = (bit_buf << 8) | nb
+            bit_cnt += 8
+        bit_cnt -= k
+        val = (bit_buf >> bit_cnt) & ((1 << k) - 1)
+        bit_buf &= (1 << bit_cnt) - 1
+        return val
+
+    def _decode_huff(table: dict[tuple[int, int], int]) -> int | None:
+        code = 0
+        for length in range(1, 17):
+            b = _read_bits(1)
+            if b is None:
+                return None
+            code = (code << 1) | b
+            sym = table.get((length, code))
+            if sym is not None:
+                return sym
+        return None
+
+    def _extend(val: int, bits: int) -> int:
+        if bits <= 0:
+            return 0
+        if val < (1 << (bits - 1)):
+            return val - ((1 << bits) - 1)
+        return val
+
+    mcu_cols = math.ceil(width / (max_h * 8))
+    mcu_rows = math.ceil(height / (max_v * 8))
+    total_mcus = mcu_cols * mcu_rows
+    dc_pred = {cs: 0 for cs, _, _ in scan_comps}
+    y_samples: list[float] = []
+
+    for mcu_idx in range(total_mcus):
+        if restart_interval and mcu_idx > 0 and (mcu_idx % restart_interval) == 0:
+            bit_buf = 0
+            bit_cnt = 0
+            for k in dc_pred:
+                dc_pred[k] = 0
+            # Consume up to RST marker if next bytes are RST
+            if cur + 1 < n and raw[cur] == 0xFF and 0xD0 <= raw[cur + 1] <= 0xD7:
+                cur += 2
+
+        for cs, td, ta in scan_comps:
+            ch, cv, _ = comps[cs]
+            dc_tbl = huff_dc.get(td)
+            ac_tbl = huff_ac.get(ta)
+            if not dc_tbl or not ac_tbl:
+                return None
+            for _ in range(ch * cv):
+                ssss = _decode_huff(dc_tbl)
+                if ssss is None:
+                    break
+                bits = _read_bits(ssss) if ssss > 0 else 0
+                if bits is None:
+                    break
+                dc_pred[cs] += _extend(bits, ssss)
+                if cs == y_cid:
+                    y_px = max(0.0, min(255.0, (dc_pred[cs] * q0) / 8.0 + 128.0))
+                    y_samples.append(y_px)
+                k = 1
+                while k < 64:
+                    rs = _decode_huff(ac_tbl)
+                    if rs is None or rs == 0x00:
+                        break
+                    if rs == 0xF0:
+                        k += 16
+                        continue
+                    r = rs >> 4
+                    s = rs & 0x0F
+                    k += r + 1
+                    if s > 0 and _read_bits(s) is None:
+                        break
+        if not y_samples and mcu_idx > 0:
+            break
+
+    if not y_samples:
+        return None
+    avg = sum(y_samples) / len(y_samples)
+    peak = max(y_samples)
+    return avg < 14.0 and peak < 24
+
+
+def frame_is_dark_or_invalid(path: Path) -> bool:
+    if not path.is_file() or path.stat().st_size == 0:
+        return True
+    raw = path.read_bytes()
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        png_dark = _png_is_dark(raw)
+        if png_dark is not None:
+            return png_dark
+    elif raw.startswith((b"P5", b"P6")):
+        ppm_dark = _ppm_is_dark(raw)
+        if ppm_dark is not None:
+            return ppm_dark
+    elif raw.startswith(b"\xff\xd8\xff"):
+        if not _jpeg_has_valid_structure(raw):
+            return True
+    else:
+        return True
+
+    try:
+        from PIL import Image
+        im = Image.open(path).convert("L")
+        vals = list(im.getdata())
+        if not vals:
+            return True
+        avg = sum(vals) / len(vals)
+        return avg < 14.0 and max(vals) < 24
+    except Exception:
+        pass
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        try:
+            r = subprocess.run(
+                [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(path),
+                 "-f", "image2", "-vcodec", "ppm", "-"],
+                capture_output=True, timeout=6, check=False,
+            )
+            if r.returncode == 0 and r.stdout:
+                ppm_dark = _ppm_is_dark(r.stdout)
+                if ppm_dark is not None:
+                    return ppm_dark
+        except Exception:
+            pass
+
+    if raw.startswith(b"\xff\xd8\xff"):
+        jpg_dark = _jpeg_baseline_is_dark(raw)
+        if jpg_dark is not None:
+            return jpg_dark
+    return True
+
+
+def _capture_webcam_frame(camera: str, out_path: Path) -> None:
+    if not Path(camera).exists():
+        raise RuntimeError(f"camera device missing: {camera}")
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg missing (cannot capture webcam frame)")
+    r = subprocess.run(
+        [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "v4l2",
+         "-video_size", "640x480", "-i", camera, "-frames:v", "1", "-q:v", "4", str(out_path)],
+        capture_output=True, text=True, timeout=8, check=False,
+    )
+    if r.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+        raise RuntimeError(r.stderr.strip() or f"ffmpeg failed capturing from {camera}")
+
+
+def _record_and_transcribe(duration_s: float = 4.0) -> str:
+    pw_rec = shutil.which("pw-record")
+    voice_bin = shutil.which("awnix-voice") or str(Path(__file__).resolve().parent / "awnix-voice")
+    if not pw_rec:
+        raise RuntimeError("pw-record missing")
+    subprocess.run(["sh", voice_bin, "ensure-mic"], capture_output=True, timeout=4, check=False)
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+        wav = Path(tf.name)
+    try:
+        proc = subprocess.Popen(
+            [pw_rec, "--format=s16", "--rate=16000", "--channels=1", str(wav)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            proc.wait(timeout=duration_s)
+        except subprocess.TimeoutExpired:
+            proc.send_signal(2)  # SIGINT
+            proc.wait(timeout=2)
+        tr = subprocess.run(
+            ["sh", voice_bin, "transcribe", str(wav)],
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+        if tr.returncode != 0 or not tr.stdout.strip():
+            raise RuntimeError(tr.stderr.strip() or "no speech transcribed")
+        return tr.stdout.strip()
+    finally:
+        wav.unlink(missing_ok=True)
+
+
+def _transcribe_wav(wav: Path) -> str:
+    voice_bin = shutil.which("awnix-voice") or str(Path(__file__).resolve().parent / "awnix-voice")
+    tr = subprocess.run(
+        ["sh", voice_bin, "transcribe", str(wav)],
+        capture_output=True, text=True, timeout=20, check=False,
+    )
+    if tr.returncode != 0 or not tr.stdout.strip():
+        raise RuntimeError(tr.stderr.strip() or "could not transcribe wav")
+    return tr.stdout.strip()
+
+
+def _data_uri(path: Path) -> str:
+    mime, _ = mimetypes.guess_type(str(path))
+    if not mime or not mime.startswith("image/"):
+        mime = "image/jpeg"
+    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def compare_faces_vlm(ref_img: Path, live_img: Path, *, url: str | None = None, timeout_s: float = 12.0) -> dict[str, Any]:
+    endpoint = (url or vision_url()).rstrip("/")
+    if not endpoint.endswith("/v1/chat/completions"):
+        endpoint = endpoint + ("/chat/completions" if endpoint.endswith("/v1") else "/v1/chat/completions")
+    payload = {
+        "model": os.environ.get("AWVISION_MODEL", "bonsai-selfhost"),
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            "Compare the reference face (image 1) with the live webcam frame (image 2). "
+                            'Reply ONLY with JSON: {"same_person": true/false, "live_face": true/false, "confidence": 0.0-1.0}.'
+                        ),
+                    },
+                    {"type": "image_url", "image_url": {"url": _data_uri(ref_img)}},
+                    {"type": "image_url", "image_url": {"url": _data_uri(live_img)}},
+                ],
+            }
+        ],
+        "max_tokens": 120,
+        "temperature": 0.0,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    content = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+    m = re.search(r"\{.*\}", content, re.S)
+    parsed = json.loads(m.group(0) if m else content)
+    return {
+        "same_person": bool(parsed.get("same_person")),
+        "live_face": bool(parsed.get("live_face")),
+        "confidence": float(parsed.get("confidence") or 0.0),
+    }
+
+
+def _notify(msg: str) -> None:
+    if shutil.which("notify-send") and os.environ.get("WAYLAND_DISPLAY"):
+        try:
+            subprocess.run(
+                ["notify-send", "-a", "awnix", "-t", "4000", "Biometric Auth", msg],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return
+
+
+def cmd_enroll(args: argparse.Namespace) -> int:
+    phrase = (args.passphrase or "").strip()
+    if not phrase:
+        try:
+            phrase = _record_and_transcribe(args.duration)
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": f"voice capture failed: {exc}"}), file=sys.stderr)
+            return 1
+    tokens = normalize_tokens(phrase)
+    if not tokens:
+        print(json.dumps({"ok": False, "error": "empty passphrase"}), file=sys.stderr)
+        return 1
+
+    fref = face_ref_path()
+    fref.parent.mkdir(parents=True, exist_ok=True)
+    if args.frame:
+        src = Path(args.frame)
+        if frame_is_dark_or_invalid(src):
+            print(json.dumps({"ok": False, "error": "reference frame invalid or dark"}), file=sys.stderr)
+            return 1
+        fref.write_bytes(src.read_bytes())
+    else:
+        cam = default_camera(args.camera)
+        try:
+            _capture_webcam_frame(cam, fref)
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+            return 1
+        if frame_is_dark_or_invalid(fref):
+            fref.unlink(missing_ok=True)
+            print(json.dumps({"ok": False, "error": "captured reference frame is dark/covered"}), file=sys.stderr)
+            return 1
+    os.chmod(fref, 0o600)
+
+    salt, digest = hash_passphrase(phrase)
+    cfg = {
+        "schema": 1,
+        "salt": salt,
+        "passphrase_sha256": digest,
+        "tokens": tokens,
+        "face_ref": str(fref),
+        "camera": default_camera(args.camera),
+    }
+    cp = config_path()
+    cp.parent.mkdir(parents=True, exist_ok=True)
+    cp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    os.chmod(cp, 0o600)
+
+    fprint_enrolled = False
+    if not args.no_fprintd and shutil.which("fprintd-enroll") and sys.stdin.isatty():
+        r = subprocess.run(["fprintd-enroll"], check=False)
+        fprint_enrolled = r.returncode == 0
+
+    out = {"ok": True, "config": str(cp), "face_ref": str(fref), "fprintd_enrolled": fprint_enrolled}
+    print(json.dumps(out) if args.json else f"Enrolled biometric voice+face auth ({cp})")
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    def fail(reason: str) -> int:
+        _notify(f"Biometric unlock rejected: {reason}")
+        if args.json:
+            print(json.dumps({"ok": False, "unlocked": False, "error": reason}))
+        else:
+            print(f"awnix-bio-auth: {reason}", file=sys.stderr)
+        return 1
+
+    # Fail closed fast on dark/invalid explicit frame or missing explicit camera.
+    if args.frame:
+        fp = Path(args.frame)
+        if frame_is_dark_or_invalid(fp):
+            return fail("dark or invalid camera frame")
+    if args.camera and not Path(args.camera).exists():
+        return fail(f"camera device missing: {args.camera}")
+
+    cp = config_path()
+    fref = face_ref_path()
+    if not cp.is_file() or not fref.is_file():
+        return fail("biometric auth not enrolled")
+    try:
+        enrolled = json.loads(cp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return fail("corrupt biometric enrollment file")
+
+    spoken = (args.passphrase or "").strip()
+    if not spoken:
+        if args.wav:
+            try:
+                spoken = _transcribe_wav(Path(args.wav))
+            except Exception as exc:
+                return fail(f"voice transcription failed: {exc}")
+        else:
+            try:
+                spoken = _record_and_transcribe(4.0)
+            except Exception as exc:
+                return fail(f"voice capture failed: {exc}")
+
+    if not verify_passphrase_match(spoken, enrolled):
+        return fail("voice passphrase mismatch")
+
+    tmp_frame: Path | None = None
+    try:
+        if args.frame:
+            live_img = Path(args.frame)
+        else:
+            cam = default_camera(args.camera or enrolled.get("camera"))
+            if not Path(cam).exists():
+                return fail(f"camera device missing: {cam}")
+            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
+                tmp_frame = Path(tf.name)
+            try:
+                _capture_webcam_frame(cam, tmp_frame)
+            except Exception as exc:
+                return fail(str(exc))
+            live_img = tmp_frame
+
+        if frame_is_dark_or_invalid(live_img):
+            return fail("dark or covered face frame")
+
+        try:
+            verdict = compare_faces_vlm(fref, live_img, timeout_s=float(args.timeout))
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            return fail(f"face verification failed: {exc}")
+
+        if not (verdict["same_person"] and verdict["live_face"] and verdict["confidence"] >= 0.75):
+            return fail(f"face mismatch (confidence={verdict['confidence']:.2f})")
+
+        # Unlock swaylock cleanly out-of-band without stalling PAM password or fprintd.
+        if not args.no_unlock and shutil.which("pkill"):
+            subprocess.run(["pkill", "-USR1", "-x", "swaylock"], check=False)
+        _notify("Biometric voice + face verified.")
+        if args.json:
+            print(json.dumps({"ok": True, "unlocked": True, **verdict}))
+        else:
+            print("biometric verified")
+        return 0
+    finally:
+        if tmp_frame is not None:
+            tmp_frame.unlink(missing_ok=True)
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    cp = config_path()
+    fref = face_ref_path()
+    cam = default_camera()
+    payload = {
+        "enrolled_voice": cp.is_file(),
+        "enrolled_face": fref.is_file(),
+        "camera_present": Path(cam).exists(),
+        "camera": cam,
+        "fprintd_available": bool(shutil.which("fprintd-list")),
+        "vision_url": vision_url(),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"voice={payload['enrolled_voice']} face={payload['enrolled_face']} camera={payload['camera_present']}")
+    return 0
+
+
+def self_test() -> int:
+    import http.server
+    import threading
+
+    # Minimal 1x1 black PNG (identical structure to test_f20 dark frame) and bright 2x2 PNG.
+    black_png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xff\xff?"
+        b"\x00\x00\x03\x00\x01\xddK\xfbV\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    # Build bright 4x4 RGB PNG
+    row = b"\x00" + (b"\xd0\xd0\xd0" * 4)
+    idat_raw = zlib.compress(row * 4)
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    bright_png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", idat_raw)
+        + chunk(b"IEND", b"")
+    )
+
+    with tempfile.TemporaryDirectory(prefix="awnix-bio-test-") as td:
+        tdir = Path(td)
+        old_env = dict(os.environ)
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): return
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(n)
+                resp = json.dumps({"choices": [{"message": {"content": '{"same_person": true, "live_face": true, "confidence": 0.94}'}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            os.environ["AWNIX_BIO_CONFIG"] = str(tdir / "bio-auth.json")
+            os.environ["AWNIX_BIO_FACE_REF"] = str(tdir / "face_ref.png")
+            os.environ["AWNIX_VISION_URL"] = f"http://127.0.0.1:{srv.server_address[1]}"
+
+            dark = tdir / "dark.png"
+            dark.write_bytes(black_png)
+            assert frame_is_dark_or_invalid(dark) is True
+
+            # All-zero / malformed .jpg must be rejected even without PIL/ffmpeg.
+            zero_jpg = tdir / "zero.jpg"
+            zero_jpg.write_bytes(b"\x00" * 520)
+            assert frame_is_dark_or_invalid(zero_jpg) is True
+
+            # Sub-filtered (filter=1) bright 32x32 RGB PNG with a 1px dark left border must pass.
+            sub_row = b"\x01" + b"\x00\x00\x00" + b"\xd2\xd2\xd2" + (b"\x00\x00\x00" * 30)
+            sub_png = (
+                b"\x89PNG\r\n\x1a\n"
+                + chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 32, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(sub_row * 32))
+                + chunk(b"IEND", b"")
+            )
+            sub_path = tdir / "sub_bright.png"
+            sub_path.write_bytes(sub_png)
+            assert frame_is_dark_or_invalid(sub_path) is False
+
+            # Up-filtered (filter=2) bright 32x32 RGB PNG with a 1px dark top border must pass.
+            up_first = b"\x00" + (b"\x00\x00\x00" * 32)
+            up_second = b"\x02" + (b"\xd2\xd2\xd2" * 32)
+            up_rest = (b"\x02" + (b"\x00\x00\x00" * 32)) * 30
+            up_png = (
+                b"\x89PNG\r\n\x1a\n"
+                + chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 32, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(up_first + up_second + up_rest))
+                + chunk(b"IEND", b"")
+            )
+            up_path = tdir / "up_bright.png"
+            up_path.write_bytes(up_png)
+            assert frame_is_dark_or_invalid(up_path) is False
+
+            # PPM P6 dark vs bright.
+            dark_ppm = tdir / "dark.ppm"
+            dark_ppm.write_bytes(b"P6\n4 4\n255\n" + (b"\x02\x02\x02" * 16))
+            assert frame_is_dark_or_invalid(dark_ppm) is True
+            bright_ppm = tdir / "bright.ppm"
+            bright_ppm.write_bytes(b"P6\n4 4\n255\n" + (b"\xd0\xd0\xd0" * 16))
+            assert frame_is_dark_or_invalid(bright_ppm) is False
+
+            bright = tdir / "bright.png"
+            bright.write_bytes(bright_png)
+            assert frame_is_dark_or_invalid(bright) is False
+
+            assert main(["enroll", "--passphrase", "open aither desktop", "--frame", str(bright), "--no-fprintd", "--json"]) == 0
+            assert main(["verify", "--passphrase", "wrong phrase", "--frame", str(bright), "--no-unlock", "--json"]) == 1
+            # Reversed token order must be rejected!
+            assert main(["verify", "--passphrase", "desktop aither open", "--frame", str(bright), "--no-unlock", "--json"]) == 1
+            assert main(["verify", "--passphrase", "open aither desktop", "--frame", str(dark), "--no-unlock", "--json"]) == 1
+            assert main(["verify", "--passphrase", "open aither desktop", "--camera", "/dev/video999", "--no-unlock", "--json"]) == 1
+            assert main(["verify", "--passphrase", "open aither desktop", "--frame", str(bright), "--no-unlock", "--json"]) == 0
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            os.environ.clear()
+            os.environ.update(old_env)
+    print("SELF-TEST PASS")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="awnix-bio-auth")
+    ap.add_argument("--list-verbs", action="store_true")
+    ap.add_argument("--self-test", action="store_true")
+    sub = ap.add_subparsers(dest="verb")
+
+    p_en = sub.add_parser("enroll", help="Enroll voice passphrase + webcam face reference")
+    p_en.add_argument("--passphrase", default="")
+    p_en.add_argument("--camera", default="")
+    p_en.add_argument("--frame", default="")
+    p_en.add_argument("--duration", type=float, default=4.0)
+    p_en.add_argument("--no-fprintd", action="store_true")
+    p_en.add_argument("--json", action="store_true")
+
+    p_vf = sub.add_parser("verify", help="Verify spoken passphrase + live face frame and unlock swaylock")
+    p_vf.add_argument("--timeout", type=float, default=12.0)
+    p_vf.add_argument("--camera", default="")
+    p_vf.add_argument("--frame", default="")
+    p_vf.add_argument("--passphrase", default="")
+    p_vf.add_argument("--wav", default="")
+    p_vf.add_argument("--no-unlock", action="store_true")
+    p_vf.add_argument("--json", action="store_true")
+
+    p_st = sub.add_parser("status", help="Show biometric enrollment and device status")
+    p_st.add_argument("--json", action="store_true")
+
+    args = ap.parse_args(argv)
+    if args.list_verbs:
+        for v in ("enroll", "verify", "status", "--self-test"):
+            print(v)
+        return 0
+    if args.self_test:
+        return self_test()
+    if args.verb == "enroll":
+        return cmd_enroll(args)
+    if args.verb == "verify":
+        return cmd_verify(args)
+    if args.verb == "status":
+        return cmd_status(args)
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

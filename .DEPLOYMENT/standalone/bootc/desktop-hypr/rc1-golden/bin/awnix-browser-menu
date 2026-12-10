@@ -1,0 +1,558 @@
+#!/usr/bin/env python3
+"""awnix-browser-menu — Native Obsidian Full Browser Menu for Chromium --app= windows.
+
+When a Chromium `--app=` window strips Chromium's native `⋮` menu, toolbar, Downloads,
+History, Bookmarks, Extensions, and Settings, `awnix-browser-menu` provides a crisp,
+GTK4 LayerShell Obsidian popover anchored top-right below Row 2 Waybar.
+
+Usage:
+  awnix-browser-menu              # toggle popover menu (anchored top-right below Row 2)
+  awnix-browser-menu --self-test  # headless unit + GTK4LayerShell verification
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+PID_FILE = RUNTIME_DIR / "awnix-browser-menu.pid"
+
+MENU_SECTIONS: List[Tuple[str, List[Dict[str, str]]]] = [
+    (
+        "NAVIGATION & VIEW",
+        [
+            {"id": "back", "icon": "←", "label": "Back", "hint": "Alt+←", "kind": "shortcut", "arg": "ALT, Left"},
+            {"id": "forward", "icon": "→", "label": "Forward", "hint": "Alt+→", "kind": "shortcut", "arg": "ALT, Right"},
+            {"id": "reload", "icon": "↻", "label": "Reload", "hint": "Ctrl+R", "kind": "shortcut", "arg": "CTRL, R"},
+            {"id": "open_full", "icon": "⬔", "label": "Open in Full Browser Window", "hint": "URL + Tabs", "kind": "open_full", "arg": ""},
+            {"id": "new_tab", "icon": "+", "label": "New Tab", "hint": "Normal Window", "kind": "browser_url", "arg": "chrome://newtab"},
+            {"id": "new_win", "icon": "❐", "label": "New Window", "hint": "Full Chrome", "kind": "new_window", "arg": "chrome://newtab"},
+            {"id": "incognito", "icon": "◈", "label": "New Incognito Window", "hint": "Private", "kind": "incognito", "arg": "chrome://newtab"},
+        ],
+    ),
+    (
+        "BROWSER PAGES",
+        [
+            {"id": "downloads", "icon": "↓", "label": "Downloads", "hint": "chrome://downloads", "kind": "browser_url", "arg": "chrome://downloads"},
+            {"id": "downloads_dir", "icon": "▤", "label": "Open ~/Downloads Folder", "hint": "File Manager", "kind": "open_downloads_dir", "arg": ""},
+            {"id": "history", "icon": "◷", "label": "History", "hint": "chrome://history", "kind": "browser_url", "arg": "chrome://history"},
+            {"id": "bookmarks", "icon": "★", "label": "Bookmarks", "hint": "chrome://bookmarks", "kind": "browser_url", "arg": "chrome://bookmarks"},
+            {"id": "extensions", "icon": "❖", "label": "Extensions", "hint": "chrome://extensions", "kind": "browser_url", "arg": "chrome://extensions"},
+            {"id": "settings", "icon": "⚙", "label": "Settings", "hint": "chrome://settings", "kind": "browser_url", "arg": "chrome://settings"},
+            {"id": "passwords", "icon": "⚿", "label": "Passwords & Autofill", "hint": "Password Mgr", "kind": "browser_url", "arg": "chrome://password-manager/passwords"},
+        ],
+    ),
+    (
+        "PAGE TOOLS",
+        [
+            {"id": "find", "icon": "⌕", "label": "Find in Page", "hint": "Ctrl+F", "kind": "shortcut", "arg": "CTRL, F"},
+            {"id": "print", "icon": "⎙", "label": "Print", "hint": "Ctrl+P", "kind": "shortcut", "arg": "CTRL, P"},
+            {"id": "zoom_out", "icon": "−", "label": "Zoom Out", "hint": "Ctrl+-", "kind": "shortcut", "arg": "CTRL, minus"},
+            {"id": "zoom_reset", "icon": "○", "label": "Zoom Reset", "hint": "Ctrl+0", "kind": "shortcut", "arg": "CTRL, 0"},
+            {"id": "zoom_in", "icon": "+", "label": "Zoom In", "hint": "Ctrl++", "kind": "shortcut", "arg": "CTRL, equal"},
+            {"id": "devtools", "icon": "⌘", "label": "DevTools", "hint": "Ctrl+Shift+I", "kind": "shortcut", "arg": "CTRL SHIFT, I"},
+            {"id": "copy_url", "icon": "⎘", "label": "Copy Page URL", "hint": "Clipboard", "kind": "copy_url", "arg": ""},
+        ],
+    ),
+]
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    if "HYPRLAND_INSTANCE_SIGNATURE" not in env:
+        rt = Path(env.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "hypr"
+        if rt.is_dir():
+            cands = sorted(rt.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+            if cands:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
+    if "WAYLAND_DISPLAY" not in env:
+        for sock in sorted(RUNTIME_DIR.glob("wayland-*")):
+            if not sock.name.endswith(".lock"):
+                env["WAYLAND_DISPLAY"] = sock.name
+                break
+    return env
+
+
+def hypr_json(cmd: List[str]) -> Any:
+    try:
+        out = subprocess.check_output(
+            ["hyprctl", *cmd, "-j"],
+            env=_hypr_env(),
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.2,
+        )
+        return json.loads(out)
+    except Exception:
+        return None
+
+
+def hypr_dispatch(action: str, arg: str = "") -> None:
+    cmd = ["hyprctl", "dispatch", action]
+    if arg:
+        cmd.append(arg)
+    try:
+        subprocess.run(
+            cmd,
+            env=_hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.2,
+        )
+    except Exception:
+        pass
+
+
+def is_browser_class(cls: str) -> bool:
+    low = str(cls or "").strip().lower()
+    return (
+        low.startswith("chrome-")
+        or low.startswith("chromium")
+        or low.startswith("awnix-app-")
+        or "google-chrome" in low
+        or "brave-browser" in low
+        or "firefox" in low
+    )
+
+
+def url_from_chrome_class(cls: str) -> str:
+    """Reconstruct https:// URL from Chromium --app= WM_CLASS (e.g. chrome-antigravity.google.com__u_1-Default)."""
+    c = str(cls or "").strip()
+    if not c.startswith("chrome-"):
+        return ""
+    body = c[len("chrome-"):]
+    body = re.sub(r"-(?:Default|Profile_\d+)$", "", body)
+    if "__" in body:
+        host, rest = body.split("__", 1)
+        path = "/" + rest.replace("_", "/")
+    else:
+        host, path = body, "/"
+    if not host or "." not in host:
+        return ""
+    if host.startswith("127.0.0.1") or host.startswith("localhost"):
+        return f"http://{host}{path}"
+    return f"https://{host}{path}"
+
+
+def fetch_cdp_targets(port: int = 9222, timeout: float = 0.6) -> List[Dict[str, Any]]:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", errors="ignore"))
+            if isinstance(data, list):
+                return [t for t in data if isinstance(t, dict) and t.get("type") == "page"]
+    except Exception:
+        pass
+    return []
+
+
+def resolve_active_page_url(
+    active_win: Optional[Dict[str, Any]],
+    cdp_targets: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """Resolve current browser URL via CDP title match > chrome-* class > first CDP page."""
+    aw = active_win if isinstance(active_win, dict) else {}
+    title = str(aw.get("title") or "").strip()
+    cls = str(aw.get("class") or "").strip()
+    targets = cdp_targets if cdp_targets is not None else fetch_cdp_targets()
+
+    if targets:
+        if title:
+            t_low = title.lower()
+            for tg in targets:
+                tg_title = str(tg.get("title") or "").strip().lower()
+                tg_url = str(tg.get("url") or "").strip()
+                if tg_url and tg_title and (tg_title in t_low or t_low in tg_title):
+                    return tg_url
+        for tg in targets:
+            tg_url = str(tg.get("url") or "").strip()
+            if tg_url.startswith(("http://", "https://", "chrome://")):
+                return tg_url
+
+    from_cls = url_from_chrome_class(cls)
+    if from_cls:
+        return from_cls
+    return ""
+
+
+def _has_normal_chromium_window(clients: Optional[List[Dict[str, Any]]] = None) -> bool:
+    cs = clients if clients is not None else (hypr_json(["clients"]) or [])
+    for c in cs if isinstance(cs, list) else []:
+        cls = str(c.get("class") or "").strip().lower()
+        if cls in ("chromium-browser", "chromium", "google-chrome"):
+            return True
+    return False
+
+
+def _browser_binary() -> str:
+    for cand in ("chromium-browser", "chromium", "google-chrome"):
+        if shutil.which(cand):
+            return cand
+    return "chromium-browser"
+
+
+def build_browser_open_cmd(
+    url: str,
+    *,
+    has_normal_window: bool = False,
+    incognito: bool = False,
+    new_window: bool = False,
+    browser_bin: Optional[str] = None,
+) -> List[str]:
+    """Build Chromium CLI command that ALWAYS opens in a full normal tabbed window (never --app=)."""
+    exe = browser_bin or _browser_binary()
+    cmd = [exe, "--ozone-platform=wayland"]
+    if incognito:
+        cmd.append("--incognito")
+    elif new_window or not has_normal_window:
+        cmd.append("--new-window")
+    else:
+        cmd.append("--new-tab")
+    if url:
+        cmd.append(url)
+    return cmd
+
+
+def _open_in_full_browser(url: str, *, incognito: bool = False, new_window: bool = False) -> None:
+    target_url = url or "chrome://newtab"
+    if not incognito and not new_window:
+        # Try CDP Target open when a normal browser window is already listening on :9222
+        try:
+            q = urllib.parse.quote(target_url, safe=":/?&=#")
+            req = urllib.request.Request(f"http://127.0.0.1:9222/json/new?{q}", method="PUT")
+            with urllib.request.urlopen(req, timeout=0.6) as r:
+                if 200 <= int(r.status) < 300:
+                    return
+        except Exception:
+            pass
+    has_norm = _has_normal_chromium_window()
+    cmd = build_browser_open_cmd(
+        target_url,
+        has_normal_window=has_norm,
+        incognito=incognito,
+        new_window=new_window,
+    )
+    subprocess.Popen(
+        cmd,
+        env=_hypr_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def _copy_to_clipboard(text: str) -> bool:
+    if not text:
+        return False
+    if shutil.which("wl-copy"):
+        try:
+            p = subprocess.Popen(
+                ["wl-copy"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=_hypr_env(),
+                start_new_session=True,
+            )
+            assert p.stdin is not None
+            p.stdin.write(text.encode("utf-8"))
+            p.stdin.close()
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def _osd(title: str, body: str = "") -> None:
+    if not shutil.which("notify-send"):
+        return
+    try:
+        args = ["notify-send", "-t", "1500", "-a", "AitherBrowser", title]
+        if body:
+            args.append(body)
+        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception:
+        pass
+
+
+def execute_menu_item(item: Dict[str, str], active_win: Optional[Dict[str, Any]]) -> None:
+    kind = item.get("kind") or ""
+    arg = item.get("arg") or ""
+    addr = str((active_win or {}).get("address") or "")
+
+    if kind == "shortcut":
+        if addr:
+            hypr_dispatch("focuswindow", f"address:{addr}")
+            hypr_dispatch("sendshortcut", f"{arg}, address:{addr}")
+        else:
+            hypr_dispatch("sendshortcut", f"{arg},")
+    elif kind == "browser_url":
+        _open_in_full_browser(arg, new_window=False)
+    elif kind == "new_window":
+        _open_in_full_browser(arg, new_window=True)
+    elif kind == "incognito":
+        _open_in_full_browser(arg, incognito=True, new_window=True)
+    elif kind == "open_full":
+        url = resolve_active_page_url(active_win)
+        _open_in_full_browser(url or "chrome://newtab", new_window=True)
+        if url:
+            _osd("⬔ Opened in Full Browser", url[:80])
+    elif kind == "open_downloads_dir":
+        dl = Path.home() / "Downloads"
+        dl.mkdir(parents=True, exist_ok=True)
+        subprocess.Popen(
+            ["xdg-open", str(dl)],
+            env=_hypr_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    elif kind == "copy_url":
+        url = resolve_active_page_url(active_win)
+        if url and _copy_to_clipboard(url):
+            _osd("⎘ Copied Page URL", url[:90])
+        elif addr:
+            # Fallback: send Ctrl+L then Ctrl+C to active browser window
+            hypr_dispatch("focuswindow", f"address:{addr}")
+            hypr_dispatch("sendshortcut", f"CTRL, L, address:{addr}")
+            hypr_dispatch("sendshortcut", f"CTRL, C, address:{addr}")
+            _osd("⎘ Copy URL Sent", "Focused address bar & copied")
+
+
+def _run_menu() -> int:
+    if PID_FILE.is_file():
+        try:
+            old_pid = int(PID_FILE.read_text().strip())
+            if old_pid != os.getpid():
+                os.kill(old_pid, 15)
+                PID_FILE.unlink(missing_ok=True)
+                return 0
+        except (ValueError, ProcessLookupError, PermissionError):
+            PID_FILE.unlink(missing_ok=True)
+    PID_FILE.write_text(str(os.getpid()))
+
+    active_win = hypr_json(["activewindow"]) or {}
+
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        pass
+
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk
+
+    layer_shell = None
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as layer_shell  # type: ignore
+    except Exception:
+        layer_shell = None
+
+    CSS = b"""
+    window, .background { background: transparent; }
+    .bm-panel {
+      background: #07080B;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 12px;
+      padding: 10px;
+      min-width: 288px;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.72);
+    }
+    .bm-hdr {
+      color: #E2E8F0;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      padding: 2px 4px 6px 4px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .bm-sec {
+      color: #64748B;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.10em;
+      padding: 6px 4px 2px 4px;
+    }
+    button.bm-item {
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 7px;
+      padding: 5px 8px;
+      color: #E2E8F0;
+      font-size: 12px;
+    }
+    button.bm-item:hover {
+      background: rgba(0, 229, 255, 0.10);
+      border-color: rgba(0, 229, 255, 0.35);
+      color: #FFFFFF;
+    }
+    .bm-ico {
+      color: #00E5FF;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 12px;
+      min-width: 18px;
+    }
+    .bm-hint {
+      color: #64748B;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 10px;
+    }
+    """
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.browsermenu.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a: Gtk.Application) -> None:
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("Aither Browser Menu")
+        win.set_decorated(False)
+
+        if layer_shell is not None and layer_shell.is_supported():
+            layer_shell.init_for_window(win)
+            layer_shell.set_namespace(win, "awnix-browser-menu")
+            layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
+            layer_shell.set_exclusive_zone(win, -1)
+            layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
+            for edge in (
+                layer_shell.Edge.TOP,
+                layer_shell.Edge.BOTTOM,
+                layer_shell.Edge.LEFT,
+                layer_shell.Edge.RIGHT,
+            ):
+                layer_shell.set_anchor(win, edge, True)
+        else:
+            win.set_default_size(320, 620)
+
+        backdrop = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        backdrop.set_hexpand(True)
+        backdrop.set_vexpand(True)
+
+        left_spacer = Gtk.Box()
+        left_spacer.set_hexpand(True)
+        left_spacer.set_vexpand(True)
+
+        right_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        right_col.set_vexpand(True)
+        right_col.set_margin_top(60)
+        right_col.set_margin_end(10)
+
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        panel.add_css_class("bm-panel")
+
+        url_preview = resolve_active_page_url(active_win)
+        hdr_txt = f"⋮ BROWSER MENU  ·  {url_preview[:28]}" if url_preview else "⋮ BROWSER MENU"
+        hdr = Gtk.Label(label=hdr_txt, xalign=0.0)
+        hdr.add_css_class("bm-hdr")
+        panel.append(hdr)
+
+        for sec_name, items in MENU_SECTIONS:
+            sl = Gtk.Label(label=sec_name, xalign=0.0)
+            sl.add_css_class("bm-sec")
+            panel.append(sl)
+            for it in items:
+                btn = Gtk.Button()
+                btn.add_css_class("bm-item")
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                il = Gtk.Label(label=it["icon"], xalign=0.5)
+                il.add_css_class("bm-ico")
+                tl = Gtk.Label(label=it["label"], xalign=0.0)
+                tl.set_hexpand(True)
+                hl = Gtk.Label(label=it["hint"], xalign=1.0)
+                hl.add_css_class("bm-hint")
+                row.append(il)
+                row.append(tl)
+                row.append(hl)
+                btn.set_child(row)
+
+                def _on_click(_b: Any, _item: Dict[str, str] = it) -> None:
+                    win.close()
+                    GLib.idle_add(lambda: (execute_menu_item(_item, active_win), False)[1])
+
+                btn.connect("clicked", _on_click)
+                panel.append(btn)
+
+        bottom_spacer = Gtk.Box()
+        bottom_spacer.set_vexpand(True)
+
+        right_col.append(panel)
+        right_col.append(bottom_spacer)
+        backdrop.append(left_spacer)
+        backdrop.append(right_col)
+
+        for sp in (left_spacer, bottom_spacer):
+            bg_c = Gtk.GestureClick.new()
+            bg_c.connect("pressed", lambda *_: win.close())
+            sp.add_controller(bg_c)
+
+        keys = Gtk.EventControllerKey.new()
+        keys.connect("key-pressed", lambda _c, kv, _kc, _m: (win.close(), True)[1] if kv == Gdk.KEY_Escape else False)
+        win.add_controller(keys)
+
+        win.set_child(backdrop)
+        win.present()
+
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    finally:
+        try:
+            if PID_FILE.is_file() and PID_FILE.read_text().strip() == str(os.getpid()):
+                PID_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return 0
+
+
+def _self_test() -> int:
+    all_ids = {it["id"] for _s, items in MENU_SECTIONS for it in items}
+    for req in ("back", "forward", "reload", "open_full", "downloads", "downloads_dir", "history", "bookmarks", "extensions", "settings", "passwords", "find", "print", "devtools", "copy_url"):
+        assert req in all_ids, f"missing menu item {req}"
+    assert url_from_chrome_class("chrome-antigravity.google.com__u_1-Default") == "https://antigravity.google.com/u/1"
+    assert resolve_active_page_url({"title": "Antigravity"}, cdp_targets=[{"title": "Antigravity Web", "url": "https://antigravity.google.com/chat"}]) == "https://antigravity.google.com/chat"
+    cmd = build_browser_open_cmd("chrome://downloads", has_normal_window=False, browser_bin="chromium-browser")
+    assert "--new-window" in cmd and "--app=" not in " ".join(cmd) and "chrome://downloads" in cmd
+    assert is_browser_class("chrome-antigravity.google.com__u_1-Default") is True
+
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gtk4LayerShell
+
+    assert Gtk4LayerShell is not None
+    print(f"awnix-browser-menu --self-test: PASS ({len(all_ids)} items across {len(MENU_SECTIONS)} sections; CDP/URL + full-window open + Gtk4LayerShell verified)")
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    if "--self-test" in argv:
+        return _self_test()
+    return _run_menu()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

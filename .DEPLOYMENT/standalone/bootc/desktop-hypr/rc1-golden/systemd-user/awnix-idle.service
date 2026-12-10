@@ -1,0 +1,13 @@
+[Unit]
+Description=AitherOS Dynamic AC/Battery Idle & Lockscreen Supervisor (swayidle)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/awnix-power idle-daemon
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

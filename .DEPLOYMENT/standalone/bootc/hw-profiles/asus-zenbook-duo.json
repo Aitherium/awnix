@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "id": "asus-zenbook-duo",
+  "name": "ASUS Zenbook Duo (UX8406 / Arrow Lake Dual OLED)",
+  "description": "Direct USB HID 0xFF31/0x5A keyboard backlight (0b05:1bf2 / 1b2c / 1b4c), PCI intel-lpss wake for dual ELAN9008/ELAN9009 touchscreens (eDP-1 + eDP-2), and Arrow Lake SOF audio firmware (alsa-sof-firmware).",
+  "priority": 110,
+  "match": {
+    "dmi_vendor_regex": "(?i)ASUSTeK|ASUS",
+    "dmi_product_regex": "(?i)UX8406|Zenbook\\s+Duo",
+    "usb_vendors": [],
+    "usb_ids": [
+      "0b05:1bf2",
+      "0b05:1b4c",
+      "0b05:1b2c"
+    ],
+    "i2c_prefixes": [],
+    "require_any": false
+  },
+  "copr_repos": [
+    "lukenukem/asus-linux"
+  ],
+  "rpms": [
+    "alsa-sof-firmware",
+    "asusctl",
+    "iio-sensor-proxy",
+    "libwacom",
+    "libwacom-data",
+    "usbutils",
+    "i2c-tools",
+    "linux-firmware"
+  ],
+  "kernel_modules": [
+    "asus_wmi",
+    "asus_nb_wmi",
+    "asus_armoury",
+    "hid_asus",
+    "intel_lpss",
+    "intel_lpss_pci",
+    "i2c_designware_core",
+    "i2c_designware_platform",
+    "i2c_hid",
+    "i2c_hid_acpi",
+    "hid_multitouch",
+    "hid_elan",
+    "elants_i2c",
+    "snd_sof_pci_intel_mtl",
+    "snd_sof_pci_intel_lnl"
+  ],
+  "dracut_add_drivers": [
+    "asus_wmi",
+    "asus_nb_wmi",
+    "hid_asus",
+    "intel_lpss",
+    "intel_lpss_pci",
+    "i2c_hid",
+    "i2c_hid_acpi",
+    "hid_multitouch",
+    "elants_i2c"
+  ],
+  "modprobe_options": [
+    "# Managed by awnix hw (profile: asus-zenbook-duo)",
+    "options hid_asus fnlock_default=0"
+  ],
+  "udev_rules": [
+    "# Managed by awnix hw (profile: asus-zenbook-duo) -- 91-* overrides generic power rules.",
+    "# 1. Grant desktop uaccess to ASUS Zenbook Duo magnetic keyboard HIDRAW (0b05:1bf2 / 1b4c / 1b2c).",
+    "ACTION==\"add|change\", SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"0b05\", MODE=\"0660\", GROUP=\"input\", TAG+=\"uaccess\"",
+    "# 2. Keep Intel LPSS I2C PCI controllers awake so ELAN9008 (eDP-1) & ELAN9009 (eDP-2) touchscreens never suspend.",
+    "ACTION==\"add|change\", SUBSYSTEM==\"pci\", DRIVER==\"intel-lpss\", TEST==\"power/control\", ATTR{power/control}=\"on\"",
+    "# 3. Disable USB autosuspend on ASUS magnetic keyboard & ELAN touch controllers.",
+    "ACTION==\"add|change\", SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0b05\", TEST==\"power/control\", ATTR{power/control}=\"on\"",
+    "ACTION==\"add|change\", SUBSYSTEM==\"usb\", ATTR{idVendor}==\"04f3\", TEST==\"power/control\", ATTR{power/control}=\"on\"",
+    "# 4. Keep touchscreens and styluses awake.",
+    "ACTION==\"add|change\", SUBSYSTEM==\"input\", ENV{ID_INPUT_TOUCHSCREEN}==\"1\", TEST==\"../../power/control\", ATTR{../../power/control}=\"on\"",
+    "ACTION==\"add|change\", SUBSYSTEM==\"input\", ENV{ID_INPUT_TABLET}==\"1\", TEST==\"../../power/control\", ATTR{../../power/control}=\"on\""
+  ],
+  "usb_no_autosuspend_vendors": [
+    "0b05",
+    "04f3"
+  ],
+  "pci_no_autosuspend_drivers": [
+    "intel-lpss"
+  ],
+  "systemd_enable": [
+    "iio-sensor-proxy.service"
+  ],
+  "hyprland_conf": [
+    "# Managed by awnix hw (profile: asus-zenbook-duo)",
+    "input {",
+    "    touchdevice {",
+    "        enabled = true",
+    "        output = eDP-1",
+    "    }",
+    "}",
+    "device {",
+    "    name = elan9008:00-04f3:4447",
+    "    output = eDP-1",
+    "}",
+    "device {",
+    "    name = elan9008:00-04f3:4447-stylus",
+    "    output = eDP-1",
+    "}",
+    "device {",
+    "    name = elan9009:00-04f3:4448",
+    "    output = eDP-2",
+    "}",
+    "device {",
+    "    name = elan9009:00-04f3:4448-stylus",
+    "    output = eDP-2",
+    "}",
+    "bindel = , XF86KbdBrightnessUp, exec, awnix hw kbd up",
+    "bindel = , XF86KbdBrightnessDown, exec, awnix hw kbd down",
+    "bind = SUPER SHIFT, F4, exec, awnix hw kbd cycle"
+  ],
+  "kbd_backlight": {
+    "prefer_asusctl": false,
+    "hid_asus_vendor_feature": true,
+    "usb_ids": ["0b05:1bf2", "0b05:1b4c", "0b05:1b2c"],
+    "max_level": 3,
+    "step_small_max_threshold": 10,
+    "default_wake_level": 3
+  },
+  "notes": [
+    "ASUS Zenbook Duo UX8406CA (2025) magnetic USB keyboard (0b05:1bf2) is not in stock hid-asus; awnix hw drives its 0xFF31/0x5A hidraw feature report directly (0..3) without unbinding the touchpad.",
+    "Dual ELAN9008/ELAN9009 touchscreens sit behind PCI intel-lpss I2C controllers that autosuspend unless power/control=on.",
+    "Arrow Lake audio requires alsa-sof-firmware (intel/sof-ipc4/arl/sof-arl.ri) in the bootc image."
+  ]
+}

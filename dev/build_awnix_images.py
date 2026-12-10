@@ -179,7 +179,7 @@ LAYERS: tuple[Layer, ...] = (
         # systemd never runs boots straight to a login prompt having asked nothing,
         # which looks identical to a first boot that went fine.
         verify_cmd=("python3.11 -c \"import awgit, awgraph, awrelay, awm, awshare, "
-                     "awrecover, awseal, awpack, awrepl\" "
+                     "awrecover, awseal\" "
                      # The image must SAY it is awnix. It shipped an ISO announcing
                      # itself as CentOS Stream 9 -- honest about lineage, useless as
                      # identity, and invisible to every other check here.
@@ -249,7 +249,7 @@ LAYERS: tuple[Layer, ...] = (
         # it actually found so the two cannot drift into a lie.
         verify_cmd=(
             "python3.11 -c \"import awgit, awgraph, awrelay, awm, awshare, awrecover, "
-            "awseal, awpack, adk, awprism, awreason, awrecurse, awrepl, awbac, "
+            "awseal, adk, awprism, awreason, awrecurse, awrepl, awbac, "
             "awbrowse, awdit, awfind, awiam, awkno, awmail, awnboard, awnest, awnet, "
             "awpredict, awresearch, awrun, awtunnel; "
             "print('modules ok')\" "
@@ -361,7 +361,10 @@ LAYERS: tuple[Layer, ...] = (
         # bindings file, greetd starts the awnix session, the console is loopback-only.
         verify_cmd=(
             "command -v Hyprland && command -v waybar && command -v fuzzel "
-            "&& command -v swaylock && command -v foot && command -v firefox "
+            "&& command -v swaylock && command -v foot && (command -v chromium || command -v chromium-browser) "
+            "&& command -v awnix-browser && command -v pwsh && command -v thunar "
+            "&& /usr/local/bin/node -v | grep -qx v22.14.0 "
+            "&& /usr/bin/node -e 'new Intl.Segmenter(\"en\",{granularity:\"word\"}).segment(\"hello world\")' "
             "&& command -v nvim && command -v distrobox && command -v awsh "
             "&& awnix-theme --self-test >/dev/null && awnix-keys --self-test >/dev/null "
             "&& test \"$(ls /usr/share/awnix/themes/*.toml | wc -l)\" -ge 4 "
@@ -370,7 +373,8 @@ LAYERS: tuple[Layer, ...] = (
             "&& grep -q 'awnix-session' /etc/greetd/config.toml "
             "&& grep -qx 'AWNIX_CONSOLE_BIND=127.0.0.1' /usr/lib/awnix/console.d/desktop.conf "
             "&& /usr/libexec/awnix/awnix-component --self-test >/dev/null "
-            "&& systemctl is-enabled greetd.service awnix-console.service >/dev/null "
+            "&& systemctl is-enabled greetd.service awnix-console.service "
+            "awnix-rpc.service awnix-tz-auto.service >/dev/null "
             "&& test \"$(systemctl get-default)\" = graphical.target "
             "&& systemctl --global is-enabled awsh-agent.service awsh-harness.service "
             "awnix-hub.service awrise.timer >/dev/null "
@@ -383,13 +387,43 @@ LAYERS: tuple[Layer, ...] = (
             "&& grep -qx 'AWNIX_CONSOLE_USER_THEME=1' /usr/lib/awnix/console.d/desktop.conf "
             "&& echo AWNIX_HYPR_OK"
         ),
-        verify_label="Hyprland, waybar, fuzzel, swaylock, foot, Firefox, neovim, distrobox and "
+        verify_label="Hyprland, waybar, fuzzel, swaylock, foot, Chromium/awnix-browser, pwsh, thunar, static Node v22.14.0, neovim, distrobox and "
                      "awsh are present; awnix-theme and awnix-keys self-test; >=4 themes; the "
                      "binds were generated; greetd starts awnix-session; the console is "
-                     "loopback-only; the machine boots graphical; the agent, harness and hub "
+                     "loopback-only; the machine boots graphical; awnix-rpc and awnix-tz-auto are enabled; the agent, harness and hub "
                      "user units and the awrise clock are enabled for every user; awnode, awm "
                      "and awrise are baked from the lock; the optional sign-in step ships; "
                      "Settings follows the desktop theme",
+    ),
+    Layer(
+        name="desktop-hypr-gpu",
+        tag="localhost/awnix-hypr-gpu:latest",
+        containerfile="Containerfile.awnix-hypr-gpu",
+        contexts=(("awzeal", "/opt/awzeal"),),
+        optional_contexts=("awzeal",),
+        verify_cmd=(
+            "KVER=\"$(ls /usr/lib/modules | head -n1)\" "
+            "&& find \"/usr/lib/modules/${KVER}\" -name 'nvidia*.ko*' | grep -q . "
+            "&& command -v nvidia-smi >/dev/null && command -v nvidia-ctk >/dev/null "
+            "&& command -v pwsh >/dev/null && command -v thunar >/dev/null "
+            "&& /usr/local/bin/node -v | grep -qx v22.14.0 "
+            "&& /usr/bin/node -e 'new Intl.Segmenter(\"en\",{granularity:\"word\"}).segment(\"hello world\")' "
+            "&& awsh --version | grep -qx 'awsh 2\\.0\\.1' "
+            "&& python3 -c \"import awpack, awrepl, awseal, awrecover, awtunnel, awscreen\" "
+            "&& command -v awpack >/dev/null "
+            "&& grep -q 'blacklist nouveau' /usr/lib/modprobe.d/blacklist-nouveau.conf "
+            "&& systemctl is-enabled awnix-rpc.service awnix-tz-auto.service >/dev/null "
+            "&& (test \"$(uname -m)\" != x86_64 || (test -x /opt/bonsai/cuda/llama-server && test -x /opt/bonsai/cuda/ggml-rpc-server)) "
+            "&& if [ -f /opt/awzeal/awzeal_serve.py ]; then "
+            "test -x /usr/bin/awzeal-serve "
+            "&& ! ldd /opt/awzeal/out-bonsai/libawzeal_cuda.so | grep -q 'not found' "
+            "&& /usr/bin/python3 -c \"import ctypes, numpy, PIL; "
+            "ctypes.CDLL('/opt/awzeal/out-bonsai/libawzeal_bonsai.so'); "
+            "ctypes.CDLL('/opt/awzeal/out-bonsai/libawzeal_cuda.so')\"; "
+            "fi "
+            "&& echo AWNIX_HYPR_GPU_OK"
+        ),
+        verify_label="NVIDIA open kmods built for image kernel, nouveau blacklisted, PrismML CUDA 13.3 + awzeal CUDA 13 runtime verified, static Node v22.14.0 + pwsh + thunar + awnix-rpc + awnix-tz-auto active",
     ),
     # ── awnix-full ─ the batteries-included variant ──────────────────────
     # This layer was declared in awnix-variants.yaml with `iso: true` and existed in
@@ -429,15 +463,55 @@ LAYERS: tuple[Layer, ...] = (
         # Sizes are checked, not just existence: a truncated GGUF is an image that
         # ships and then fails to load, which reads as a bad model.
         verify_cmd=(
-            "test -s /opt/bonsai/models/Ternary-Bonsai-1.7B-PQ2_0.gguf "
-            "&& test -s /opt/bonsai/models/Ternary-Bonsai-4B-PQ2_0.gguf "
-            "&& [ \"$(stat -c%s /opt/bonsai/models/Ternary-Bonsai-4B-PQ2_0.gguf)\" -gt 900000000 ] "
+            "test -s /opt/bonsai/models/Ternary-Bonsai-2-2B-PTQ1_0.gguf "
+            "&& test -s /opt/bonsai/models/Ternary-Bonsai-2-4B-PTQ1_0.gguf "
+            "&& [ \"$(stat -c%s /opt/bonsai/models/Ternary-Bonsai-2-4B-PTQ1_0.gguf)\" -gt 700000000 ] "
             "&& test -f /opt/gobbonet/chat.html "
             "&& python3.11 -c \"from adk.packs.gobbonet import campaign_memory, cards, "
             "retrieval; print('pack ok')\" "
             "&& echo GOBBONET_APPLIANCE_OK"
         ),
         verify_label="Bonsai baked in, GobboNet present, and the agent pack imports",
+    ),
+    # ── awnix-gpu ─ the NVIDIA layer on the PUBLIC chain ─────────────────────
+    # Containerfile.gpu-nvidia defaults to BASE_IMAGE=aitheros-bootc-desktop (the
+    # appliance-gpu layer below). Rebased on awnix-base it is the headless GPU node the
+    # arm64 lane already builds as localhost/awnix-gpu (awnix-arm64-lane.sh chain_for
+    # gpu) -- this tool had no amd64 entry for it, so nothing on the awnix chain could
+    # carry CUDA. The verify is the arm64 lane's probe without the arch assertion.
+    Layer(
+        name="gpu",
+        tag="localhost/awnix-gpu:latest",
+        containerfile="Containerfile.gpu-nvidia",
+        build_args=(("BASE_IMAGE", "localhost/awnix-base:latest"),),
+        verify_cmd=(
+            "KVER=\"$(ls /usr/lib/modules | head -n1)\" "
+            "&& find \"/usr/lib/modules/${KVER}\" -name 'nvidia*.ko*' | grep -q . "
+            "&& command -v nvidia-smi >/dev/null && command -v nvidia-ctk >/dev/null "
+            "&& test -s /usr/share/awnix/secureboot/kmod-manifest.json "
+            "&& python3.11 -c 'import awgit, awgraph, awrelay, awm, awshare, awtunnel' "
+            "&& echo AWNIX_GPU_OK"
+        ),
+        verify_label="NVIDIA open kmods built for the image kernel, nvidia-smi and nvidia-ctk "
+                     "present, and the awnix aw* tools survived the GPU layer",
+    ),
+    # ── maya-inkling ─ TheArchitectit's Maya + Inkling-2-Mini recipe as an appliance ──
+    # `mayasetup` is the recipe checkout (private repo today, no lane credential), staged
+    # at .DEPLOYMENT/standalone/maya-setup. Absent = empty context = the Containerfile
+    # clones the public URL at the pinned commit instead. Either path is commit-checked.
+    Layer(
+        name="maya-inkling",
+        tag="localhost/maya-inkling-appliance:latest",
+        containerfile="Containerfile.maya-inkling-appliance",
+        contexts=(("mayasetup", "../maya-setup"),),
+        optional_contexts=("mayasetup",),
+        # Re-runs the image's own verify (pulled images never ran the build's RUN):
+        # binaries link, server imports, recipe pinned, config renders, gate refuses.
+        verify_cmd="/usr/libexec/maya-inkling/verify-image | tail -1 | grep -qx MAYA_INKLING_APPLIANCE_OK "
+                   "&& echo MAYA_INKLING_APPLIANCE_OK",
+        verify_label="maya-ik2 and maya-vision link, the Maya server imports, the recipe is "
+                     "the pinned commit, the config renders, and the share gate refuses "
+                     "keyless and non-/v1 requests",
     ),
     # ── the AitherOS appliance, which since 2026-08-21 STACKS on awnix ────────────
     # These four Containerfiles sat in this directory and this tool did not know them,
@@ -595,9 +669,9 @@ LAYERS: tuple[Layer, ...] = (
         tag="localhost/garg-appliance:latest",
         containerfile="Containerfile.garg-appliance",
         verify_cmd=(
-            "test -s /opt/bonsai/models/Ternary-Bonsai-1.7B-PQ2_0.gguf "
-            "&& test -s /opt/bonsai/models/Ternary-Bonsai-4B-PQ2_0.gguf "
-            "&& [ \"$(stat -c%s /opt/bonsai/models/Ternary-Bonsai-4B-PQ2_0.gguf)\" -gt 900000000 ] "
+            "test -s /opt/bonsai/models/Ternary-Bonsai-2-2B-PTQ1_0.gguf "
+            "&& test -s /opt/bonsai/models/Ternary-Bonsai-2-4B-PTQ1_0.gguf "
+            "&& [ \"$(stat -c%s /opt/bonsai/models/Ternary-Bonsai-2-4B-PTQ1_0.gguf)\" -gt 700000000 ] "
             "&& test -x /opt/qdrant/qdrant "
             "&& test -d /opt/gargbot/backend/portal_kit_backend "
             "&& python3.11 -c \"import sys; sys.path.insert(0, '/opt/gargbot/backend'); "
@@ -1401,7 +1475,13 @@ def _chain_is_unbroken() -> bool:
     """Each layer's parent is an upstream bootc root or the tag of an earlier layer."""
     seen: set[str] = set()
     for layer in LAYERS:
-        parent = _parent_of(layer.containerfile)
+        # parent_of() honours the layer's own build_args (a `FROM ${BASE_IMAGE}` rebased
+        # by --build-arg); _parent_of() reads only the Containerfile's ARG default. One
+        # Containerfile built as two layers on two bases (gpu-nvidia: appliance-gpu on the
+        # desktop, gpu on awnix-base) needs the first, or the rebased one reads as built
+        # on a layer that comes after it.
+        local_parent = parent_of(layer)
+        parent = local_parent.tag if local_parent else _parent_of(layer.containerfile)
         if not parent:
             return False
         if not (parent.startswith(UPSTREAM_BOOTC_ROOTS) or parent in seen):

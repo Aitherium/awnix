@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Saga + World Studio
+GenericName=Interactive Worlds & Story Studio
+Comment=Worlds, Play, DarkMatter × Iris × Genie 4
+Exec=/home/wzns/.local/bin/awnix-open-app https://saga.aitherium.com/?view=creative&embed=1&host=os
+Icon=applications-graphics
+Terminal=false
+Categories=Graphics;Game;
+Keywords=saga;world;studio;story;genie;
