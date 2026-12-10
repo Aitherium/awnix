@@ -16,6 +16,7 @@ on:
           - awnix-ai-full
           - gobbonet-appliance
           - awnix-desktop-open
+          - awnix-hypr-gpu
       digest:
         description: "sha256:... that awnix-update-proof proved"
         required: true
