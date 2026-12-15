@@ -257,7 +257,11 @@ def test_dispatcher_discovers_and_execs_awnix_hw(tmp_path: Path) -> None:
     libexec.mkdir()
     bindir.mkdir()
     target = libexec / "awnix-hw"
-    shutil.copyfile(AWNIX_HW, target)
+    src_text = AWNIX_HW.read_text(encoding="utf-8")
+    if src_text.startswith("#!") and not Path(src_text.splitlines()[0][2:].strip().split()[0]).is_file():
+        _, _, rest = src_text.partition("\n")
+        src_text = f"#!{sys.executable}\n{rest}"
+    target.write_text(src_text, encoding="utf-8")
     target.chmod(0o755)
     env = dict(
         os.environ,
