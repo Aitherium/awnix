@@ -1,0 +1,4 @@
+# SHA-256-pinned awpatch Ed25519 security-patch CLI wheel baked into awnix.
+# Installed via `pip3 install --no-cache-dir --no-deps --require-hashes`
+# (runtime deps cryptography, awseal, and PyYAML are already installed above).
+awpatch @ https://github.com/Aitherium/aitherkvcache/releases/download/awpack-v1/awpatch-0.1.0-py3-none-any.whl --hash=sha256:82d9409fd2e41cab5ae12fbffcdd4f03bdd2a35db5717a0da0674aedb51a10c4

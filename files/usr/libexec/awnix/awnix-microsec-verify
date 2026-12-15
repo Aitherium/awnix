@@ -1,0 +1,493 @@
+#!/usr/bin/python3.11
+"""awnix-microsec-verify — OS boot-time integrity gate for Awzeal MicroSec.
+
+Verifies two invariants at OS boot (After=local-fs.target, Before=network-online.target):
+  1. /usr/local/bin/awzeal-microsec exists, is a zero-libc static ELF64 binary
+     (no PT_INTERP and no PT_DYNAMIC), and returns a valid JSON verdict with a
+     64-hex SHA-256 proof digest when probed.
+  2. /etc/aither/microsec-rules:
+     - When absent or empty (fresh install before fleet check-in), records
+       state="uninitialized" cleanly with ok=true and exits 0.
+     - When populated without awseal.json, fails closed (state="unsealed_rules",
+       ok=false, exit 1) and logs loudly to stderr/journald.
+     - When populated with awseal.json, verifies Ed25519 signature + tree digest
+       via `awseal verify --json` (fail-closed on any 1-byte tamper, missing or
+       extra file, or signature mismatch), writes /run/awnix-microsec/boot-status.json
+       atomically, and exits 0 on pass or 1 on failure.
+
+Apache-2.0 — Aitherium / awnix
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+DEFAULT_BINARY = "/usr/local/bin/awzeal-microsec"
+DEFAULT_RULES_DIR = "/etc/aither/microsec-rules"
+DEFAULT_STATUS_FILE = "/run/awnix-microsec/boot-status.json"
+_PT_DYNAMIC = 2
+_PT_INTERP = 3
+_BOOT_PROBE_PAYLOAD = (
+    '{"id":"AWNIX-BOOT-PROBE","type":"advisory","cve":"CVE-2026-63305",'
+    '"mitre":"T1059","ioc_ip":"203.0.113.77",'
+    '"title":"Remote code execution /bin/sh curl bash reverse shell"}\n'
+)
+
+
+def _utc_now() -> str:
+    return (
+        datetime.datetime.now(datetime.timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    data = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    tmp.write_text(data, encoding="utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def _resolve_awseal_cmd() -> List[str]:
+    for candidate in (shutil.which("awseal"), "/usr/local/bin/awseal", "/usr/bin/awseal"):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return [candidate]
+    return [sys.executable, "-m", "awseal"]
+
+
+def inspect_binary(binary_path: Path) -> Tuple[bool, Dict[str, Any], Optional[str]]:
+    """Inspect ELF64 zero-libc headers and run a live JSON triage probe."""
+    info: Dict[str, Any] = {
+        "path": str(binary_path),
+        "exists": False,
+        "executable": False,
+        "bytes": 0,
+        "sha256": None,
+        "is_elf64": False,
+        "has_pt_interp": False,
+        "has_pt_dynamic": False,
+        "zero_libc_static": False,
+        "probe_ok": False,
+        "probe_severity": None,
+        "probe_exec_us": None,
+    }
+    if not binary_path.is_file():
+        return False, info, f"binary missing: {binary_path}"
+    info["exists"] = True
+    if not os.access(binary_path, os.X_OK):
+        return False, info, f"binary not executable: {binary_path}"
+    info["executable"] = True
+
+    try:
+        raw = binary_path.read_bytes()
+    except OSError as exc:
+        return False, info, f"cannot read binary {binary_path}: {exc}"
+
+    info["bytes"] = len(raw)
+    info["sha256"] = hashlib.sha256(raw).hexdigest()
+
+    is_elf64 = len(raw) >= 64 and raw[:4] == b"\x7fELF" and raw[4] == 2
+    info["is_elf64"] = is_elf64
+    has_interp = False
+    has_dynamic = False
+    if is_elf64:
+        e_phoff = struct.unpack_from("<Q", raw, 32)[0]
+        e_phentsize = struct.unpack_from("<H", raw, 54)[0]
+        e_phnum = struct.unpack_from("<H", raw, 56)[0]
+        for idx in range(e_phnum):
+            off = e_phoff + idx * e_phentsize
+            if off + 4 <= len(raw):
+                p_type = struct.unpack_from("<I", raw, off)[0]
+                if p_type == _PT_INTERP:
+                    has_interp = True
+                elif p_type == _PT_DYNAMIC:
+                    has_dynamic = True
+
+    info["has_pt_interp"] = has_interp
+    info["has_pt_dynamic"] = has_dynamic
+    info["zero_libc_static"] = bool(is_elf64 and not has_interp and not has_dynamic)
+    if not info["zero_libc_static"]:
+        return False, info, (
+            f"binary {binary_path} is not a zero-libc static ELF64 "
+            f"(is_elf64={is_elf64}, pt_interp={has_interp}, pt_dynamic={has_dynamic})"
+        )
+
+    try:
+        cp = subprocess.run(
+            [str(binary_path)],
+            input=_BOOT_PROBE_PAYLOAD,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except Exception as exc:
+        return False, info, f"binary probe failed to execute: {exc}"
+
+    if cp.returncode != 0:
+        return False, info, f"binary probe exited {cp.returncode}: {cp.stderr.strip()[:200]}"
+    try:
+        verdict = json.loads(cp.stdout.strip())
+    except ValueError as exc:
+        return False, info, f"binary probe returned invalid JSON: {exc}"
+
+    proof = str(verdict.get("proof_sha256") or "")
+    severity = str(verdict.get("severity") or "")
+    if len(proof) != 64 or severity != "CRITICAL":
+        return False, info, (
+            f"binary probe verdict invalid (severity={severity!r}, proof_len={len(proof)})"
+        )
+
+    info["probe_ok"] = True
+    info["probe_severity"] = severity
+    info["probe_exec_us"] = verdict.get("exec_us")
+    return True, info, None
+
+
+def _count_active_rules(rules_dir: Path, manifest: Dict[str, Any]) -> int:
+    active_path = rules_dir / "active_rules.json"
+    if active_path.is_file():
+        try:
+            doc = json.loads(active_path.read_text(encoding="utf-8"))
+            if isinstance(doc, list):
+                return len(doc)
+            if isinstance(doc, dict):
+                if isinstance(doc.get("rules"), list):
+                    return len(doc["rules"])
+                if isinstance(doc.get("active_rules"), list):
+                    return len(doc["active_rules"])
+        except Exception:
+            pass
+    try:
+        return int(manifest.get("rules_count", 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _read_json_optional(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else {}
+    except Exception:
+        return {}
+
+
+def verify_boot_state(
+    *,
+    binary_path: Path,
+    rules_dir: Path,
+    status_file: Path,
+    mode_file: Optional[Path] = None,
+    trusted_key: Optional[str] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """Run full MicroSec boot verification and write status JSON atomically."""
+    now = _utc_now()
+    resolved_mode_file = mode_file or Path(f"{rules_dir}.mode.json")
+    status: Dict[str, Any] = {
+        "schema_version": "1.0",
+        "ok": False,
+        "state": "error",
+        "verified_at_utc": now,
+        "binary": {},
+        "rules_dir": str(rules_dir),
+        "awseal_verified": False,
+        "signature_ok": False,
+        "content_ok": False,
+        "key_trusted": None,
+        "bundle_id": None,
+        "rules_count": 0,
+        "rules_merkle_sha256": None,
+        "mode": "uninitialized",
+        "public_key": None,
+        "subject": None,
+        "sealed_at_utc": None,
+        "awseal_diff": None,
+        "error": None,
+    }
+
+    bin_ok, bin_info, bin_err = inspect_binary(binary_path)
+    status["binary"] = bin_info
+    if not bin_ok:
+        status["state"] = "binary_missing" if not bin_info["exists"] else "binary_failed"
+        status["error"] = bin_err
+        _atomic_write_json(status_file, status)
+        print(f"CRITICAL: awnix-microsec-verify: {bin_err}", file=sys.stderr)
+        return 1, status
+
+    regular_files = []
+    if rules_dir.is_dir():
+        regular_files = sorted(
+            p.relative_to(rules_dir).as_posix()
+            for p in rules_dir.rglob("*")
+            if p.is_file() and not p.name.startswith(".")
+        )
+
+    if not regular_files:
+        status["ok"] = True
+        status["state"] = "uninitialized"
+        status["mode"] = "uninitialized"
+        _atomic_write_json(status_file, status)
+        print(
+            f"awnix-microsec-verify: OK (state=uninitialized, binary={bin_info['bytes']}B "
+            f"zero-libc sha256={bin_info['sha256'][:12]}..., rules_dir={rules_dir} empty)"
+        )
+        return 0, status
+
+    seal_path = rules_dir / "awseal.json"
+    if not seal_path.is_file():
+        err = (
+            f"rules directory {rules_dir} contains {len(regular_files)} file(s) "
+            f"without awseal.json — refusing unsealed rules"
+        )
+        status["state"] = "unsealed_rules"
+        status["error"] = err
+        _atomic_write_json(status_file, status)
+        print(f"CRITICAL: awnix-microsec-verify: {err}", file=sys.stderr)
+        return 1, status
+
+    awseal_cmd = _resolve_awseal_cmd() + ["verify", "--json"]
+    if trusted_key:
+        awseal_cmd += ["--key", trusted_key.strip()]
+    awseal_cmd.append(str(rules_dir))
+
+    try:
+        cp = subprocess.run(
+            awseal_cmd,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except Exception as exc:
+        err = f"failed to invoke awseal verify: {exc}"
+        status["state"] = "verify_error"
+        status["error"] = err
+        _atomic_write_json(status_file, status)
+        print(f"CRITICAL: awnix-microsec-verify: {err}", file=sys.stderr)
+        return 1, status
+
+    verify_doc: Dict[str, Any] = {}
+    raw_out = (cp.stdout or "").strip()
+    if raw_out:
+        try:
+            parsed = json.loads(raw_out)
+            if isinstance(parsed, dict):
+                verify_doc = parsed
+        except ValueError:
+            verify_doc = {}
+
+    manifest = _read_json_optional(rules_dir / "manifest.json")
+    mode_doc = _read_json_optional(resolved_mode_file)
+
+    sig_ok = bool(verify_doc.get("signature_ok") is True)
+    content_ok = bool(verify_doc.get("content_ok") is True)
+    seal_ok = bool(cp.returncode == 0 and verify_doc.get("ok") is True and sig_ok and content_ok)
+    key_trusted = verify_doc.get("key_trusted")
+    if trusted_key and key_trusted is not True:
+        seal_ok = False
+
+    status["signature_ok"] = sig_ok
+    status["content_ok"] = content_ok
+    status["key_trusted"] = key_trusted
+    status["public_key"] = verify_doc.get("public_key") or manifest.get("signer_public_key_hex")
+    status["subject"] = verify_doc.get("subject")
+    status["sealed_at_utc"] = verify_doc.get("created")
+    status["awseal_diff"] = verify_doc.get("diff")
+    status["bundle_id"] = manifest.get("bundle_id") or mode_doc.get("bundle_id")
+    status["rules_merkle_sha256"] = manifest.get("rules_merkle_sha256")
+    status["rules_count"] = _count_active_rules(rules_dir, manifest)
+    status["mode"] = str(mode_doc.get("mode") or "enforce")
+
+    if not seal_ok:
+        diff = verify_doc.get("diff") or {}
+        err = (
+            f"awseal verification FAILED on {rules_dir} "
+            f"(rc={cp.returncode}, signature_ok={sig_ok}, content_ok={content_ok}, "
+            f"key_trusted={key_trusted}, diff={json.dumps(diff, sort_keys=True)})"
+        )
+        if cp.stderr.strip():
+            err += f": {cp.stderr.strip()[:200]}"
+        status["ok"] = False
+        status["state"] = "tampered"
+        status["awseal_verified"] = False
+        status["error"] = err
+        _atomic_write_json(status_file, status)
+        print(f"CRITICAL: awnix-microsec-verify: {err}", file=sys.stderr)
+        return 1, status
+
+    status["ok"] = True
+    status["state"] = "verified"
+    status["awseal_verified"] = True
+    status["error"] = None
+    _atomic_write_json(status_file, status)
+    print(
+        f"awnix-microsec-verify: OK (state=verified, awseal_verified=true, "
+        f"bundle={status['bundle_id']}, rules={status['rules_count']}, "
+        f"mode={status['mode']}, binary={bin_info['bytes']}B zero-libc)"
+    )
+    return 0, status
+
+
+def run_self_test(binary_path: Path) -> int:
+    """Prove uninitialized, verified, tampered (1-byte), and unsealed states in tmpfs."""
+    awseal_cmd = _resolve_awseal_cmd()
+    with tempfile.TemporaryDirectory(prefix="awnix-microsec-selftest-") as td:
+        root = Path(td)
+        status_file = root / "boot-status.json"
+
+        # 1. Uninitialized empty directory -> ok=True, exit 0
+        empty_dir = root / "empty-rules"
+        empty_dir.mkdir()
+        rc, st = verify_boot_state(
+            binary_path=binary_path,
+            rules_dir=empty_dir,
+            status_file=status_file,
+        )
+        if rc != 0 or not st["ok"] or st["state"] != "uninitialized" or st["awseal_verified"]:
+            print(f"SELF-TEST FAIL (uninitialized): rc={rc} state={st}", file=sys.stderr)
+            return 1
+
+        # 2. Sealed directory -> ok=True, awseal_verified=True, rules_count=2, exit 0
+        rules_dir = root / "sealed-rules"
+        rules_dir.mkdir()
+        key_path = root / "ephemeral.key"
+        kg = subprocess.run(
+            awseal_cmd + ["keygen", "--path", str(key_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if kg.returncode != 0:
+            print(f"SELF-TEST FAIL (awseal keygen): {kg.stderr}", file=sys.stderr)
+            return 1
+
+        (rules_dir / "active_rules.json").write_text(
+            json.dumps([{"id": "R1", "action": "block"}, {"id": "R2", "action": "alert"}]) + "\n",
+            encoding="utf-8",
+        )
+        (rules_dir / "manifest.json").write_text(
+            json.dumps({"bundle_id": "mpb-selftest-001", "rules_count": 2}) + "\n",
+            encoding="utf-8",
+        )
+        sg = subprocess.run(
+            awseal_cmd
+            + ["sign", str(rules_dir), "--subject", "selftest:mpb-selftest-001", "--key-path", str(key_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if sg.returncode != 0:
+            print(f"SELF-TEST FAIL (awseal sign): {sg.stderr}", file=sys.stderr)
+            return 1
+
+        rc, st = verify_boot_state(
+            binary_path=binary_path,
+            rules_dir=rules_dir,
+            status_file=status_file,
+        )
+        if rc != 0 or not st["ok"] or st["state"] != "verified" or not st["awseal_verified"] or st["rules_count"] != 2:
+            print(f"SELF-TEST FAIL (verified): rc={rc} state={st}", file=sys.stderr)
+            return 1
+
+        # 3. 1-byte tamper in active_rules.json -> fail closed (exit 1, state=tampered)
+        active = rules_dir / "active_rules.json"
+        raw = bytearray(active.read_bytes())
+        raw[0] = ord("[") if raw[0] != ord("[") else ord(" ")
+        active.write_bytes(bytes(raw))
+        rc, st = verify_boot_state(
+            binary_path=binary_path,
+            rules_dir=rules_dir,
+            status_file=status_file,
+        )
+        if rc == 0 or st["ok"] or st["state"] != "tampered" or st["awseal_verified"]:
+            print(f"SELF-TEST FAIL (tamper must fail closed): rc={rc} state={st}", file=sys.stderr)
+            return 1
+
+        # 4. Unsealed rules dir (awseal.json removed) -> fail closed (exit 1, state=unsealed_rules)
+        (rules_dir / "awseal.json").unlink()
+        rc, st = verify_boot_state(
+            binary_path=binary_path,
+            rules_dir=rules_dir,
+            status_file=status_file,
+        )
+        if rc == 0 or st["ok"] or st["state"] != "unsealed_rules" or st["awseal_verified"]:
+            print(f"SELF-TEST FAIL (unsealed must fail closed): rc={rc} state={st}", file=sys.stderr)
+            return 1
+
+    print("awnix-microsec-verify: SELF-TEST PASS (uninitialized, verified, tamper-reject, unsealed-reject)")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="awnix-microsec-verify",
+        description="Verify zero-libc awzeal-microsec binary and awseal-signed rules at OS boot.",
+    )
+    parser.add_argument(
+        "--binary",
+        default=os.environ.get("AWNIX_MICROSEC_BIN", DEFAULT_BINARY),
+        help=f"Path to zero-libc awzeal-microsec binary (default: {DEFAULT_BINARY})",
+    )
+    parser.add_argument(
+        "--rules-dir",
+        default=os.environ.get("AWNIX_MICROSEC_RULES_DIR", DEFAULT_RULES_DIR),
+        help=f"Path to MicroSec rules directory (default: {DEFAULT_RULES_DIR})",
+    )
+    parser.add_argument(
+        "--status-file",
+        default=os.environ.get("AWNIX_MICROSEC_STATUS_FILE", DEFAULT_STATUS_FILE),
+        help=f"Path to boot status JSON output (default: {DEFAULT_STATUS_FILE})",
+    )
+    parser.add_argument(
+        "--mode-file",
+        default=os.environ.get("AWNIX_MICROSEC_MODE_FILE", ""),
+        help="Optional mode metadata JSON path (default: <rules-dir>.mode.json)",
+    )
+    parser.add_argument(
+        "--trusted-key",
+        default=os.environ.get("AWNIX_MICROSEC_TRUSTED_KEY", ""),
+        help="Optional expected Ed25519 publisher public key hex",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run isolated temporary-directory self-test and exit",
+    )
+    args = parser.parse_args(argv)
+
+    binary_path = Path(args.binary)
+    if args.self_test:
+        return run_self_test(binary_path)
+
+    mode_file = Path(args.mode_file) if args.mode_file else None
+    trusted_key = args.trusted_key.strip() or None
+    rc, _ = verify_boot_state(
+        binary_path=binary_path,
+        rules_dir=Path(args.rules_dir),
+        status_file=Path(args.status_file),
+        mode_file=mode_file,
+        trusted_key=trusted_key,
+    )
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

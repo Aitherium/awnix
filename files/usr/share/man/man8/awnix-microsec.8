@@ -1,0 +1,80 @@
+.TH AWNIX-MICROSEC 8 "2026-12-15" "awnix" "System Administration"
+.SH NAME
+awnix-microsec \- zero-libc security triage binary, awpatch CLI, and boot integrity gate
+.SH SYNOPSIS
+.B awzeal-microsec
+<
+.I advisory.json
+.br
+.B awpatch
+.I command
+.RI [ options ]
+.br
+.B /usr/libexec/awnix/awnix-microsec-verify
+.RB [ \-\-binary
+.IR PATH ]
+.RB [ \-\-rules-dir
+.IR DIR ]
+.RB [ \-\-status-file
+.IR PATH ]
+.RB [ \-\-trusted-key
+.IR HEX ]
+.RB [ \-\-self-test ]
+.SH DESCRIPTION
+.B awnix
+ships Awzeal MicroSec as a native, OS-level security primitive baked directly into the
+immutable base image:
+.TP
+.B /usr/local/bin/awzeal-microsec
+A freestanding, zero-libc static ELF64 binary compiled directly from C99 source
+with zero dynamic linker (\fBPT_INTERP\fR) and zero shared library (\fBPT_DYNAMIC\fR)
+dependencies. Reads a STIX 2.1, advisory, or rulepack JSON object on standard input
+and emits a deterministic triage verdict with an in-binary FIPS-180-4 SHA-256 proof digest.
+.TP
+.B /usr/local/bin/awpatch
+Ed25519-verified security patch management CLI installed from a SHA-256-pinned wheel
+for verifying, inspecting, applying, and rolling back signed MicroSec rule bundles.
+.TP
+.B awnix-microsec-verify.service
+Boot-time systemd oneshot unit ordered \fBAfter=local-fs.target\fR and
+\fBBefore=network-online.target\fR. Verifies that \fB/usr/local/bin/awzeal-microsec\fR
+is a valid zero-libc static ELF64 executable and passes a live triage probe, then verifies
+the sealed MicroSec rules directory using \fBawseal verify\fR. On a fresh host whose
+rules directory is empty, it records \fBstate=uninitialized\fR and exits 0. On any
+signature mismatch, 1-byte tamper, or unsealed rule file, it fails closed (exit 1),
+writes the failure receipt to \fB/run/awnix-microsec/boot-status.json\fR, and logs
+a CRITICAL alert to the systemd journal.
+.SH FILES
+.TP
+.I /usr/local/bin/awzeal-microsec
+Freestanding zero-libc static ELF64 security triage binary.
+.TP
+.I /usr/share/awzeal-microsec/awzeal_microsec.c
+Canonical Apache-2.0 C99 source compiled during image build.
+.TP
+.I /usr/libexec/awnix/awnix-microsec-verify
+Boot-time integrity verification helper executed by \fBawnix-microsec-verify.service\fR.
+.TP
+.I /usr/lib/systemd/system/awnix-microsec-verify.service
+Enabled systemd unit enforcing MicroSec boot integrity.
+.TP
+.I /etc/aither/microsec-rules
+Directory holding \fBawseal\fR-signed MicroSec patch bundles (\fBactive_rules.json\fR,
+\fBmanifest.json\fR, and \fBawseal.json\fR).
+.TP
+.I /run/awnix-microsec/boot-status.json
+Atomic JSON receipt written at boot recording binary integrity, \fBawseal_verified\fR
+status, active bundle ID, rule count, and enforcement mode.
+.SH EXIT STATUS
+.TP
+.B 0
+Binary verified and rules either cryptographically verified (\fBstate=verified\fR)
+or cleanly uninitialized on first boot (\fBstate=uninitialized\fR).
+.TP
+.B 1
+Binary missing/corrupted, rules unsealed, or \fBawseal\fR Ed25519 verification failed
+(\fBstate=tampered\fR).
+.SH SEE ALSO
+.BR awseal (1),
+.BR systemctl (1),
+.BR journalctl (1)

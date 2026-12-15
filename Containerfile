@@ -230,6 +230,66 @@ RUN systemctl is-enabled awdk-daemon >/dev/null 2>&1 || { echo "FATAL: awdk-daem
       { echo "FATAL: awdk-daemon ExecStart '$execstart' exists but cannot execute"; exit 1; } && \
     echo "awdk-daemon: enabled, and ExecStart ($execstart) resolves and executes"
 
+# ── Awzeal MicroSec (zero-libc static ELF) + awpatch + boot verification ───
+# Ships the freestanding zero-libc C99 security triage micro-agent compiled
+# natively from Apache-2.0 source into /usr/local/bin/awzeal-microsec (zero
+# PT_INTERP, zero PT_DYNAMIC, zero libc), the SHA-256-pinned awpatch Ed25519
+# CLI, the /etc/aither/microsec-rules policy directory skeleton, man(8) docs,
+# and the boot-time awnix-microsec-verify.service integrity gate.
+ARG TARGETARCH
+COPY files/usr/share/awzeal-microsec/awzeal_microsec.c /usr/share/awzeal-microsec/awzeal_microsec.c
+COPY files/usr/share/awzeal-microsec/awzeal_microsec_aarch64_entry.c /usr/share/awzeal-microsec/awzeal_microsec_aarch64_entry.c
+RUN set -eu; \
+    dnf install -y --setopt=install_weak_deps=False gcc; \
+    case "${TARGETARCH:-$(uname -m)}" in \
+      amd64|x86_64) \
+        gcc -Os -ffreestanding -fno-builtin -nostdlib -static \
+            -ffunction-sections -fdata-sections \
+            -Wl,--gc-sections -Wl,--strip-all -Wl,--build-id=none \
+            /usr/share/awzeal-microsec/awzeal_microsec.c \
+            -o /usr/local/bin/awzeal-microsec ;; \
+      arm64|aarch64) \
+        sed '/^#ifdef __wasm__/,$d' /usr/share/awzeal-microsec/awzeal_microsec.c > /tmp/awzeal_microsec_arm64.c; \
+        cat /usr/share/awzeal-microsec/awzeal_microsec_aarch64_entry.c >> /tmp/awzeal_microsec_arm64.c; \
+        gcc -Os -ffreestanding -fno-builtin -nostdlib -static \
+            -ffunction-sections -fdata-sections \
+            -Wl,--gc-sections -Wl,--strip-all -Wl,--build-id=none \
+            /tmp/awzeal_microsec_arm64.c \
+            -o /usr/local/bin/awzeal-microsec; \
+        rm -f /tmp/awzeal_microsec_arm64.c ;; \
+      *) \
+        echo "FATAL: unsupported TARGETARCH '${TARGETARCH:-$(uname -m)}' for awzeal-microsec" >&2; \
+        exit 1 ;; \
+    esac; \
+    chmod 0755 /usr/local/bin/awzeal-microsec; \
+    python3 -c 'import json, struct, subprocess; p="/usr/local/bin/awzeal-microsec"; raw=open(p,"rb").read(); assert raw[:4]==b"\x7fELF" and raw[4]==2; off,sz,num=struct.unpack_from("<Q",raw,32)[0],struct.unpack_from("<H",raw,54)[0],struct.unpack_from("<H",raw,56)[0]; types=[struct.unpack_from("<I",raw,off+i*sz)[0] for i in range(num)]; assert 2 not in types and 3 not in types, types; cp=subprocess.run([p], input="{\"id\":\"BUILD-PROBE\",\"type\":\"advisory\",\"cve\":\"CVE-2026-63305\",\"mitre\":\"T1059\",\"ioc_ip\":\"203.0.113.77\",\"title\":\"Remote code execution /bin/sh curl bash reverse shell\"}\n", text=True, capture_output=True, check=True); d=json.loads(cp.stdout); assert d["severity"]=="CRITICAL" and len(d["proof_sha256"])==64; print("awzeal-microsec:", len(raw), "B zero-libc static ELF, probe=", d["severity"])'; \
+    dnf clean all
+
+COPY files/usr/share/awnix/microsec-wheels.txt /usr/share/awnix/microsec-wheels.txt
+RUN pip3 install --no-cache-dir --no-deps --require-hashes \
+        -r /usr/share/awnix/microsec-wheels.txt && \
+    python3 -c "import awpatch" && \
+    command -v awpatch >/dev/null 2>&1 && \
+    awpatch --help >/dev/null 2>&1 && \
+    echo "awpatch: installed, hash-verified, importable, CLI executes"
+
+COPY files/usr/libexec/awnix/awnix-microsec-verify /usr/libexec/awnix/awnix-microsec-verify
+COPY files/usr/lib/systemd/system/awnix-microsec-verify.service /usr/lib/systemd/system/awnix-microsec-verify.service
+COPY files/usr/share/man/man8/awnix-microsec.8 /usr/share/man/man8/awnix-microsec.8
+RUN set -eu; \
+    sed -i 's/\r$//' /usr/libexec/awnix/awnix-microsec-verify \
+        /usr/lib/systemd/system/awnix-microsec-verify.service \
+        /usr/share/man/man8/awnix-microsec.8; \
+    chmod 0755 /usr/libexec/awnix/awnix-microsec-verify; \
+    chmod 0644 /usr/lib/systemd/system/awnix-microsec-verify.service \
+        /usr/share/man/man8/awnix-microsec.8; \
+    mkdir -p /etc/aither/microsec-rules; \
+    chmod 0755 /etc/aither/microsec-rules; \
+    systemctl enable awnix-microsec-verify.service; \
+    systemctl is-enabled awnix-microsec-verify.service >/dev/null 2>&1; \
+    /usr/libexec/awnix/awnix-microsec-verify --self-test; \
+    echo "awnix-microsec-verify: enabled, self-test PASS"
+
 # ── A local browser for awbrowse: the Obscura engine ───────────────────────
 # awbrowse is installed above, and on an awnix box it has NOTHING to talk to:
 # awbrowse speaks to an AitherBrowser-shaped service, which inside a fleet-less
@@ -259,8 +319,8 @@ RUN systemctl is-enabled awdk-daemon >/dev/null 2>&1 || { echo "FATAL: awdk-daem
 # supply-chain hole nobody would notice until a user did. Bump both together via
 # the upstream release watch (ingest_upstream_release.py, kind: binary) — a pin
 # nobody bumps is the stale-fork class.
-ARG OBSCURA_VERSION=0.2.1
-ARG OBSCURA_SHA256=d3f6b73be9081e5f85f3d1069ffd66dd62f1265caddd54cb5431e9b4cceb1e4d
+ARG OBSCURA_VERSION=0.2.9
+ARG OBSCURA_SHA256=1183953f5858e351ac9236df6cfa9bffd45948a9238949994d4d5c3a242ab6da
 RUN cd /tmp && \
     curl -fsSL -o obscura.tar.gz \
       "https://github.com/h4ckf0r0day/obscura/releases/download/v${OBSCURA_VERSION}/obscura-x86_64-linux-no-render-stealth.tar.gz" \
