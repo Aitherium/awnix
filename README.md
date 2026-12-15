@@ -94,16 +94,18 @@ directly:
 | `layer=gpu` | `.DEPLOYMENT/standalone/bootc/Containerfile.gpu-nvidia` | Headless CentOS Stream 9 (`bootc` `aarch64`) + NVIDIA `rhel9/sbsa` open kernel modules + CUDA + `nvidia-container-toolkit` | green (run `45759813942`) |
 | `layer=hypr-gpu` | `.DEPLOYMENT/standalone/bootc/Containerfile.awnix-hypr-gpu` | Full Hyprland + AitherOS desktop + NVIDIA GPU on Fedora 42 `bootc` `aarch64` (Linux `6.19.14-101.fc42.aarch64`), NVIDIA `rhel10/sbsa` open kmods `620.70.10` + CUDA 13.5 + `mt7xxx-firmware` / `mt7925e` Wi-Fi 7 + `nvidia-container-toolkit` + `tailscale` + `sshd`; targets NVIDIA DGX Spark GB10 & ARM64 workstations | green (run `45786429191`: `build_exit=0`, `probe_exit=0`; OCI image 6.8 GB + dd-able raw disk 6.76 GB) |
 
-**Windows, without leaving it (WSL2) — one line, no account:**
+**Windows, without leaving it (WSL2) — one line, zero Docker, no admin:**
 
 ```powershell
-irm https://raw.githubusercontent.com/Aitherium/awnix/main/.DEPLOYMENT/standalone/bootc/install-awnix-wsl.ps1 | iex
+# Clean base awnix WSL2 distro via Windows Goodbye (1.57 GB SHA-256 verified, removable with -Uninstall):
+irm a30.run/goodbye | iex
+# (same script: irm goodbyewindows.sh | iex)
+
+# Or full AitherZeal-35B GPU stack (clean awnix WSL2 + CUDA awzeal-d + 128E/256E GGUF + awsh v4):
+irm a30.run/zeal | iex
 ```
 
-It exports the public image and imports it as a WSL2 distro named `awnix`
-(≈2 GB download, ≈10 GB free; Docker or podman already on the machine does the
-one-time export). `-Image` picks another variant and any dated tag, `-Force`
-replaces an existing distro of that name.
+Windows Goodbye downloads a pre-flattened, SHA-256-verified CentOS Stream 9 `awnix` rootfs directly from [`Aitherium/windowsgoodbye`](https://github.com/Aitherium/windowsgoodbye) and runs `wsl --import awnix` with **no Docker, no podman, no reboot, and no auto-downloaded models**. *(Advanced: if you already have Docker or podman and want to export a custom OCI variant tag like `awnix-full`, `.DEPLOYMENT/standalone/bootc/install-awnix-wsl.ps1 -Image <ref>` remains available.)*
 
 **AWS, into your own account — no account with us:**
 
