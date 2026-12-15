@@ -56,7 +56,7 @@ jobs:
           - generic-touch-laptop
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Validate OEM profile JSON schema
         env:
@@ -297,7 +297,7 @@ jobs:
           manifest_path = pack_dir / "manifest.json"
           manifest_bytes = manifest_path.read_bytes()
           manifest = json.loads(manifest_bytes.decode("utf-8"))
-          assert manifest["profile"] == profile
+          assert manifest["profile_id"] == profile
           for rel, expected_sha in manifest["files"].items():
               actual_sha = hashlib.sha256((pack_dir / rel).read_bytes()).hexdigest()
               assert actual_sha == expected_sha, f"checksum mismatch on {rel}"
