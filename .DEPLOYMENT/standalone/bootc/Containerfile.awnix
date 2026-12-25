@@ -366,13 +366,14 @@ RUN python3.11 -m pip install --no-cache-dir \
         "git+https://github.com/Aitherium/awnet.git@c34fbcbf74f2718fbe124227c073ef224e268f99" \
         "git+https://github.com/Aitherium/awtunnel.git@be66e2576a58b4c9fda42e612a3c3fc6785521d9"
 
-# Pinned, same as awnix-full: the BUSL-1.1 text this image ships
-# (licenses/LICENSE.BUSL-1.1.awsh) is the one the 1.19.0 package carries, and an
-# unpinned install could ship a later release under a text nobody compared (D-2742).
-# `rm -f` the bins first so a re-run cannot die on npm EEXIST; assert all three resolve.
-RUN rm -f /usr/local/bin/aither /usr/local/bin/aither-shell /usr/local/bin/awsh \
-    && npm install -g @aitherium/awsh@1.19.0 \
-    && command -v aither && command -v aither-shell && command -v awsh
+# Pinned to 4.6.7 (MIT): install native awsh-tui==4.6.7 under /usr so @aitherium/awsh@4.6.7
+# runs completely offline without bootstrapping uv at runtime, plus aither-shell symlink.
+RUN python3.11 -m pip install --no-cache-dir --prefix=/usr "awsh-tui==4.6.7" \
+    && rm -f /usr/local/bin/aither /usr/local/bin/aither-shell /usr/local/bin/aither-tui /usr/local/bin/awsh \
+    && npm install -g @aitherium/awsh@4.6.7 \
+    && ln -sfn /usr/bin/awsh /usr/local/bin/aither-shell \
+    && command -v aither && command -v aither-tui && command -v aither-shell && command -v awsh \
+    && awsh --launcher-version
 
 # ── proof: every brick the base installs actually IMPORTS, and awdk can see them ────
 # A package can pip-install and FAIL TO IMPORT (a missing runtime dep, a namespace

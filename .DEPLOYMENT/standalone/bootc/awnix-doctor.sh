@@ -140,7 +140,7 @@ doctor() {
         fi
         if command -v journalctl >/dev/null 2>&1; then
             journalctl -b --no-pager -n 2000 -u 'awnix-*' -u 'aither-license*' \
-                -u garg-firstboot 2>&1 | redact > "$work/journal.txt"
+                -u 'aither-firstboot*' -u 'garg-firstboot*' 2>&1 | redact > "$work/journal.txt"
         fi
         host=$(hostname 2>/dev/null | tr -cd 'A-Za-z0-9.-')
         out="${BUNDLE_DIR%/}/awnix-support-${host:-box}-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
@@ -200,6 +200,8 @@ STUB
         leaked=$(tar -xzOf "$b" 2>/dev/null | grep -c 'AITHER1\.abc\|ghp_abc')
         t "bundle is redacted" 0 "$leaked"
     fi
+    t "journalctl filter includes aither-firstboot*" 1 "$(grep -c -- "-u 'aither-firstboot\*'" "$self")"
+    t "journalctl filter retains legacy garg-firstboot*" 1 "$(grep -c -- "-u 'garg-firstboot\*'" "$self")"
     if [ "$fails" -eq 0 ]; then echo "awnix doctor self-test: PASS"; return 0; fi
     echo "awnix doctor self-test: FAIL ($fails)"
     return 1

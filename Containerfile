@@ -80,47 +80,32 @@ RUN dnf install -y --setopt=install_weak_deps=False \
 # from git for consistency with the others during the PyPI 429 window.
 RUN pip3 install --no-cache-dir --disable-pip-version-check setuptools wheel
 
-# Fifteen aw* tools install FROM GIT, not PyPI. This is not a limitation —
-# it is a consequence of PyPI throttling on NEW project names, which hit 2026-08-19
-# as an account-level ratelimit ("429 Too many new projects created") that blocks
-# every publish attempt for new projects. The build environment may also have
-# network restrictions that prevent PyPI access in the bootc layer.
-#
-# The repos are public and mirrored; the install is real. The image ships what
-# the README promises today. MOVE A TOOL UP TO A SEPARATE PyPI LINE once PyPI
-# throttling clears: a git install is less reproducible than a version-pinned
-# wheel, which is the only reason each lives here and not there. Publish
-# awgit awgraph awrelay awshare first (they are the foundation), then the rest.
-# ONE ENTRY BELOW IS A BARE NAME, NOT A GIT URL, and it must stay that way.
-# `git+https://github.com/Aitherium/awm` installs the distribution
-# `aither-world-model`, whose module is `world_model` — a DIFFERENT product
-# living under the awm name. The awm BRICK is a portable scoped agent memory
-# (what the registry describes, and what the import proof below asserts), and it
-# is on PyPI. Measured 2026-08-20: installing from that repo produced a green
-# pip step, 18 successful wheels, and then `ModuleNotFoundError: No module
-# named 'awm'` — the pip log names `aither-world-model`, never awm, so nothing
-# in the output points at the cause.
+# All 20 aw* bricks are pinned to verified PyPI releases (py3-none-any wheels)
+# for reproducible builds — no floating unpinned git+https HEADs.
+# NOTE ON `awm`: always install from PyPI (`awm==0.6.4`), never from
+# `git+https://github.com/Aitherium/awm` (which builds `aither-world-model`,
+# module `world_model`, instead of the portable scoped agent memory `awm`).
 RUN pip3 install --no-cache-dir \
-        git+https://github.com/Aitherium/awdk \
-        git+https://github.com/Aitherium/awgit \
-        git+https://github.com/Aitherium/awgraph \
-        git+https://github.com/Aitherium/awrelay \
-        git+https://github.com/Aitherium/awshare \
-        git+https://github.com/Aitherium/awseal \
-        awm \
-        git+https://github.com/Aitherium/awrecover \
-        git+https://github.com/Aitherium/awbrowse \
-        git+https://github.com/Aitherium/awfind \
-        git+https://github.com/Aitherium/awnest \
-        git+https://github.com/Aitherium/awnboard \
-        git+https://github.com/Aitherium/awmail \
-        git+https://github.com/Aitherium/awreason \
-        git+https://github.com/Aitherium/awrecurse \
-        git+https://github.com/Aitherium/awprism \
-        git+https://github.com/Aitherium/awrepl \
-        git+https://github.com/Aitherium/awresearch \
-        git+https://github.com/Aitherium/awkno \
-        git+https://github.com/Aitherium/awbrain
+        awdk==4.2.9 \
+        awgit==1.14.3 \
+        awgraph==1.4.22 \
+        awrelay==0.5.4 \
+        awshare==0.2.3 \
+        awseal==0.1.2 \
+        awm==0.6.4 \
+        awrecover==0.3.2 \
+        awbrowse==0.1.0 \
+        awfind==0.3.0 \
+        awnest==0.1.0 \
+        awnboard==0.2.0 \
+        awmail==0.1.1 \
+        awreason==0.1.0 \
+        awrecurse==0.2.0 \
+        awprism==0.1.1 \
+        awrepl==0.1.3 \
+        awresearch==0.1.1 \
+        awkno==0.3.2 \
+        awbrain==0.1.0
 
 # ── Node 20, NOT the default ───────────────────────────────────────────────
 # Stream 9's default `nodejs` package is v16.20.2. `@aitherium/awsh`
@@ -140,17 +125,21 @@ RUN dnf module reset -y nodejs && \
     dnf clean all && \
     node --version
 
-# ── awsh (from npm, not pip) ────────────────────────────────────────────────
-# awsh is @aitherium/awsh on npm. PyPI has an unrelated awsh by a third
-# party (Jean-Martin Archer SSH tool) -- if we pip install awsh we get the
-# wrong thing. The user who types awsh must get the Aither World shell.
-# @aitherium/awsh declares the `awsh`, `aither` and `aither-shell` bins itself, so
-# no shim is written. Until 2026-10-03 this installed @aitherium/shell-cli, the
-# older name of the same shell, which declared only aither/aither-shell and shipped
-# no licence text (D-2742). `rm -f` first keeps a re-run idempotent (npm EEXIST).
-RUN rm -f /usr/local/bin/aither /usr/local/bin/aither-shell /usr/local/bin/awsh && \
-    npm install -g @aitherium/awsh@1.19.0 && \
-    command -v aither && command -v aither-shell && command -v awsh
+# ── awsh (awsh-tui + @aitherium/awsh, MIT) ──────────────────────────────────
+# PyPI has an unrelated `awsh` package by a third party (EC2 SSH tool) -- never
+# `pip install awsh`. The Aither World shell ships as `awsh-tui` on PyPI (MIT)
+# and the thin npm launcher `@aitherium/awsh` (MIT). Installing `awsh-tui==4.6.7`
+# under `/usr` puts the native Python runtime at `/usr/bin/{awsh,aither,aither-tui}`,
+# and `@aitherium/awsh@4.6.7` puts the npm shims at `/usr/local/bin/` with zero
+# collision so `awsh` runs offline without trying to bootstrap `uv` at runtime.
+# A compatibility symlink provides `aither-shell` -> `/usr/bin/awsh`.
+ARG AWSH_VERSION=4.6.7
+RUN pip3 install --no-cache-dir --prefix=/usr "awsh-tui==${AWSH_VERSION}" && \
+    rm -f /usr/local/bin/aither /usr/local/bin/aither-shell /usr/local/bin/aither-tui /usr/local/bin/awsh && \
+    npm install -g "@aitherium/awsh@${AWSH_VERSION}" && \
+    ln -sfn /usr/bin/awsh /usr/local/bin/aither-shell && \
+    command -v aither && command -v aither-tui && command -v aither-shell && command -v awsh && \
+    awsh --launcher-version
 
 # ── awdk daemon systemd unit ────────────────────────────────────────────────
 # awdk is installed but UNCONFIGURED. It is present and its daemon systemd unit
@@ -165,8 +154,8 @@ RUN rm -f /usr/local/bin/aither /usr/local/bin/aither-shell /usr/local/bin/awsh 
 # does nothing is transparent only if this is stated plainly in the README.
 #
 # Operators who layer on top can configure it by writing /etc/awdk/config.yaml
-# before starting the container or host, or by running awdk configure from
-# the command line.
+# before starting the container or host, or by running `adk setup` (or
+# `adk onboard` / `adk backend set`) from the command line.
 RUN mkdir -p /etc/awdk && \
     # ExecStart is `adk up`, NOT `awdk-daemon`. There has never been an
     # `awdk-daemon` executable: awdk's console scripts are adk, adk-py,
@@ -320,33 +309,47 @@ RUN set -eu; \
 # the upstream release watch (ingest_upstream_release.py, kind: binary) — a pin
 # nobody bumps is the stale-fork class.
 ARG OBSCURA_VERSION=0.2.9
-ARG OBSCURA_SHA256=1183953f5858e351ac9236df6cfa9bffd45948a9238949994d4d5c3a242ab6da
-RUN cd /tmp && \
+ARG OBSCURA_SHA256=
+ARG OBSCURA_SHA256_AMD64=1183953f5858e351ac9236df6cfa9bffd45948a9238949994d4d5c3a242ab6da
+ARG OBSCURA_SHA256_ARM64=d3b1528168a499b4899c2e1b3e90d9fcffb6bae02c6e82c113f9156e6b9a2809
+RUN set -eu; \
+    arch="${TARGETARCH:-$(uname -m)}"; \
+    case "$arch" in \
+      amd64|x86_64) \
+        OBSCURA_ASSET="obscura-x86_64-linux-no-render-stealth.tar.gz"; \
+        OBSCURA_SUM="${OBSCURA_SHA256:-$OBSCURA_SHA256_AMD64}" ;; \
+      arm64|aarch64) \
+        OBSCURA_ASSET="obscura-aarch64-linux-no-render-stealth.tar.gz"; \
+        OBSCURA_SUM="${OBSCURA_SHA256:-$OBSCURA_SHA256_ARM64}" ;; \
+      *) \
+        echo "WARNING: skipping Obscura on unsupported TARGETARCH '$arch' (no upstream Linux binary)" >&2; \
+        exit 0 ;; \
+    esac; \
+    cd /tmp && \
     curl -fsSL -o obscura.tar.gz \
-      "https://github.com/h4ckf0r0day/obscura/releases/download/v${OBSCURA_VERSION}/obscura-x86_64-linux-no-render-stealth.tar.gz" \
-      || { echo "FATAL: could not download obscura ${OBSCURA_VERSION}"; exit 1; } && \
-    echo "${OBSCURA_SHA256}  obscura.tar.gz" | sha256sum -c - \
+      "https://github.com/h4ckf0r0day/obscura/releases/download/v${OBSCURA_VERSION}/${OBSCURA_ASSET}" \
+      || { echo "FATAL: could not download obscura ${OBSCURA_VERSION} (${OBSCURA_ASSET})"; exit 1; } && \
+    echo "${OBSCURA_SUM}  obscura.tar.gz" | sha256sum -c - \
       || { echo "FATAL: obscura sha256 mismatch — refusing to extract"; exit 1; } && \
     tar xzf obscura.tar.gz && \
     install -m 0755 obscura /usr/local/bin/obscura && \
     install -m 0755 obscura-worker /usr/local/bin/obscura-worker && \
     rm -f obscura.tar.gz obscura obscura-worker && \
     obscura --version \
-      || { echo "FATAL: obscura installed but does not execute"; exit 1; } && \
+      || { echo "FATAL: obscura installed for ${arch} but does not execute"; exit 1; } && \
     mkdir -p /usr/share/licenses/obscura && \
     curl -fsSL -o /usr/share/licenses/obscura/LICENSE \
       "https://raw.githubusercontent.com/h4ckf0r0day/obscura/v${OBSCURA_VERSION}/LICENSE" \
       || { echo "FATAL: obscura LICENSE not installed -- we redistribute the binary, so shipping the Apache-2.0 text is an obligation, not a nicety"; exit 1; } && \
-    echo "obscura: ${OBSCURA_VERSION} installed, sha256-verified, executes, licence shipped"
+    echo "obscura: ${OBSCURA_VERSION} (${arch}) installed, sha256-verified, executes, licence shipped"
 
 # ── Licence texts ──────────────────────────────────────────────────────────
-# The image is labelled Apache-2.0 AND BUSL-1.1: the OS tree and most aw* bricks
-# are Apache-2.0, and awdk and @aitherium/awsh (installed above) are BUSL-1.1,
-# Licensor Aitherium, LLC, each with its own text. The texts ship with it; each is a
-# byte copy of its repo source (check_awnix_variants.py AWV013).
-COPY LICENSE /usr/share/licenses/awnix/LICENSE.Apache-2.0
+# The awnix repo root LICENSE is MITNC-1.0 (LicenseRef-MITNC-1.0). awdk is
+# BUSL-1.1 (Licensor Aitherium, LLC), @aitherium/awsh / awsh-tui are MIT, and
+# Obscura / awzeal-microsec are Apache-2.0. Each bundled licence text ships in
+# /usr/share/licenses/awnix/ (and /usr/share/licenses/obscura/).
+COPY LICENSE /usr/share/licenses/awnix/LICENSE.MITNC-1.0
 COPY licenses/LICENSE.BUSL-1.1.awdk /usr/share/licenses/awnix/LICENSE.BUSL-1.1.awdk
-COPY licenses/LICENSE.BUSL-1.1.awsh /usr/share/licenses/awnix/LICENSE.BUSL-1.1.awsh
 
 # ── Rootless podman ────────────────────────────────────────────────────────
 COPY storage.conf /etc/containers/storage.conf
@@ -424,6 +427,6 @@ RUN (firewall-offline-cmd --new-zone=awnix 2>/dev/null || true) && \
 
 LABEL org.opencontainers.image.title="awnix" \
       org.opencontainers.image.description="Bootable immutable Linux base for containerised services" \
-      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1" \
-      com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, each licensed by Aitherium, LLC with the Additional Use Grant that you may not use the Licensed Work for a Commercial Hosted Service. The Apache-2.0 text and both BUSL-1.1 texts ship in /usr/share/licenses/awnix/." \
+      org.opencontainers.image.licenses="LicenseRef-MITNC-1.0 AND BUSL-1.1 AND MIT AND Apache-2.0" \
+      com.aitheros.licence-note="awnix OS configs are MITNC-1.0 (LICENSE.MITNC-1.0); awdk is BUSL-1.1 (Aitherium, LLC Additional Use Grant: no Commercial Hosted Service); @aitherium/awsh and awsh-tui are MIT; Obscura and awzeal-microsec are Apache-2.0. Licence texts ship in /usr/share/licenses/awnix/ and /usr/share/licenses/obscura/." \
       awnix.layer="base"

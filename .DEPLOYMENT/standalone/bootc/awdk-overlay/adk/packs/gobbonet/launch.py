@@ -34,7 +34,8 @@ from pathlib import Path
 # companion import that GobboNet on aitherium.com has; the fork is the MIT 1.5.3 base
 # plus that adapter, so what a person runs at home is what they tried on the site.
 # Pass --ui <folder> to run any other checkout, upstream included.
-UPSTREAM = "https://github.com/wizzense/GobboNet"
+# Override via AITHER_GOBBONET_REPO once mirrored under the Aitherium org.
+UPSTREAM = os.environ.get("AITHER_GOBBONET_REPO", "https://github.com/wizzense/GobboNet")
 DEFAULT_PORT = 11434
 
 

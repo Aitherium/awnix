@@ -74,13 +74,19 @@ jobs:
       - name: Preflight
         run: |
           set -euo pipefail
+          LAYER="${{ inputs.layer || 'base' }}"
+          TYPE="${{ inputs.iso_type || 'iso' }}"
+          if [ "$LAYER" = "desktop-open" ] && [ "$TYPE" != "iso" ]; then
+            echo "::error::desktop-open ships greetd/tuigreet with no baked user; only iso_type=iso (Anaconda user creation) is bootable. Refusing iso_type=$TYPE."
+            exit 1
+          fi
           sudo podman --version
           python3 --version
           # Allow osbuild/bwrap unprivileged userns if the host kernel enforces AppArmor userns restrictions.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
           FREE_GB=$(df -Pk /var/tmp | awk 'NR==2 {print int($4/1024/1024)}')
           echo "free on /var/tmp: ${FREE_GB}GB"
-          [ "$FREE_GB" -ge 30 ] || { echo "::error::${FREE_GB}GB free; the ISO step needs headroom"; exit 1; }
+          [ "$FREE_GB" -ge 40 ] || { echo "::error::${FREE_GB}GB free; the ISO step needs headroom (40GB floor)"; exit 1; }
 
       # sudo throughout: bootc-image-builder cannot run unprivileged, and mixing
       # a rootless image store with a rootful ISO step means the builder cannot
@@ -95,7 +101,8 @@ jobs:
         run: |
           set -euo pipefail
           sudo python3 dev/build_awnix_images.py \
-            --iso --iso-type "${{ inputs.iso_type || 'iso' }}"
+            --iso --iso-layer "${{ inputs.layer || 'base' }}" \
+            --iso-type "${{ inputs.iso_type || 'iso' }}"
 
       # The artifact decides -- print the bytes that landed, not a claim.
       - name: What was produced
@@ -140,14 +147,51 @@ jobs:
           STAGE="$(mktemp -d)"
           BASE="awnix-x86_64.${TYPE}"
           sudo cp "$ART" "$STAGE/$BASE" && sudo chown "$(id -u)" "$STAGE/$BASE"
+          ISO_SHA256="$(sha256sum "$STAGE/$BASE" | awk '{print $1}')"
+          ISO_SIZE="$(stat -c %s "$STAGE/$BASE")"
           ( cd "$STAGE" && sha256sum "$BASE" > SHA256SUMS )
           ( cd "$STAGE" && split -b 1900M --numeric-suffixes=0 --suffix-length=2 "$BASE" "$BASE." \
             && for f in "$BASE".[0-9][0-9]; do mv "$f" "$f.part"; done && rm -f "$BASE" )
+          ( cd "$STAGE" && for f in "$BASE".[0-9][0-9].part; do sha256sum "$f" >> SHA256SUMS; done )
           PARTS="$(ls "$STAGE"/*.part 2>/dev/null | wc -l)"
           [ "$PARTS" -ge 1 ] || { echo "::error::split produced no .part files"; exit 1; }
           cp .DEPLOYMENT/standalone/bootc/assemble-awnix-iso.sh  "$STAGE/" 2>/dev/null || true
           cp .DEPLOYMENT/standalone/bootc/assemble-awnix-iso.ps1 "$STAGE/" 2>/dev/null || true
+          cp .DEPLOYMENT/standalone/bootc/write-awnix-usb.sh     "$STAGE/" 2>/dev/null || true
+
+          python3 - "$STAGE" "$LAYER" "$TAG" "$BASE" "$ISO_SIZE" "$ISO_SHA256" <<'PY'
+          import hashlib, json, pathlib, sys
+          stage, variant, tag, iso_name, size_s, sha = sys.argv[1:7]
+          sdir = pathlib.Path(stage)
+          parts = []
+          for p in sorted(sdir.glob("*.part")):
+              h = hashlib.sha256()
+              with p.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      h.update(chunk)
+              parts.append({"name": p.name, "size": p.stat().st_size, "sha256": h.hexdigest()})
+          manifest = {
+              "schema": 1,
+              "variant": variant,
+              "tag": tag,
+              "iso_name": iso_name,
+              "size": int(size_s),
+              "sha256": sha,
+              "parts": parts,
+              "urls": {
+                  "release": f"https://github.com/Aitherium/awnix/releases/tag/{tag}",
+                  "single": f"https://artifact.aitherium.com/{iso_name}",
+              },
+          }
+          (sdir / "awnix-iso.json").write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+          PY
           ls -lh "$STAGE"
+
+          # Only base + iso may own /releases/latest (AUC006).
+          LATEST_FLAG="--latest=false"
+          if [ "$LAYER" = "base" ] && [ "$TYPE" = "iso" ]; then
+            LATEST_FLAG="--latest"
+          fi
 
           # Same tag = replace, never duplicate: two releases named for one
           # date is an ambiguity a downloader cannot resolve.
@@ -155,9 +199,18 @@ jobs:
             gh release delete "$TAG" --yes --cleanup-tag || true
           fi
           gh release create "$TAG" \
+            "$LATEST_FLAG" \
             --title "$NAME" \
-            --notes "Built by CI on a GitHub-hosted runner from ${GITHUB_SHA}. Reassemble with assemble-awnix-iso.sh (Linux/macOS) or assemble-awnix-iso.ps1 (Windows), then verify against SHA256SUMS before booting." \
+            --notes "Built by CI on a GitHub-hosted runner from ${GITHUB_SHA}. Reassemble with assemble-awnix-iso.sh (Linux/macOS) or assemble-awnix-iso.ps1 (Windows), then verify against SHA256SUMS (whole-file sha256: \`${ISO_SHA256}\`) before booting." \
             "$STAGE"/*
+
+          {
+            echo "### Published Release \`${TAG}\`"
+            echo ""
+            echo "- **Layer:** \`${LAYER}\` (\`${TYPE}\`, \`${LATEST_FLAG}\`)"
+            echo "- **Whole-file SHA-256:** \`${ISO_SHA256}\` (${ISO_SIZE} bytes, ${PARTS} part(s))"
+            echo "- **Sync reminder:** if \`${LAYER}\` is \`base\` and \`${TYPE}\` is \`iso\`, update \`X86_BASE\` / \`X86_SUMS\` / \`X86_SHA256\` in \`install.sh\` and refresh \`artifact.aitherium.com\`."
+          } >> "$GITHUB_STEP_SUMMARY"
           rm -rf "$STAGE"
 
       # `gh release create` exits 0 having uploaded nothing if an asset upload
