@@ -205,6 +205,7 @@ class TestSyntaxAndStructure(unittest.TestCase):
             BOOTC_DIR / "awdk-overlay" / "adk" / "harnesses" / "discovery.py",
             BOOTC_DIR / "awdk-overlay" / "adk" / "shell" / "_repo_roots.py",
             BOOTC_DIR / "awdk-overlay" / "adk" / "packs" / "gobbonet" / "launch.py",
+            BOOTC_DIR / "awnode-overlay" / "awnode" / "tools" / "fleet_host.py",
             BOOTC_DIR / "awrise-overlay" / "awrise" / "selftest.py",
             BOOTC_DIR / "awrise-overlay" / "awrise" / "doctor_local.py",
         ]
@@ -218,7 +219,7 @@ class TestSyntaxAndStructure(unittest.TestCase):
         if not node:
             self.skipTest("node not installed in environment")
         cli_dist = BOOTC_DIR / "awsh-overlay" / "cli-dist"
-        for name in ("commands.js", "fleet-recover.js", "fleet-verbs.js", "grounding.js", "renderer.js", "situation.js", "awdesk-bridge.js"):
+        for name in ("commands.js", "fleet-recover.js", "fleet-verbs.js", "grounding.js", "main.js", "renderer.js", "situation.js", "awdesk-bridge.js"):
             p = cli_dist / name
             res = subprocess.run([node, "--check", str(p)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"node --check failed on {p}:\n{res.stderr}")
@@ -300,8 +301,27 @@ class TestInstallSh(unittest.TestCase):
         text = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
         self.assertNotIn("2026.11.22", text)
         self.assertIn("awnix-iso-2026.12.25", text)
-        self.assertIn("b4103e39192e698de610d03e40e2bd9d152e4208895a4ba3096938839ebb8cb8", text)
+        self.assertIn("c1bee46aacc9d7f9e88612797ac7e366518af56006dba8c05cce7dde36ccf51b", text)
         self.assertNotIn("(dry run) would now run: gunzip -c $IMAGE", text)
+
+    def test_token_rejects_flag_value_and_by_id_dot_paths_refused(self):
+        tok_flag = subprocess.run(
+            ["sh", str(REPO_ROOT / "install.sh"), "--token", "--yes", "--disk", "/dev/vda", "--dry-run"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(tok_flag.returncode, 1, f"stderr={tok_flag.stderr}")
+        self.assertIn("REFUSED:", tok_flag.stderr)
+        self.assertIn("got flag", tok_flag.stderr)
+
+        for bad_disk in ("/dev/disk/by-id/.", "/dev/disk/by-id/.."):
+            res = subprocess.run(
+                ["sh", str(REPO_ROOT / "install.sh"), "--disk", bad_disk, "--dry-run"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 1, f"{bad_disk} unexpectedly accepted: {res.stdout}\n{res.stderr}")
+            self.assertIn("does not look like a whole disk", res.stderr)
 
 
 class TestAwsAmiScript(unittest.TestCase):
@@ -316,17 +336,39 @@ class TestAwsAmiScript(unittest.TestCase):
         self.assertEqual(res.returncode, 0, f"stderr={res.stderr}")
         m = re.search(r"self-test OK \((\d+) checks\)", res.stdout)
         self.assertIsNotNone(m, f"unexpected output: {res.stdout}")
-        self.assertGreaterEqual(int(m.group(1)), 25)
+        self.assertGreaterEqual(int(m.group(1)), 35)
 
     def test_wide_open_cidr_refused_without_opt_in(self):
-        res = subprocess.run(
-            ["sh", str(REPO_ROOT / "awnix-aws-ami.sh"), "--cidr", "0.0.0.0/0", "--dry-run"],
-            capture_output=True,
-            text=True,
+        for open_cidr in ("0.0.0.0/0", "10.0.0.0/0", "1.2.3.4/0"):
+            res = subprocess.run(
+                ["sh", str(REPO_ROOT / "awnix-aws-ami.sh"), "--cidr", open_cidr, "--dry-run"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 1, f"{open_cidr} was not refused: stdout={res.stdout}")
+            self.assertIn("REFUSED:", res.stderr)
+            self.assertIn("--allow-open-cidr", res.stderr)
+
+    def test_malformed_cidr_bypass_inputs_refused(self):
+        bad_cidrs = (
+            "1/2/3/4/5",
+            "1.2.3.4.5",
+            "1.2.3.4.24",
+            "1.2.3.4/32/",
+            "0.0.0.0/00",
+            "00.0.0.0/0",
+            "0.0.0.0/0/",
+            "999.0.0.1/32",
+            "1.2.3.4/33",
         )
-        self.assertEqual(res.returncode, 1)
-        self.assertIn("REFUSED:", res.stderr)
-        self.assertIn("--allow-open-cidr", res.stderr)
+        for bad in bad_cidrs:
+            res = subprocess.run(
+                ["sh", str(REPO_ROOT / "awnix-aws-ami.sh"), "--cidr", bad, "--print-plan"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 1, f"malformed CIDR '{bad}' was accepted! stdout={res.stdout}")
+            self.assertIn("REFUSED:", res.stderr)
 
     def test_wide_open_cidr_warns_when_opted_in(self):
         res = subprocess.run(
@@ -356,6 +398,9 @@ class TestAwsAmiScript(unittest.TestCase):
         self.assertIn("cidr=<your-ip>/32", r2.stdout)
         self.assertNotIn("cidr=0.0.0.0/0", r2.stdout)
 
+        header = "\n".join((REPO_ROOT / "awnix-aws-ami.sh").read_text(encoding="utf-8").splitlines()[:8])
+        self.assertIn("--cidr", header)
+
 
 class TestDoctorAndBuildImages(unittest.TestCase):
     """M-05 (awnix-doctor.sh) & H-11 (desktop-open non-ISO guard)."""
@@ -371,28 +416,36 @@ class TestDoctorAndBuildImages(unittest.TestCase):
 
     def test_build_awnix_images_self_test_and_h11_guard(self):
         script = REPO_ROOT / "dev" / "build_awnix_images.py"
-        res = subprocess.run([sys.executable, str(script), "--self-test"], capture_output=True, text=True)
+        res = subprocess.run([sys.executable, "-B", str(script), "--self-test"], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
         self.assertIn("SELF-TEST PASS", res.stdout)
 
-        # CLI refusal check for H-11
-        refuse = subprocess.run(
-            [sys.executable, str(script), "--iso", "--iso-layer", "desktop-open", "--iso-type", "qcow2", "--skip-preflight"],
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(refuse.returncode, 2, f"stderr={refuse.stderr}")
-        self.assertIn("REFUSED:", refuse.stderr)
+        # CLI refusal check for H-11 (including whitespace-only --iso-config)
+        for extra in ([], ["--iso-config", "   "], ["--iso-config", "none"]):
+            refuse = subprocess.run(
+                [sys.executable, "-B", str(script), "--iso", "--iso-layer", "desktop-open", "--iso-type", "qcow2", "--skip-preflight", *extra],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(refuse.returncode, 2, f"extra={extra} stderr={refuse.stderr}")
+            self.assertIn("REFUSED:", refuse.stderr)
 
-        # Direct unit tests on media_layer_error
-        spec = importlib.util.spec_from_file_location("build_awnix_images", script)
-        mod = importlib.util.module_from_spec(spec)
-        assert spec and spec.loader
-        sys.modules["build_awnix_images"] = mod
-        spec.loader.exec_module(mod)
+        # Direct unit tests on media_layer_error without writing __pycache__ into the repo
+        prev_dwb = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec = importlib.util.spec_from_file_location("build_awnix_images", script)
+            mod = importlib.util.module_from_spec(spec)
+            assert spec and spec.loader
+            sys.modules["build_awnix_images"] = mod
+            spec.loader.exec_module(mod)
+        finally:
+            sys.dont_write_bytecode = prev_dwb
         self.assertIsNone(mod.media_layer_error("desktop-open", "localhost/awnix-desktop-open:latest", "iso"))
         self.assertIsNotNone(mod.media_layer_error("desktop-open", "localhost/awnix-desktop-open:latest", "qcow2"))
         self.assertIsNotNone(mod.media_layer_error("desktop-open", "localhost/awnix-desktop-open:latest", "raw"))
+        self.assertIsNotNone(mod.media_layer_error("desktop-open", "localhost/awnix-desktop-open:latest", "qcow2", "   "))
+        self.assertIsNotNone(mod.media_layer_error("desktop-open", "localhost/awnix-desktop-open:latest", "qcow2", " NONE "))
         self.assertIsNone(mod.media_layer_error("base", "localhost/awnix-base:latest", "qcow2"))
         self.assertIsNone(mod.media_layer_error("desktop-open", "localhost/awnix-desktop-open:latest", "qcow2", "custom.toml"))
 
@@ -445,6 +498,11 @@ class TestDocsWindowsContainersWorkflows(unittest.TestCase):
         self.assertIn("function Get-WindowsGoodbyeArgs", win_ps1)
         self.assertIn("Aitherium/windowsgoodbye", win_ps1)
         self.assertIn("https://a30.run/goodbye", win_ps1)
+        # C-06 pipeline isolation & honest completion banner
+        self.assertIn('& powershell.exe @fbArgs 2>&1 | ForEach-Object { Write-Host "  $_" }', win_ps1)
+        self.assertIn("$fbExit = $LASTEXITCODE", win_ps1)
+        self.assertIn("[100%] Aither (awnix) is installed and ready.", win_ps1)
+        self.assertIn("$connected = [bool](Step-Connect)", win_ps1)
 
         cmd = (BOOTC_DIR / "Install-Aither.cmd").read_text(encoding="utf-8")
         self.assertIn("https://a30.run/goodbye", cmd)
@@ -482,19 +540,35 @@ class TestDocsWindowsContainersWorkflows(unittest.TestCase):
         self.assertIn("awdk==4.2.9", cf)
         self.assertNotIn("LICENSE.Apache-2.0", cf)
         self.assertIn("COPY LICENSE /usr/share/licenses/awnix/LICENSE.MITNC-1.0", cf)
-        self.assertIn('org.opencontainers.image.licenses="LicenseRef-MITNC-1.0 AND BUSL-1.1 AND MIT AND Apache-2.0"', cf)
+        expected_oci = 'org.opencontainers.image.licenses="LicenseRef-MITNC-1.0 AND BUSL-1.1 AND MIT AND Apache-2.0"'
+        self.assertIn(expected_oci, cf)
 
-        # Containerfile.awnix & Containerfile.awnix-full
+        # Containerfile.awnix, Containerfile.awnix-full, and Containerfile.awnix-desktop-open
+        self.assertEqual(
+            (REPO_ROOT / "LICENSE").read_bytes(),
+            (BOOTC_DIR / "licenses" / "LICENSE.MITNC-1.0").read_bytes(),
+            "bootc/licenses/LICENSE.MITNC-1.0 must match root LICENSE",
+        )
         cf_awnix = (BOOTC_DIR / "Containerfile.awnix").read_text(encoding="utf-8")
         self.assertNotIn("@aitherium/awsh@1.19.0", cf_awnix)
         self.assertIn("@aitherium/awsh@4.6.7", cf_awnix)
         self.assertIn("awsh-tui==4.6.7", cf_awnix)
+        self.assertIn(expected_oci, cf_awnix)
+        self.assertIn("licenses/LICENSE.MITNC-1.0", cf_awnix)
+        self.assertNotIn("LICENSE.BUSL-1.1.awsh", cf_awnix)
+        self.assertIn("@aitherium/awsh and awsh-tui 4.6.7 are MIT", cf_awnix)
 
         cf_full = (BOOTC_DIR / "Containerfile.awnix-full").read_text(encoding="utf-8")
         self.assertNotIn("@aitherium/awsh@1.19.0", cf_full)
         self.assertIn("@aitherium/awsh@4.6.7", cf_full)
+        self.assertIn(expected_oci, cf_full)
+        self.assertIn("@aitherium/awsh and awsh-tui 4.6.7 are MIT", cf_full)
         self.assertIn("ARG GOBBONET_REPO=", cf_full)
         self.assertIn('"${GOBBONET_REPO}" /opt/gobbonet', cf_full)
+
+        cf_open = (BOOTC_DIR / "Containerfile.awnix-desktop-open").read_text(encoding="utf-8")
+        self.assertIn(expected_oci, cf_open)
+        self.assertIn("licenses/LICENSE.MITNC-1.0", cf_open)
 
     def test_workflows_contracts(self):
         build_iso = (REPO_ROOT / ".github" / "workflows" / "build-iso.yml").read_text(encoding="utf-8")
@@ -530,6 +604,7 @@ class TestZeroOwnerInfrastructureLeaks(unittest.TestCase):
         ("owner_tenant", re.compile(r"tnt_garg")),
         ("owner_win_path", re.compile(r"D:\\+aitheros-ui|C:\\+AitherOS-Fresh|D:\\+AitherOS-Data|C:\\+AitherOS-Data|/mnt/c/AitherOS-(?:Fresh|Data)|/var/mnt/c/AitherOS-Fresh")),
         ("owner_mac_host_cors", re.compile(r"A0:AD:9F:87:32:E9|9C:BF:0D:02:47:D[DE]|DESKTOP-EG38V5F|garg-jason|https://wizzense\.github\.io")),
+        ("owner_identity", re.compile(r"david@aitherium\.com|David Parkhurst")),
         ("active_owner_host", re.compile(r"AWNIX_SPARK_HOST.*(?:192\.168|dgx-spark)|AWNIX_5090_HOST.*desktop-wsl|tailscale file cp.*desktop-wsl|for host in .*spark\.local|AITHER_DGX_HOSTS.*spark\.local")),
     ]
 
@@ -562,6 +637,85 @@ class TestZeroOwnerInfrastructureLeaks(unittest.TestCase):
         posture_text = (BOOTC_DIR / "desktop-hypr" / "bin" / "awnix-posture").read_text(encoding="utf-8")
         self.assertNotIn("192.168.1.112", posture_text)
         self.assertNotIn("192.168.1.121", posture_text)
+
+    def test_grounding_js_emits_zero_personal_owner_identity(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed in environment")
+        grounding = BOOTC_DIR / "awsh-overlay" / "cli-dist" / "grounding.js"
+        script = (
+            f"import {{ buildGrounding, routeHint }} from {json.dumps(str(grounding))};"
+            "const out = ["
+            "  ...buildGrounding({ message: 'status of darkmatter demo?', recall: ['fact1'] }),"
+            "  routeHint('check discord dm')?.line || '',"
+            "  routeHint('check my email inbox')?.line || '',"
+            "  routeHint('what can you do')?.line || '',"
+            "].join('\\n');"
+            "console.log(out);"
+        )
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"stderr={res.stderr}")
+        self.assertNotRegex(res.stdout, re.compile(r"\bdavid\b|parkhurst", re.I))
+
+    def test_shell_mode_mission_control_codegen_and_hygiene_fixes(self):
+        # Both awnix-shell-mode files return "" when ~/.aither/auth.json is absent
+        for rel in (
+            BOOTC_DIR / "desktop-hypr" / "bin" / "awnix-shell-mode",
+            BOOTC_DIR / "desktop-hypr" / "rc1-golden" / "bin" / "awnix-shell-mode",
+        ):
+            src = rel.read_text(encoding="utf-8")
+            self.assertNotIn("david@aitherium.com", src)
+            m = re.search(r"def _signed_in_email\(\) -> str:\n((?:    .*\n)+)", src)
+            self.assertIsNotNone(m, f"_signed_in_email not found in {rel}")
+            with tempfile.TemporaryDirectory() as td:
+                class _FakePath:
+                    @staticmethod
+                    def home():
+                        return Path(td)
+                ns = {"Path": _FakePath, "json": json}
+                exec(m.group(0), ns)
+                self.assertEqual(ns["_signed_in_email"](), "", f"{rel} leaked fallback email")
+
+        rc1_shell = (BOOTC_DIR / "desktop-hypr" / "rc1-golden" / "bin" / "awnix-shell-mode").read_text(encoding="utf-8")
+        self.assertIn("\nimport shlex\n", rc1_shell)
+
+        # Mission control DM sender matching, owner fallback, and empty TTS short-circuit
+        mc = (BOOTC_DIR / "desktop-hypr" / "rc1-golden" / "bin" / "awnix-mission-control-server").read_text(encoding="utf-8")
+        self.assertIn("(m.sender==='user'||m.sender==='me')?'me':''", mc)
+        self.assertIn('exp.owner || "local"', mc)
+        self.assertNotIn("m.sender==='david'", mc)
+        self.assertNotIn('exp.owner || "david"', mc)
+        self.assertIn('if CHATTERBOX_TTS_URL and cur_mode != "local_5070"', mc)
+
+        # codegen_bridge empty _QWEN_LIBRARY_MOUNT runtime guard (must fail soft without invoking _wsl)
+        cg_path = BOOTC_DIR / "awdk-overlay" / "adk" / "toolpacks" / "codegen_bridge" / "tools.py"
+        prev_dwb = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec = importlib.util.spec_from_file_location("codegen_bridge_tools_test", cg_path)
+            cg_mod = importlib.util.module_from_spec(spec)
+            assert spec and spec.loader
+            spec.loader.exec_module(cg_mod)
+        finally:
+            sys.dont_write_bytecode = prev_dwb
+        cg_mod._QWEN_LIBRARY_MOUNT = ""
+        called = []
+        cg_mod._wsl = lambda *a, **kw: called.append((a, kw)) or (0, "")
+        res = cg_mod.codegen_generate("def add(a, b): pass", use_cache=False)
+        self.assertEqual(res["status"], "error")
+        self.assertIn("AITHER_CODEGEN_MODEL_MOUNT is not set", res["error"])
+        self.assertEqual(called, [], "codegen_generate must fail before quiescing/launching via _wsl")
+
+        # Runtime search tuples drop AitherOS-Fresh
+        rr = (BOOTC_DIR / "awdk-overlay" / "adk" / "shell" / "_repo_roots.py").read_text(encoding="utf-8")
+        self.assertIn('_REPO_DIR_NAMES = ("AitherOS",)', rr)
+        fh = (BOOTC_DIR / "awnode-overlay" / "awnode" / "tools" / "fleet_host.py").read_text(encoding="utf-8")
+        self.assertIn('for n in ("AitherOS",)', fh)
+
+        # awnix-gestures validates mesh_peer before bash -lc interpolation
+        gest = (BOOTC_DIR / "desktop-hypr" / "rc1-golden" / "bin" / "awnix-gestures").read_text(encoding="utf-8")
+        self.assertIn('re.fullmatch(r"[A-Za-z0-9._-]+", mesh_peer)', gest)
+        self.assertIn("shlex.quote(mesh_peer)", gest)
 
 
 if __name__ == "__main__":

@@ -77,7 +77,7 @@ SPIRITS = [
     ("hera", "Hera", "News Wire & Broadcast", "#FB7185", "chromium-browser --app=https://app.aitherium.com/solo?app=hera"),
 ]
 
-# Full Signed-In Sovereign Roster (david@aitherium.com — all 44 agents, real /solo?app= surfaces, right-click: awsh)
+# Full Signed-In Sovereign Roster (all 44 agents, real /solo?app= surfaces, right-click: awsh)
 FULL_AGENT_TIERS = [
     ("CORE SPIRITS", True, SPIRITS),
     ("SPECIALISTS", False, [
@@ -170,7 +170,7 @@ def _signed_in_email() -> str:
                 return str(em)
     except Exception:
         pass
-    return "david@aitherium.com"
+    return ""
 
 
 def _fetch_live_swarm_ids() -> set:
@@ -1081,14 +1081,14 @@ def _run_left_rail() -> int:
         av_card.append(btn_row)
         root.append(av_card)
 
-        # ---- 2. Full Signed-In Agent Roster (david@aitherium.com — 44 Sovereign Agents) + Live Fleet Pulse ----
+        # ---- 2. Full Signed-In Agent Roster (44 Sovereign Agents) + Live Fleet Pulse ----
         user_email = _signed_in_email()
         acct_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         acct_lbl = Gtk.Label()
         acct_lbl.set_xalign(0.0)
         acct_lbl.set_hexpand(True)
         acct_lbl.set_markup(
-            f"<span foreground='#4ADE80'>●</span> <span foreground='#94A3B8' size='small'>{user_email}</span>"
+            f"<span foreground='#4ADE80'>●</span> <span foreground='#94A3B8' size='small'>{user_email or 'local session'}</span>"
         )
         cnt_lbl = Gtk.Label()
         cnt_lbl.set_markup("<span foreground='#00E5FF' size='small'><b>44</b></span>")

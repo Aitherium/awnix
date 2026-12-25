@@ -788,6 +788,15 @@ def codegen_generate(
         cache_key, _phase.ANALYSIS if _phase else "analysis",
         "cache miss — a real swap-load generation is required")
 
+    if not _QWEN_LIBRARY_MOUNT.strip():
+        result["error"] = (
+            "AITHER_CODEGEN_MODEL_MOUNT is not set "
+            "(expected '<host_model_dir>:/models:ro')"
+        )
+        result["status"] = "error"
+        result["elapsed_s"] = round(time.time() - t0, 2)
+        return result
+
     try:
         if not skip_caller_swap:
             rc, out = _wsl(f"systemctl stop {caller_unit}")

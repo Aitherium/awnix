@@ -1307,7 +1307,7 @@ class LiveVoiceRoom:
         voice_id = f"chatterbox:{spirit_id}"
         with self.lock:
             cur_mode = self.routing_mode
-        if cur_mode != "local_5070" and not _a2a_mesh.is_node_cooled_down("rtx5090"):
+        if CHATTERBOX_TTS_URL and cur_mode != "local_5070" and not _a2a_mesh.is_node_cooled_down("rtx5090"):
             try:
                 req = urllib.request.Request(
                     CHATTERBOX_TTS_URL,
@@ -3011,7 +3011,7 @@ EXPEDITIONS_HTML = r"""<!doctype html>
         </div>
         <div class="meta-row mono">
           <span>ID: ${esc(String(exp.id || state.selectedId).slice(0, 12))}</span>
-          <span>OWNER: ${esc(exp.owner || "david")}</span>
+          <span>OWNER: ${esc(exp.owner || "local")}</span>
           ${exp.created_at ? `<span>CREATED: ${esc(String(exp.created_at).slice(0, 16).replace("T", " "))}</span>` : ""}
           ${exp.repo_url ? `<span>REPO: ${esc(exp.repo_url)}</span>` : ""}
         </div>
@@ -3601,7 +3601,7 @@ async function loadDm(){
   document.getElementById("cur-role").textContent = p.role || "";
   const box = document.getElementById("msgs");
   box.innerHTML = (d.messages||[]).length ? d.messages.map(m =>
-    `<div class="msg ${m.sender==='david'?'me':''}">
+    `<div class="msg ${(m.sender==='user'||m.sender==='me')?'me':''}">
       <div class="mhead mono"><strong>${esc(m.name)}</strong><span>${esc(m.ts||'')}</span>${m.meta?`<span>· ${esc(m.meta)}</span>`:''}</div>
       <div class="mbody">${esc(m.text)}</div>
     </div>`

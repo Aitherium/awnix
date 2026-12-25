@@ -701,9 +701,16 @@ function Invoke-WindowsGoodbyeFallback {
     } catch {
         Stop-Install "Could not download Windows Goodbye from $FallbackScriptUrl : run 'irm https://a30.run/goodbye | iex' directly once internet access is restored."
     }
-    & powershell.exe @fbArgs
-    if ($LASTEXITCODE -ne 0) {
-        Stop-Install "Windows Goodbye exited with code $LASTEXITCODE : run 'irm https://a30.run/goodbye | iex' directly to see the full output."
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & powershell.exe @fbArgs 2>&1 | ForEach-Object { Write-Host "  $_" }
+        $fbExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($fbExit -ne 0) {
+        Stop-Install "Windows Goodbye exited with code $fbExit : run 'irm https://a30.run/goodbye | iex' directly to see the full output."
     }
     Stop-StepTimer 2 'downloaded and imported via Windows Goodbye'
     return @{ HandledByFallback = $true; Tar = '' }
@@ -842,13 +849,13 @@ function Step-Connect {
         Invoke-InDistro @('/usr/bin/awnix-setup', '--link', '--json')
         Say '[dry-run] would open the sign-in page it prints and wait for your approval (if /usr/bin/awnix-setup is present)'
         Stop-StepTimer 4 'connect planned'
-        return
+        return $false
     }
     $hasSetup = (Invoke-InDistro @('sh', '-c', 'test -x /usr/bin/awnix-setup && echo yes || echo no') | Out-String).Trim()
     if ($hasSetup -ne 'yes') {
         Say "Base awnix is ready; open it with 'wsl -d $Name' -- no Aitherium account is required."
         Stop-StepTimer 4 'ready (standalone base awnix)'
-        return
+        return $false
     }
     Say 'Opening the Aitherium sign-in page so this computer joins your account.'
     $linked = $false; $shown = $false; $err = ''
@@ -879,6 +886,7 @@ function Step-Connect {
         Stop-Install 'The connection was not approved in time: run the same command again and click Approve on the page that opens.'
     }
     Stop-StepTimer 4 'connected to your Aitherium account'
+    return $true
 }
 
 # ===== self-test ==============================================================
@@ -1007,6 +1015,7 @@ if ($DryRun) { Say 'DRY RUN: nothing will be changed, installed or downloaded (b
 if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null }
 if ($Resume) { Say 'Welcome back -- carrying on from before the restart.' }
 
+$connected = $false
 try {
     $state = Read-State
     $facts = Step-Check $state
@@ -1019,7 +1028,7 @@ try {
         exit 0
     }
     Step-Install -Tar "$($dl.Tar)" -HandledByFallback ([bool]$dl.HandledByFallback)
-    Step-Connect
+    $connected = [bool](Step-Connect)
 } catch {
     Write-Host "  ($($_.Exception.Message))"
     Stop-Install (Get-FriendlyWslError "$($_.Exception.Message)")
@@ -1031,7 +1040,11 @@ Write-Progress -Activity 'Installing Aither' -Completed
 $script:Times['total'] = [math]::Round($total.Elapsed.TotalSeconds, 1)
 Save-Times
 Write-Host ''
-Write-Host '  [100%] Aither is installed and connected to your Aitherium account.' -ForegroundColor Green
+if ($connected) {
+    Write-Host '  [100%] Aither is installed and connected to your Aitherium account.' -ForegroundColor Green
+} else {
+    Write-Host '  [100%] Aither (awnix) is installed and ready.' -ForegroundColor Green
+}
 Say 'How long each step took on this computer:'
 foreach ($k in $script:Times.Keys) { Say ('  {0,-40} {1}' -f $k, (Format-Duration $script:Times[$k])) }
 Say ''

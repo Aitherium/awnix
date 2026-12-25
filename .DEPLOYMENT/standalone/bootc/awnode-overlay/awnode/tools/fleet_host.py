@@ -43,7 +43,7 @@ def _find_tool(rel: Path = _TOOL_REL) -> Optional[Path]:
         if os.environ.get(var):
             cands.append(Path(os.environ[var]))
     cands.append(Path.cwd())
-    cands += [r / n for r in _drive_roots() for n in ("AitherOS-Fresh", "AitherOS")]
+    cands += [r / n for r in _drive_roots() for n in ("AitherOS",)]
     for c in cands:
         if (c / rel).is_file():
             return c / rel

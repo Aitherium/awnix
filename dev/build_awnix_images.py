@@ -1091,7 +1091,8 @@ def media_layer_error(iso_layer: str | None, iso_image: str, iso_type: str,
         iso_layer in ISO_ONLY_LAYERS
         or any(f"awnix-{name}" in (iso_image or "") for name in ISO_ONLY_LAYERS)
     )
-    if is_iso_only and not (iso_config and iso_config != "none"):
+    cfg = (iso_config or "").strip()
+    if is_iso_only and not (cfg and cfg.lower() != "none"):
         return (
             f"REFUSED: layer 'desktop-open' ({iso_image}) ships greetd/tuigreet with "
             f"no baked user account and cannot be built as --iso-type {iso_type} "
@@ -1640,6 +1641,12 @@ def _self_test() -> int:
     check("H-11: desktop-open + qcow2 with explicit --iso-config is accepted",
           media_layer_error("desktop-open", "localhost/awnix-desktop-open:latest", "qcow2",
                             "custom-users.toml") is None)
+    check("H-11: desktop-open + qcow2 with whitespace --iso-config is REFUSED",
+          media_layer_error("desktop-open", "localhost/awnix-desktop-open:latest", "qcow2",
+                            "   ") is not None)
+    check("H-11: desktop-open + qcow2 with --iso-config none is REFUSED",
+          media_layer_error("desktop-open", "localhost/awnix-desktop-open:latest", "qcow2",
+                            " NONE ") is not None)
 
     # --iso-layer resolves a LAYERS name to the image the dispatch actually
     # asked to build. This arm exists because the workflow never passed the

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Iterator
 
 # Directory names a checkout is plausibly called.
-_REPO_DIR_NAMES = ("AitherOS-Fresh", "AitherOS")
+_REPO_DIR_NAMES = ("AitherOS",)
 
 
 def _drive_roots() -> Iterator[Path]:

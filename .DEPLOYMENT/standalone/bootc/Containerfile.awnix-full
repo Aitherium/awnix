@@ -3,8 +3,9 @@
 #
 # Build: podman build -t awnix-full:latest -f Containerfile.awnix-full .
 #        (requires awnix-base:latest)
-# Licence: Apache-2.0 AND BUSL-1.1. The base it builds on installs awdk and
-# @aitherium/awsh, both BUSL-1.1; the texts ship in /usr/share/licenses/awnix/
+# Licence: LicenseRef-MITNC-1.0 AND BUSL-1.1 AND MIT AND Apache-2.0. awnix OS
+# configs are MITNC-1.0, awdk is BUSL-1.1, and @aitherium/awsh / awsh-tui 4.6.7
+# are MIT; the licence texts ship in /usr/share/licenses/awnix/
 # (check_awnix_variants.py AWV012/AWV013).
 # ═══════════════════════════════════════════════════════════════════════════════
 #
@@ -168,8 +169,8 @@ RUN /usr/libexec/awnix/awnix-baked-inventory --variant awnix-full \
 LABEL com.aitheros.layer="awnix-full" \
       com.aitheros.base="awnix" \
       com.aitheros.description="awnix + every aw* package (27)" \
-      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1" \
-      com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, each licensed by Aitherium, LLC with the Additional Use Grant that you may not use the Licensed Work for a Commercial Hosted Service. The Apache-2.0 text and both BUSL-1.1 texts ship in /usr/share/licenses/awnix/."
+      org.opencontainers.image.licenses="LicenseRef-MITNC-1.0 AND BUSL-1.1 AND MIT AND Apache-2.0" \
+      com.aitheros.licence-note="awnix OS configs are MITNC-1.0 (LICENSE.MITNC-1.0); awdk is BUSL-1.1 (Aitherium, LLC Additional Use Grant: no Commercial Hosted Service); @aitherium/awsh and awsh-tui 4.6.7 are MIT; Apache-2.0 aw* packages and microsec components carry Apache-2.0. Licence texts ship in /usr/share/licenses/awnix/."
 
 # PowerShell 7 comes from the BASE (Containerfile.awnix) -- owner decision:
 # pwsh 7 by default everywhere. It was briefly installed here instead, which

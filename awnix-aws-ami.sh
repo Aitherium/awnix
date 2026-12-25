@@ -2,7 +2,7 @@
 # awnix-aws-ami -- build an awnix image into an AMI in YOUR AWS account.
 #
 #   curl -fsSL https://raw.githubusercontent.com/Aitherium/awnix/main/awnix-aws-ami.sh \
-#     | sh -s -- --region us-east-1
+#     | sh -s -- --region us-east-1 --cidr "$(curl -fsSL https://checkip.amazonaws.com)/32"
 #
 # WHAT IT DOES, in order and with nothing hidden:
 #   1. checks for podman (or docker), the aws CLI, and AWS credentials that answer
@@ -140,7 +140,7 @@ pubkey_ok() {
 
 cidr_is_open() {
     case "$1" in
-        0.0.0.0/0|::/0) return 0 ;;
+        */0|::/0) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -149,6 +149,7 @@ cidr_ok() {
     case "$1" in
         *[!0-9./]*|"") return 1 ;;
     esac
+    printf '%s\n' "$1" | grep -Eq '^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}/(0|[1-9][0-9]?)$' || return 1
     old_ifs=$IFS
     IFS=./
     # shellcheck disable=SC2086
@@ -156,14 +157,8 @@ cidr_ok() {
     IFS=$old_ifs
     [ $# -eq 5 ] || return 1
     for o in "$1" "$2" "$3" "$4"; do
-        case "$o" in
-            ""|*[!0-9]*) return 1 ;;
-        esac
         [ "$o" -ge 0 ] && [ "$o" -le 255 ] 2>/dev/null || return 1
     done
-    case "$5" in
-        ""|*[!0-9]*) return 1 ;;
-    esac
     [ "$5" -ge 0 ] && [ "$5" -le 32 ] 2>/dev/null || return 1
     return 0
 }
@@ -666,16 +661,24 @@ self_test() {
         printf '%s: self-test FAILED: valid /8 CIDR rejected\n' "$PROG" >&2; exit 1
     fi
     checks=$((checks + 1))
-    if cidr_ok 'not-a-cidr' || cidr_ok '999.0.0.1/32' || cidr_ok '1.2.3.4/33' || cidr_ok ''; then
-        printf '%s: self-test FAILED: invalid CIDR accepted\n' "$PROG" >&2; exit 1
+    if ! cidr_ok '0.0.0.0/0'; then
+        printf '%s: self-test FAILED: syntactically valid 0.0.0.0/0 rejected by cidr_ok\n' "$PROG" >&2; exit 1
     fi
     checks=$((checks + 1))
-    if ! cidr_is_open '0.0.0.0/0'; then
-        printf '%s: self-test FAILED: 0.0.0.0/0 not classified as open\n' "$PROG" >&2; exit 1
-    fi
-    checks=$((checks + 1))
-    if cidr_is_open '203.0.113.10/32'; then
-        printf '%s: self-test FAILED: /32 misclassified as open\n' "$PROG" >&2; exit 1
+    for bad_cidr in 'not-a-cidr' '999.0.0.1/32' '1.2.3.4/33' '' '1/2/3/4/5' '1.2.3.4.5' '1.2.3.4.24' '1.2.3.4/32/' '0.0.0.0/00' '00.0.0.0/0' '0.0.0.0/0/'; do
+        if cidr_ok "$bad_cidr"; then
+            printf '%s: self-test FAILED: invalid CIDR accepted: %s\n' "$PROG" "$bad_cidr" >&2; exit 1
+        fi
+        checks=$((checks + 1))
+    done
+    for open_cidr in '0.0.0.0/0' '10.0.0.0/0' '1.2.3.4/0' '::/0'; do
+        if ! cidr_is_open "$open_cidr"; then
+            printf '%s: self-test FAILED: %s not classified as open\n' "$PROG" "$open_cidr" >&2; exit 1
+        fi
+        checks=$((checks + 1))
+    done
+    if cidr_is_open '203.0.113.10/32' || cidr_is_open '10.0.0.0/8'; then
+        printf '%s: self-test FAILED: restricted CIDR misclassified as open\n' "$PROG" >&2; exit 1
     fi
     checks=$((checks + 1))
     if [ -z "${AWNIX_AMI_CIDR:-}" ] && cidr_is_open "$CIDR"; then

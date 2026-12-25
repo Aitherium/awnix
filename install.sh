@@ -28,7 +28,7 @@ X86_SUMS="${AWNIX_X86_SUMS:-https://github.com/Aitherium/awnix/releases/download
 # - awnix-arm64-2026.11.18 (awnix-aarch64.raw.gz)
 # - awnix-iso-2026.12.25   (assembled install.iso / awnix-x86_64.iso)
 ARM64_SHA256="4acdf336945018a32e82c8bbd179a4737970e2898bd484dda09fe096e5ed4e15"
-X86_SHA256="b4103e39192e698de610d03e40e2bd9d152e4208895a4ba3096938839ebb8cb8"
+X86_SHA256="c1bee46aacc9d7f9e88612797ac7e366518af56006dba8c05cce7dde36ccf51b"
 DISK=""; YES=0; DRY=0; TOKEN=""; WANT_SHA=""; SELFTEST=0
 
 say() { printf '%s\n' "awnix-install: $*" >&2; }
@@ -78,6 +78,9 @@ EOF
 is_whole_disk() {
   d="$1"
   case "$d" in
+    /dev/disk/by-id/.|/dev/disk/by-id/..)
+      return 1
+      ;;
     /dev/disk/by-id/*)
       printf '%s' "$d" | grep -Eq '^/dev/disk/by-id/[^/]+$' || return 1
       printf '%s' "$d" | grep -Eq -- '-part[0-9]+$' && return 1
@@ -117,7 +120,7 @@ self_test() {
     is_whole_disk "$good" && pass || fail "expected whole disk accepted: $good"
   done
 
-  for bad in /dev/sda1 /dev/vda2 /dev/xvda1 /dev/nvme0n1p1 /dev/nvme10n1p2 /dev/mmcblk0p1 /dev/disk/by-id/nvme-Foo-part1 /dev/disk/by-id/foo/bar /dev/loop0 /tmp/disk ""; do
+  for bad in /dev/sda1 /dev/vda2 /dev/xvda1 /dev/nvme0n1p1 /dev/nvme10n1p2 /dev/mmcblk0p1 /dev/disk/by-id/nvme-Foo-part1 /dev/disk/by-id/foo/bar /dev/disk/by-id/. /dev/disk/by-id/.. /dev/loop0 /tmp/disk ""; do
     if is_whole_disk "$bad"; then
       fail "expected non-whole-disk rejected: $bad"
     else
@@ -127,9 +130,9 @@ self_test() {
 
   # Verify parse_x86_sums skips .00.part and .part0 and selects the whole ISO digest.
   got="$(printf '%s\n' \
-    'cc271c3bde86f5a97c501c66810acaa4a7a15a833d96109b6c7d25507e352db9  awnix-x86_64.iso.00.part' \
-    '5c0bfedd03c990362d8b8e5cbe2acc157505c042a8f4b666d0e6084c611c0bc4  awnix-x86_64.iso.part0' \
-    'b4103e39192e698de610d03e40e2bd9d152e4208895a4ba3096938839ebb8cb8  install.iso' \
+    'f0b5c122cdad41a79166c55f6d680e86d0dacb118c051c09b58205408db5781f  awnix-x86_64.iso.00.part' \
+    '50ef38cbdbb4fb77a901d905605b3c54d82902e45d683c52d718d498233fb9bd  awnix-x86_64.iso.part0' \
+    'c1bee46aacc9d7f9e88612797ac7e366518af56006dba8c05cce7dde36ccf51b  install.iso' \
     | parse_x86_sums)"
   [ "$got" = "$X86_SHA256" ] && pass || fail "parse_x86_sums returned '$got', expected '$X86_SHA256'"
 
@@ -161,6 +164,9 @@ while [ $# -gt 0 ]; do
       DISK="$2"; shift 2 ;;
     --token)
       [ $# -ge 2 ] && [ -n "$2" ] || die "--token requires an enrollment token"
+      case "$2" in
+        -*) die "--token requires an enrollment token (got flag '$2')" ;;
+      esac
       TOKEN="$2"; shift 2 ;;
     --yes)       YES=1; shift ;;
     --dry-run)   DRY=1; shift ;;

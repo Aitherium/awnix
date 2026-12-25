@@ -29,6 +29,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -264,7 +265,7 @@ def _signed_in_email() -> str:
                 return str(em)
     except Exception:
         pass
-    return "david@aitherium.com"
+    return ""
 
 
 def _fetch_live_swarm_ids() -> set:
@@ -3345,7 +3346,7 @@ def _run_user_hub_popup() -> int:
         acct_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         acct_lbl.set_markup(
             f"<span foreground='#34D399'>●</span> <b>{GLib.markup_escape_text(user_name)}</b> "
-            f"<span foreground='#64748B' size='small'>{GLib.markup_escape_text(user_email)}</span>"
+            f"<span foreground='#64748B' size='small'>{GLib.markup_escape_text(user_email or 'local')}</span>"
         )
         acct_row.append(acct_lbl)
         card.append(acct_row)

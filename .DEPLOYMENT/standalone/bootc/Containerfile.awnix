@@ -924,9 +924,9 @@ RUN set -eu; \
 # regenerates them in its own last layer.
 # The licence texts this image is labelled with. An image that restricts some use and
 # does not carry the text saying so is not something a user can comply with. Each is
-# a byte copy of its repo source (AWV013): awnix/LICENSE, awdk/LICENSE and
-# .PRODUCTS/.AITHERSHELL/cli/LICENSE (the text the published @aitherium/awsh carries).
-COPY licenses/LICENSE.Apache-2.0 licenses/LICENSE.BUSL-1.1.awdk licenses/LICENSE.BUSL-1.1.awsh /usr/share/licenses/awnix/
+# a byte copy of its repo source (AWV013): awnix/LICENSE (MITNC-1.0), Apache-2.0, and
+# awdk/LICENSE (BUSL-1.1). @aitherium/awsh and awsh-tui 4.6.7 are MIT.
+COPY licenses/LICENSE.MITNC-1.0 licenses/LICENSE.Apache-2.0 licenses/LICENSE.BUSL-1.1.awdk /usr/share/licenses/awnix/
 COPY licenses/THIRD-PARTY-NOTICES.md gen-image-notices.sh /tmp/notices/
 RUN sed -i 's/\r$//' /tmp/notices/gen-image-notices.sh \
     && sh /tmp/notices/gen-image-notices.sh --notices /tmp/notices/THIRD-PARTY-NOTICES.md \
@@ -935,5 +935,5 @@ RUN sed -i 's/\r$//' /tmp/notices/gen-image-notices.sh \
 
 LABEL com.aitheros.layer="awnix-base" \
       com.aitheros.description="awnix — immutable Linux + the 30 aw* tools, no services/agent/account" \
-      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1" \
-      com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, each licensed by Aitherium, LLC with the Additional Use Grant that you may not use the Licensed Work for a Commercial Hosted Service. The Apache-2.0 text and both BUSL-1.1 texts ship in /usr/share/licenses/awnix/."
+      org.opencontainers.image.licenses="LicenseRef-MITNC-1.0 AND BUSL-1.1 AND MIT AND Apache-2.0" \
+      com.aitheros.licence-note="awnix OS configs are MITNC-1.0 (LICENSE.MITNC-1.0); awdk is BUSL-1.1 (Aitherium, LLC Additional Use Grant: no Commercial Hosted Service); @aitherium/awsh and awsh-tui 4.6.7 are MIT; Apache-2.0 aw* packages and microsec components carry Apache-2.0. Licence texts ship in /usr/share/licenses/awnix/."
