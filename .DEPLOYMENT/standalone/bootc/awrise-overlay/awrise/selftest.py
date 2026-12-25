@@ -2287,7 +2287,7 @@ def a_dependency_down_why_is_held_and_a_code_bug_is_not() -> None:
     `skipped_held` policy skip -- not another failure. Negative twin: the same
     streak of a code-bug line is never held."""
     down = (
-        "import sys; print('publish: no llama-server on spark.local:8118', file=sys.stderr); "
+        "import sys; print('publish: no llama-server on remote.local:8118', file=sys.stderr); "
         "sys.exit(2)"
     )
     bug = "import sys; print('KeyError: tiers', file=sys.stderr); sys.exit(1)"
@@ -2301,7 +2301,7 @@ def a_dependency_down_why_is_held_and_a_code_bug_is_not() -> None:
                 assert _run_due() == 1
         jobs = store.load(base)
         row = [r for r in ledger.read(base, job="moe") if r.get("event") == "finished"][-1]
-        assert row["why"] == "publish: no llama-server on spark.local:8118", row
+        assert row["why"] == "publish: no llama-server on remote.local:8118", row
         assert row["cause"] == "dependency-down" and "no llama-server" in row["output_tail"]
         assert jobs["moe"]["held_until"], jobs["moe"]
         assert jobs["bug"]["held_until"] is None and jobs["bug"]["last_cause"] == "code-bug"

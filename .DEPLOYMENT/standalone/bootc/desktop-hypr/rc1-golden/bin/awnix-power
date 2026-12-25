@@ -83,11 +83,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "wol_wired": True,
     "wol_wifi": False,
-    "fleet_wol_hosts": [
-        {"name": "DESKTOP-EG38V5F", "mac": "A0:AD:9F:87:32:E9", "broadcast": "192.168.1.255"},
-        {"name": "awnix0", "mac": "9C:BF:0D:02:47:DD", "broadcast": "192.168.1.255"},
-        {"name": "garg-jason", "mac": "9C:BF:0D:02:47:DE", "broadcast": "192.168.1.255"},
-    ],
+    "fleet_wol_hosts": [],
 }
 
 
@@ -140,7 +136,7 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
                             cleaned.append({
                                 "name": str(item.get("name") or item.get("mac")).strip(),
                                 "mac": normalize_mac(str(item["mac"])),
-                                "broadcast": str(item.get("broadcast") or "192.168.1.255").strip(),
+                                "broadcast": str(item.get("broadcast") or "255.255.255.255").strip(),
                             })
                     if cleaned:
                         cfg["fleet_wol_hosts"] = cleaned
@@ -178,7 +174,7 @@ def resolve_wol_target(name_or_mac: str, cfg: Dict[str, Any]) -> Tuple[str, str,
         raise ValueError("Empty WoL target")
     for h in cfg.get("fleet_wol_hosts") or []:
         if str(h.get("name") or "").strip().lower() == q.lower():
-            return (str(h["name"]), normalize_mac(str(h["mac"])), str(h.get("broadcast") or "192.168.1.255"))
+            return (str(h["name"]), normalize_mac(str(h["mac"])), str(h.get("broadcast") or "255.255.255.255"))
     return (q, normalize_mac(q), None)
 
 
@@ -1129,7 +1125,7 @@ def _run_power_settings() -> int:
             wbtn = Gtk.Button(label="Wake")
             wbtn.add_css_class("pwr-accent")
             def _wake_host(_b, h=host):
-                res = send_magic_packet(h["mac"], [h.get("broadcast", "192.168.1.255")])
+                res = send_magic_packet(h["mac"], [h.get("broadcast", "255.255.255.255")])
                 status_lbl.set_text(
                     f"✓ Magic packet -> {h['name']} ({', '.join(res['sent_to'])})"
                     if res["ok"] else f"! Wake failed: {res['errors']}"
@@ -1195,7 +1191,7 @@ def _self_test() -> int:
     wol_l = render_wol_link(cfg)
     assert "WakeOnLanPolicy=magic" in wol_l
 
-    pkt = build_magic_packet("9C:BF:0D:02:47:DD")
+    pkt = build_magic_packet("00:00:5E:00:53:01")
     assert len(pkt) == 102 and pkt[:6] == b"\xff" * 6
 
     ac_argv = build_swayidle_argv(cfg, on_ac=True)

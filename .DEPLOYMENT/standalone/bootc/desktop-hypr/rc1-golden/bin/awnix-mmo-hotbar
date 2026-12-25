@@ -431,11 +431,11 @@ TASKBAR_BRIDGES: List[Tuple[int, int, str, str, str]] = [
     (142, 32, "AitherStrata Mesh Files (:9445) · Right-click: Command Center", "~/.local/bin/awnix-strata-files", "~/.local/bin/awnix-mission-control"),
     (182, 32, "Iris Media Director · Right-click: Eusyra Studio (:8765)", "~/.local/bin/awnix-media-director", "~/.local/bin/awnix-open-app http://127.0.0.1:8765/eusyra-studio"),
     # Right tray (Clock 1840..1920 intentionally left outside input region so native AitherVeil Calendar opens!)
-    (1488, 108, "Local Node (awnix0) — Control Center · Right-click: awcopilot", "~/.local/bin/awnix-console-app", "~/.local/bin/awnix-shell-mode copilot"),
+    (1488, 108, "Local Node — Control Center · Right-click: awcopilot", "~/.local/bin/awnix-console-app", "~/.local/bin/awnix-shell-mode copilot"),
     (1602, 30, "Toggle Mic Mute · Right-click: Voice Dictate into Active Cursor", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+9 waybar", "~/.local/bin/awnix-dictate toggle"),
     (1635, 30, "Audio Mixer (pavucontrol) · Right-click: Mute Speakers", "pavucontrol", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),
     (1667, 30, "Obsidian Decision Center · Right-click: Command Center", "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions", "~/.local/bin/awnix-mission-control"),
-    (1703, 62, "David User Hub (Profile · Settings · Telemetry · Command) · Right-click: Toggle Left Rail", "~/.local/bin/awnix-shell-mode user-hub", "~/.local/bin/awnix-mmo-hotbar --toggle-left"),
+    (1703, 62, "User Hub (Profile · Settings · Telemetry · Command) · Right-click: Toggle Left Rail", "~/.local/bin/awnix-shell-mode user-hub", "~/.local/bin/awnix-mmo-hotbar --toggle-left"),
     (1772, 58, "awcopilot · Right-click: Workspace Chats", "~/.local/bin/awnix-shell-mode copilot", "~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats?embed=1 aitherchat"),
 ]
 

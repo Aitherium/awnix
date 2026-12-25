@@ -64,7 +64,6 @@ export function resolveFleetDistro(env = process.env) {
     const candidates = [
         String(env.AITHER_NODES_YAML ?? '').trim(),
         env.AITHEROS_ROOT ? join(env.AITHEROS_ROOT, 'AitherOS', 'config', 'nodes.yaml') : '',
-        'C:\\AitherOS-Fresh\\AitherOS\\config\\nodes.yaml',
     ].filter(Boolean);
     for (const p of candidates) {
         if (!existsSync(p))

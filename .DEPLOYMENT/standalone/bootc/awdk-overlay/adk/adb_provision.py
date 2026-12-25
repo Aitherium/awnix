@@ -79,12 +79,13 @@ def find_adb() -> Optional[str]:
     found = shutil.which("adb")
     if found:
         return found
-    for candidate in (
-        "/mnt/c/platform-tools/adb.exe",
-        "/mnt/c/Users/wzns/AppData/Local/Android/Sdk/platform-tools/adb.exe",
-    ):
-        if Path(candidate).is_file():
-            return candidate
+    candidates = [Path("/mnt/c/platform-tools/adb.exe")]
+    win_users = Path("/mnt/c/Users")
+    if win_users.is_dir():
+        candidates.extend(sorted(win_users.glob("*/AppData/Local/Android/Sdk/platform-tools/adb.exe")))
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
     return None
 
 

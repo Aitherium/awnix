@@ -37,7 +37,7 @@ stacks:
       AITHER_STANDALONE: "true"
       AITHER_DEPLOYMENT_MODE: appliance
       AITHER_DOCKER_MODE: "true"
-      AITHER_TENANT: tnt_garg
+      AITHER_TENANT: default
       AITHER_PHONEHOME_ENABLED: "false"
       AITHER_FEDERATION_HUB_URL: ""
       AITHER_MESH_AUTO_TRUST_TIER1: "false"
@@ -159,7 +159,7 @@ stacks:
         ports: [{host: 8171, container: 8171}]
         volumes: [{dest: /app/logs/aither, shared: memory-logs}]
         env: {AITHER_SERVICE: Retrieval, AITHER_MODULE: services.infrastructure.AitherRetrieval,
-              AITHERRETRIEVAL_PORT: "8171", AITHER_RETRIEVAL_PIN_TENANT: tnt_garg,
+              AITHERRETRIEVAL_PORT: "8171", AITHER_RETRIEVAL_PIN_TENANT: default,
               AITHER_RETRIEVAL_RECURSE: "off",
               AITHER_CAPABILITY_KEYS_FILE: /app/logs/aither/.capability_keys.json}
         secrets: [AITHER_INTERNAL_SECRET, POSTGRES_PASSWORD]

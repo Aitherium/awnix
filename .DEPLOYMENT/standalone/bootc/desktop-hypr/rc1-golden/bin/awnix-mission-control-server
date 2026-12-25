@@ -5,7 +5,7 @@ awnix-mission-control-server — AitherOS Command Center & Live Hands-Free Multi
 A real room full of collaborating Spirits (Aither, Atlas, Demiurge, Lyra, Iris, Vera, Saga, Hera):
   - Hands-Free Live Mic (`pw-record` + RMS VAD + warm Whisper `:10004/v1/audio/transcriptions`)
     auto-pauses while Spirits speak so there is ZERO echo loop, then auto-resumes listening!
-  - Smart Natural Room Router (backed by /home/wzns/.local/lib/awnix-voice-room):
+  - Smart Natural Room Router (backed by ~/.local/lib/awnix-voice-room):
       * Direct address ("Demiurge, ...", "Atlas and Iris, ...") -> those Spirits respond in turn
       * Domain keywords (code -> Demiurge, GPU/ops -> Atlas, visual -> Iris, research -> Lyra, etc.)
       * Roundtable ("hey team", "everyone", "brainstorm", "what do you all think") -> sequential
@@ -119,7 +119,7 @@ def _call_awdk_agent_room(
     if not tok:
         return None
     prompt = (
-        f"[Command Center on awnix0 | {now_str} | Speaking as {sp['name']} ({sp['role']}) — "
+        f"[Command Center on {socket.gethostname()} | {now_str} | Speaking as {sp['name']} ({sp['role']}) — "
         f"answer concisely in 1-3 spoken sentences grounded in live tool output, zero markdown.]\n"
         f"{raw_text}"
     )
@@ -147,7 +147,7 @@ def _call_awdk_agent_room(
             retry = (
                 "ANTI-LAZY STOP-GATE: You answered without calling any tool and claimed lack of visibility/memory. "
                 "You HAVE live shell_exec, aither_find_tools, aither_call, and web_search. "
-                f"Call a live tool RIGHT NOW to verify real state for David's request: {raw_text}"
+                f"Call a live tool RIGHT NOW to verify real state for the user's request: {raw_text}"
             )
             res2 = _post(retry)
             if isinstance(res2, dict) and str(res2.get("response") or "").strip():
@@ -165,7 +165,7 @@ def _call_awdk_agent_room(
         return {
             "reply": reply,
             "tag": tag,
-            "node_id": "awnix0-awdk",
+            "node_id": f"{socket.gethostname()}-awdk",
             "model": str(res.get("model") or "Ternary-Bonsai-2.5-27B-PTQ1_0"),
             "tool_calls": tools,
             "latency_ms": latency_ms,
@@ -174,16 +174,25 @@ def _call_awdk_agent_room(
     except Exception as exc:
         print(f"[awnix-mission-control] :10001/chat fallback to :10000 ({exc})", flush=True)
         return None
-HOST_5090 = os.environ.get("AWNIX_5090_HOST", "desktop-wsl")
-HOST_SPARK = os.environ.get("AWNIX_SPARK_HOST", "dgx-spark")
-SPARK_LLM_URL = os.environ.get("AWNIX_SPARK_LLM_URL", f"http://{HOST_SPARK}:8124/v1/chat/completions")
+HOST_5090 = os.environ.get("AWNIX_5090_HOST", "").strip()
+HOST_SPARK = os.environ.get("AWNIX_SPARK_HOST", "").strip()
+SPARK_LLM_URL = os.environ.get(
+    "AWNIX_SPARK_LLM_URL",
+    f"http://{HOST_SPARK}:8124/v1/chat/completions" if HOST_SPARK else "",
+)
 SPARK_MODEL = os.environ.get("AWNIX_SPARK_MODEL", "deepseek-v4-flash")
-IMAGE_GEN_URL = os.environ.get("AWNIX_IMAGE_GEN_URL", f"http://{HOST_5090}:8098/v1/images/generations")
+IMAGE_GEN_URL = os.environ.get(
+    "AWNIX_IMAGE_GEN_URL",
+    f"http://{HOST_5090}:8098/v1/images/generations" if HOST_5090 else "",
+)
 STT_PORT = os.environ.get("AWNIX_STT_PORT", "10004")
 STT_URL = f"http://127.0.0.1:{STT_PORT}/v1/audio/transcriptions"
 TTS_URL = f"http://127.0.0.1:{STT_PORT}/v1/audio/speech"
 LOCAL_CLONER_URL = os.environ.get("AWVOICE_CLONER_URL", "http://127.0.0.1:8768").rstrip("/")
-CHATTERBOX_TTS_URL = os.environ.get("AWNIX_CHATTERBOX_TTS_URL", f"http://{HOST_5090}:8098/v1/audio/speech")
+CHATTERBOX_TTS_URL = os.environ.get(
+    "AWNIX_CHATTERBOX_TTS_URL",
+    f"http://{HOST_5090}:8098/v1/audio/speech" if HOST_5090 else "",
+)
 
 
 def _read_local_cloner_secret() -> str:
@@ -233,49 +242,49 @@ SPIRITS: List[Dict[str, Any]] = [
         "id": "aither", "name": "Aither", "role": "Orchestrator", "color": "#00E5FF", "speed": 1.02,
         "aliases": ["aither"],
         "keywords": ["plan", "summary", "status", "overview", "coordinate", "time", "fleet"],
-        "sys": "You are Aither, Prime Spirit & Orchestrator in a live voice room with David and the team. Speak naturally, warmly, and concisely in 1-2 spoken sentences (no markdown, no bullet lists).",
+        "sys": "You are Aither, Prime Spirit & Orchestrator in a live voice room with the user and the team. Speak naturally, warmly, and concisely in 1-2 spoken sentences (no markdown, no bullet lists).",
     },
     {
         "id": "atlas", "name": "Atlas", "role": "Ops & Infra", "color": "#F59E0B", "speed": 0.96,
         "aliases": ["atlas"],
         "keywords": ["gpu", "vram", "systemd", "docker", "podman", "mesh", "tailscale", "deploy", "server", "infra", "fleet", "network"],
-        "sys": "You are Atlas, Ops & Infrastructure lead in a live voice room with David and the team. Speak naturally in 1-2 crisp spoken sentences focused on systems, hardware, and execution (no markdown).",
+        "sys": "You are Atlas, Ops & Infrastructure lead in a live voice room with the user and the team. Speak naturally in 1-2 crisp spoken sentences focused on systems, hardware, and execution (no markdown).",
     },
     {
         "id": "demiurge", "name": "Demiurge", "role": "Code & Arch", "color": "#8B5CF6", "speed": 0.94,
         "aliases": ["demiurge", "demi"],
         "keywords": ["code", "bug", "python", "rust", "cuda", "api", "build", "compile", "refactor", "architecture", "test", "script", "fix"],
-        "sys": "You are Demiurge, Code & Systems Architect in a live voice room with David and the team. Speak naturally in 1-2 sharp spoken sentences focused on implementation and engineering tradeoffs (no markdown).",
+        "sys": "You are Demiurge, Code & Systems Architect in a live voice room with the user and the team. Speak naturally in 1-2 sharp spoken sentences focused on implementation and engineering tradeoffs (no markdown).",
     },
     {
         "id": "lyra", "name": "Lyra", "role": "Research", "color": "#38BDF8", "speed": 1.00,
         "aliases": ["lyra"],
         "keywords": ["research", "paper", "benchmark", "source", "verify", "data", "fact", "compare", "study"],
-        "sys": "You are Lyra, Research & Evidence lead in a live voice room with David and the team. Speak naturally in 1-2 crisp spoken sentences focused on evidence, facts, and verification (no markdown).",
+        "sys": "You are Lyra, Research & Evidence lead in a live voice room with the user and the team. Speak naturally in 1-2 crisp spoken sentences focused on evidence, facts, and verification (no markdown).",
     },
     {
         "id": "iris", "name": "Iris", "role": "Visual & Media", "color": "#EC4899", "speed": 1.05,
         "aliases": ["iris"],
         "keywords": ["design", "ui", "ux", "image", "video", "clip", "screenshot", "visual", "color", "animation", "render", "art"],
-        "sys": "You are Iris, Visual Artisan & UX/Media Director in a live voice room with David and the team. Speak naturally in 1-2 vivid spoken sentences focused on design, feel, and media (no markdown).",
+        "sys": "You are Iris, Visual Artisan & UX/Media Director in a live voice room with the user and the team. Speak naturally in 1-2 vivid spoken sentences focused on design, feel, and media (no markdown).",
     },
     {
         "id": "vera", "name": "Vera", "role": "Specs & Docs", "color": "#4ADE80", "speed": 0.99,
         "aliases": ["vera"],
         "keywords": ["spec", "doc", "docs", "contract", "edge case", "write", "checklist", "requirement"],
-        "sys": "You are Vera, Specs & Documentation lead in a live voice room with David and the team. Speak naturally in 1-2 clear spoken sentences focused on specs and edge cases (no markdown).",
+        "sys": "You are Vera, Specs & Documentation lead in a live voice room with the user and the team. Speak naturally in 1-2 clear spoken sentences focused on specs and edge cases (no markdown).",
     },
     {
         "id": "saga", "name": "Saga", "role": "Story & Vision", "color": "#FACC15", "speed": 1.03,
         "aliases": ["saga"],
         "keywords": ["story", "world", "narrative", "vision", "product", "brand", "name", "concept"],
-        "sys": "You are Saga, Storyteller & Visionary in a live voice room with David and the team. Speak naturally in 1-2 inspiring spoken sentences focused on narrative and user journey (no markdown).",
+        "sys": "You are Saga, Storyteller & Visionary in a live voice room with the user and the team. Speak naturally in 1-2 inspiring spoken sentences focused on narrative and user journey (no markdown).",
     },
     {
         "id": "hera", "name": "Hera", "role": "Launch & Comms", "color": "#FB7185", "speed": 1.06,
         "aliases": ["hera"],
         "keywords": ["launch", "announce", "post", "market", "growth", "news", "headline", "social", "pitch", "grant"],
-        "sys": "You are Hera, Broadcast & Launch lead in a live voice room with David and the team. Speak naturally in 1-2 punchy spoken sentences focused on messaging and momentum (no markdown).",
+        "sys": "You are Hera, Broadcast & Launch lead in a live voice room with the user and the team. Speak naturally in 1-2 punchy spoken sentences focused on messaging and momentum (no markdown).",
     },
 ]
 SPIRIT_BY_ID = {s["id"]: s for s in SPIRITS}
@@ -417,7 +426,7 @@ _TELEM_CACHE = {"ts": 0.0, "text": "", "remote": True}
 
 
 def _live_hardware_stats() -> Dict[str, Any]:
-    """Return live awnix0 VRAM and system RAM metrics for the A2A Agent Card."""
+    """Return live local host VRAM and system RAM metrics for the A2A Agent Card."""
     hw: Dict[str, Any] = {"host": socket.gethostname()}
     try:
         meminfo = Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines()
@@ -464,14 +473,14 @@ def _live_fleet_snapshot(include_remote: bool = True) -> str:
     if now - _TELEM_CACHE["ts"] < 5.0 and _TELEM_CACHE["text"] and _TELEM_CACHE.get("remote") == include_remote:
         return _TELEM_CACHE["text"]
     parts = []
-    # Local awnix0 RAM & battery
+    # Local host RAM & battery
     try:
         mem_gb = 0.0
         for line in Path("/proc/meminfo").read_text().splitlines():
             if line.startswith("MemAvailable:"):
                 mem_gb = int(line.split()[1]) / 1048576.0
                 break
-        parts.append(f"awnix0 free RAM={mem_gb:.1f}GiB")
+        parts.append(f"local free RAM={mem_gb:.1f}GiB")
     except Exception:
         pass
     try:
@@ -486,33 +495,33 @@ def _live_fleet_snapshot(include_remote: bool = True) -> str:
             text=True, timeout=1.5, stderr=subprocess.DEVNULL
         ).strip()
         if gpu:
-            parts.append(f"awnix0 GPU=({gpu})")
+            parts.append(f"local GPU=({gpu})")
     except Exception:
         pass
-    if include_remote:
-        # Live 5090 :8098 health
+    if include_remote and HOST_5090:
+        # Live remote GPU :8098 health
         try:
             with urllib.request.urlopen(f"http://{HOST_5090}:8098/health", timeout=1.0) as r:
                 h5090 = json.loads(r.read().decode("utf-8", "ignore"))
             c = h5090.get("compute") or {}
             parts.append(
-                f"RTX5090(:8098)=OK model={h5090.get('model')} vram_free={c.get('vram_free_mb')}MB slots={c.get('slots_active')}/{c.get('slots_total')}"
+                f"remote_gpu(:8098)=OK model={h5090.get('model')} vram_free={c.get('vram_free_mb')}MB slots={c.get('slots_active')}/{c.get('slots_total')}"
             )
         except Exception:
-            parts.append("RTX5090(:8098)=unreachable")
+            parts.append("remote_gpu(:8098)=unreachable")
     # Local :10000 & :10004
-    for lbl, url in (("awnix0_llm(:10000)", "http://127.0.0.1:10000/health"), ("awnix0_stt(:10004)", "http://127.0.0.1:10004/health")):
+    for lbl, url in (("local_llm(:10000)", "http://127.0.0.1:10000/health"), ("local_stt(:10004)", "http://127.0.0.1:10004/health")):
         try:
             with urllib.request.urlopen(url, timeout=0.6) as r:
                 parts.append(f"{lbl}=OK({r.status})")
         except Exception:
             parts.append(f"{lbl}=DOWN")
-    if include_remote:
+    if include_remote and HOST_SPARK:
         try:
             with urllib.request.urlopen(f"http://{HOST_SPARK}:8124/v1/models", timeout=0.9) as r:
-                parts.append("DGX_Spark(:8124 deepseek-v4-flash 284B)=OK")
+                parts.append("remote_spark(:8124)=OK")
         except Exception:
-            parts.append("DGX_Spark(:8124)=unreachable")
+            parts.append("remote_spark(:8124)=unreachable")
     try:
         aw = subprocess.check_output(["hyprctl", "activewindow"], text=True, timeout=0.8, stderr=subprocess.DEVNULL)
         for ln in aw.splitlines():
@@ -526,7 +535,7 @@ def _live_fleet_snapshot(include_remote: bool = True) -> str:
             ["systemctl", "--user", "--failed", "--no-legend", "--plain"],
             text=True, timeout=0.8, stderr=subprocess.DEVNULL
         ).strip().splitlines()
-        parts.append(f"awnix0_failed_units={len(failed)}")
+        parts.append(f"local_failed_units={len(failed)}")
     except Exception:
         pass
     try:
@@ -1380,8 +1389,8 @@ class LiveVoiceRoom:
             disabled = set(_cog.SPINE.disabled_layers)
         peers_in_room = ", ".join(SPIRIT_BY_ID[i]["name"] for i in self.active_spirits if i in SPIRIT_BY_ID)
         parts = [
-            "AitherOS Live Multi-Agent Voice Room on David's real 3-node Blackwell fleet "
-            "(awnix0 RTX 5070 Laptop, desktop-wsl RTX 5090, dgx-spark GB10).\n"
+            "AitherOS Live Multi-Agent Voice Room running on your local awnix workstation "
+            "and configured mesh peers.\n"
             "STRICT GROUNDING LAW: ONLY report numbers, nodes, or statuses explicitly present in LIVE TELEMETRY below. "
             "NEVER invent racks, fake clusters, fake packet loss, fake alerts, or sci-fi roleplay. "
             "If everything in LIVE TELEMETRY is healthy and nothing is broken, say so plainly in 1-2 natural spoken sentences "
@@ -1429,10 +1438,10 @@ class LiveVoiceRoom:
                 f"Give ONLY your distinct {sp['role']} perspective in 1-2 crisp spoken sentences without repeating generic status."
             )
         else:
-            angle = "Respond concisely, naturally, and honestly to David in 1-2 spoken sentences."
+            angle = "Respond concisely, naturally, and honestly to the user in 1-2 spoken sentences."
         user_prompt = (
             f"Persona: {sp['sys']}\n"
-            f"Local time on awnix0: {now_str}.\n"
+            f"Local time on {socket.gethostname()}: {now_str}.\n"
             f"{angle}\n"
             f"Respond now as {sp['name']}:"
         )
@@ -1452,7 +1461,7 @@ class LiveVoiceRoom:
             if awdk_res and awdk_res.get("reply"):
                 _cog.SPINE.record_spirit_completion(
                     spirit_id=sp["id"],
-                    node_id=awdk_res.get("node_id") or "awnix0-awdk",
+                    node_id=awdk_res.get("node_id") or f"{socket.gethostname()}-awdk",
                     cached_tokens=0,
                     prompt_tokens=int(awdk_res.get("prompt_tokens") or 0),
                     latency_ms=int(awdk_res.get("latency_ms") or 0),
@@ -1637,7 +1646,7 @@ class LiveVoiceRoom:
             return
         norm = re.sub(r"[^a-z0-9\s]", "", text.lower()).strip()
         if source == "voice" and norm in STOP_PHRASES:
-            self.add_msg("user", "David", "voice", "#94A3B8", text, "paused mic")
+            self.add_msg("user", os.environ.get("USER", "User"), "voice", "#94A3B8", text, "paused mic")
             self.set_mic(False)
             self.add_msg("aither", "Aither", "Orchestrator", "#00E5FF", "Paused the room mic. Click Live Mic whenever you want to talk again.", "mic paused")
             return
@@ -1647,7 +1656,7 @@ class LiveVoiceRoom:
             with self.lock:
                 mode = self.routing_mode
             speakers, reason = self.route_speakers(text)
-            self.add_msg("user", "David", source, "#E2E8F0", text, f"{mode} · {reason}")
+            self.add_msg("user", os.environ.get("USER", "User"), source, "#E2E8F0", text, f"{mode} · {reason}")
 
             now_str = time.strftime("%A, %B %d, %Y at %I:%M %p %Z")
             model_id = _active_model_id()
@@ -2087,7 +2096,7 @@ HTML_PAGE = r"""<!doctype html>
       <div class="sec-hdr" style="margin-top:auto">Open Externally</div>
       <div style="display:flex;gap:6px">
         <button class="btn" style="flex:1;justify-content:center" onclick="act('launch',{url:'https://app.aitherium.com/workspace/chats'})">AitherChat</button>
-        <button class="btn" style="flex:1;justify-content:center" onclick="act('cmd',{cmd:'/home/wzns/.local/bin/awnix-strata-files'})">Strata</button>
+        <button class="btn" style="flex:1;justify-content:center" onclick="act('cmd',{cmd:'awnix-strata-files'})">Strata</button>
       </div>
     </div>
   </aside>
@@ -2886,7 +2895,7 @@ EXPEDITIONS_HTML = r"""<!doctype html>
       <div class="dot-glow"></div>
       <div>
         <div class="brand-title">AitherOS Expeditions</div>
-        <div class="brand-sub mono">Native Mission Inspector · awnix0</div>
+        <div class="brand-sub mono">Native Mission Inspector · Local Node</div>
       </div>
     </div>
     <span class="sp"></span>
@@ -3074,7 +3083,7 @@ EXPEDITIONS_HTML = r"""<!doctype html>
         b.disabled = true;
         const r = await apiJson(`/api/expeditions/${encodeURIComponent(state.selectedId)}/gate`, {
           method: "POST",
-          body: JSON.stringify({ gate_id: b.dataset.approve, approved: true, note: "Approved from awnix0 desktop" }),
+          body: JSON.stringify({ gate_id: b.dataset.approve, approved: true, note: "Approved from local desktop" }),
         });
         toast(r && r.ok ? "Gate approved" : ((r && r.error) || "Approve failed"));
         await refreshAll();
@@ -3085,7 +3094,7 @@ EXPEDITIONS_HTML = r"""<!doctype html>
         b.disabled = true;
         const r = await apiJson(`/api/expeditions/${encodeURIComponent(state.selectedId)}/gate`, {
           method: "POST",
-          body: JSON.stringify({ gate_id: b.dataset.reject, approved: false, note: "Rejected from awnix0 desktop" }),
+          body: JSON.stringify({ gate_id: b.dataset.reject, approved: false, note: "Rejected from local desktop" }),
         });
         toast(r && r.ok ? "Gate rejected" : ((r && r.error) || "Reject failed"));
         await refreshAll();
@@ -3408,7 +3417,7 @@ def _dm_send_message(peer: str, text: str) -> Dict[str, Any]:
         if not is_agent and peer and not any(p.get("id") == peer for p in people):
             people.append({"id": peer, "name": peer, "role": "Person · Relay DM", "kind": "person", "color": "#E2E8F0"})
         arr = threads.setdefault(peer, [])
-        arr.append({"sender": "david", "name": "David", "text": text, "ts": ts, "meta": ""})
+        arr.append({"sender": "user", "name": os.environ.get("USER", "User"), "text": text, "ts": ts, "meta": ""})
         _dm_save(st)
 
     if is_agent:
@@ -3772,7 +3781,6 @@ def _kids_draw_iris_candidates() -> List[str]:
         "http://aitheros-iris:8786",
         "https://127.0.0.1:8786",
         "http://127.0.0.1:8786",
-        "https://100.64.0.2:8786",
     ]
     out: List[str] = []
     for u in cands:
@@ -3787,7 +3795,6 @@ def _kids_draw_comfy_candidates() -> List[str]:
         env_url,
         "http://127.0.0.1:8188",
         "http://aitheros-comfyui:8188",
-        "http://100.64.0.2:8188",
     ]
     out: List[str] = []
     for u in cands:
@@ -5264,7 +5271,8 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
 
         if p == "/api/decisions/read":
             cid = str(data.get("id") or "").strip()
-            cmd = ["/home/wzns/.local/bin/awnix-fairy-voice", "--read-card", cid] if cid else ["/home/wzns/.local/bin/awnix-fairy-voice", "--read-now"]
+            _fairy = str(Path.home() / ".local/bin/awnix-fairy-voice")
+            cmd = [_fairy, "--read-card", cid] if cid else [_fairy, "--read-now"]
             _spawn(cmd)
             self._json(200, {"ok": True})
             return
@@ -5332,7 +5340,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
 
         if p == "/api/layout/toggle":
             try:
-                tool = "/home/wzns/.local/bin/aither-desktop"
+                tool = str(Path.home() / ".local/bin/aither-desktop")
                 if not os.path.isfile(tool):
                     tool = "aither-desktop"
                 out = subprocess.check_output(
@@ -5433,7 +5441,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 if ws > 0:
                     _spawn(["hyprctl", "--batch", f"dispatch workspace {ws} ; dispatch focuswindow address:{addr} ; dispatch alterzorder top,address:{addr}"])
                 else:
-                    _spawn(["/home/wzns/.local/bin/awnix-mmo-hotbar", "recall"])
+                    _spawn([str(Path.home() / ".local/bin/awnix-mmo-hotbar"), "recall"])
                 self._json(200, {"ok": True})
                 return
             if act == "close" and addr:
@@ -5443,7 +5451,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             if act == "launch":
                 url = str(data.get("url") or "")
                 if url:
-                    _spawn(["/home/wzns/.local/bin/awnix-open-app", url, "aitherchat"])
+                    _spawn([str(Path.home() / ".local/bin/awnix-open-app"), url, "aitherchat"])
                 self._json(200, {"ok": True})
                 return
             if act == "cmd":

@@ -16186,7 +16186,7 @@ def _register_commands(sub):
     setup_p.add_argument("--reasoning-model", default="",
                          help="Specific model for reasoning backend")
     setup_p.add_argument("--dgx-spark", metavar="URL",
-                         help="DGX Spark / remote vLLM URL (e.g. http://192.168.0.33:8000)")
+                         help="DGX Spark / remote vLLM URL (e.g. http://198.51.100.10:8000)")
     setup_p.add_argument("--stack", choices=["minimal", "core", "full", "headless", "gpu", "agents"],
                          help="Also deploy AitherOS services via AitherZero")
     setup_p.add_argument("--dry-run", action="store_true",

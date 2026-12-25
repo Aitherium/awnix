@@ -18,7 +18,9 @@
 set -u
 MODE=${1:---plan}
 IMAGE=${AWNIX_REIMAGE_IMAGE:-localhost/awnix-hypr-gpu:arm64}
-SSH_KEYS_SRC=${AWNIX_SSH_KEYS_FILE:-/home/${SUDO_USER:-${USER:-wzns}}/.ssh/authorized_keys}
+_key_user=${SUDO_USER:-${USER:-}}
+_default_keys=${_key_user:+/home/${_key_user}/.ssh/authorized_keys}
+SSH_KEYS_SRC=${AWNIX_SSH_KEYS_FILE:-${_default_keys:-${HOME:-/root}/.ssh/authorized_keys}}
 
 plan() {
   cat <<'EOF'

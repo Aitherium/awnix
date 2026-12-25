@@ -1264,7 +1264,7 @@ def _run_left_rail() -> int:
                         lines.append(f"<span foreground='{col}'>●</span> <b>{h.get('host')}</b> {h.get('units_active','?')}/{h.get('units_total','?')}")
                     live_fleet_lbl.set_markup("\n".join(lines))
                 else:
-                    live_fleet_lbl.set_text(f"awnix0 · load {snap['load']}")
+                    live_fleet_lbl.set_text(f"{os.uname().nodename} · load {snap['load']}")
                 return False
 
             threading.Thread(target=_bg, daemon=True).start()
@@ -1794,7 +1794,7 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
 
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         hdr_lbl = Gtk.Label()
-        hdr_lbl.set_markup("<b>✦ Aither HUD</b> <span foreground='#00E5FF' size='small'>● awnix0</span>")
+        hdr_lbl.set_markup(f"<b>✦ Aither HUD</b> <span foreground='#00E5FF' size='small'>● {os.uname().nodename}</span>")
         hdr_lbl.set_xalign(0.0)
         hdr_lbl.set_hexpand(True)
         x_btn = Gtk.Button(label="✕")
@@ -1862,7 +1862,7 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
 
             def _paint(snap, pulse):
                 hw_lbl.set_markup(
-                    f"<b>LINUX HOST · awnix0</b>\n"
+                    f"<b>LINUX HOST · {os.uname().nodename}</b>\n"
                     f"Load: <span foreground='#00E5FF'>{snap['load']}</span>   RAM: <b>{snap['ram_used_gb']}/{snap['ram_tot_gb']} GB</b> ({snap['ram_pct']}%)\n"
                     f"GPU: <span foreground='#4ADE80'>{snap['gpu_name']}</span>  {snap['vram_used_mb']}/{snap['vram_tot_mb']} MiB  {snap['gpu_util']}%  {snap['gpu_temp']}°C\n"
                     f"Power: {snap['bat_pct'] or 'AC'}   awsh: {'UP' if snap['awsh_ok'] else 'standby'}"

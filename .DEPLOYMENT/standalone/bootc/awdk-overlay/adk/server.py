@@ -1965,17 +1965,15 @@ def create_app(
     # ALLOWED_HOSTS -- the surfaces where the page may run at all -- and the two were
     # hand-maintained separately, so the page ran on origins this daemon refused.
     #
-    # Measured that day on the owner's box: nine local services up, `adk up` answering
-    # GET http://127.0.0.1:9001/v1/models with 200, and
-    # https://wizzense.github.io/GobboNet/ reporting no node and offering a 545 MB
-    # in-browser download instead. The page advertises the opposite in its own banner --
-    # "ALREADY RUNNING YOUR OWN? PIP INSTALL AWDK THEN ADK UP WORKS TOO, WITH NO
-    # SIGN-IN" -- so the instruction on screen was false for the person reading it.
+    # Measured on a dev host: nine local services up, `adk up` answering
+    # GET http://127.0.0.1:9001/v1/models with 200, and hosted GobboNet reporting
+    # no node and offering an in-browser download instead. The page advertises the
+    # opposite in its own banner -- "ALREADY RUNNING YOUR OWN? PIP INSTALL AWDK THEN
+    # ADK UP WORKS TOO, WITH NO SIGN-IN" -- so the instruction on screen was false.
     # Nothing logs it: the daemon answers, the browser silently discards the response
     # for want of an Access-Control-Allow-Origin, and curl from a shell reports 200
     # because curl does not enforce CORS. Preflight per origin, measured:
     #     aitherium.com          200
-    #     wizzense.github.io     400   <- the page the user was actually on
     #     gobbonet.aitherium.com 400
     #
     # This is the SAME defect the comment above records being fixed once for
@@ -2009,11 +2007,7 @@ def create_app(
         # edit and a release per tenant, so each new customer is undetectable
         # from the web until somebody remembers. A rule covers them the day
         # they exist.
-        # Our GitHub Pages demo (wizzense is the owner's account). UPSTREAM's own
-        # Pages site (elodineofficial.github.io) was listed here too until 2026-10-03
-        # and is gone on purpose: a third party's origin may not POST /chat to a
-        # stranger's agent, and with loopback trusted that is what the entry granted.
-        "https://wizzense.github.io",
+        # Additional origins can be opted in explicitly via AITHER_CORS_ORIGINS.
     ]
     # OFFLINE NARROWS THE ALLOWLIST TO LOOPBACK, as the harness daemon already does.
     # "Offline" promises nothing leaves the machine until someone signs in; a hosted
@@ -6680,7 +6674,7 @@ def create_app(
         to serve it is media-forge, which owns the generator. It cannot: measured
         2026-08-24, media-forge sends NO CORS headers at all (`OPTIONS
         /api/studio/txt2img` -> 405, no Access-Control-Allow-Origin on any GET), so a
-        page on aitherium.com or wizzense.github.io cannot call it from a browser.
+        page on aitherium.com or gobbonet.aitherium.com cannot call it from a browser.
         This daemon already has the right origin allowlist, is already discovered by
         that page, and already routes its chat -- so bridging here is one place to fix
         instead of two, and media-forge stays a loopback-only service, which is the

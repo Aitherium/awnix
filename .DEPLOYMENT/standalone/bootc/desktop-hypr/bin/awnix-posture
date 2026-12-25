@@ -234,19 +234,24 @@ targets: list[tuple[str, str, int, str, bool]] = [
     ("http", "127.0.0.1", local_port, "local-model", False),
     ("http", "127.0.0.1", 8092, "host-5090-spirit", True),
 ]
-spark_host = os.environ.get("AWNIX_SPARK_HOST", "192.168.1.112")
+spark_host = os.environ.get("AWNIX_SPARK_HOST", "").strip()
+lan_gpu_host = os.environ.get("AWNIX_LAN_GPU_HOST", "").strip()
 spark_bonsai_port = int(os.environ.get("AWNIX_SPARK_BONSAI_PORT", "8095"))
 spark_gemma_port = int(os.environ.get("AWNIX_SPARK_GEMMA_PORT", "8124"))
 spark_deepseek_port = int(os.environ.get("AWNIX_SPARK_DEEPSEEK_PORT", "8114"))
 if os.environ.get("AWNIX_POSTURE_NO_LAN") != "1":
-    targets += [
-        ("http", spark_host, spark_bonsai_port, "dgx-spark-bonsai", False),
-        ("http", spark_host, spark_gemma_port, "dgx-spark-gemma", False),
-        ("http", spark_host, spark_deepseek_port, "dgx-spark-deepseek", False),
-        ("tcp", spark_host, 9448, "dgx-spark-remote", False),
-        ("http", "192.168.1.121", 8092, "lan-5090-spirit", True),
-        ("http", "192.168.1.121", 8090, "lan-5090-bonsai", False),
-    ]
+    if spark_host:
+        targets += [
+            ("http", spark_host, spark_bonsai_port, "remote-spark-bonsai", False),
+            ("http", spark_host, spark_gemma_port, "remote-spark-gemma", False),
+            ("http", spark_host, spark_deepseek_port, "remote-spark-deepseek", False),
+            ("tcp", spark_host, 9448, "remote-spark-control", False),
+        ]
+    if lan_gpu_host:
+        targets += [
+            ("http", lan_gpu_host, 8092, "lan-gpu-spirit", True),
+            ("http", lan_gpu_host, 8090, "lan-gpu-bonsai", False),
+        ]
 
 seen_targets = {(h, p) for _, h, p, _, _ in targets}
 for peer in mesh_peers:

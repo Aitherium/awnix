@@ -161,21 +161,21 @@ BOTTOM_DOCK_H = 56
 
 # Core 8 Spirit Studios (live-QA verified: Aither -> AitherChat, all Spirits -> Agents Talk — ZERO AitherRelay!)
 SPIRITS = [
-    ("aither", "Aither", "Command Center & Orchestrator", "#00E5FF", "/home/wzns/.local/bin/awnix-mission-control"),
-    ("atlas", "Atlas", "Planner & Ops Bridge", "#F59E0B", "/home/wzns/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/atlas?embed=1&host=os'"),
-    ("demiurge", "Demiurge", "Code Forge Studio", "#8B5CF6", "/home/wzns/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/demiurge?embed=1&host=os'"),
-    ("lyra", "Lyra", "Library & Research", "#38BDF8", "/home/wzns/.local/bin/awnix-open-app 'https://lyra.aitherium.com/lyra?embed=1&host=os'"),
-    ("iris", "Iris", "Visual Artisan & Media", "#EC4899", "/home/wzns/.local/bin/awnix-media-director"),
-    ("vera", "Vera", "Docs & Spec Studio", "#4ADE80", "/home/wzns/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/vera?embed=1&host=os'"),
-    ("saga", "Saga", "World Builder & Story", "#FACC15", "/home/wzns/.local/bin/awnix-open-app 'https://saga.aitherium.com/?view=creative&embed=1&host=os'"),
-    ("hera", "Hera", "News Wire & Broadcast", "#FB7185", "/home/wzns/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/hera?embed=1&host=os'"),
+    ("aither", "Aither", "Command Center & Orchestrator", "#00E5FF", "awnix-mission-control"),
+    ("atlas", "Atlas", "Planner & Ops Bridge", "#F59E0B", "awnix-open-app 'https://app.aitherium.com/workspace/agents/atlas?embed=1&host=os'"),
+    ("demiurge", "Demiurge", "Code Forge Studio", "#8B5CF6", "awnix-open-app 'https://app.aitherium.com/workspace/agents/demiurge?embed=1&host=os'"),
+    ("lyra", "Lyra", "Library & Research", "#38BDF8", "awnix-open-app 'https://lyra.aitherium.com/lyra?embed=1&host=os'"),
+    ("iris", "Iris", "Visual Artisan & Media", "#EC4899", "awnix-media-director"),
+    ("vera", "Vera", "Docs & Spec Studio", "#4ADE80", "awnix-open-app 'https://app.aitherium.com/workspace/agents/vera?embed=1&host=os'"),
+    ("saga", "Saga", "World Builder & Story", "#FACC15", "awnix-open-app 'https://saga.aitherium.com/?view=creative&embed=1&host=os'"),
+    ("hera", "Hera", "News Wire & Broadcast", "#FB7185", "awnix-open-app 'https://app.aitherium.com/workspace/agents/hera?embed=1&host=os'"),
 ]
 
-# Full Signed-In Sovereign Roster (david@aitherium.com — all 44 agents -> verified Agents Talk, right-click: awsh)
+# Full Signed-In Sovereign Roster (all 44 agents -> verified Agents Talk, right-click: awsh)
 FULL_AGENT_TIERS = [
     ("CORE SPIRITS", True, SPIRITS),
     ("SPECIALISTS", False, [
-        ("aeon", "Aeon", "Live Voice Room", "#22D3EE", "/home/wzns/.local/bin/awnix-mission-control"),
+        ("aeon", "Aeon", "Live Voice Room", "#22D3EE", "awnix-mission-control"),
         ("athena", "Athena", "Security & Sentry", "#A78BFA", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=athena&embed=1"),
         ("prometheus", "Prometheus", "Infrastructure & Forge", "#FB923C", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=prometheus&embed=1"),
         ("themis", "Themis", "Governance & Decisions", "#E2E8F0", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=themis&embed=1"),
@@ -1595,23 +1595,23 @@ def _run_left_rail() -> int:
         cop_btn.set_size_request(0, -1)
         cop_btn.add_css_class("primary-pill")
         cop_btn.set_tooltip_text("Toggle live awcopilot right sidecar")
-        cop_btn.connect("clicked", lambda *_: _launch("/home/wzns/.local/bin/awnix-shell-mode copilot"))
+        cop_btn.connect("clicked", lambda *_: _launch("awnix-shell-mode copilot"))
         rol_btn = Gtk.Button(label="◈ Rolodex")
         rol_btn.set_hexpand(True)
         rol_btn.set_size_request(0, -1)
         rol_btn.add_css_class("primary-pill")
         rol_btn.set_tooltip_text("Open Rolodex (Left-click: Native Deck · Right-click: Web Living Desktop)")
-        rol_btn.connect("clicked", lambda *_: _launch("/home/wzns/.local/bin/awnix-palette --rolodex"))
+        rol_btn.connect("clicked", lambda *_: _launch("awnix-palette --rolodex"))
         rol_rc = Gtk.GestureClick.new()
         rol_rc.set_button(3)
-        rol_rc.connect("pressed", lambda *_a: _launch("/home/wzns/.local/bin/awnix-open-app https://aitherium.com/?app=rolodex"))
+        rol_rc.connect("pressed", lambda *_a: _launch("awnix-open-app https://aitherium.com/?app=rolodex"))
         rol_btn.add_controller(rol_rc)
         btn_row.append(cop_btn)
         btn_row.append(rol_btn)
         av_card.append(btn_row)
         root.append(av_card)
 
-        # User Hub (David · Posture · Profile/Settings/Telemetry/Command) now lives as a popup above the bottom-right DAVID taskbar button (`awnix-shell-mode user-hub`).
+        # User Hub (User · Posture · Profile/Settings/Telemetry/Command) lives as a popup above the bottom-right user taskbar button (`awnix-shell-mode user-hub`).
 
         # ---- 2b. Full-Space TODAY · NEEDS YOU + COGNITIVE PULSE (replaces redundant 44-agent roster) ----
         scroll = Gtk.ScrolledWindow()
@@ -1713,7 +1713,7 @@ def _run_left_rail() -> int:
         btn_fairy_read.set_size_request(0, -1)
         btn_fairy_read.add_css_class("user-action-btn")
         btn_fairy_read.set_tooltip_text("Have Aither's fairy summarize & read the top Decision Card aloud")
-        btn_fairy_read.connect("clicked", lambda *_: _launch("/home/wzns/.local/bin/awnix-fairy-voice --read-now"))
+        btn_fairy_read.connect("clicked", lambda *_: _launch("awnix-fairy-voice --read-now"))
         btn_decide = Gtk.Button(label="✓ Cards")
         btn_decide.set_hexpand(True)
         btn_decide.set_size_request(0, -1)
@@ -2001,7 +2001,7 @@ def _run_left_rail() -> int:
                 ib.connect("clicked", _tog_card)
                 irc = Gtk.GestureClick.new()
                 irc.set_button(3)
-                irc.connect("pressed", lambda *_a, _cid=cid: _launch(f"/home/wzns/.local/bin/awnix-fairy-voice --read-card {_cid}"))
+                irc.connect("pressed", lambda *_a, _cid=cid: _launch(f"awnix-fairy-voice --read-card {_cid}"))
                 ib.add_controller(irc)
                 card_wrap.append(ib)
 
@@ -2023,7 +2023,7 @@ def _run_left_rail() -> int:
                     rb_btn = Gtk.Button(label="🔊")
                     rb_btn.add_css_class("user-action-btn")
                     rb_btn.set_tooltip_text("Have Aither summarize & read this card aloud")
-                    rb_btn.connect("clicked", lambda *_, _cid=cid: _launch(f"/home/wzns/.local/bin/awnix-fairy-voice --read-card {_cid}"))
+                    rb_btn.connect("clicked", lambda *_, _cid=cid: _launch(f"awnix-fairy-voice --read-card {_cid}"))
                     orow.append(rb_btn)
                     card_wrap.append(orow)
                 today_list_box.append(card_wrap)
@@ -2052,7 +2052,7 @@ def _run_left_rail() -> int:
                     hb.connect("clicked", lambda *_: _launch("chromium-browser --app=http://127.0.0.1:9446/decisions"))
                     hrc = Gtk.GestureClick.new()
                     hrc.set_button(3)
-                    hrc.connect("pressed", lambda *_a, _txt=str(h.get("title") or ""): _launch(f"/home/wzns/.local/bin/awnix-fairy-voice --say {shlex.quote(_txt)}"))
+                    hrc.connect("pressed", lambda *_a, _txt=str(h.get("title") or ""): _launch(f"awnix-fairy-voice --say {shlex.quote(_txt)}"))
                     hb.add_controller(hrc)
                     hist_box.append(hb)
                 today_list_box.append(hist_box)
@@ -2168,7 +2168,7 @@ def _run_left_rail() -> int:
                         fl_cls = "ok" if (live_n == len(hosts) and all_ok) else "warn"
                     else:
                         fl_text = "♥ 1/1"
-                        fl_tip = f"{telem_text}\nawnix0 · load {snap['load']}\nClick: pulse.aitherium.com"
+                        fl_tip = f"{telem_text}\n{os.uname().nodename} · load {snap['load']}\nClick: pulse.aitherium.com"
                         fl_cls = "ok" if all_ok else "warn"
                     (st_dir / "top-fleet.json").write_text(json.dumps({
                         "text": fl_text,
@@ -2998,7 +2998,7 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
 
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         hdr_lbl = Gtk.Label()
-        hdr_lbl.set_markup("<b>✦ Health &amp; Telemetry</b> <span foreground='#00E5FF' size='small'>● awnix0</span>")
+        hdr_lbl.set_markup(f"<b>✦ Health &amp; Telemetry</b> <span foreground='#00E5FF' size='small'>● {os.uname().nodename}</span>")
         hdr_lbl.set_xalign(0.0)
         hdr_lbl.set_hexpand(True)
         x_btn = Gtk.Button(label="✕")
@@ -3051,7 +3051,7 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
         for lbl, tip, cmd in (
             ("❯ Ask", "Quick Ask / Command Palette", "awnix-palette"),
             ("📋 Clip", "Clipboard History", "awnix-clipboard"),
-            ("👁 Vision", "Screen Region Vision", "/home/wzns/.local/bin/awnix-vision region"),
+            ("👁 Vision", "Screen Region Vision", "awnix-vision region"),
             ("🎨 Theme", "DarkGlass Theme Picker", "awnix-theme"),
         ):
             tb = Gtk.Button(label=lbl)
@@ -3070,11 +3070,11 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
         btn_pulse = Gtk.Button(label="♥ Full Pulse")
         btn_pulse.add_css_class("nav-btn")
         btn_pulse.set_tooltip_text("Drop down live pulse.aitherium.com metrics")
-        btn_pulse.connect("clicked", lambda *_: (win.close(), _launch("/home/wzns/.local/bin/awnix-shell-mode fleet-drop")))
+        btn_pulse.connect("clicked", lambda *_: (win.close(), _launch("awnix-shell-mode fleet-drop")))
         btn_layout = Gtk.Button(label="⇄ Minimal/Desk")
         btn_layout.add_css_class("nav-btn")
         btn_layout.set_tooltip_text("Toggle Full Desktop / Minimal Mode (Super+Shift+A)")
-        btn_layout.connect("clicked", lambda *_: _launch("/home/wzns/.local/bin/aither-desktop toggle-layout"))
+        btn_layout.connect("clicked", lambda *_: _launch("aither-desktop toggle-layout"))
         act_row.append(btn_model)
         act_row.append(btn_pulse)
         act_row.append(btn_layout)
@@ -3114,7 +3114,7 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
                     _dot(snap["awsh_ok"], "awsh"),
                 ])
                 hw_lbl.set_markup(
-                    f"<b>HOST HEALTH · awnix0</b>\n"
+                    f"<b>HOST HEALTH · {os.uname().nodename}</b>\n"
                     f"GPU: <span foreground='#4ADE80'>{snap['gpu_name']}</span>  {snap['vram_used_mb']}/{snap['vram_tot_mb']} MiB  {snap['gpu_util']}%  {snap['gpu_temp']}°C\n"
                     f"RAM: <b>{snap['ram_used_gb']}/{snap['ram_tot_gb']} GB</b> ({snap['ram_pct']}%)   Load: <span foreground='#00E5FF'>{snap['load']}</span>\n"
                     f"Power: {snap['bat_pct'] or 'AC'}   Services: {svc_line}"
@@ -3328,7 +3328,7 @@ def _run_user_hub_popup() -> int:
             ls.set_keyboard_mode(win, ls.KeyboardMode.EXCLUSIVE)
 
         user_email = _signed_in_email()
-        user_name = user_email.split("@", 1)[0].capitalize() if "@" in user_email else "David"
+        user_name = user_email.split("@", 1)[0].capitalize() if "@" in user_email else os.environ.get("USER", "User").capitalize()
 
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         card.add_css_class("user-card")
@@ -3380,7 +3380,7 @@ def _run_user_hub_popup() -> int:
         ugrid.attach(
             _hub_btn(
                 "Settings",
-                "/home/wzns/.local/bin/awnix-console-app",
+                "awnix-console-app",
                 "foot --app-id=awnix-awsettings --title=awSettings -e bash -lc '/usr/local/bin/awsettings status; exec bash'",
                 "Left-click: Control Center (:9444) · Right-click: awSettings CLI",
             ),
@@ -3389,7 +3389,7 @@ def _run_user_hub_popup() -> int:
         ugrid.attach(
             _hub_btn(
                 "Telemetry",
-                "/home/wzns/.local/bin/awnix-shell-mode system",
+                "awnix-shell-mode system",
                 "chromium-browser --ozone-platform=wayland --app=https://pulse.aitherium.com/",
                 "Left-click: Local GPU/VRAM HUD · Right-click: Fleet Pulse",
             ),
@@ -3398,8 +3398,8 @@ def _run_user_hub_popup() -> int:
         ugrid.attach(
             _hub_btn(
                 "Command",
-                "/home/wzns/.local/bin/awnix-mission-control",
-                "/home/wzns/.local/bin/awnix-shell-mode copilot",
+                "awnix-mission-control",
+                "awnix-shell-mode copilot",
                 "Left-click: Command Center (:9446) · Right-click: Toggle awcopilot",
             ),
             1, 1, 1, 1,
@@ -3783,7 +3783,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             b1.connect("clicked", lambda *_: (_launch("foot --app-id=awnix-awsh --title=awsh -e awsh"), a.quit()))
             b2 = Gtk.Button(label="Control Center")
             b2.add_css_class("user-action-btn")
-            b2.connect("clicked", lambda *_: (_launch("/home/wzns/.local/bin/awnix-console-app"), a.quit()))
+            b2.connect("clicked", lambda *_: (_launch("awnix-console-app"), a.quit()))
             arow.append(b1)
             arow.append(b2)
             card.append(arow)

@@ -136,14 +136,14 @@ _MACHINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _USER_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _ROOT_RE = re.compile(r"^/[A-Za-z0-9._/@+-]{0,255}$")
 _ROOT_DEFAULTS: Dict[str, Dict[str, str]] = {
-    "wsl": {"deploy_root": "/mnt/c/AitherOS-Fresh",
-            "library_root": "/mnt/c/AitherOS-Data/Library",
+    "wsl": {"deploy_root": os.environ.get("AITHER_DEPLOY_ROOT", "/var/lib/aither/src"),
+            "library_root": os.environ.get("AITHER_LIBRARY_ROOT", "/var/lib/aither/Library"),
             "hf_cache": "", "auth_file": DEFAULT_AUTH_FILE},
-    "linux": {"deploy_root": "/var/lib/aither/src",
-              "library_root": "/var/lib/aither/Library",
+    "linux": {"deploy_root": os.environ.get("AITHER_DEPLOY_ROOT", "/var/lib/aither/src"),
+              "library_root": os.environ.get("AITHER_LIBRARY_ROOT", "/var/lib/aither/Library"),
               "hf_cache": "/var/lib/aither/hf-cache", "auth_file": DEFAULT_AUTH_FILE},
-    "machine": {"deploy_root": "/Users/{user}/AitherOS-Fresh",
-                "library_root": "/Users/{user}/AitherOS-Data/Library",
+    "machine": {"deploy_root": "/Users/{user}/AitherOS",
+                "library_root": "/Users/{user}/AitherOS-Library",
                 "hf_cache": "/Users/{user}/.cache/huggingface",
                 "auth_file": DEFAULT_AUTH_FILE},
 }

@@ -699,18 +699,26 @@ def trigger_swipe(fingers: int, dx: float, dy: float) -> None:
                 _osd("→ Carry Window Next Desktop")
                 hypr_dispatch("movetoworkspace", "r+1")
             elif d == "U":
-                _osd("↗ Mesh Send to Desktop (5090)")
-                hypr_dispatch(
-                    "exec",
-                    "bash -lc 'txt=$(wl-paste -n 2>/dev/null || true); "
-                    "if [ -n \"$txt\" ]; then "
-                    "  f=/tmp/awnix-mesh-send-$(date +%s).txt; printf \"%s\" \"$txt\" > \"$f\"; "
-                    "  tailscale file cp \"$f\" desktop-wsl: >/dev/null 2>&1 || true; "
-                    "  notify-send -a awnix \"Mesh Send → desktop-wsl\" \"${txt:0:120}\"; "
-                    "else "
-                    f"  {_bin('awnix-strata-files')}; "
-                    "fi'",
-                )
+                mesh_peer = os.environ.get("AWNIX_MESH_SEND_PEER", "").strip()
+                if not mesh_peer:
+                    _osd("↗ Mesh Send (set AWNIX_MESH_SEND_PEER)")
+                    hypr_dispatch(
+                        "exec",
+                        "notify-send -a awnix 'Mesh Send' 'Set AWNIX_MESH_SEND_PEER to enable Mesh Send'",
+                    )
+                else:
+                    _osd(f"↗ Mesh Send → {mesh_peer}")
+                    hypr_dispatch(
+                        "exec",
+                        "bash -lc 'txt=$(wl-paste -n 2>/dev/null || true); "
+                        "if [ -n \"$txt\" ]; then "
+                        "  f=/tmp/awnix-mesh-send-$(date +%s).txt; printf \"%s\" \"$txt\" > \"$f\"; "
+                        f"  tailscale file cp \"$f\" {mesh_peer}: >/dev/null 2>&1 || true; "
+                        f"  notify-send -a awnix \"Mesh Send → {mesh_peer}\" \"${{txt:0:120}}\"; "
+                        "else "
+                        f"  {_bin('awnix-strata-files')}; "
+                        "fi'",
+                    )
             elif d == "D":
                 _osd("✕ Close Active Window")
                 hypr_dispatch("killactive", "")

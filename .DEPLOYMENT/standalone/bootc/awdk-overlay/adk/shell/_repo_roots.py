@@ -30,7 +30,7 @@ def _drive_roots() -> Iterator[Path]:
     """Existing filesystem roots to probe. On POSIX this is just '/'.
 
     ORDER MATTERS. A plain A→Z scan is wrong on a machine with more than one
-    checkout: this box has both C:\\AitherOS-Fresh and D:\\AitherOS-Fresh, and
+    checkout: a host may have both C:\\AitherOS and D:\\AitherOS, and
     alphabetical order silently flipped resolution from D: (what the old hardcoded
     fallback picked) to C:. So probe the drive this code is RUNNING from first,
     then the current working directory's drive, then the rest alphabetically —

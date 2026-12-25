@@ -845,7 +845,7 @@ if (params.get("token")) { localStorage.setItem("awnix_vr_token", token); histor
 const hdrs = () => token ? { "Authorization": "Bearer " + token } : {};
 const pairEl = document.getElementById("pairLink");
 if (pairEl) pairEl.href = token ? ("/pair?token=" + encodeURIComponent(token)) : "/pair";
-const targets = ["auto", "dgx-spark", "pc"];
+const targets = ["auto", "remote-node", "pc"];
 let tidx = 0;
 const tbtn = document.getElementById("targetBtn");
 const worb = document.getElementById("worb");
@@ -1485,13 +1485,13 @@ def print_pair_qr(port: int) -> int:
 
 def self_test() -> int:
     tok = "test-token-1234567890"
-    # Spin up Peer B (simulating dgx-spark)
+    # Spin up Peer B (simulating remote-node)
     srv_b = ThreadingHTTPServer(
         ("127.0.0.1", 0),
         make_handler(
             tok,
             peers={},
-            self_id="dgx-spark",
+            self_id="remote-node",
             ask_fn=lambda p: f"SPARK_DID:{p}",
             synth_fn=lambda txt, _h: base64.b64encode(f"WAV:{txt}".encode()).decode("ascii"),
             posture_fn=lambda p: (p in ("fleet-multi", "heavy-moe"), f"APPLIED:{p}" if p in ("fleet-multi", "heavy-moe") else f"unknown:{p}"),
@@ -1500,9 +1500,9 @@ def self_test() -> int:
     port_b = srv_b.server_address[1]
     threading.Thread(target=srv_b.serve_forever, daemon=True).start()
 
-    # Spin up Peer A (simulating 5090 PC) knowing about dgx-spark
+    # Spin up Peer A (simulating 5090 PC) knowing about remote-node
     peers_a = {
-        "dgx-spark": {"id": "dgx-spark", "label": "DGX Spark", "url": f"http://127.0.0.1:{port_b}", "aliases": ["spark", "dgx"]},
+        "remote-node": {"id": "remote-node", "label": "DGX Spark", "url": f"http://127.0.0.1:{port_b}", "aliases": ["spark", "dgx"]},
     }
     srv_a = ThreadingHTTPServer(
         ("127.0.0.1", 0),
@@ -1522,7 +1522,7 @@ def self_test() -> int:
         code, _ = _http_json(f"http://127.0.0.1:{port_a}/api/status")
         assert code == 401, code
 
-        # 2. /api/peers reports BOTH pc (self) and dgx-spark (online)
+        # 2. /api/peers reports BOTH pc (self) and remote-node (online)
         code, pd = _http_json(f"http://127.0.0.1:{port_a}/api/peers", headers={"Authorization": f"Bearer {tok}"})
         assert code == 200 and len(pd["peers"]) == 2 and all(p["online"] for p in pd["peers"]), pd
 
@@ -1534,7 +1534,7 @@ def self_test() -> int:
             method="POST",
         )
         vr = json.loads(urllib.request.urlopen(req, timeout=5).read().decode())
-        assert vr["target"] == "dgx-spark", vr
+        assert vr["target"] == "remote-node", vr
         assert vr["reply"] == "SPARK_DID:switch to quiet posture", vr
         assert base64.b64decode(vr["audio_wav_b64"]) == b"WAV:SPARK_DID:switch to quiet posture"
 
@@ -1555,7 +1555,7 @@ def self_test() -> int:
 
         srv_strict = ThreadingHTTPServer(
             ("127.0.0.1", 0),
-            make_handler(tok, peers={}, self_id="dgx-spark", allow_loopback_pair=False),
+            make_handler(tok, peers={}, self_id="remote-node", allow_loopback_pair=False),
         )
         port_s = srv_strict.server_address[1]
         threading.Thread(target=srv_strict.serve_forever, daemon=True).start()
@@ -1574,12 +1574,12 @@ def self_test() -> int:
             out_html = Path(td) / "pair.html"
             rc = open_pair_page(
                 port_a, out_path=out_html, open_browser=False,
-                mesh_url="https://100.64.0.38:9448", lan_url="https://192.168.1.125:9448",
-                token_override=tok, node_override="dgx-spark",
+                mesh_url="https://100.64.0.10:9448", lan_url="https://198.51.100.25:9448",
+                token_override=tok, node_override="remote-node",
             )
             assert rc == 0 and out_html.is_file()
             body = out_html.read_text(encoding="utf-8")
-            assert "100.64.0.38:9448" in body and "192.168.1.125:9448" in body and "<svg" in body
+            assert "100.64.0.10:9448" in body and "198.51.100.25:9448" in body and "<svg" in body
 
         # 7. Native Android/Wear routes: /api/nodes, /api/chat, /api/posture
         code, nd = _http_json(f"http://127.0.0.1:{port_a}/api/nodes", headers={"Authorization": f"Bearer {tok}"})
@@ -1587,21 +1587,21 @@ def self_test() -> int:
         code, cd = _http_json(
             f"http://127.0.0.1:{port_a}/api/chat",
             method="POST",
-            payload={"text": "ping", "node": "dgx-spark", "speak": False},
+            payload={"text": "ping", "node": "remote-node", "speak": False},
             headers={"Authorization": f"Bearer {tok}"},
         )
-        assert code == 200 and cd["ok"] is True and cd["node"] == "dgx-spark" and cd["reply"] == "SPARK_DID:ping", cd
+        assert code == 200 and cd["ok"] is True and cd["node"] == "remote-node" and cd["reply"] == "SPARK_DID:ping", cd
         code, ps = _http_json(
             f"http://127.0.0.1:{port_a}/api/posture",
             method="POST",
-            payload={"posture": "heavy-moe", "node": "dgx-spark"},
+            payload={"posture": "heavy-moe", "node": "remote-node"},
             headers={"Authorization": f"Bearer {tok}"},
         )
-        assert code == 200 and ps["ok"] is True and ps["posture"] == "heavy-moe" and ps["node"] == "dgx-spark" and ps["message"] == "APPLIED:heavy-moe", ps
+        assert code == 200 and ps["ok"] is True and ps["posture"] == "heavy-moe" and ps["node"] == "remote-node" and ps["message"] == "APPLIED:heavy-moe", ps
         code_bad, ps_bad = _http_json(
             f"http://127.0.0.1:{port_a}/api/posture",
             method="POST",
-            payload={"posture": "nonexistent-mode", "node": "dgx-spark"},
+            payload={"posture": "nonexistent-mode", "node": "remote-node"},
             headers={"Authorization": f"Bearer {tok}"},
         )
         assert code_bad == 400 and ps_bad["ok"] is False, (code_bad, ps_bad)
@@ -1623,8 +1623,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--live-url", action="store_true", help="with `pair`: open running daemon https://127.0.0.1:<port>/pair directly")
     ap.add_argument("--no-open", action="store_true", help="with `pair`: write pairing page without opening browser")
     ap.add_argument("--out", default="", help="with `pair`: explicit output HTML path")
-    ap.add_argument("--mesh-url", default="", help="with `pair`: override AitherMesh hub URL (e.g. https://100.64.0.38:9448)")
-    ap.add_argument("--lan-url", default="", help="with `pair`: override LAN hub URL (e.g. https://192.168.1.125:9448)")
+    ap.add_argument("--mesh-url", default="", help="with `pair`: override AitherMesh hub URL (e.g. https://100.64.0.10:9448)")
+    ap.add_argument("--lan-url", default="", help="with `pair`: override LAN hub URL (e.g. https://198.51.100.25:9448)")
     ap.add_argument("--url", action="store_true", help="print base HTTPS URLs")
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args(argv)

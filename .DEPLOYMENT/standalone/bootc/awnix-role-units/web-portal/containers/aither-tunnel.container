@@ -129,7 +129,7 @@ Environment=AITHER_WG_PORT=51820
 Environment=AITHER_WG_SUBNET=10.66.0.0/24
 Environment=AITHER_VPN_ROOT=1
 Environment=DEV_WORKSPACE_IMAGE=ghcr.io/aitherium/aitheros-dev-workspace:latest
-Environment=DEV_WORKSPACE_NETWORK=aitheros-fresh_aither-network
+Environment=DEV_WORKSPACE_NETWORK=aither-network
 EnvironmentFile=/etc/aither/aitheros-tunnel-service.env
 Volume=/var/lib/aitheros/AitherOS/Library:/app/AitherOS/Library
 Volume=aither-tunnel-data:/data/tunnel

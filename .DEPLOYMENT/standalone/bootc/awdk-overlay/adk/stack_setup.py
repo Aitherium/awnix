@@ -37,11 +37,8 @@ STATUS_FAIL = "FAIL"
 
 VALID_MODES = ("up", "sync", "status")
 
-DEFAULT_WINDOWS_REPO = r"C:\AitherOS-Fresh"
-DEFAULT_WSL_REPOS = (
-    "/var/mnt/c/AitherOS-Fresh",
-    "/mnt/c/AitherOS-Fresh",
-)
+DEFAULT_WINDOWS_REPO = os.environ.get("AITHEROS_REPO", str(Path.home() / "AitherOS"))
+DEFAULT_WSL_REPOS: tuple[str, ...] = ()
 
 # Service probe registry: (name, url, uses_internal_ca, auto_start_key)
 SERVICE_SPECS: tuple[tuple[str, str, bool, Optional[str]], ...] = (
@@ -352,8 +349,7 @@ def discover_repo_root(
       1. ``--repo PATH``
       2. ``$AITHEROS_REPO``
       3. Walk upward from ``cwd`` looking for AitherOS monorepo markers
-      4. Platform default: ``C:\\AitherOS-Fresh`` (Windows) or
-         ``/var/mnt/c/AitherOS-Fresh`` (WSL/Linux, fallback ``/mnt/c/AitherOS-Fresh``)
+      4. Platform default: ``~/AitherOS`` (override with ``$AITHEROS_REPO`` or ``--repo``)
       5. Package-relative parent (if running from an editable checkout)
     """
     runtime = rt or StackRuntime()

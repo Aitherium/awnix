@@ -1842,8 +1842,8 @@ def _local_code_graph() -> Any:
     root = _local_graph_root()
     if not root:
         return None
-    # The SAME key crystal.shared_graph uses: with a bare abspath, "C:\\AitherOS-Fresh"
-    # never matched crystal's normcased "c:\\aitheros-fresh" on Windows, so the tools and
+    # The SAME key crystal.shared_graph uses: with a bare abspath, "C:\\AitherOS"
+    # never matched crystal's normcased "c:\\aitheros" on Windows, so the tools and
     # the crystal each started a graph worker (measured 2026-10-14: two 2-2.6 GB
     # children of one daemon for one root).
     key = os.path.normcase(os.path.abspath(root))

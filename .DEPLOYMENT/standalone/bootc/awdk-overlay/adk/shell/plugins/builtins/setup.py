@@ -33,7 +33,7 @@ from adk.shell.plugins import SlashCommand
 
 
 def _find_repo_root() -> Optional[Path]:
-    """Locate the AitherOS-Fresh repo root."""
+    """Locate the AitherOS / AitherZero repo root."""
     candidates = []
 
     root_env = os.environ.get("AITHEROS_ROOT")
@@ -739,7 +739,7 @@ class SetupPlugin(SlashCommand):
         """Full AitherOS platform bootstrap — everything in one shot."""
         repo = _find_repo_root()
         if not repo:
-            return "❌ Can't find repo root. Clone it first:\n  `git clone https://github.com/aitheros/AitherOS-Fresh`"
+            return "❌ Can't find repo root. Clone AitherZero or set AITHERZERO_PATH:\n  `git clone https://github.com/Aitherium/AitherZero`"
 
         lines = ["🚀 **AitherOS Full Platform Setup**\n"]
         lines.append(f"  Repo: `{repo}`\n")

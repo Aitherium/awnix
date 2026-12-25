@@ -381,7 +381,7 @@ HTML_PAGE = r"""<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>AitherOS Control Center · awnix0</title>
+<title>AitherOS Control Center · Local Node</title>
 <style>
 :root {
   --bg: #07080B;
@@ -693,7 +693,7 @@ pre.json {
               </div>
               <button class="btn primary" onclick="refreshAll(true)">⚡ Live TCP Probe Peers</button>
             </div>
-            <div class="sub" id="ts-self-sub" style="margin-top:6px;">rtx5070-awnix0 · Tailscale</div>
+            <div class="sub" id="ts-self-sub" style="margin-top:6px;">Local Node · Tailscale</div>
           </div>
         </div>
         <div class="section-title">AitherMesh Fleet Peers (Live TCP :22 / :8001 / :8310 / :443)</div>
@@ -942,7 +942,7 @@ function renderSnapshot(d) {
           <div><span class="pill ${reach ? 'ok' : 'err'}">${reach ? '● reachable' : '○ unreachable'} ${open}</span>
           <span class="pill ${inPulse ? 'ok' : 'warn'}">${inPulse ? 'pulse beat' : 'no pulse beat'}</span></div></div>`;
       }).join('')}
-      <div class="sub" style="margin-top:8px">Devices not listed here (e.g. phones, tablets, Steam Deck, Optiplex) are not enrolled in this tailnet — join them with <span class="mono">tailscale up --login-server https://mesh.aitherium.com</span>.</div>
+      <div class="sub" style="margin-top:8px">Devices not listed here (e.g. phones, tablets, desktops, servers) are not enrolled in this tailnet — join them with <span class="mono">tailscale up --login-server https://mesh.aitherium.com</span>.</div>
     </div>`;
   document.getElementById('pulse-hosts').innerHTML += rosterHtml;
 

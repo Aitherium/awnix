@@ -14,7 +14,7 @@ it needs `AWNIX_REIMAGE_CONFIRM` to equal the machine's DMI serial.
 | disk | `/` 3.7 TB, 3.3 TB used, 279 GB free |
 | serving | `gemma4-12b-w8a16` (vLLM, :8124, health 200), `aither-code-embed-spark` (llama.cpp, :8229, unhealthy), `aither-ltx-video-dgx` (:8795), mesh agent, strata node, secrets replica, DNS replica, mesh discovery (:8099) |
 | engine | docker only. **podman is not installed** |
-| mesh | the host is on headscale (`hs.aitherium.com`) as `dgx-spark`, 100.64.0.38 |
+| mesh | the host is on headscale (`hs.aitherium.com`) as `<mesh-host>`, `100.64.x.y` |
 
 `check_dgx_memory_headroom.py` already reports DGXM002 before any awnix work (vLLM holds
 16.5 GB that could be reclaimed). That is the baseline, and the awnix lane must not add to it.

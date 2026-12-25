@@ -165,7 +165,8 @@ export function awmScope(env, authUser) {
     const user = (env.AWM_USER || (authUser || '').split(/[\s@._-]/)[0] || '').trim().toLowerCase();
     if (!user || !/^[a-z0-9]+$/.test(user))
         return null;
-    return `aitherium:${user}:AitherOS-Fresh`;
+    const ws = (env.AITHER_WORKSPACE_SCOPE || 'default').trim() || 'default';
+    return `aitherium:${user}:${ws}`;
 }
 /** Keep only the fact lines from `awm recall` output (they start with a [score]). Pure. */
 export function parseRecall(stdout, max = 5) {
@@ -229,7 +230,7 @@ export function buildGrounding(i) {
     if (i.snapshot)
         out.push(i.snapshot);
     if (i.recall && i.recall.length)
-        out.push(`## Recalled from David's memory (awm)\n${i.recall.map((f) => `- ${f}`).join('\n')}`);
+        out.push(`## Recalled from memory (awm)\n${i.recall.map((f) => `- ${f}`).join('\n')}`);
     return out;
 }
 /** On unless AWSH_GROUNDING=0. Off by default under `node --test` (NODE_TEST_CONTEXT),

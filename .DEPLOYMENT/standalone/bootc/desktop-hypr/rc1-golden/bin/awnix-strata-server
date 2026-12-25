@@ -1547,7 +1547,7 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             if act == "iris_edit":
-                cmd = ["/home/wzns/.local/bin/awnix-media-director"]
+                cmd = [str(pathlib.Path.home() / ".local/bin/awnix-media-director")]
                 if raw_path and p.is_file():
                     cmd.append(str(p))
                 _launch_detached(cmd)

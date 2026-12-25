@@ -94,7 +94,7 @@ export function fleetVerbArgs(noun, args) {
 }
 /** Where fleet_verbs.py lives: AITHEROS_ROOT, the repo this CLI sits in, the default checkout. */
 export function findFleetVerbsTool(env = process.env, repoRoot = '', exists = existsSync) {
-    const roots = [String(env.AITHEROS_ROOT ?? '').trim(), repoRoot, 'C:\\AitherOS-Fresh'].filter(Boolean);
+    const roots = [String(env.AITHEROS_ROOT ?? '').trim(), repoRoot].filter(Boolean);
     for (const r of roots) {
         const p = join(r, FLEET_VERBS_REL);
         if (exists(p))
