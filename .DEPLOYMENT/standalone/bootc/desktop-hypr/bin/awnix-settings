@@ -8,7 +8,17 @@
 # cleanly to the terminal Features & Setup TUI when no browser is installed — never
 # hardcoding a single browser.
 set -u
+tab=""
+if [ "${1:-}" = "--tab" ] && [ -n "${2:-}" ]; then
+    case "$2" in
+        *[!a-z0-9-]*) ;;
+        *) tab="$2" ;;
+    esac
+fi
 url=$(/usr/libexec/awnix/awnix-console url 2>/dev/null) || url="https://127.0.0.1:9443/"
+if [ -n "$tab" ]; then
+    url="${url%/}/#/${tab}"
+fi
 note() { notify-send -a awnix -t 6000 "$@" >/dev/null 2>&1 || true; }
 if code=$(pkexec /usr/libexec/awnix/awnix-console code 2>/dev/null) && [ -n "$code" ]; then
     printf '%s' "$code" | wl-copy

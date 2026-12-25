@@ -1,5 +1,6 @@
 [Unit]
 Description=Aither Mesh Phone & Smartwatch Voice Remote (HTTPS, loopback :9448)
+ConditionUser=!root
 After=network-online.target
 ConditionEnvironment=AWNIX_AGENT_PORT
 

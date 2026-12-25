@@ -1,9 +1,19 @@
 #!/usr/bin/env python3
-"""awnix-desktop-scrubber — Pop-Out Mini Desktop & Stage Scrubber (GTK4 LayerShell).
+"""awnix-desktop-scrubber — Aitherium Dark Glass Mission Overview & Stage Scrubber (GTK4 LayerShell).
 
-Aitherium Obsidian (#07080B / #0C0E13, 1px hairlines, #00E5FF active accent) horizontally
-scrollable desktop & stage scrubber designed for 100+ desktops and instant (<30ms) IPC
-from `awnix-gestures` 3-finger hold-and-scrub or `Super+O`.
+Horizontally scrollable workspace, window, and Stage Manager overview designed for 100+
+desktops with <20ms Unix-socket IPC from `awnix-gestures` (3F Up / 3F Hold+Scrub) and `Super+O`.
+
+Features:
+  - Direct Hyprland `.socket.sock` IPC (~0.2ms) with automatic `hyprctl` fallback
+  - Per-workspace `special:stage-<ws>` window integration (shows staged windows directly
+    inside their home desktop card with a `STAGED` tag + click-to-promote!)
+  - Live search/filter across all desktops and windows, Stage Manager toggle pill,
+    one-click `+ Desktop`, and per-window close (`✕`)
+  - Full keyboard & gesture control (`←/→` scrub, `Enter` jump, `S` toggle Stage Manager,
+    `/` filter, `Esc` or click-outside cancel)
+  - Strict Aitherium Engineering Dark Glass (`#07080B` / `#0C0E13`, 1px hairlines,
+    `GDK_DISABLE=vulkan` + `GSK_RENDERER=cairo` for NVIDIA Wayland safety)
 
 Usage:
   awnix-desktop-scrubber daemon          # Persistent hidden GTK4 overlay + Unix socket server
@@ -12,6 +22,7 @@ Usage:
   awnix-desktop-scrubber scrub <delta>   # Shift highlighted desktop card by delta (-1 / +1)
   awnix-desktop-scrubber commit          # Jump to highlighted desktop & hide overlay
   awnix-desktop-scrubber cancel          # Cancel & hide overlay without switching
+  awnix-desktop-scrubber status          # Print JSON visibility status
   awnix-desktop-scrubber --self-test     # Headless unit + GTK4LayerShell verification
 """
 
@@ -20,6 +31,8 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
+import signal
 import socket
 import subprocess
 import sys
@@ -30,11 +43,18 @@ from typing import Any, Dict, List, Optional, Tuple
 
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 SOCK_PATH = RUNTIME_DIR / "awnix-desktop-scrubber.sock"
+STAGE_SOCK = RUNTIME_DIR / "awnix-stage.sock"
+LAYOUT_STATE_FILE = Path.home() / ".config/awnix/layout-mode.json"
+MINIMIZED_HOMES_FILE = Path.home() / ".local/state/awnix/minimized-homes.json"
+STAGE_WS_PREFIX = "special:stage-"
 
 IGNORED_CLASSES = {
+    "chrome-127.0.0.1__copilot_sidepanel.html-Default",
+    "chrome-127.0.0.1__embed_taskbar-Default",
     "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
     "chrome-app.aitherium.com__embed_taskbar-Default",
     "Desk",
+    "desk",
     "awnix-radial",
     "awnix-draw-type",
     "awnix-stage",
@@ -54,33 +74,47 @@ APP_ICONS: Dict[str, str] = {
     "chromium": "◈",
     "chrome": "◈",
     "firefox": "◎",
+    "brave": "◈",
     "foot": "▸",
     "kitty": "▸",
     "alacritty": "▸",
     "wezterm": "▸",
     "code": "⌘",
     "cursor": "⌘",
+    "awcode": "⌘",
     "antigravity": "✦",
     "thunar": "▤",
     "nautilus": "▤",
     "dolphin": "▤",
+    "strata": "▤",
     "discord": "◉",
     "spotify": "♪",
     "vlc": "▶",
+    "mpv": "▶",
     "gimp": "✎",
     "swappy": "✎",
     "obs": "●",
 }
 
 
+def _hypr_signature() -> str:
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or ""
+    if sig and (RUNTIME_DIR / "hypr" / sig / ".socket.sock").exists():
+        return sig
+    rt = RUNTIME_DIR / "hypr"
+    if rt.is_dir():
+        cands = sorted(rt.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+        for c in cands:
+            if (c / ".socket.sock").exists():
+                return c.name
+    return sig
+
+
 def _hypr_env() -> Dict[str, str]:
     env = dict(os.environ)
-    if "HYPRLAND_INSTANCE_SIGNATURE" not in env:
-        rt = Path(env.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "hypr"
-        if rt.is_dir():
-            cands = sorted(rt.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
-            if cands:
-                env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
+    sig = _hypr_signature()
+    if sig:
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = sig
     if "WAYLAND_DISPLAY" not in env:
         for sock in sorted(RUNTIME_DIR.glob("wayland-*")):
             if not sock.name.endswith(".lock"):
@@ -89,7 +123,41 @@ def _hypr_env() -> Dict[str, str]:
     return env
 
 
+def _hypr_socket(payload: str, timeout: float = 0.6) -> Optional[str]:
+    sig = _hypr_signature()
+    if not sig:
+        return None
+    sock_p = RUNTIME_DIR / "hypr" / sig / ".socket.sock"
+    if not sock_p.exists():
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(sock_p))
+        s.sendall(payload.encode("utf-8"))
+        chunks: List[bytes] = []
+        while True:
+            d = s.recv(65536)
+            if not d:
+                break
+            chunks.append(d)
+        return b"".join(chunks).decode("utf-8", errors="ignore")
+    except OSError:
+        return None
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
 def hypr_json(cmd: List[str]) -> Any:
+    raw = _hypr_socket("j/" + " ".join(cmd))
+    if raw is not None:
+        try:
+            return json.loads(raw)
+        except Exception:
+            pass
     try:
         out = subprocess.check_output(
             ["hyprctl", *cmd, "-j"],
@@ -104,6 +172,9 @@ def hypr_json(cmd: List[str]) -> Any:
 
 
 def hypr_dispatch(action: str, arg: str = "") -> None:
+    payload = f"dispatch {action} {arg}".strip()
+    if _hypr_socket(payload, timeout=0.6) is not None:
+        return
     cmd = ["hyprctl", "dispatch", action]
     if arg:
         cmd.append(arg)
@@ -119,6 +190,35 @@ def hypr_dispatch(action: str, arg: str = "") -> None:
         pass
 
 
+def _stage_mode_active() -> bool:
+    try:
+        if LAYOUT_STATE_FILE.is_file():
+            m = str(json.loads(LAYOUT_STATE_FILE.read_text(encoding="utf-8")).get("mode") or "tile").lower()
+            return m in ("cascade", "stage")
+    except Exception:
+        pass
+    return False
+
+
+def _stage_ipc(payload: Dict[str, Any], timeout: float = 0.6) -> Optional[Dict[str, Any]]:
+    if not STAGE_SOCK.exists():
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(STAGE_SOCK))
+        s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        raw = s.recv(8192).decode("utf-8", errors="ignore").strip()
+        return json.loads(raw) if raw else {"ok": True}
+    except Exception:
+        return None
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
 def icon_for_class(cls: str) -> str:
     low = str(cls or "").lower()
     for k, v in APP_ICONS.items():
@@ -131,22 +231,75 @@ def icon_for_class(cls: str) -> str:
 
 def clean_title(title: str, cls: str, max_len: int = 24) -> str:
     t = str(title or "").strip() or str(cls or "Window").strip()
-    t = " ".join(t.split())
+    t = re.sub(r"\s*[-—]\s*(Chromium|Google Chrome|Google Antigravity)$", "", t, flags=re.I)
+    t = " ".join(t.split()) or str(cls or "Window").strip()
     if len(t) > max_len:
         return t[: max_len - 1] + "…"
     return t
+
+
+def _parse_stage_ws_id(ws_name: str) -> Optional[int]:
+    if not ws_name.startswith(STAGE_WS_PREFIX):
+        return None
+    try:
+        wid = int(ws_name[len(STAGE_WS_PREFIX) :].strip())
+        return wid if wid > 0 else None
+    except ValueError:
+        return None
+
+
+def _norm_addr(addr: Any) -> str:
+    s = str(addr or "").strip().lower()
+    if not s:
+        return ""
+    return s if s.startswith("0x") else f"0x{s}"
+
+
+def _load_minimized_homes() -> Dict[str, Dict[str, Any]]:
+    try:
+        if MINIMIZED_HOMES_FILE.is_file():
+            raw = json.loads(MINIMIZED_HOMES_FILE.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict):
+                return {_norm_addr(k): v for k, v in raw.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+def _release_minimized_home(addr: str) -> None:
+    if not addr:
+        return
+    ws_strip = Path.home() / ".local/bin/awnix-window-strip"
+    if ws_strip.is_file():
+        try:
+            subprocess.Popen(
+                [str(ws_strip), "release-home", addr],
+                env=_hypr_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:
+            pass
 
 
 def build_desktop_cards(
     workspaces: List[Dict[str, Any]],
     clients: List[Dict[str, Any]],
     active_ws_id: int = 1,
+    query: str = "",
+    minimized_homes: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Build ordered list of desktop cards (+ Stage/Shelved card if any special windows exist).
-    Scales cleanly to 100+ desktops.
+    """Build ordered list of desktop cards (+ global Shelved card if unknown-home minimized windows exist).
+    Per-workspace `special:stage-<ws>` AND minimized windows with a recorded home desktop fold cleanly
+    into their home desktop card so desktops never vanish when minimized!
     """
     by_ws: Dict[int, List[Dict[str, Any]]] = {}
     shelved: List[Dict[str, Any]] = []
+    q = str(query or "").strip().lower()
+    homes = _load_minimized_homes() if minimized_homes is None else {
+        _norm_addr(k): v for k, v in minimized_homes.items() if isinstance(v, dict)
+    }
 
     for ws in workspaces or []:
         wid = int(ws.get("id") or 0)
@@ -163,30 +316,61 @@ def build_desktop_cards(
         cls = str(c.get("class") or "")
         if cls in IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd"):
             continue
+        if "__embed_taskbar" in cls.lower() or "__copilot_sidepanel" in cls.lower():
+            continue
         ws_obj = c.get("workspace") or {}
         ws_id = int(ws_obj.get("id") or 0)
         ws_name = str(ws_obj.get("name") or "")
+        raw_title = str(c.get("title") or "")
+        addr = str(c.get("address") or "")
+        stage_home = _parse_stage_ws_id(ws_name)
+        is_docked_min = (
+            ws_name in SPECIAL_STAGE_NAMES
+            or ws_name.startswith("special:hotbar")
+            or ws_name.startswith("special:minimized")
+        )
+        min_home = 0
+        if is_docked_min:
+            try:
+                min_home = int((homes.get(_norm_addr(addr)) or {}).get("home_ws") or 0)
+            except (TypeError, ValueError):
+                min_home = 0
+        effective_ws_str = str(min_home or stage_home or ws_id)
+        if q and (q not in raw_title.lower() and q not in cls.lower() and q != effective_ws_str):
+            continue
         entry = {
-            "address": str(c.get("address") or ""),
+            "address": addr,
             "class": cls,
             "icon": icon_for_class(cls),
-            "title": clean_title(str(c.get("title") or ""), cls),
+            "title": clean_title(raw_title, cls),
             "fullscreen": int(c.get("fullscreen") or 0) > 0,
+            "staged": stage_home is not None,
+            "minimized": is_docked_min,
+            "home_ws": min_home if min_home > 0 else (stage_home or (ws_id if ws_id > 0 else 0)),
             "workspace_name": ws_name,
         }
-        if ws_name in SPECIAL_STAGE_NAMES or ws_name.startswith("special:hotbar") or ws_name.startswith("special:minimized"):
+        if stage_home is not None:
+            by_ws.setdefault(stage_home, []).append(entry)
+        elif is_docked_min and min_home > 0:
+            by_ws.setdefault(min_home, []).append(entry)
+        elif is_docked_min:
             shelved.append(entry)
         elif ws_id > 0:
             by_ws.setdefault(ws_id, []).append(entry)
 
-    # Always offer one fresh "+ New" desktop slot after the highest occupied desktop
-    max_ws = max(by_ws.keys()) if by_ws else 1
-    if by_ws.get(max_ws):
-        by_ws.setdefault(max_ws + 1, [])
+    # Always offer one fresh "+ New" desktop slot after the highest occupied desktop (when unfiltered)
+    if not q:
+        max_ws = max(by_ws.keys()) if by_ws else 1
+        if by_ws.get(max_ws):
+            by_ws.setdefault(max_ws + 1, [])
 
     cards: List[Dict[str, Any]] = []
     for wid in sorted(by_ws.keys()):
         wins = by_ws[wid]
+        if q and not wins:
+            continue
+        staged_n = sum(1 for w in wins if w.get("staged"))
+        min_n = sum(1 for w in wins if w.get("minimized"))
         cards.append(
             {
                 "kind": "workspace",
@@ -195,6 +379,8 @@ def build_desktop_cards(
                 "active": wid == active_ws_id,
                 "windows": wins,
                 "count": len(wins),
+                "staged_count": staged_n,
+                "minimized_count": min_n,
             }
         )
 
@@ -203,10 +389,12 @@ def build_desktop_cards(
             {
                 "kind": "stage",
                 "id": -99,
-                "label": "STAGE / SHELVED",
+                "label": "SHELVED / DOCK",
                 "active": False,
                 "windows": shelved,
                 "count": len(shelved),
+                "staged_count": len(shelved),
+                "minimized_count": len(shelved),
             }
         )
     return cards
@@ -219,16 +407,26 @@ def step_selection(cur_idx: int, delta: int, total: int) -> int:
 
 
 def send_ipc(payload: Dict[str, Any], timeout: float = 0.25) -> bool:
+    return send_ipc_reply(payload, timeout=timeout) is not None
+
+
+def send_ipc_reply(payload: Dict[str, Any], timeout: float = 0.25) -> Optional[Dict[str, Any]]:
     if not SOCK_PATH.exists():
-        return False
+        return None
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
     try:
         s.connect(str(SOCK_PATH))
         s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-        return True
+        try:
+            raw = s.recv(4096).decode("utf-8", errors="ignore").strip()
+            if raw:
+                return json.loads(raw)
+        except Exception:
+            pass
+        return {"ok": True}
     except OSError:
-        return False
+        return None
     finally:
         try:
             s.close()
@@ -257,6 +455,8 @@ def _ensure_daemon_running() -> None:
 
 
 def _run_daemon() -> int:
+    os.environ.setdefault("GDK_DISABLE", "vulkan")
+    os.environ.setdefault("GSK_RENDERER", "cairo")
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
     except OSError:
@@ -290,90 +490,161 @@ def _run_daemon() -> int:
     )
 
     CSS = b"""
-    window, .background { background: rgba(4, 6, 10, 0.34); }
+    window, .background {
+      background-color: rgba(4, 6, 10, 0.42);
+      color: #E2E8F0;
+      font-family: "Inter", "JetBrains Mono", sans-serif;
+    }
     .scrubber-shell {
-      background: #07080B;
-      border: 1px solid rgba(255, 255, 255, 0.14);
+      background-color: rgba(7, 8, 11, 0.94);
+      border: 1px solid rgba(255, 255, 255, 0.13);
       border-radius: 14px;
-      padding: 12px 14px;
-      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.72);
+      padding: 14px 16px;
     }
     .scrubber-hdr {
-      color: #94A3B8;
-      font-family: "JetBrains Mono", monospace;
-      font-size: 11px;
-      font-weight: 700;
-      letter-spacing: 0.08em;
-    }
-    .scrubber-hint {
-      color: #64748B;
-      font-family: "JetBrains Mono", monospace;
-      font-size: 10px;
-    }
-    .desk-card {
-      background: #0C0E13;
-      border: 1px solid rgba(255, 255, 255, 0.10);
-      border-radius: 10px;
-      padding: 10px 11px;
-      min-width: 192px;
-      min-height: 116px;
-    }
-    .desk-card:hover {
-      border-color: rgba(0, 229, 255, 0.48);
-      background: #10141D;
-    }
-    .desk-card.selected {
-      background: #101722;
-      border: 1px solid #00E5FF;
-      box-shadow: 0 0 0 1px rgba(0, 229, 255, 0.45);
-    }
-    .desk-card.stage-card {
-      border-color: rgba(245, 158, 11, 0.35);
-    }
-    .desk-card.stage-card.selected {
-      border-color: #F59E0B;
-      box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.45);
-    }
-    .desk-title {
       color: #E2E8F0;
       font-family: "JetBrains Mono", monospace;
       font-size: 11px;
       font-weight: 700;
+      letter-spacing: 0.10em;
+    }
+    .scrubber-meta {
+      color: #64748B;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 10px;
+    }
+    .scrubber-pill {
+      background-color: #0C0E13;
+      background-image: none;
+      box-shadow: none;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 7px;
+      padding: 3px 9px;
+      color: #CBD5E1;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 10px;
+      font-weight: 600;
+    }
+    .scrubber-pill:hover {
+      background-color: #141923;
+      background-image: none;
+      border-color: rgba(255, 255, 255, 0.28);
+      color: #FFFFFF;
+    }
+    .scrubber-pill.stage-on {
+      background-color: rgba(0, 229, 255, 0.10);
+      background-image: none;
+      border-color: rgba(0, 229, 255, 0.55);
+      color: #00E5FF;
+    }
+    .scrubber-search {
+      background-color: #0C0E13;
+      background-image: none;
+      box-shadow: none;
+      border: 1px solid rgba(255, 255, 255, 0.11);
+      border-radius: 7px;
+      padding: 4px 10px;
+      color: #F1F5F9;
+      font-family: "Inter", sans-serif;
+      font-size: 12px;
+      min-width: 220px;
+    }
+    .scrubber-search:focus {
+      border-color: rgba(0, 229, 255, 0.55);
+    }
+    .desk-card {
+      background-color: #0C0E13;
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      border-radius: 10px;
+      padding: 10px 11px;
+      min-width: 224px;
+      min-height: 146px;
+    }
+    .desk-card:hover {
+      border-color: rgba(255, 255, 255, 0.26);
+      background-color: #10141E;
+    }
+    .desk-card.selected {
+      background-color: #101722;
+      border: 1px solid #00E5FF;
+    }
+    .desk-card.stage-card {
+      border-color: rgba(244, 114, 182, 0.30);
+    }
+    .desk-card.stage-card.selected {
+      border-color: #F472B6;
+    }
+    .desk-title {
+      color: #E2E8F0;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
     }
     .desk-card.selected .desk-title {
       color: #00E5FF;
     }
     .desk-badge {
       color: #94A3B8;
-      background: #07080B;
+      background-color: #07080B;
       border: 1px solid rgba(255, 255, 255, 0.09);
       border-radius: 999px;
       padding: 1px 7px;
       font-family: "JetBrains Mono", monospace;
-      font-size: 10px;
+      font-size: 9.5px;
+    }
+    .desk-badge.staged {
+      color: #00E5FF;
+      border-color: rgba(0, 229, 255, 0.30);
+    }
+    .win-row {
+      background-color: rgba(255, 255, 255, 0.025);
+      border: 1px solid rgba(255, 255, 255, 0.05);
+      border-radius: 6px;
+      padding: 2px 4px;
+    }
+    .win-row:hover {
+      background-color: rgba(0, 229, 255, 0.09);
+      border-color: rgba(0, 229, 255, 0.32);
     }
     .win-btn {
-      background: rgba(255, 255, 255, 0.03);
-      border: 1px solid transparent;
-      border-radius: 6px;
-      padding: 3px 6px;
+      background: transparent;
+      background-image: none;
+      box-shadow: none;
+      border: none;
+      padding: 2px 4px;
       color: #CBD5E1;
       font-size: 11px;
     }
     .win-btn:hover {
-      background: rgba(0, 229, 255, 0.12);
-      border-color: rgba(0, 229, 255, 0.35);
       color: #FFFFFF;
     }
-    .empty-lbl {
-      color: #475569;
+    .win-close {
+      background: transparent;
+      background-image: none;
+      box-shadow: none;
+      border: none;
+      border-radius: 4px;
+      color: #64748B;
       font-family: "JetBrains Mono", monospace;
-      font-size: 10.5px;
+      font-size: 10px;
+      padding: 1px 5px;
+      min-width: 18px;
+      min-height: 18px;
+    }
+    .win-close:hover {
+      background-color: rgba(244, 114, 182, 0.18);
+      color: #F472B6;
+    }
+    .empty-lbl {
+      color: #64748B;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 10px;
     }
     """
 
     def _on_activate(a: Gtk.Application) -> None:
-        app.hold()  # Stay alive while hidden for <30ms IPC pop-open!
+        app.hold()
 
         css = Gtk.CssProvider()
         css.load_from_data(CSS)
@@ -382,7 +653,7 @@ def _run_daemon() -> int:
         )
 
         win = Gtk.ApplicationWindow(application=a)
-        win.set_title("Aither Desktop Scrubber")
+        win.set_title("Aither Mission Overview")
         win.set_decorated(False)
 
         if layer_shell is not None and layer_shell.is_supported():
@@ -390,7 +661,9 @@ def _run_daemon() -> int:
             layer_shell.set_namespace(win, "awnix-desktop-scrubber")
             layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
             layer_shell.set_exclusive_zone(win, -1)
-            layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
+            # Stay KeyboardMode.NONE while hidden so a hidden Overview overlay can NEVER
+            # wedge Hyprland's compositor keyboard grab; elevate to EXCLUSIVE only in _show().
+            layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)
             for edge in (
                 layer_shell.Edge.TOP,
                 layer_shell.Edge.BOTTOM,
@@ -399,46 +672,68 @@ def _run_daemon() -> int:
             ):
                 layer_shell.set_anchor(win, edge, True)
         else:
-            win.set_default_size(980, 240)
+            win.set_default_size(1120, 280)
 
         root_overlay = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         root_overlay.set_hexpand(True)
         root_overlay.set_vexpand(True)
-        root_overlay.set_valign(Gtk.Align.FILL)
-        root_overlay.set_halign(Gtk.Align.FILL)
 
         top_spacer = Gtk.Box()
         top_spacer.set_vexpand(True)
         bot_spacer = Gtk.Box()
         bot_spacer.set_vexpand(True)
 
-        shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         shell.add_css_class("scrubber-shell")
         shell.set_halign(Gtk.Align.CENTER)
         shell.set_valign(Gtk.Align.CENTER)
-        shell.set_size_request(860, 176)
+        shell.set_size_request(1060, 232)
 
         hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        hdr_lbl = Gtk.Label(label="✦ DESKTOP & STAGE SCRUBBER", xalign=0.0)
+        hdr_lbl = Gtk.Label(label="OVERVIEW", xalign=0.0)
         hdr_lbl.add_css_class("scrubber-hdr")
-        hdr_lbl.set_hexpand(True)
-        hint_lbl = Gtk.Label(label="3F Slide / ←→ Scrub · Release / Enter Jump · Esc Cancel", xalign=1.0)
-        hint_lbl.add_css_class("scrubber-hint")
         hdr_row.append(hdr_lbl)
-        hdr_row.append(hint_lbl)
+
+        meta_lbl = Gtk.Label(label="", xalign=0.0)
+        meta_lbl.add_css_class("scrubber-meta")
+        meta_lbl.set_hexpand(True)
+        hdr_row.append(meta_lbl)
+
+        search_entry = Gtk.Entry()
+        search_entry.set_placeholder_text("Filter windows… (/)")
+        search_entry.add_css_class("scrubber-search")
+        hdr_row.append(search_entry)
+
+        btn_stage = Gtk.Button(label="Stage: OFF")
+        btn_stage.add_css_class("scrubber-pill")
+        btn_stage.set_tooltip_text("Toggle Stage Manager (S)")
+        hdr_row.append(btn_stage)
+
+        btn_new_ws = Gtk.Button(label="+ Desktop")
+        btn_new_ws.add_css_class("scrubber-pill")
+        btn_new_ws.set_tooltip_text("Jump to a fresh empty desktop (N)")
+        hdr_row.append(btn_new_ws)
+
         shell.append(hdr_row)
 
         scroller = Gtk.ScrolledWindow()
         scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
         scroller.set_hexpand(True)
         scroller.set_vexpand(False)
-        scroller.set_size_request(840, 134)
+        scroller.set_size_request(1028, 168)
 
         cards_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         cards_row.set_margin_top(2)
         cards_row.set_margin_bottom(4)
         scroller.set_child(cards_row)
         shell.append(scroller)
+
+        foot_lbl = Gtk.Label(
+            label="3F Slide / ←→ Scrub  ·  Enter Jump  ·  S Toggle Stage  ·  / Filter  ·  Esc Close",
+            xalign=0.0,
+        )
+        foot_lbl.add_css_class("scrubber-meta")
+        shell.append(foot_lbl)
 
         root_overlay.append(top_spacer)
         root_overlay.append(shell)
@@ -450,11 +745,29 @@ def _run_daemon() -> int:
             "widgets": [],
             "sel": 0,
             "visible": False,
+            "max_ws": 1,
         }
 
         def _hide() -> None:
             state["visible"] = False
+            search_entry.set_text("")
+            if layer_shell is not None and layer_shell.is_supported():
+                try:
+                    layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)
+                except Exception:
+                    pass
             win.set_visible(False)
+
+        def _fit_shell_width() -> None:
+            mons = hypr_json(["monitors"]) or []
+            mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
+            if not mon:
+                return
+            sc = float(mon.get("scale") or 1.0) or 1.0
+            mw = int(round(int(mon.get("width") or 1920) / sc))
+            target_w = max(760, min(1380, int(mw * 0.82)))
+            shell.set_size_request(target_w, 232)
+            scroller.set_size_request(target_w - 32, 168)
 
         def _scroll_to_selected() -> None:
             idx = state["sel"]
@@ -464,7 +777,7 @@ def _run_daemon() -> int:
             adj = scroller.get_hadjustment()
             if adj is None:
                 return
-            card_stride = 202.0
+            card_stride = 234.0
             target = max(0.0, idx * card_stride - (adj.get_page_size() - card_stride) / 2.0)
             adj.set_value(min(target, max(0.0, adj.get_upper() - adj.get_page_size())))
 
@@ -476,27 +789,108 @@ def _run_daemon() -> int:
                     w.remove_css_class("selected")
             _scroll_to_selected()
 
+        def _sync_stage_pill() -> None:
+            on = _stage_mode_active()
+            btn_stage.set_label("Stage: ON" if on else "Stage: OFF")
+            if on:
+                btn_stage.add_css_class("stage-on")
+            else:
+                btn_stage.remove_css_class("stage-on")
+
+        def _pick_real_restore_ws(prefer_empty: bool = False) -> int:
+            aws = hypr_json(["activeworkspace"]) or {}
+            cur_ws = int(aws.get("id") or 1) if isinstance(aws, dict) else 1
+            if cur_ws <= 0:
+                cur_ws = 1
+            if not prefer_empty:
+                return cur_ws
+            wss = hypr_json(["workspaces"]) or []
+            used = {int(w.get("id") or 0) for w in wss if isinstance(w, dict) and int(w.get("id") or 0) > 0 and int(w.get("windows") or 0) > 0}
+            if cur_ws not in used:
+                return cur_ws
+            for cand in range(1, 10):
+                if cand not in used:
+                    return cand
+            return cur_ws
+
         def _jump_to_card(card: Dict[str, Any]) -> None:
             _hide()
             if card["kind"] == "stage":
-                ws_name = ""
-                if card["windows"]:
-                    ws_name = str(card["windows"][0].get("workspace_name") or "")
-                sp = ws_name.split(":", 1)[1] if ":" in ws_name else "hotbar"
-                hypr_dispatch("togglespecialworkspace", sp)
+                # NEVER open special:hotbar as a phantom overlay — restore its windows onto a REAL numbered workspace!
+                target_ws = _pick_real_restore_ws(prefer_empty=(len(card.get("windows") or []) >= 2))
+                last_addr = ""
+                for w in (card.get("windows") or []):
+                    addr = str(w.get("address") or "")
+                    if addr:
+                        last_addr = addr
+                        hypr_dispatch("movetoworkspacesilent", f"{target_ws},address:{addr}")
+                        _release_minimized_home(addr)
+                hypr_dispatch("workspace", str(target_ws))
+                if last_addr:
+                    hypr_dispatch("focuswindow", f"address:{last_addr}")
             else:
-                hypr_dispatch("workspace", str(card["id"]))
+                target_ws = int(card["id"])
+                min_wins = [w for w in (card.get("windows") or []) if w.get("minimized")]
+                all_minimized = bool(min_wins) and len(min_wins) == len(card.get("windows") or [])
+                last_addr = ""
+                if all_minimized:
+                    for w in min_wins:
+                        addr = str(w.get("address") or "")
+                        if addr:
+                            last_addr = addr
+                            hypr_dispatch("movetoworkspacesilent", f"{target_ws},address:{addr}")
+                            _release_minimized_home(addr)
+                hypr_dispatch("workspace", str(target_ws))
+                if last_addr:
+                    hypr_dispatch("focuswindow", f"address:{last_addr}")
 
-        def _focus_window(addr: str, card: Dict[str, Any]) -> None:
+        def _focus_window(w: Dict[str, Any], card: Dict[str, Any]) -> None:
             _hide()
+            addr = str(w.get("address") or "")
             if card["kind"] == "stage":
-                ws_name = str(card["windows"][0].get("workspace_name") or "") if card["windows"] else ""
-                sp = ws_name.split(":", 1)[1] if ":" in ws_name else "hotbar"
-                hypr_dispatch("togglespecialworkspace", sp)
-            else:
-                hypr_dispatch("workspace", str(card["id"]))
-            if addr:
+                target_ws = _pick_real_restore_ws(prefer_empty=False)
+                if addr:
+                    hypr_dispatch("movetoworkspacesilent", f"{target_ws},address:{addr}")
+                    hypr_dispatch("workspace", str(target_ws))
+                    hypr_dispatch("focuswindow", f"address:{addr}")
+                    _release_minimized_home(addr)
+                return
+            target_ws = int(card["id"])
+            if w.get("minimized") and addr:
+                hypr_dispatch("movetoworkspacesilent", f"{target_ws},address:{addr}")
+                hypr_dispatch("workspace", str(target_ws))
                 hypr_dispatch("focuswindow", f"address:{addr}")
+                _release_minimized_home(addr)
+                return
+            hypr_dispatch("workspace", str(target_ws))
+            if w.get("staged") and addr:
+                if not _stage_ipc({"cmd": "promote", "addr": addr}):
+                    hypr_dispatch("movetoworkspacesilent", f"{target_ws},address:{addr}")
+                    hypr_dispatch("focuswindow", f"address:{addr}")
+            elif addr:
+                hypr_dispatch("focuswindow", f"address:{addr}")
+
+        def _close_window(addr: str) -> None:
+            if not addr:
+                return
+            hypr_dispatch("closewindow", f"address:{addr}")
+            GLib.timeout_add(90, lambda: (_rebuild_cards(), False)[1])
+
+        def _toggle_stage() -> None:
+            if not _stage_ipc({"cmd": "toggle"}):
+                subprocess.Popen(
+                    [str(Path.home() / ".local/bin/awnix-stage"), "toggle"],
+                    env=_hypr_env(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            GLib.timeout_add(110, lambda: (_rebuild_cards(), False)[1])
+
+        def _new_desktop() -> None:
+            target = max(2, int(state.get("max_ws") or 1) + 1)
+            _hide()
+            hypr_dispatch("workspace", str(target))
 
         def _rebuild_cards() -> None:
             while True:
@@ -505,13 +899,17 @@ def _run_daemon() -> int:
                     break
                 cards_row.remove(ch)
 
+            _sync_stage_pill()
             aw = hypr_json(["activeworkspace"]) or {}
             active_id = int(aw.get("id") or 1)
             wss = hypr_json(["workspaces"]) or []
             cls_list = hypr_json(["clients"]) or []
-            cards = build_desktop_cards(wss, cls_list, active_ws_id=active_id)
+            q = search_entry.get_text().strip()
+            cards = build_desktop_cards(wss, cls_list, active_ws_id=active_id, query=q)
             state["cards"] = cards
             state["widgets"] = []
+            ws_ids = [c["id"] for c in cards if c["kind"] == "workspace"]
+            state["max_ws"] = max(ws_ids) if ws_ids else active_id
 
             sel_idx = 0
             for i, c in enumerate(cards):
@@ -521,21 +919,37 @@ def _run_daemon() -> int:
             state["sel"] = sel_idx
 
             total_wins = sum(c["count"] for c in cards)
-            hdr_lbl.set_text(f"✦ DESKTOP & STAGE SCRUBBER  ·  {len(cards)} CARDS  ·  {total_wins} WINDOWS")
+            meta_lbl.set_text(f"{len(cards)} desktops  ·  {total_wins} windows")
 
-            for i, card in enumerate(cards):
+            if not cards:
+                nl = Gtk.Label(label="No matching windows", xalign=0.0)
+                nl.add_css_class("empty-lbl")
+                cards_row.append(nl)
+                return
+
+            for card in cards:
                 box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
                 box.add_css_class("desk-card")
                 if card["kind"] == "stage":
                     box.add_css_class("stage-card")
 
-                top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
                 tl = Gtk.Label(label=card["label"], xalign=0.0)
                 tl.add_css_class("desk-title")
                 tl.set_hexpand(True)
+                top.append(tl)
+                if card.get("staged_count") and card["kind"] == "workspace":
+                    sb = Gtk.Label(label=f"{card['staged_count']} staged")
+                    sb.add_css_class("desk-badge")
+                    sb.add_css_class("staged")
+                    top.append(sb)
+                if card.get("minimized_count") and card["kind"] == "workspace":
+                    mb = Gtk.Label(label=f"{card['minimized_count']} min")
+                    mb.add_css_class("desk-badge")
+                    mb.add_css_class("staged")
+                    top.append(mb)
                 cnt = Gtk.Label(label=f"{card['count']}" if card["count"] else "Empty")
                 cnt.add_css_class("desk-badge")
-                top.append(tl)
                 top.append(cnt)
                 box.append(top)
 
@@ -545,20 +959,51 @@ def _run_daemon() -> int:
                     el.add_css_class("empty-lbl")
                     box.append(el)
                 else:
-                    for w in wins[:3]:
-                        fs_tag = " ⤢" if w.get("fullscreen") else ""
-                        wb = Gtk.Button(label=f"{w['icon']} {w['title']}{fs_tag}")
+                    for w in wins[:4]:
+                        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+                        row.add_css_class("win-row")
+                        tag = " ·⬇" if w.get("minimized") else (" ·S" if w.get("staged") else (" ·⤢" if w.get("fullscreen") else ""))
+                        wb = Gtk.Button()
                         wb.add_css_class("win-btn")
-                        wb.set_halign(Gtk.Align.FILL)
-                        wb.connect("clicked", lambda _b, a=w["address"], cd=card: _focus_window(a, cd))
-                        box.append(wb)
-                    if len(wins) > 3:
-                        more = Gtk.Label(label=f"+{len(wins) - 3} more", xalign=0.0)
+                        wb.set_hexpand(True)
+                        wl = Gtk.Label(label=f"{w['icon']} {w['title']}{tag}", xalign=0.0)
+                        wl.set_ellipsize(Pango.EllipsizeMode.END)
+                        wb.set_child(wl)
+                        wb.connect("clicked", lambda _b, item=w, cd=card: _focus_window(item, cd))
+                        row.append(wb)
+
+                        bx = Gtk.Button(label="✕")
+                        bx.add_css_class("win-close")
+                        bx.set_tooltip_text("Close window")
+                        bx.connect("clicked", lambda _b, addr=w["address"]: _close_window(addr))
+                        row.append(bx)
+                        box.append(row)
+                    if len(wins) > 4:
+                        more = Gtk.Label(label=f"+{len(wins) - 4} more", xalign=0.0)
                         more.add_css_class("empty-lbl")
                         box.append(more)
 
+                # Clicking ANYWHERE on a desktop card (header, empty body, or "+ Fresh Desktop")
+                # jumps directly to that desktop — while letting child window/close Gtk.Buttons
+                # handle their own clicks cleanly without bubbling.
+                def _on_card_press(
+                    _g: Any,
+                    _n: int,
+                    x: float,
+                    y: float,
+                    card_box: Gtk.Box = box,
+                    cd: Dict[str, Any] = card,
+                ) -> None:
+                    picked = card_box.pick(x, y, Gtk.PickFlags.DEFAULT)
+                    cur = picked
+                    while cur is not None and cur is not card_box:
+                        if isinstance(cur, Gtk.Button):
+                            return
+                        cur = cur.get_parent()
+                    _jump_to_card(cd)
+
                 click_g = Gtk.GestureClick.new()
-                click_g.connect("pressed", lambda _g, _n, _x, _y, cd=card: _jump_to_card(cd))
+                click_g.connect("pressed", _on_card_press)
                 box.add_controller(click_g)
 
                 cards_row.append(box)
@@ -567,11 +1012,22 @@ def _run_daemon() -> int:
             _update_highlight()
 
         def _show() -> None:
+            _fit_shell_width()
             _rebuild_cards()
             state["visible"] = True
+            if layer_shell is not None and layer_shell.is_supported():
+                try:
+                    layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
+                except Exception:
+                    pass
             win.set_visible(True)
             win.present()
+            win.set_focus(None)
             GLib.idle_add(lambda: (_scroll_to_selected(), False)[1])
+
+        btn_stage.connect("clicked", lambda _b: _toggle_stage())
+        btn_new_ws.connect("clicked", lambda _b: _new_desktop())
+        search_entry.connect("changed", lambda _e: _rebuild_cards() if state["visible"] else None)
 
         def _handle_ipc(msg: Dict[str, Any]) -> bool:
             cmd = str(msg.get("cmd") or "")
@@ -600,18 +1056,51 @@ def _run_daemon() -> int:
                 _hide()
             return False
 
-        # Backdrop click-outside to cancel
-        for sp in (top_spacer, bot_spacer):
-            bg_click = Gtk.GestureClick.new()
-            bg_click.connect("pressed", lambda _g, _n, _x, _y: _hide())
-            sp.add_controller(bg_click)
+        bg_click = Gtk.GestureClick.new()
 
-        # Keyboard controls
+        def _on_backdrop_press(_g: Any, _n: int, x: float, y: float) -> None:
+            picked = root_overlay.pick(x, y, Gtk.PickFlags.DEFAULT)
+            cur = picked
+            while cur is not None:
+                if cur is shell:
+                    return
+                cur = cur.get_parent()
+            _hide()
+
+        bg_click.connect("pressed", _on_backdrop_press)
+        root_overlay.add_controller(bg_click)
+
         keys = Gtk.EventControllerKey.new()
 
         def _on_key(_c: Any, keyval: int, _kc: int, _mod: Any) -> bool:
             if keyval == Gdk.KEY_Escape:
                 _hide()
+                return True
+            if search_entry.has_focus():
+                if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and state["cards"]:
+                    card = state["cards"][state["sel"]]
+                    if card["windows"]:
+                        _focus_window(card["windows"][0], card)
+                    else:
+                        _jump_to_card(card)
+                    return True
+                if keyval == Gdk.KEY_Right and state["cards"] and not search_entry.get_text():
+                    state["sel"] = step_selection(state["sel"], 1, len(state["cards"]))
+                    _update_highlight()
+                    return True
+                if keyval == Gdk.KEY_Left and state["cards"] and not search_entry.get_text():
+                    state["sel"] = step_selection(state["sel"], -1, len(state["cards"]))
+                    _update_highlight()
+                    return True
+                return False
+            if keyval == Gdk.KEY_slash:
+                search_entry.grab_focus()
+                return True
+            if keyval in (Gdk.KEY_s, Gdk.KEY_S):
+                _toggle_stage()
+                return True
+            if keyval in (Gdk.KEY_n, Gdk.KEY_N):
+                _new_desktop()
                 return True
             if keyval in (Gdk.KEY_Right, Gdk.KEY_l, Gdk.KEY_Tab):
                 if state["cards"]:
@@ -632,7 +1121,6 @@ def _run_daemon() -> int:
         keys.connect("key-pressed", _on_key)
         win.add_controller(keys)
 
-        # Background Unix socket IPC server (<30ms response!)
         def _ipc_server() -> None:
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
@@ -646,21 +1134,33 @@ def _run_daemon() -> int:
                     conn, _ = srv.accept()
                     with conn:
                         raw = conn.recv(4096).decode("utf-8", errors="ignore").strip()
-                    if not raw:
-                        continue
-                    for line in raw.splitlines():
+                        if not raw:
+                            continue
+                        reply: Dict[str, Any] = {"ok": True, "visible": bool(state["visible"])}
+                        for line in raw.splitlines():
+                            try:
+                                msg = json.loads(line)
+                            except Exception:
+                                continue
+                            cmd = str(msg.get("cmd") or "")
+                            if cmd in ("ping", "status"):
+                                continue
+                            GLib.idle_add(_handle_ipc, msg)
                         try:
-                            msg = json.loads(line)
-                        except Exception:
-                            continue
-                        if msg.get("cmd") == "ping":
-                            continue
-                        GLib.idle_add(_handle_ipc, msg)
+                            conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+                        except OSError:
+                            pass
                 except OSError:
                     break
 
         threading.Thread(target=_ipc_server, daemon=True).start()
         win.set_visible(False)
+
+    def _on_term(_sig: int, _frame: Any) -> None:
+        app.quit()
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
 
     app.connect("activate", _on_activate)
     try:
@@ -674,24 +1174,26 @@ def _run_daemon() -> int:
 
 
 def _self_test() -> int:
-    # 1. Verify 100+ desktop scaling + Stage/Shelved card synthesis
     wss = [{"id": i, "windows": 1} for i in range(1, 106)]
     clients = [
         {"address": f"0x{i:x}", "class": "chromium", "title": f"Tab {i}", "mapped": True, "workspace": {"id": i, "name": str(i)}}
         for i in range(1, 106)
     ]
     clients.append(
+        {"address": "0xfeed", "class": "antigravity", "title": "Staged IDE", "mapped": True, "workspace": {"id": -97, "name": "special:stage-2"}}
+    )
+    clients.append(
         {"address": "0xdead", "class": "foot", "title": "Shelved Shell", "mapped": True, "workspace": {"id": -98, "name": "special:hotbar"}}
     )
     cards = build_desktop_cards(wss, clients, active_ws_id=42)
-    assert len(cards) == 107, f"expected 105 occupied + 1 fresh + 1 stage = 107, got {len(cards)}"
+    assert len(cards) == 107, f"expected 105 occupied + 1 fresh + 1 shelved = 107, got {len(cards)}"
+    assert cards[1]["staged_count"] == 1 and any(w["staged"] for w in cards[1]["windows"])
     assert cards[41]["active"] is True and cards[41]["id"] == 42
     assert cards[-1]["kind"] == "stage" and cards[-1]["count"] == 1
     assert step_selection(41, 1, len(cards)) == 42
     assert step_selection(0, -1, len(cards)) == 0
     assert step_selection(len(cards) - 1, 5, len(cards)) == len(cards) - 1
 
-    # 2. Verify GTK4 + Gtk4LayerShell bindings when available
     import gi
 
     gi.require_version("Gtk", "4.0")
@@ -699,7 +1201,7 @@ def _self_test() -> int:
     from gi.repository import Gtk4LayerShell
 
     assert Gtk4LayerShell is not None
-    print(f"awnix-desktop-scrubber --self-test: PASS ({len(cards)} cards incl. 105 desktops + fresh + Stage/Shelved; Gtk4LayerShell verified)")
+    print(f"awnix-desktop-scrubber --self-test: PASS ({len(cards)} cards incl. 105 desktops + per-ws staged + fresh + shelved; Gtk4LayerShell verified)")
     return 0
 
 
@@ -709,6 +1211,10 @@ def main(argv: List[str]) -> int:
     cmd = argv[1] if len(argv) > 1 else "toggle"
     if cmd == "daemon":
         return _run_daemon()
+    if cmd == "status":
+        res = send_ipc_reply({"cmd": "status"}) or {"ok": False, "visible": False}
+        print(json.dumps(res))
+        return 0
     if cmd in ("toggle", "open"):
         _ensure_daemon_running()
         send_ipc({"cmd": cmd})
@@ -721,7 +1227,7 @@ def main(argv: List[str]) -> int:
     if cmd in ("commit", "cancel"):
         send_ipc({"cmd": cmd})
         return 0
-    print("usage: awnix-desktop-scrubber [daemon|toggle|open|scrub <delta>|commit|cancel|--self-test]")
+    print("usage: awnix-desktop-scrubber [daemon|toggle|open|scrub <delta>|commit|cancel|status|--self-test]")
     return 1
 
 

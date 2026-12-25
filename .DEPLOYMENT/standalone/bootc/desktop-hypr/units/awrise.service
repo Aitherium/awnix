@@ -6,6 +6,8 @@
 # only the jobs this user registered (`awrise add`); with none it is a no-op that exits 0.
 [Unit]
 Description=awrise: one run-due pass (the wake clock)
+ConditionUser=!root
+ConditionPathExists=!%t/aither/user.sock
 
 [Service]
 Type=oneshot

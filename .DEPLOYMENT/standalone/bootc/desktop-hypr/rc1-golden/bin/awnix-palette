@@ -15,13 +15,17 @@ lazily so `--self-test` runs 100% headless with zero display dependencies.
 from __future__ import annotations
 
 import argparse
+import ast
+import ctypes
 import json
 import math
+import operator
 import os
 import re
 import shlex
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -68,7 +72,7 @@ OBSIDIAN = {
     "hover": "#161C28",
     "border": "#1B2232",
     "border_focus": "#2A364F",
-    "accent": "#38BDF8",
+    "accent": "#E2E8F0",
     "accent_alt": "#64748B",
     "good": "#34D399",
     "warn": "#F59E0B",
@@ -81,6 +85,10 @@ PREFIXES = {
     ">": "command",
     "?": "ask",
     "@": "spirit",
+    "=": "calc",
+    ":": "emoji",
+    "/": "files",
+    "~": "files",
 }
 
 PREFIX_LABELS = {
@@ -88,6 +96,9 @@ PREFIX_LABELS = {
     "command": "> CMD",
     "ask": "? ASK",
     "spirit": "@ SPIRIT",
+    "calc": "= CALC",
+    "emoji": ": ICON",
+    "files": "/ FILE",
 }
 
 RADIAL_RINGS: List[Dict[str, Any]] = [
@@ -126,11 +137,11 @@ RADIAL_RINGS: List[Dict[str, Any]] = [
         "slices": [
             {"id": "rolodex", "short": "Rolodex", "label": "Rolodex — Favorites & Synced App Deck", "glyph": "\U000f01a8", "cmd": "awnix-palette --rolodex"},
             {"id": "darkmatters", "short": "DarkMatter", "label": "Dark Matters — Private RPG & 3D World", "glyph": "\U000f0219", "cmd": "~/.local/bin/awnix-open-app https://aitherium.com/?app=darkmatters"},
-            {"id": "iris-media", "short": "Media", "label": "Iris Media Studio — Image, Video, Characters & Audio (:8786)", "glyph": "\U000f0208", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'"},
-            {"id": "aitherone", "short": "AitherOne", "label": "AitherOne — Unified Office & Creative Suite", "glyph": "\U000f01a8", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/one?embed=1&host=os'"},
+            {"id": "iris-media", "short": "Media", "label": "Iris Media Studio — Image, Video, Characters & Audio (:9446/studio)", "glyph": "\U000f0208", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/studio"},
+            {"id": "aitherone", "short": "AitherOne", "label": "AitherOne — Sovereign Office Suite (Docs, Sheets, Slides :8224)", "glyph": "\U000f01a8", "cmd": "~/.local/bin/awnix-aitherone"},
             {"id": "artcraft", "short": "ArtCraft", "label": "ArtCraft — AI Creative Studio (2D/3D)", "glyph": "\U000f0208", "cmd": "artcraft"},
             {"id": "gobbonet", "short": "GobboNet", "label": "GobboNet — World Channel & Companion Hub", "glyph": "\U000f059f", "cmd": "~/.local/bin/awnix-gobbonet"},
-            {"id": "fusion", "short": "Fusion", "label": "Fusion Center — Aither Router Tiers & Spend", "glyph": "\U000f09d1", "cmd": "~/.local/bin/awnix-open-app https://app.aitherium.com/settings/fusion"},
+            {"id": "fusion", "short": "Fusion", "label": "Fusion Center — Aither Router Tiers & Spend (:9446/fusion)", "glyph": "\U000f09d1", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/fusion"},
             {"id": "voice-studio", "short": "Voice Tun", "label": "Voice Studio — Select, Clone & Tune Voice", "glyph": "\U000f036c", "cmd": "awnix-palette --voice"},
             {"id": "stage", "short": "Stage", "label": "Stage Manager & Minimap (Super+O)", "glyph": "\U000f0379", "cmd": "awnix-stage toggle"},
             {"id": "snap-left", "short": "Snap L", "label": "Snap Active Window Left (Super+Alt+Left)", "glyph": "\U000f0374", "cmd": "awnix-stage snap left"},
@@ -148,16 +159,19 @@ QUICK_CONTROLS: List[Dict[str, str]] = [
     {"id": "ctrl-rolodex", "title": "Rolodex — Favorites & Synced App Deck", "subtitle": "Your Play, Create & Ops deck synced across Onyx Zero, Living Desktop & Android (awnix-palette --rolodex)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-palette --rolodex"},
     {"id": "ctrl-rolodex-web", "title": "Rolodex (Web Living Desktop)", "subtitle": "Open account-synced Rolodex window on https://aitherium.com/?app=rolodex", "group": "Quick Controls", "kind": "web", "cmd": "~/.local/bin/awnix-open-app https://aitherium.com/?app=rolodex"},
     {"id": "ctrl-darkmatters", "title": "Dark Matters — The Lattice Realm (3D RPG)", "subtitle": "Play Dark Matters (local :8799 on Onyx Zero or fleet 5090 host)", "group": "Quick Controls", "kind": "web", "cmd": "~/.local/bin/awnix-open-app https://aitherium.com/?app=darkmatters"},
-    {"id": "ctrl-iris-media", "title": "Iris Media Studio (Embedded Media Forge :8786)", "subtitle": "Generate, Gallery, Characters, Film & Audio — powered by Iris (:8786)", "group": "Quick Controls", "kind": "web", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'"},
-    {"id": "ctrl-fusion", "title": "Fusion Center — Aither Router Presets & Tiers", "subtitle": "Configure model tiers, routing presets & spend caps (app.aitherium.com/settings/fusion)", "group": "Quick Controls", "kind": "web", "cmd": "~/.local/bin/awnix-open-app https://app.aitherium.com/settings/fusion"},
+    {"id": "ctrl-iris-media", "title": "Iris Media Studio (Native Local :9446/studio)", "subtitle": "Generate, Gallery, Characters, Film & Audio — powered by Iris (:9446/studio)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/studio"},
+    {"id": "ctrl-fusion", "title": "Fusion Center — Aither Router Presets & Tiers (:9446/fusion)", "subtitle": "Configure model tiers, routing presets & spend caps (127.0.0.1:9446/fusion)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/fusion"},
     {"id": "ctrl-gobbonet", "title": "GobboNet — World Channel & Companion Hub", "subtitle": "Launch native GobboNet desktop hub (:4196)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-gobbonet"},
     {"id": "ctrl-saga", "title": "Saga + World Studio", "subtitle": "Worlds, Play, DarkMatter × Iris × Genie 4 (saga.aitherium.com)", "group": "Quick Controls", "kind": "web", "cmd": "~/.local/bin/awnix-open-app 'https://saga.aitherium.com/?view=creative&embed=1&host=os'"},
     {"id": "ctrl-files", "title": "AitherStrata Mesh File Manager", "subtitle": "Browse local files, AitherMesh peers & Strata cloud (Super+E)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-strata-files"},
     {"id": "ctrl-bash", "title": "Terminal (bash)", "subtitle": "Open foot terminal running bash (Super+Enter)", "group": "Quick Controls", "kind": "action", "cmd": "foot"},
     {"id": "ctrl-pwsh", "title": "Terminal (PowerShell 7 pwsh)", "subtitle": "Open foot terminal running pwsh (Super+Shift+Enter)", "group": "Quick Controls", "kind": "action", "cmd": "foot --app-id=awnix-pwsh --title=pwsh -e pwsh"},
     {"id": "ctrl-ask", "title": "Ask Aither (awsh)", "subtitle": "Interactive local agent shell (Super+A)", "group": "Quick Controls", "kind": "agent", "cmd": "foot --app-id=awnix-awsh --title=awsh -e awsh"},
-    {"id": "ctrl-aitherone", "title": "AitherOne — Unified Office & Creative Suite", "subtitle": "Docs, notebooks, knowledge, mail, CRM, slides, media & canvas (app.aitherium.com/workspace/one)", "group": "Quick Controls", "kind": "web", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/one?embed=1&host=os'"},
-    {"id": "ctrl-aitherone-free", "title": "AitherOne (Free on openAW.org)", "subtitle": "Open-access AitherOne docs, notebooks & knowledge workspace", "group": "Quick Controls", "kind": "web", "cmd": "~/.local/bin/awnix-open-app https://www.openaw.org/one"},
+    {"id": "ctrl-aitherone", "title": "AitherOne — Sovereign Office Suite (Local :8224)", "subtitle": "Microsoft Office replacement: Docs (Word), Sheets (Excel + formulas), Slides (PowerPoint), Notebooks & openAW Sync", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-aitherone"},
+    {"id": "ctrl-aitherone-sheets", "title": "AitherOne Sheets (Excel Replacement)", "subtitle": "Local-first spreadsheets with live formulas (=SUM, =AVERAGE, =IF), CSV & .xls export (:8224/#sheets)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-aitherone '#sheets'"},
+    {"id": "ctrl-aitherone-slides", "title": "AitherOne Slides (PowerPoint Replacement)", "subtitle": "Obsidian presentations with full-screen Presenter Mode & HTML/PDF export (:8224/#slides)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-aitherone '#slides'"},
+    {"id": "ctrl-aitherone-free", "title": "AitherOne (Free Cloud on openAW.org s/aitherium)", "subtitle": "Free collaborative AitherOne Docs, Sheets, Slides & Proposals synced with Lyra, Vera & Hera", "group": "Quick Controls", "kind": "web", "cmd": "~/.local/bin/awnix-open-app 'https://www.openaw.org/one?project=aitherium' aitherone-openaw"},
+    {"id": "ctrl-aitherone-blogs", "title": "Dual-Blog Studio (Engineering vs. Journal + Substack)", "subtitle": "Manage both blog tracks, RSS feeds & Substack sync on www.openaw.org/blogs", "group": "Quick Controls", "kind": "web", "cmd": "~/.local/bin/awnix-open-app 'https://www.openaw.org/blogs' aitherone-blogs"},
     {"id": "ctrl-artcraft", "title": "ArtCraft Studio (Native 2D/3D AI Canvas)", "subtitle": "Compose-first generative art, photo, video & 3D creative suite (ArtCraft v0.41.1)", "group": "Quick Controls", "kind": "action", "cmd": "artcraft"},
     {"id": "ctrl-stage", "title": "Stage Manager & Desktop Minimap (Super+O)", "subtitle": "Visual overview of all workspaces, windows, and staged shelf", "group": "Quick Controls", "kind": "action", "cmd": "awnix-stage toggle"},
     {"id": "ctrl-vision", "title": "Vision: Screen Region + Bonsai 2.5", "subtitle": "Capture screen region and inspect (Alt+Shift+V)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-vision region"},
@@ -175,7 +189,30 @@ QUICK_CONTROLS: List[Dict[str, str]] = [
     {"id": "ctrl-settings", "title": "Desktop & Appliance Settings (:9443)", "subtitle": "Scroll, Timezone, Voice, Posture, Updates & License (Super+,)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-settings"},
     {"id": "ctrl-clipboard", "title": "Clipboard History (Super+V)", "subtitle": "Browse, search, pin, and paste Wayland clipboard history", "group": "Quick Controls", "kind": "action", "cmd": "awnix-palette --clipboard"},
     {"id": "ctrl-notes", "title": "Scratchpad & Quick Notes (Super+Shift+N)", "subtitle": "Persistent local Markdown scratchpad and quick notes", "group": "Quick Controls", "kind": "action", "cmd": "awnix-palette --notes"},
-    {"id": "ctrl-lock", "title": "Lock Screen", "subtitle": "Lock the Wayland session (Super+Alt+L)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-lock"},
+    {"id": "ctrl-record-screen", "title": "Screen Recorder — Record Full Screen (Super+Shift+R)", "subtitle": "Start headless screen capture video recording to MP4 (record, video, screen capture, mp4, wf-recorder)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-record start"},
+    {"id": "ctrl-record-region", "title": "Screen Recorder — Record Region", "subtitle": "Select a screen region to record video capture to MP4 (record, region, wf-recorder)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-record start --region"},
+    {"id": "ctrl-record-stop", "title": "Screen Recorder — Stop Active Recording", "subtitle": "Stop active screen video recording and save MP4 (record, stop, wf-recorder)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-record stop"},
+    {"id": "ctrl-record-folder", "title": "Recordings Folder (~/Videos/Recordings)", "subtitle": "Open saved screen recordings folder in AitherStrata Files (record, video, mp4)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-strata-files ~/Videos/Recordings"},
+    {"id": "ctrl-power-menu", "title": "Power Menu — Sleep, Hibernate, Lock, Reboot, Shut Down (Super+Alt+P)", "subtitle": "Open Obsidian power menu for sleep, suspend, hibernate, lock, reboot, or shut down", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-power menu"},
+    {"id": "ctrl-power-settings", "title": "Power, Sleep/Hibernate Timers & Wake-on-LAN Settings", "subtitle": "Configure power button, lid close, AC/Battery sleep & lockscreen timers, hibernate & WoL", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-power settings"},
+    {"id": "ctrl-sleep", "title": "Sleep / Suspend Laptop", "subtitle": "Lock screen and suspend laptop to RAM (sleep, suspend, power)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-power sleep"},
+    {"id": "ctrl-hibernate", "title": "Hibernate Laptop (Suspend to Disk)", "subtitle": "Lock screen and hibernate laptop to disk swapfile (hibernate, sleep, power)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-power hibernate"},
+    {"id": "ctrl-wol", "title": "Wake-on-LAN — Wake Fleet Device", "subtitle": "Send Wake-on-LAN (WoL) magic packet to DESKTOP-EG38V5F, awnix0, or garg-jason", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-power settings"},
+    {"id": "ctrl-stratagem", "title": "Stratagem Caller — Arrow-Key Command HUD (Super+CapsLock)", "subtitle": "Helldivers-style arrow-key HUD for spirits, tactical & capture commands (stratagem)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-stratagem"},
+    {"id": "ctrl-dictate", "title": "Voice Dictation — Speak to Active Cursor (Super+Alt+D)", "subtitle": "Hands-free live speech-to-text typing directly into the active window (dictate, voice)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-dictate toggle"},
+    {"id": "ctrl-snapshot-save", "title": "Save Live Snapshot", "subtitle": "Capture all workspaces, windows, terminal CWDs, browser tabs & IDE state (snapshot, autosave)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-snapshot save --reason launcher --flush"},
+    {"id": "ctrl-snapshot-restore", "title": "Restore Last Snapshot", "subtitle": "Reopen saved windows, workspaces, terminal CWDs & browser session (snapshot, restore)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-snapshot restore latest"},
+    {"id": "ctrl-sleep-save", "title": "Sleep & Save", "subtitle": "Save live workspace snapshot, lock screen & put laptop to sleep (sleep, suspend, snapshot)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-power sleep"},
+    {"id": "ctrl-sidebar-mode", "title": "Sidebar: Toggle Push / Overlay", "subtitle": "Switch Aither left sidebar between Push (reserves screen space) and Overlay (floats over apps)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-shell-mode left-mode toggle"},
+    {"id": "ctrl-lock", "title": "Lock Screen", "subtitle": "Lock the Wayland session with Obsidian swaylock (Super+L)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-power lock"},
+    {"id": "ctrl-control-center", "title": "Obsidian Quick Control Center", "subtitle": "Wi-Fi, Bluetooth, PipeWire Audio, Display, Night Light, Hibernate & FIDO2 flyout (Super+Ctrl+C)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-control-center"},
+    {"id": "ctrl-theme-studio", "title": "Theme & Wallpaper Studio", "subtitle": "Switch among 12 curated Obsidian & desktop themes with live preview (Super+Ctrl+T)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-theme-studio"},
+    {"id": "ctrl-keyhud", "title": "Keybind HUD", "subtitle": "Live searchable Hyprland keybindings organized into 6 logical planes (Super+K / Super+/)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-keyhud"},
+    {"id": "ctrl-appify-gui", "title": "Install Web App (URL → Native App)", "subtitle": "Turn any URL into an isolated Wayland desktop app, Rolodex card & hotbar pin (awnix-appify --gui)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-appify --gui"},
+    {"id": "ctrl-capture", "title": "Capture HUD (Screenshot, Record, OCR, Vision, Color)", "subtitle": "Region, Window, Screen, Annotate, Record Video+Audio, OCR, Ask Aither Vision & Color Picker (Print)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-capture"},
+    {"id": "ctrl-install", "title": "Install App / Runtime (awnix-install)", "subtitle": "Non-root Flatpak, mise, uv, brew, adk pack, Web App & Podman Quadlet installer", "group": "Quick Controls", "kind": "action", "cmd": "awnix-install --gui"},
+    {"id": "ctrl-manual", "title": "Living Manual", "subtitle": "Searchable AitherOS & awnix manual synced with awm across all planes & workflows (Super+Shift+H)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-manual"},
+    {"id": "ctrl-doctor", "title": "Fix with Aither / Doctor", "subtitle": "Health diagnostics & 1-click self-healing for Hyprland, Voice, awsh, AitherMesh & Snapshots", "group": "Quick Controls", "kind": "action", "cmd": "awnix-doctor --gui"},
 ]
 
 
@@ -286,8 +323,777 @@ class RotaryMomentumPhysics:
 def parse_query(text: str) -> Tuple[str, str]:
     raw = (text or "").strip()
     if raw[:1] in PREFIXES:
-        return PREFIXES[raw[:1]], raw[1:].strip()
+        mode = PREFIXES[raw[:1]]
+        rest = raw[1:].lstrip("/") if raw[:1] == "~" else raw[1:]
+        return mode, rest.strip()
+    if raw.lower().startswith("file:"):
+        return "files", raw[5:].strip()
     return "all", raw
+
+
+_CALC_BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+
+_CALC_UNARY_OPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+_CALC_CONSTS = {
+    "pi": math.pi,
+    "e": math.e,
+    "tau": math.tau,
+}
+
+_CALC_FUNCS: Dict[str, Any] = {
+    "sqrt": math.sqrt,
+    "sin": math.sin,
+    "cos": math.cos,
+    "tan": math.tan,
+    "log": math.log,
+    "log10": math.log10,
+    "abs": abs,
+    "round": round,
+    "hex": lambda x: hex(int(x)),
+    "bin": lambda x: bin(int(x)),
+    "floor": math.floor,
+    "ceil": math.ceil,
+    "min": min,
+    "max": max,
+}
+
+_UNIT_ALIASES: Dict[str, str] = {
+    "km": "km", "kilometer": "km", "kilometers": "km", "kilometre": "km", "kilometres": "km",
+    "mi": "mi", "mile": "mi", "miles": "mi",
+    "m": "m", "meter": "m", "meters": "m", "metre": "m", "metres": "m",
+    "ft": "ft", "foot": "ft", "feet": "ft",
+    "cm": "cm", "in": "in", "inch": "in", "inches": "in",
+    "kg": "kg", "kilogram": "kg", "kilograms": "kg",
+    "lb": "lb", "lbs": "lb", "pound": "lb", "pounds": "lb",
+    "g": "g", "gram": "g", "grams": "g",
+    "oz": "oz", "ounce": "oz", "ounces": "oz",
+    "c": "c", "degc": "c", "celsius": "c",
+    "f": "f", "degf": "f", "fahrenheit": "f",
+    "k": "k", "kelvin": "k",
+    "b": "b", "byte": "b", "bytes": "b",
+    "kb": "kb", "kib": "kb",
+    "mb": "mb", "mib": "mb",
+    "gb": "gb", "gib": "gb",
+    "tb": "tb", "tib": "tb",
+    "px": "px", "rem": "rem",
+    "deg": "deg", "degree": "deg", "degrees": "deg",
+    "rad": "rad", "radian": "rad", "radians": "rad",
+}
+
+_LINEAR_UNITS: Dict[str, Tuple[str, float]] = {
+    "m": ("length", 1.0),
+    "km": ("length", 1000.0),
+    "mi": ("length", 1609.344),
+    "ft": ("length", 0.3048),
+    "cm": ("length", 0.01),
+    "in": ("length", 0.0254),
+    "kg": ("mass", 1.0),
+    "g": ("mass", 0.001),
+    "lb": ("mass", 0.45359237),
+    "oz": ("mass", 0.028349523125),
+    "b": ("data", 1.0),
+    "kb": ("data", 1024.0),
+    "mb": ("data", 1024.0 ** 2),
+    "gb": ("data", 1024.0 ** 3),
+    "tb": ("data", 1024.0 ** 4),
+    "px": ("css", 1.0),
+    "rem": ("css", 16.0),
+    "deg": ("angle", 1.0),
+    "rad": ("angle", 180.0 / math.pi),
+}
+
+_CONV_RE = re.compile(
+    r"^\s*(.+?)\s*([a-zA-Z]+)\s+(?:to|in|->|as)\s+([a-zA-Z]+)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _eval_ast_node(node: ast.AST) -> Any:
+    if isinstance(node, ast.Expression):
+        return _eval_ast_node(node.body)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return node.value
+        raise ValueError("Unsupported literal")
+    if isinstance(node, ast.Name):
+        key = node.id.lower()
+        if key in _CALC_CONSTS:
+            return _CALC_CONSTS[key]
+        raise ValueError(f"Unknown symbol: {node.id}")
+    if isinstance(node, ast.UnaryOp):
+        op_fn = _CALC_UNARY_OPS.get(type(node.op))
+        if op_fn is None:
+            raise ValueError("Unsupported unary operator")
+        val = _eval_ast_node(node.operand)
+        if not isinstance(val, (int, float)):
+            raise ValueError("Numeric operand required")
+        return op_fn(val)
+    if isinstance(node, ast.BinOp):
+        op_fn = _CALC_BIN_OPS.get(type(node.op))
+        if op_fn is None:
+            raise ValueError("Unsupported binary operator")
+        left = _eval_ast_node(node.left)
+        right = _eval_ast_node(node.right)
+        if not isinstance(left, (int, float)) or not isinstance(right, (int, float)):
+            raise ValueError("Numeric operands required")
+        if isinstance(node.op, ast.Pow) and abs(right) > 1000:
+            raise ValueError("Exponent out of range")
+        return op_fn(left, right)
+    if isinstance(node, ast.Call):
+        if not isinstance(node.func, ast.Name) or node.keywords:
+            raise ValueError("Unsupported function call")
+        fn = _CALC_FUNCS.get(node.func.id.lower())
+        if fn is None:
+            raise ValueError(f"Unsupported function: {node.func.id}")
+        args = [_eval_ast_node(a) for a in node.args]
+        return fn(*args)
+    raise ValueError(f"Disallowed expression: {type(node).__name__}")
+
+
+def _fmt_calc_num(val: Any) -> str:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, bool):
+        raise ValueError("Boolean not numeric")
+    if isinstance(val, int):
+        return str(val)
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError("Non-finite result")
+    if abs(f - round(f)) < 1e-11 and abs(f) < 1e15:
+        return str(int(round(f)))
+    return f"{f:.10g}"
+
+
+def _convert_units(val: float, src_u: str, dst_u: str) -> Tuple[float, str]:
+    s = _UNIT_ALIASES.get(src_u.lower())
+    d = _UNIT_ALIASES.get(dst_u.lower())
+    if not s or not d:
+        raise ValueError(f"Unsupported units: {src_u} -> {dst_u}")
+    if s in ("c", "f", "k") and d in ("c", "f", "k"):
+        if s == "c":
+            c = val
+        elif s == "f":
+            c = (val - 32.0) * 5.0 / 9.0
+        else:
+            c = val - 273.15
+        if d == "c":
+            out = c
+            lbl = "°C"
+        elif d == "f":
+            out = c * 9.0 / 5.0 + 32.0
+            lbl = "°F"
+        else:
+            out = c + 273.15
+            lbl = "K"
+        return out, lbl
+    ls = _LINEAR_UNITS.get(s)
+    ld = _LINEAR_UNITS.get(d)
+    if ls is None or ld is None or ls[0] != ld[0]:
+        raise ValueError(f"Incompatible units: {src_u} -> {dst_u}")
+    out = (val * ls[1]) / ld[1]
+    return out, d.upper() if d in ("kb", "mb", "gb", "tb") else d
+
+
+def eval_calc_query(expr: str) -> Dict[str, Any]:
+    """Deterministic offline AST calculator and unit converter."""
+    raw = (expr or "").strip()
+    if raw.startswith("="):
+        raw = raw[1:].strip()
+    if not raw:
+        return {"ok": False, "error": "Enter a math expression or unit conversion"}
+    m = _CONV_RE.match(raw)
+    if m:
+        num_expr, src_u, dst_u = m.group(1).strip(), m.group(2), m.group(3)
+        if src_u.lower() in _UNIT_ALIASES and dst_u.lower() in _UNIT_ALIASES:
+            try:
+                tree = ast.parse(num_expr, mode="eval")
+                base_val = float(_eval_ast_node(tree))
+                conv_val, unit_lbl = _convert_units(base_val, src_u, dst_u)
+                num_str = _fmt_calc_num(conv_val)
+                formatted = f"{num_str} {unit_lbl}"
+                return {
+                    "ok": True,
+                    "expr": raw,
+                    "value": conv_val,
+                    "formatted": formatted,
+                    "copy_value": num_str,
+                }
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+    try:
+        tree = ast.parse(raw, mode="eval")
+        res = _eval_ast_node(tree)
+        formatted = _fmt_calc_num(res)
+        return {
+            "ok": True,
+            "expr": raw,
+            "value": res,
+            "formatted": formatted,
+            "copy_value": formatted,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+EMOJI_NERD_TABLE: Tuple[Tuple[str, str, str, str], ...] = (
+    # Smileys & Expressions (40)
+    ("😀", "grinning", "smile happy face", "emoji"),
+    ("😃", "smiley", "smile happy joy", "emoji"),
+    ("😄", "smile", "happy laugh grin", "emoji"),
+    ("😁", "grin", "happy teeth smile", "emoji"),
+    ("😅", "sweat_smile", "nervous relief laugh", "emoji"),
+    ("😂", "joy", "laugh cry tears funny", "emoji"),
+    ("🤣", "rofl", "laughing rolling floor", "emoji"),
+    ("😊", "blush", "smile warm kind", "emoji"),
+    ("😇", "innocent", "angel halo", "emoji"),
+    ("🙂", "slightly_smiling", "ok mild smile", "emoji"),
+    ("😉", "wink", "flirt playful", "emoji"),
+    ("😍", "heart_eyes", "love adore", "emoji"),
+    ("🤩", "star_struck", "wow amazed excited", "emoji"),
+    ("😘", "kissing_heart", "love kiss", "emoji"),
+    ("😋", "yum", "tasty delicious", "emoji"),
+    ("😜", "stuck_out_tongue_winking", "silly wink", "emoji"),
+    ("🤔", "thinking", "hmm wonder ponder", "emoji"),
+    ("🤨", "raised_eyebrow", "skeptical sus", "emoji"),
+    ("😐", "neutral_face", "meh blank", "emoji"),
+    ("😑", "expressionless", "deadpan", "emoji"),
+    ("🙄", "roll_eyes", "eyeroll annoyed", "emoji"),
+    ("😏", "smirk", "smug sly", "emoji"),
+    ("😌", "relieved", "calm zen", "emoji"),
+    ("😴", "sleeping", "sleep zzz tired", "emoji"),
+    ("🥳", "partying", "celebrate party birthday", "emoji"),
+    ("😎", "sunglasses", "cool chill", "emoji"),
+    ("🤓", "nerd", "glasses geek smart", "emoji"),
+    ("🧐", "monocle", "inspect analyze", "emoji"),
+    ("😕", "confused", "unsure", "emoji"),
+    ("😮", "open_mouth", "surprised wow", "emoji"),
+    ("😲", "astonished", "shocked", "emoji"),
+    ("😳", "flushed", "embarrassed", "emoji"),
+    ("🥺", "pleading", "puppy eyes", "emoji"),
+    ("😭", "sob", "cry tears sad", "emoji"),
+    ("😤", "triumph", "huff frustrated", "emoji"),
+    ("😡", "rage", "angry mad", "emoji"),
+    ("🤯", "exploding_head", "mindblown wow", "emoji"),
+    ("😱", "scream", "fear shock", "emoji"),
+    ("🫡", "salute", "respect aye sir", "emoji"),
+    ("🫠", "melting", "melt awkward", "emoji"),
+    # Gestures & People (32)
+    ("👍", "thumbsup", "yes ok approve like +1", "emoji"),
+    ("👎", "thumbsdown", "no dislike -1", "emoji"),
+    ("👌", "ok_hand", "perfect nice", "emoji"),
+    ("🤌", "pinched_fingers", "chef kiss italian", "emoji"),
+    ("✌️", "victory", "peace two", "emoji"),
+    ("🤞", "crossed_fingers", "luck hope", "emoji"),
+    ("🤟", "love_you", "rock gesture", "emoji"),
+    ("🤘", "metal", "rock on", "emoji"),
+    ("👏", "clap", "applause bravo", "emoji"),
+    ("🙌", "raised_hands", "hooray celebrate", "emoji"),
+    ("🤝", "handshake", "deal agree partner", "emoji"),
+    ("🙏", "pray", "please thanks namaste", "emoji"),
+    ("💪", "muscle", "strong power flex", "emoji"),
+    ("🧠", "brain", "think ai smart mind", "emoji"),
+    ("👀", "eyes", "look watch see review", "emoji"),
+    ("👁️", "eye", "vision observe", "emoji"),
+    ("🫶", "heart_hands", "love care", "emoji"),
+    ("👋", "wave", "hello hi bye", "emoji"),
+    ("✋", "raised_hand", "stop highfive", "emoji"),
+    ("👉", "point_right", "arrow next this", "emoji"),
+    ("👈", "point_left", "back prev", "emoji"),
+    ("👆", "point_up", "above up", "emoji"),
+    ("👇", "point_down", "below down", "emoji"),
+    ("☝️", "point_up_one", "note one", "emoji"),
+    ("✍️", "writing", "note write edit", "emoji"),
+    ("🦾", "mechanical_arm", "robot cybernetic ai", "emoji"),
+    ("🤖", "robot", "bot agent ai automa", "emoji"),
+    ("👾", "alien_monster", "game retro pixel", "emoji"),
+    ("👻", "ghost", "spooky invisible", "emoji"),
+    ("🧙", "mage", "wizard magic spirit", "emoji"),
+    ("🧚", "fairy", "spirit aither pixie", "emoji"),
+    ("🦸", "superhero", "hero power", "emoji"),
+    # Hearts & Status Symbols (44)
+    ("❤️", "heart", "love red", "emoji"),
+    ("🩵", "light_blue_heart", "cyan aither love", "emoji"),
+    ("💙", "blue_heart", "blue trust", "emoji"),
+    ("💜", "purple_heart", "violet purple", "emoji"),
+    ("🖤", "black_heart", "obsidian dark", "emoji"),
+    ("🤍", "white_heart", "clean pure", "emoji"),
+    ("💚", "green_heart", "ok pass", "emoji"),
+    ("💛", "yellow_heart", "gold warm", "emoji"),
+    ("🧡", "orange_heart", "warm", "emoji"),
+    ("💔", "broken_heart", "sad fail", "emoji"),
+    ("✨", "sparkles", "magic ai shine new", "emoji"),
+    ("🔥", "fire", "hot lit flame", "emoji"),
+    ("⚡", "zap", "fast lightning power electric", "emoji"),
+    ("💥", "boom", "explosion crash", "emoji"),
+    ("💫", "dizzy", "star orbit", "emoji"),
+    ("⭐", "star", "favorite bookmark", "emoji"),
+    ("🌟", "glowing_star", "highlight feature", "emoji"),
+    ("☀️", "sun", "light day bright", "emoji"),
+    ("🌙", "crescent_moon", "night dark mode", "emoji"),
+    ("❄️", "snowflake", "cold nix freeze", "emoji"),
+    ("🌊", "wave_water", "ocean flow", "emoji"),
+    ("🌈", "rainbow", "color spectrum", "emoji"),
+    ("✅", "white_check_mark", "check pass done yes ok", "emoji"),
+    ("☑️", "ballot_box_check", "checked task", "emoji"),
+    ("✔️", "heavy_check_mark", "tick verify", "emoji"),
+    ("❌", "x", "cross fail no close error", "emoji"),
+    ("❎", "negative_squared_cross", "cancel no", "emoji"),
+    ("⚠️", "warning", "warn alert caution", "emoji"),
+    ("🚨", "rotating_light", "siren alarm urgent", "emoji"),
+    ("🛑", "stop_sign", "halt block", "emoji"),
+    ("🚫", "no_entry", "forbid ban block", "emoji"),
+    ("❓", "question", "ask help what", "emoji"),
+    ("❗", "exclamation", "important alert", "emoji"),
+    ("💡", "bulb", "idea tip insight", "emoji"),
+    ("📌", "pushpin", "pin sticky", "emoji"),
+    ("📍", "round_pushpin", "location pin", "emoji"),
+    ("🏷️", "label", "tag release", "emoji"),
+    ("🔔", "bell", "notify alert ring", "emoji"),
+    ("🔕", "no_bell", "mute silent", "emoji"),
+    ("🔒", "lock", "secure private encrypted", "emoji"),
+    ("🔓", "unlock", "open access", "emoji"),
+    ("🔑", "key", "secret token auth", "emoji"),
+    ("🛡️", "shield", "security protect guard", "emoji"),
+    ("♻️", "recycle", "refresh sync loop", "emoji"),
+    # Tech, Dev, Work & Media (62)
+    ("🚀", "rocket", "launch ship deploy fast", "emoji"),
+    ("🛸", "flying_saucer", "ufo sci-fi", "emoji"),
+    ("💻", "laptop", "computer dev code terminal", "emoji"),
+    ("🖥️", "desktop_computer", "monitor screen workstation", "emoji"),
+    ("⌨️", "keyboard", "type keys shortcut", "emoji"),
+    ("🖱️", "mouse", "click pointer", "emoji"),
+    ("📱", "phone", "mobile android", "emoji"),
+    ("🔌", "electric_plug", "plugin connect power", "emoji"),
+    ("🔋", "battery", "charge energy power", "emoji"),
+    ("📡", "satellite", "signal network mesh wifi", "emoji"),
+    ("🌐", "globe", "web internet url browser", "emoji"),
+    ("🔗", "link", "url chain anchor", "emoji"),
+    ("⚙️", "gear", "settings config cog", "emoji"),
+    ("🔧", "wrench", "fix tool repair", "emoji"),
+    ("🛠️", "hammer_wrench", "build fix doctor", "emoji"),
+    ("🧪", "test_tube", "test pytest experiment", "emoji"),
+    ("🔬", "microscope", "inspect debug trace", "emoji"),
+    ("🐛", "bug", "issue defect error", "emoji"),
+    ("🧰", "toolbox", "tools utility pack", "emoji"),
+    ("📦", "package", "box container flatpak install", "emoji"),
+    ("📁", "file_folder", "directory files", "emoji"),
+    ("📂", "open_folder", "browse files", "emoji"),
+    ("📄", "page_facing_up", "doc document file", "emoji"),
+    ("📝", "memo", "note edit write scratchpad", "emoji"),
+    ("📋", "clipboard", "paste copy list", "emoji"),
+    ("📚", "books", "manual docs library", "emoji"),
+    ("📖", "book", "read manual guide", "emoji"),
+    ("🔍", "mag", "search find grep", "emoji"),
+    ("🔎", "mag_right", "inspect search", "emoji"),
+    ("📊", "bar_chart", "stats metrics bench", "emoji"),
+    ("📈", "chart_up", "growth stonks perf", "emoji"),
+    ("📉", "chart_down", "drop latency", "emoji"),
+    ("⏱️", "stopwatch", "timer latency speed ms", "emoji"),
+    ("⏳", "hourglass", "wait loading", "emoji"),
+    ("📅", "calendar", "schedule date", "emoji"),
+    ("🗑️", "wastebasket", "delete trash remove", "emoji"),
+    ("✂️", "scissors", "cut snip capture", "emoji"),
+    ("📸", "camera_flash", "screenshot photo capture", "emoji"),
+    ("🎥", "movie_camera", "video record film", "emoji"),
+    ("🎬", "clapper", "studio media film", "emoji"),
+    ("🎨", "art", "theme color palette studio", "emoji"),
+    ("🖌️", "paintbrush", "draw annotate", "emoji"),
+    ("🎵", "musical_note", "audio sound", "emoji"),
+    ("🔊", "loud_sound", "volume audio speaker", "emoji"),
+    ("🔇", "mute", "silent audio off", "emoji"),
+    ("🎙️", "microphone", "voice dictate record", "emoji"),
+    ("🎧", "headphones", "audio listen", "emoji"),
+    ("🎮", "video_game", "play rpg darkmatters", "emoji"),
+    ("🎲", "game_die", "random d20 saga", "emoji"),
+    ("🏆", "trophy", "win award best", "emoji"),
+    ("🎯", "dart", "target focus goal", "emoji"),
+    ("💎", "gem", "obsidian crystal quality", "emoji"),
+    ("🪙", "coin", "credit spend cost", "emoji"),
+    ("☕", "coffee", "tea break caffeine", "emoji"),
+    ("🍕", "pizza", "food slice", "emoji"),
+    ("🍺", "beer", "cheers", "emoji"),
+    ("🎉", "tada", "congrats party launch", "emoji"),
+    ("🎊", "confetti_ball", "celebrate", "emoji"),
+    ("🧭", "compass", "navigate explore", "emoji"),
+    ("🗺️", "world_map", "map atlas", "emoji"),
+    ("🏠", "house", "home", "emoji"),
+    ("🏢", "office", "workspace", "emoji"),
+    # Arrows & Typography Symbols (46)
+    ("➡️", "arrow_right", "next forward", "emoji"),
+    ("⬅️", "arrow_left", "back prev", "emoji"),
+    ("⬆️", "arrow_up", "up", "emoji"),
+    ("⬇️", "arrow_down", "down", "emoji"),
+    ("↗️", "arrow_upper_right", "external open", "emoji"),
+    ("↘️", "arrow_lower_right", "corner", "emoji"),
+    ("🔄", "arrows_counterclockwise", "reload refresh sync", "emoji"),
+    ("🔁", "repeat", "loop cycle", "emoji"),
+    ("🔀", "twisted_arrows", "shuffle random", "emoji"),
+    ("▶️", "play_button", "start run", "emoji"),
+    ("⏸️", "pause_button", "pause hold", "emoji"),
+    ("⏹️", "stop_button", "stop halt", "emoji"),
+    ("⏺️", "record_button", "record", "emoji"),
+    ("⏭️", "next_track", "skip", "emoji"),
+    ("⏮️", "previous_track", "prev", "emoji"),
+    ("➕", "plus", "add new create", "emoji"),
+    ("➖", "minus", "remove subtract", "emoji"),
+    ("✖️", "multiply", "times close", "emoji"),
+    ("➗", "divide", "split", "emoji"),
+    ("♾️", "infinity", "forever loop", "emoji"),
+    ("©️", "copyright", "license", "emoji"),
+    ("™️", "tm", "trademark", "emoji"),
+    ("🔴", "red_circle", "dot error fail", "emoji"),
+    ("🟠", "orange_circle", "dot warn", "emoji"),
+    ("🟡", "yellow_circle", "dot pending", "emoji"),
+    ("🟢", "green_circle", "dot online ok active", "emoji"),
+    ("🔵", "blue_circle", "dot info", "emoji"),
+    ("🟣", "purple_circle", "dot", "emoji"),
+    ("⚫", "black_circle", "dot dark", "emoji"),
+    ("⚪", "white_circle", "dot light", "emoji"),
+    ("🟦", "blue_square", "square", "emoji"),
+    ("🟩", "green_square", "square", "emoji"),
+    ("🟨", "yellow_square", "square", "emoji"),
+    ("🟥", "red_square", "square", "emoji"),
+    ("⬛", "black_square", "square", "emoji"),
+    ("⬜", "white_square", "square", "emoji"),
+    ("◆", "diamond_filled", "obsidian shape", "emoji"),
+    ("◇", "diamond_outline", "shape", "emoji"),
+    ("◈", "diamond_dot", "aither node", "emoji"),
+    ("✦", "four_star", "ai sparkle", "emoji"),
+    ("✧", "four_star_outline", "sparkle", "emoji"),
+    ("◉", "fisheye", "target active", "emoji"),
+    ("◎", "bullseye", "ring", "emoji"),
+    ("⌘", "command_key", "cmd shortcut", "emoji"),
+    ("⌥", "option_key", "alt modifier", "emoji"),
+    ("⇧", "shift_key", "shift modifier", "emoji"),
+    # Nature & Animals (30)
+    ("🐶", "dog", "puppy pet", "emoji"),
+    ("🐱", "cat", "kitty pet", "emoji"),
+    ("🦊", "fox", "firefox sly", "emoji"),
+    ("🐻", "bear", "animal", "emoji"),
+    ("🐼", "panda", "animal", "emoji"),
+    ("🦁", "lion", "king", "emoji"),
+    ("🦉", "owl", "wise night", "emoji"),
+    ("🦅", "eagle", "bird", "emoji"),
+    ("🐧", "penguin", "linux tux", "emoji"),
+    ("🐉", "dragon", "myth", "emoji"),
+    ("🦄", "unicorn", "magic", "emoji"),
+    ("🐝", "bee", "worker", "emoji"),
+    ("🦋", "butterfly", "transform", "emoji"),
+    ("🐙", "octopus", "github tentacles", "emoji"),
+    ("🦀", "crab", "rust ferris", "emoji"),
+    ("🐍", "snake", "python", "emoji"),
+    ("🐳", "whale", "docker container", "emoji"),
+    ("🌱", "seedling", "grow start new", "emoji"),
+    ("🌲", "evergreen_tree", "everforest nature", "emoji"),
+    ("🌿", "herb", "leaf", "emoji"),
+    ("🍀", "four_leaf_clover", "luck", "emoji"),
+    ("🌸", "cherry_blossom", "sakura flower", "emoji"),
+    ("🌹", "rose", "flower", "emoji"),
+    ("🌵", "cactus", "desert", "emoji"),
+    ("⛰️", "mountain", "peak", "emoji"),
+    ("🌋", "volcano", "lava", "emoji"),
+    ("🌍", "earth_africa", "world global", "emoji"),
+    ("🌎", "earth_americas", "world global", "emoji"),
+    ("🌏", "earth_asia", "world global", "emoji"),
+    ("🪐", "ringed_planet", "saturn space", "emoji"),
+    # Nerd Font Glyphs (104)
+    ("\uf120", "nf-fa-terminal", "nerd terminal shell bash console", "nerd"),
+    ("\uf489", "nf-oct-terminal", "nerd terminal prompt", "nerd"),
+    ("\ue795", "nf-dev-terminal", "nerd terminal cli", "nerd"),
+    ("\uf121", "nf-fa-code", "nerd code brackets", "nerd"),
+    ("\ue7a2", "nf-dev-git", "nerd git vcs", "nerd"),
+    ("\ue725", "nf-dev-git_branch", "nerd git branch", "nerd"),
+    ("\ue726", "nf-dev-git_merge", "nerd git merge", "nerd"),
+    ("\ue727", "nf-dev-git_compare", "nerd git diff", "nerd"),
+    ("\ue729", "nf-dev-git_commit", "nerd git commit", "nerd"),
+    ("\uf408", "nf-oct-mark_github", "nerd github repo", "nerd"),
+    ("\uf09b", "nf-fa-github", "nerd github", "nerd"),
+    ("\ue73c", "nf-dev-python", "nerd python py", "nerd"),
+    ("\ue7a8", "nf-dev-rust", "nerd rust cargo", "nerd"),
+    ("\ue626", "nf-seti-go", "nerd golang go", "nerd"),
+    ("\ue718", "nf-dev-nodejs", "nerd node javascript", "nerd"),
+    ("\ue781", "nf-dev-javascript", "nerd js", "nerd"),
+    ("\ue628", "nf-seti-typescript", "nerd ts typescript", "nerd"),
+    ("\ue739", "nf-dev-ruby", "nerd ruby", "nerd"),
+    ("\ue7b0", "nf-dev-docker", "nerd docker podman container", "nerd"),
+    ("\uf308", "nf-linux-docker", "nerd docker container", "nerd"),
+    ("\uf312", "nf-linux-tux", "nerd linux kernel os", "nerd"),
+    ("\uf30a", "nf-linux-fedora", "nerd fedora awnix linux", "nerd"),
+    ("\uf303", "nf-linux-archlinux", "nerd arch linux", "nerd"),
+    ("\uf31b", "nf-linux-ubuntu", "nerd ubuntu linux", "nerd"),
+    ("\uf179", "nf-fa-apple", "nerd macos apple", "nerd"),
+    ("\uf17a", "nf-fa-windows", "nerd windows", "nerd"),
+    ("\ue62b", "nf-custom-vim", "nerd vim neovim nvim", "nerd"),
+    ("\ue7c5", "nf-dev-vim", "nerd vim editor", "nerd"),
+    ("\uf07b", "nf-fa-folder", "nerd folder dir", "nerd"),
+    ("\uf07c", "nf-fa-folder_open", "nerd folder open", "nerd"),
+    ("\uf15b", "nf-fa-file", "nerd file document", "nerd"),
+    ("\uf15c", "nf-fa-file_text", "nerd file text", "nerd"),
+    ("\uf013", "nf-fa-cog", "nerd settings gear", "nerd"),
+    ("\uf085", "nf-fa-cogs", "nerd settings gears", "nerd"),
+    ("\uf002", "nf-fa-search", "nerd search find", "nerd"),
+    ("\uf023", "nf-fa-lock", "nerd lock secure", "nerd"),
+    ("\uf09c", "nf-fa-unlock", "nerd unlock", "nerd"),
+    ("\uf084", "nf-fa-key", "nerd key token", "nerd"),
+    ("\uf1eb", "nf-fa-wifi", "nerd wifi wireless network", "nerd"),
+    ("\uf293", "nf-fa-bluetooth", "nerd bluetooth bt", "nerd"),
+    ("\uf294", "nf-fa-bluetooth_b", "nerd bluetooth", "nerd"),
+    ("\uf028", "nf-fa-volume_up", "nerd audio volume speaker", "nerd"),
+    ("\uf026", "nf-fa-volume_off", "nerd audio mute", "nerd"),
+    ("\uf130", "nf-fa-microphone", "nerd mic voice", "nerd"),
+    ("\uf131", "nf-fa-microphone_slash", "nerd mic mute", "nerd"),
+    ("\uf240", "nf-fa-battery_full", "nerd battery full", "nerd"),
+    ("\uf242", "nf-fa-battery_half", "nerd battery half", "nerd"),
+    ("\uf0e7", "nf-fa-bolt", "nerd lightning fast power", "nerd"),
+    ("\uf135", "nf-fa-rocket", "nerd rocket launch", "nerd"),
+    ("\uf188", "nf-fa-bug", "nerd bug debug", "nerd"),
+    ("\uf00c", "nf-fa-check", "nerd check pass", "nerd"),
+    ("\uf00d", "nf-fa-times", "nerd close cross fail", "nerd"),
+    ("\uf071", "nf-fa-exclamation_triangle", "nerd warning alert", "nerd"),
+    ("\uf05a", "nf-fa-info_circle", "nerd info help", "nerd"),
+    ("\uf059", "nf-fa-question_circle", "nerd question help", "nerd"),
+    ("\uf0f3", "nf-fa-bell", "nerd notify alert", "nerd"),
+    ("\uf017", "nf-fa-clock_o", "nerd clock time", "nerd"),
+    ("\uf073", "nf-fa-calendar", "nerd calendar date", "nerd"),
+    ("\uf1c0", "nf-fa-database", "nerd db sqlite postgres", "nerd"),
+    ("\uf233", "nf-fa-server", "nerd server host node", "nerd"),
+    ("\uf0c2", "nf-fa-cloud", "nerd cloud strata", "nerd"),
+    ("\uf019", "nf-fa-download", "nerd download install", "nerd"),
+    ("\uf093", "nf-fa-upload", "nerd upload push", "nerd"),
+    ("\uf021", "nf-fa-refresh", "nerd reload sync", "nerd"),
+    ("\uf0ea", "nf-fa-clipboard", "nerd clipboard paste", "nerd"),
+    ("\uf0c5", "nf-fa-copy", "nerd copy duplicate", "nerd"),
+    ("\uf0c4", "nf-fa-scissors", "nerd cut snip", "nerd"),
+    ("\uf03e", "nf-fa-image", "nerd image picture", "nerd"),
+    ("\uf030", "nf-fa-camera", "nerd camera screenshot", "nerd"),
+    ("\uf03d", "nf-fa-video_camera", "nerd video record", "nerd"),
+    ("\uf005", "nf-fa-star", "nerd star favorite", "nerd"),
+    ("\uf004", "nf-fa-heart", "nerd heart love", "nerd"),
+    ("\uf08d", "nf-fa-thumb_tack", "nerd pin", "nerd"),
+    ("\uf011", "nf-fa-power_off", "nerd power shutdown", "nerd"),
+    ("\uf186", "nf-fa-moon_o", "nerd sleep dark night", "nerd"),
+    ("\uf185", "nf-fa-sun_o", "nerd brightness light day", "nerd"),
+    ("\uf108", "nf-fa-desktop", "nerd display monitor screen", "nerd"),
+    ("\uf109", "nf-fa-laptop", "nerd laptop onyx", "nerd"),
+    ("\uf11c", "nf-fa-keyboard_o", "nerd keyboard keybind", "nerd"),
+    ("\uf040", "nf-fa-pencil", "nerd edit draw annotate", "nerd"),
+    ("\uf1fc", "nf-fa-paint_brush", "nerd theme style brush", "nerd"),
+    ("\uf02d", "nf-fa-book", "nerd manual docs guide", "nerd"),
+    ("\uf126", "nf-fa-code_fork", "nerd fork branch", "nerd"),
+    ("\uf0e8", "nf-fa-sitemap", "nerd mesh topology graph", "nerd"),
+    ("\uf0a0", "nf-fa-hdd_o", "nerd disk storage", "nerd"),
+    ("\uf2db", "nf-fa-microchip", "nerd cpu gpu chip", "nerd"),
+    ("\uf1fe", "nf-fa-area_chart", "nerd chart perf metrics", "nerd"),
+    ("\uf06e", "nf-fa-eye", "nerd vision watch preview", "nerd"),
+    ("\uf070", "nf-fa-eye_slash", "nerd hide invisible", "nerd"),
+    ("\uf0c1", "nf-fa-link", "nerd link url", "nerd"),
+    ("\uf12d", "nf-fa-eraser", "nerd clear erase", "nerd"),
+    ("\uf1f8", "nf-fa-trash", "nerd delete trash", "nerd"),
+    ("\uf0ad", "nf-fa-wrench", "nerd doctor fix repair", "nerd"),
+    ("\U000f024b", "nf-md-folder", "nerd material folder strata", "nerd"),
+    ("\U000f018d", "nf-md-console", "nerd material console bash", "nerd"),
+    ("\U000f0a0a", "nf-md-powershell", "nerd material pwsh", "nerd"),
+    ("\U000f0b79", "nf-md-robot", "nerd material ai spirit", "nerd"),
+    ("\U000f059f", "nf-md-web", "nerd material browser web", "nerd"),
+    ("\U000f014c", "nf-md-clipboard", "nerd material clipboard", "nerd"),
+    ("\U000f03eb", "nf-md-note", "nerd material notes", "nerd"),
+    ("\U000f0493", "nf-md-cog", "nerd material settings", "nerd"),
+    ("\U000f033e", "nf-md-lock", "nerd material lock", "nerd"),
+    ("\U000f0208", "nf-md-eye", "nerd material vision", "nerd"),
+    ("\U000f036c", "nf-md-microphone", "nerd material voice", "nerd"),
+    ("\U000f0379", "nf-md-monitor", "nerd material display", "nerd"),
+)
+
+
+def search_emoji_picker(query: str, limit: int = 40) -> List[Dict[str, str]]:
+    """Fuzzy filter EMOJI_NERD_TABLE for `:` emoji and Nerd Font glyph picker."""
+    q = (query or "").strip()
+    if q.startswith(":"):
+        q = q[1:].strip()
+    cap = max(1, int(limit))
+    if not q:
+        rows = EMOJI_NERD_TABLE[:cap]
+        return [
+            {
+                "id": f"emoji:{i}:{name}",
+                "glyph": glyph,
+                "title": f"{glyph}  {name}",
+                "subtitle": kw,
+                "badge": "NERD" if kind == "nerd" else "EMOJI",
+                "kind": "emoji",
+                "group": "Emoji & Icons",
+            }
+            for i, (glyph, name, kw, kind) in enumerate(rows)
+        ]
+    scored: List[Tuple[int, int, Dict[str, str]]] = []
+    ql = q.lower()
+    for i, (glyph, name, kw, kind) in enumerate(EMOJI_NERD_TABLE):
+        sc = fuzzy_score(ql, name, f"{kw} {kind}")
+        if sc <= 0:
+            continue
+        scored.append((
+            -sc,
+            i,
+            {
+                "id": f"emoji:{i}:{name}",
+                "glyph": glyph,
+                "title": f"{glyph}  {name}",
+                "subtitle": kw,
+                "badge": "NERD" if kind == "nerd" else "EMOJI",
+                "kind": "emoji",
+                "group": "Emoji & Icons",
+            },
+        ))
+    scored.sort(key=lambda t: (t[0], t[1]))
+    return [t[2] for t in scored[:cap]]
+
+
+_FILE_SKIP_DIRS = frozenset({
+    ".git",
+    "node_modules",
+    ".cache",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".cargo",
+    ".rustup",
+})
+
+
+def _format_file_item(p: Path, search_root: Path) -> Dict[str, str]:
+    try:
+        rel = p.relative_to(search_root)
+        disp = f"~/{rel}" if search_root == Path.home() else str(p)
+    except ValueError:
+        disp = str(p)
+    is_dir = p.is_dir()
+    return {
+        "id": f"file:{p}",
+        "title": p.name or str(p),
+        "subtitle": disp,
+        "badge": "DIR" if is_dir else "FILE",
+        "group": "Files",
+        "kind": "file",
+        "dispatch": "exec",
+        "cmd": f"xdg-open {shlex.quote(str(p))}",
+        "path": str(p),
+    }
+
+
+def search_files(
+    query: str,
+    *,
+    root: Optional[Path] = None,
+    max_depth: int = 5,
+    limit: int = 40,
+    timeout_s: float = 0.12,
+    cancel_event: Optional[threading.Event] = None,
+) -> List[Dict[str, str]]:
+    """Fast bounded file search under ~ using `fd` if present, else `os.scandir`."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    search_root = (root or Path.home()).expanduser()
+    if not search_root.is_dir():
+        return []
+    cap = max(1, min(40, int(limit)))
+    depth = max(1, int(max_depth))
+
+    fd_bin = shutil.which("fd") or shutil.which("fdfind")
+    if fd_bin:
+        cmd = [
+            fd_bin,
+            "--hidden",
+            "--max-depth",
+            str(depth),
+            "--max-results",
+            str(cap),
+            "--exclude",
+            ".git",
+            "--exclude",
+            "node_modules",
+            "--exclude",
+            ".cache",
+            "--exclude",
+            "__pycache__",
+            "--",
+            q,
+            str(search_root),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=max(0.05, float(timeout_s)),
+                check=False,
+            )
+            if cancel_event is not None and cancel_event.is_set():
+                return []
+            if proc.returncode == 0 or proc.stdout.strip():
+                hits: List[Dict[str, str]] = []
+                for ln in proc.stdout.splitlines():
+                    s = ln.strip()
+                    if not s:
+                        continue
+                    hits.append(_format_file_item(Path(s), search_root))
+                    if len(hits) >= cap:
+                        break
+                return hits
+        except Exception:
+            pass
+
+    deadline = time.monotonic() + max(0.05, float(timeout_s))
+    ql = q.lower()
+    scored: List[Tuple[int, str, Dict[str, str]]] = []
+    stack: List[Tuple[Path, int]] = [(search_root, 0)]
+    while stack:
+        if cancel_event is not None and cancel_event.is_set():
+            return []
+        if time.monotonic() >= deadline or len(scored) >= cap * 3:
+            break
+        cur, d = stack.pop()
+        if d >= depth:
+            continue
+        try:
+            with os.scandir(cur) as it:
+                for ent in it:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return []
+                    if time.monotonic() >= deadline:
+                        break
+                    name = ent.name
+                    if name in _FILE_SKIP_DIRS:
+                        continue
+                    ep = Path(ent.path)
+                    try:
+                        is_d = ent.is_dir(follow_symlinks=False)
+                    except OSError:
+                        is_d = False
+                    sc = fuzzy_score(ql, name, str(ep))
+                    if sc > 0:
+                        scored.append((-sc, name.lower(), _format_file_item(ep, search_root)))
+                    if is_d and d + 1 < depth and not name.startswith("."):
+                        stack.append((ep, d + 1))
+        except OSError:
+            continue
+    scored.sort(key=lambda t: (t[0], t[1]))
+    return [t[2] for t in scored[:cap]]
 
 
 def fuzzy_score(term: str, title: str, subtitle: str = "") -> int:
@@ -445,30 +1251,100 @@ def load_desktop_apps(app_dirs: Optional[Sequence[Path]] = None) -> List[Dict[st
     return apps
 
 
-ROLODEX_SCHEMA_VERSION = 2
+ROLODEX_SCHEMA_VERSION = 16
 ROLODEX_DECKS = ("Play", "Create", "Ops", "Custom")
+
+_PLATFORM_TENANTS = frozenset({"", "platform", "aither", "aitheros", "aitherium", "tnt_aitherium", "default", "local"})
+_PLATFORM_BRANDS = frozenset({"", "aither", "aitheros", "aitherium"})
+_CUSTOMER_HIDDEN_IDS = frozenset({
+    "darkmatters",
+    "ctrl-darkmatters",
+    "saga-studio",
+    "ctrl-saga",
+    "world-studio-web",
+    "saga",
+})
+
+
+def is_customer_tenant(home: Optional[Path] = None) -> bool:
+    """True when this host is configured for a non-platform customer tenant (e.g. tnt_garg / GargBot)."""
+    h = home or Path.home()
+    for rel, brand_keys, tenant_keys in (
+        (".config/awnix/desktop.json", ("brand",), ("tenant", "tenant_id")),
+        (".aither/desk-tenant.json", ("name", "brand"), ("tenant_id", "tenant")),
+        (".aither/workspace.json", ("brand", "name"), ("tenant_id", "tenant")),
+    ):
+        p = h / rel
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                continue
+            if str(data.get("theme") or "").strip().lower() == "gargbot":
+                return True
+            for tk in tenant_keys:
+                tv = str(data.get(tk) or "").strip().lower()
+                if tv and tv not in _PLATFORM_TENANTS:
+                    return True
+            for bk in brand_keys:
+                bv = str(data.get(bk) or "").strip().lower()
+                if bv and bv not in _PLATFORM_BRANDS:
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+def is_internal_game_item(item: Dict[str, Any]) -> bool:
+    """True for Aitherium-internal RPG/game launchers (Dark Matters, Saga, World Studio)."""
+    if not isinstance(item, dict):
+        return False
+    rid = str(item.get("id") or "").strip().lower()
+    target = str(item.get("target") or "").strip().lower()
+    title = str(item.get("title") or item.get("label") or item.get("short") or "").strip().lower()
+    cmd = str(item.get("cmd") or "").strip().lower()
+    if rid in _CUSTOMER_HIDDEN_IDS or target in _CUSTOMER_HIDDEN_IDS:
+        return True
+    if "darkmatter" in title or "dark matters" in title or "darkmatters" in cmd or "dark-matters" in cmd:
+        return True
+    if "saga.aitherium.com" in cmd or title == "saga" or title.startswith("saga +"):
+        return True
+    return False
 
 DEFAULT_AWNIX_ROLODEX: List[Dict[str, Any]] = [
     {"id": "darkmatters", "title": "Dark Matters", "subtitle": "The Lattice Realm — private RPG & 3D world (local :8799 or fleet)", "kind": "app", "target": "darkmatters", "deck": "Play", "favorite": True, "openMode": "window", "adminOnly": True, "order": 0},
     {"id": "gobbonet", "title": "GobboNet", "subtitle": "World channel, companion hub & Elysium (:4196)", "kind": "app", "target": "gobbonet", "deck": "Play", "favorite": True, "openMode": "window", "order": 1},
     {"id": "saga-studio", "title": "Saga + World Studio", "subtitle": "Worlds, Play, DarkMatter × Iris × Genie 4", "kind": "app", "target": "saga", "deck": "Play", "favorite": True, "openMode": "window", "order": 2},
     {"id": "hearth", "title": "Hearth 3D", "subtitle": "Home agent, spatial twin, Wi-Fi/IoT & decision cards", "kind": "app", "target": "hearth", "deck": "Play", "favorite": True, "openMode": "window", "order": 3},
-    {"id": "mediaforge", "title": "Iris Media Studio", "subtitle": "Generate, Gallery, Characters, Film & Audio — embedded Iris :8786", "kind": "app", "target": "mediaforge", "deck": "Create", "favorite": True, "openMode": "window", "adminOnly": True, "order": 4},
-    {"id": "iris-media-web", "title": "Media Studio", "subtitle": "Iris / Eusyra Media Studio & local checkpoints/LoRAs", "kind": "url", "target": "https://app.aitherium.com/studio?mode=media&embed=1&host=os", "deck": "Create", "favorite": True, "openMode": "window", "adminOnly": True, "order": 5},
-    {"id": "aitherone", "title": "AitherOne", "subtitle": "Unified docs, notebooks, knowledge, mail, CRM, slides & canvas", "kind": "app", "target": "aitherone", "deck": "Create", "favorite": True, "openMode": "window", "order": 6},
-    {"id": "artcraft", "title": "ArtCraft Studio", "subtitle": "Native 2D/3D AI creative studio on Onyx Zero", "kind": "app", "target": "artcraft", "deck": "Create", "favorite": True, "openMode": "window", "order": 7},
-    {"id": "eusyra-local", "title": "Eusyra Studio", "subtitle": "Eusyra director & timeline studio", "kind": "url", "target": "https://app.aitherium.com/studio?mode=media&embed=1&host=os", "deck": "Create", "favorite": True, "openMode": "window", "order": 8},
-    {"id": "world-studio-web", "title": "World Studio", "subtitle": "Compile Saga bibles -> 3D + Genie 4 live worlds", "kind": "app", "target": "studio", "deck": "Create", "favorite": True, "openMode": "window", "order": 9},
-    {"id": "ide-copilot", "title": "Copilot IDE (Antigravity / Forge)", "subtitle": "Code, Terminal, Git, Models & Research on your device", "kind": "app", "target": "ide", "deck": "Ops", "favorite": True, "openMode": "window", "order": 10},
-    {"id": "aeon-shell", "title": "AEON · AWSH", "subtitle": "Chat, Messenger, Company Room & Shell workbench", "kind": "app", "target": "terminal", "deck": "Ops", "favorite": True, "openMode": "window", "order": 11},
-    {"id": "fusion-center", "title": "Fusion Center", "subtitle": "Aither Router presets, model tiers & spend policies", "kind": "url", "target": "https://app.aitherium.com/settings/fusion", "deck": "Ops", "favorite": True, "openMode": "window", "adminOnly": True, "order": 12},
-    {"id": "swarm-board", "title": "Swarm Board", "subtitle": "Live multi-agent runs and coordination", "kind": "app", "target": "swarm", "deck": "Ops", "favorite": True, "openMode": "window", "order": 13},
-    {"id": "command-center", "title": "Aither Command Center", "subtitle": "Native Onyx Zero voice council & mission control", "kind": "app", "target": "mission-control", "deck": "Ops", "favorite": True, "openMode": "window", "order": 14},
-    {"id": "strata-files", "title": "AitherStrata Mesh Files", "subtitle": "Local, AitherMesh & Strata cloud file manager", "kind": "app", "target": "strata", "deck": "Ops", "favorite": False, "openMode": "window", "order": 15},
-    {"id": "ops-board", "title": "Fleet Ops & GPUs", "subtitle": "AitherZeal-35B, ComfyUI GPU leases & service health", "kind": "url", "target": "https://app.aitherium.com/workspace/ops", "deck": "Ops", "favorite": False, "openMode": "window", "adminOnly": True, "order": 16},
-    {"id": "brain", "title": "Brain & 6-Pillars", "subtitle": "Cognitive spine, Flame Graph & local inference ladder (:9446)", "kind": "app", "target": "brain", "deck": "Ops", "favorite": False, "openMode": "window", "order": 17},
-    {"id": "openaw", "title": "openAW.org", "subtitle": "Open agentic collaboration & public/private projects", "kind": "url", "target": "https://www.openaw.org/", "deck": "Ops", "favorite": False, "openMode": "window", "order": 18},
-    {"id": "demos-hall", "title": "Demos Hall", "subtitle": "Living OS public demos & local AI", "kind": "url", "target": "https://demo.aitherium.com/", "deck": "Play", "favorite": False, "openMode": "window", "order": 19},
+    {"id": "mediaforge", "title": "Iris & Eusyra Studio", "subtitle": "ComfyUI, Nano Banana 3, Sana 1.6B, Video Workflows & Agents of Aitherium (:9446/studio)", "kind": "app", "target": "mediaforge", "deck": "Create", "favorite": True, "openMode": "window", "adminOnly": True, "order": 4},
+    {"id": "iris-media-web", "title": "Media Studio", "subtitle": "Native Local Iris / Eusyra Studio & Gallery (:9446/studio)", "kind": "app", "target": "media-studio", "deck": "Create", "favorite": True, "openMode": "window", "adminOnly": True, "order": 5},
+    {"id": "aitherone", "title": "AitherOne Office", "subtitle": "Local-first Docs (Word), Sheets (Excel), Slides (PowerPoint), Notebooks & openAW Sync (:8224)", "kind": "app", "target": "aitherone", "deck": "Create", "favorite": True, "openMode": "window", "order": 6},
+    {"id": "nexus", "title": "AitherNexus", "subtitle": "Live Tiered Memory (L1-L4), Semantic Search & Company Brain (:8225)", "kind": "app", "target": "nexus", "deck": "Create", "favorite": True, "openMode": "window", "order": 7},
+    {"id": "aitherone-publish", "title": "Publish & Schedule", "subtitle": "Native AitherOne Social Queue (LinkedIn/X/Discord), Blog CMS & Lyra/Vera/Hera (:8224)", "kind": "app", "target": "aitherone-publish", "deck": "Create", "favorite": True, "openMode": "window", "order": 7},
+    {"id": "agent-notebooks", "title": "Agent Notebooks", "subtitle": "Live Genesis Plans, Research Briefs, Replay & Export (:8224)", "kind": "app", "target": "agent-notebooks", "deck": "Create", "favorite": True, "openMode": "window", "order": 8},
+    {"id": "artcraft", "title": "ArtCraft Studio", "subtitle": "Native 2D/3D AI creative studio on Onyx Zero", "kind": "app", "target": "artcraft", "deck": "Create", "favorite": True, "openMode": "window", "order": 8},
+    {"id": "eusyra-local", "title": "Eusyra Studio", "subtitle": "Native Eusyra director & timeline studio (:9446/studio)", "kind": "app", "target": "eusyra", "deck": "Create", "favorite": True, "openMode": "window", "order": 9},
+    {"id": "world-studio-web", "title": "World Studio", "subtitle": "Compile Saga bibles -> 3D + Genie 4 live worlds (:9446/studio)", "kind": "app", "target": "studio", "deck": "Create", "favorite": True, "openMode": "window", "order": 10},
+    {"id": "ide-copilot", "title": "Copilot IDE (Antigravity / Forge)", "subtitle": "Code, Terminal, Git, Models & Research on your device", "kind": "app", "target": "ide", "deck": "Ops", "favorite": True, "openMode": "window", "order": 11},
+    {"id": "aeon-shell", "title": "AEON · AWSH", "subtitle": "Chat, Messenger, Company Room & Shell workbench", "kind": "app", "target": "terminal", "deck": "Ops", "favorite": True, "openMode": "window", "order": 12},
+    {"id": "fusion-center", "title": "Fusion Center", "subtitle": "Native Local MicroScheduler, Model Tiers & Routing Policy (:9446/fusion)", "kind": "app", "target": "fusion-center", "deck": "Ops", "favorite": True, "openMode": "window", "adminOnly": True, "order": 13},
+    {"id": "swarm-board", "title": "Swarm Board", "subtitle": "Native Multi-agent Swarms & Local awsh Sessions (:9446/swarm)", "kind": "app", "target": "swarm", "deck": "Ops", "favorite": True, "openMode": "window", "order": 14},
+    {"id": "command-center", "title": "Aither Command Center", "subtitle": "Native Onyx Zero voice council & mission control (:9446)", "kind": "app", "target": "mission-control", "deck": "Ops", "favorite": True, "openMode": "window", "order": 15},
+    {"id": "strata-files", "title": "AitherStrata Mesh Files", "subtitle": "Local, AitherMesh & Strata cloud file manager (:9445)", "kind": "app", "target": "strata", "deck": "Ops", "favorite": False, "openMode": "window", "order": 16},
+    {"id": "ops-board", "title": "Fleet Ops & GPUs", "subtitle": "Native Fleet Ops, Local Daemons & Live Decisions (:9446/ops)", "kind": "app", "target": "ops-board", "deck": "Ops", "favorite": False, "openMode": "window", "adminOnly": True, "order": 17},
+    {"id": "decisions", "title": "Decisions", "subtitle": "Native Decision Cards Queue & Local Triage (:9446/decisions)", "kind": "app", "target": "decisions", "deck": "Ops", "favorite": True, "openMode": "window", "order": 18},
+    {"id": "lyrawiki", "title": "LyraWiki", "subtitle": "Native Compounding Knowledge Base, Grounded Q&A & Doc Promotion (:8224)", "kind": "app", "target": "lyrawiki", "deck": "Ops", "favorite": True, "openMode": "window", "order": 19},
+    {"id": "brain", "title": "Brain & 6-Pillars", "subtitle": "Cognitive spine, Flame Graph & local inference ladder (:9446)", "kind": "app", "target": "brain", "deck": "Ops", "favorite": False, "openMode": "window", "order": 20},
+    {"id": "openaw", "title": "openAW.org", "subtitle": "Open agentic collaboration & public/private projects", "kind": "url", "target": "https://www.openaw.org/", "deck": "Ops", "favorite": False, "openMode": "window", "order": 21},
+    {"id": "demos-hall", "title": "Demos Hall", "subtitle": "Living OS public demos & local AI", "kind": "url", "target": "https://demo.aitherium.com/", "deck": "Play", "favorite": False, "openMode": "window", "order": 22},
+    {"id": "share-vault", "title": "Share Vault", "subtitle": "Secured Shareable Artifacts, Signed Links & Email + NDA Gate (:9446/share)", "kind": "app", "target": "share-vault", "deck": "Ops", "favorite": True, "openMode": "window", "order": 23},
+    {"id": "openaw-workspaces", "title": "openAW Workspaces", "subtitle": "Sovereign Team Workspaces, Private Projects, Tasks, Docs & Onboarding", "kind": "url", "target": "https://www.openaw.org/", "deck": "Ops", "favorite": True, "openMode": "window", "order": 24},
+    {"id": "proton-mail", "title": "Proton Mail", "subtitle": "Official Encrypted Email & Calendar (1st Official 3rd-Party App)", "kind": "app", "target": "proton-mail", "deck": "Ops", "favorite": True, "openMode": "window", "order": 25},
+    {"id": "aither-tui", "title": "Aither TUI", "subtitle": "AitherOS & Wesyn Interactive Agent TUI (awsh v2 + Fusion + Tool Packs)", "kind": "app", "target": "aither-tui", "deck": "Ops", "favorite": True, "openMode": "window", "order": 26},
+    {"id": "obsidian-company-brain", "title": "Obsidian Company Brain", "subtitle": "Interactive Knowledge Graph Vault (People · Projects · Certs · Packs)", "kind": "app", "target": "obsidian", "deck": "Ops", "favorite": True, "openMode": "window", "order": 27},
+    {"id": "uprizeos", "title": "UprizeOS (New UI)", "subtitle": "Switchable UprizeOS Desktop Shell — Activity Radial, BeadSpace & ShadowBroker Globe", "kind": "url", "target": "https://uprize.aitherium.com/", "deck": "Ops", "favorite": True, "openMode": "window", "order": 28},
+    {"id": "gargtracker", "title": "GargTracker & Resume Forge", "subtitle": "Employee Certs, TC, 3-Source Epoch Rebuild & SF330 DOCX/PDF Resumes (:8792)", "kind": "url", "target": "http://127.0.0.1:8792/", "deck": "Ops", "favorite": True, "openMode": "window", "order": 28},
 ]
 
 
@@ -490,38 +1366,80 @@ def rolodex_cmd_for_item(item: Dict[str, Any]) -> str:
     target = str(item.get("target") or "").strip()
     if kind == "url":
         if target.startswith("/"):
-            target = f"https://app.aitherium.com{target}"
+            target = f"http://127.0.0.1:9446{target}"
         return _open_web_cmd(target)
     t = target.lower()
     _bin = Path.home() / ".local/bin"
+    _has_mc = (
+        (_bin / "awnix-mission-control-server").exists()
+        or (_bin / "awnix-mission-control").exists()
+        or bool(shutil.which("awnix-mission-control-server"))
+    )
+    _has_a1 = (_bin / "awnix-aitherone").exists() or bool(shutil.which("awnix-aitherone"))
+    _has_nx = (_bin / "awnix-nexus").exists() or bool(shutil.which("awnix-nexus"))
+    _has_st = (_bin / "awnix-strata-files").exists() or bool(shutil.which("awnix-strata-files"))
     app_map = {
         "darkmatters": _open_web_cmd("https://aitherium.com/?app=darkmatters"),
         "gobbonet": str(_bin / "awnix-gobbonet") if (_bin / "awnix-gobbonet").exists() else _open_web_cmd("https://aitherium.com/?app=gobbonet"),
         "elysium": str(_bin / "awnix-gobbonet") if (_bin / "awnix-gobbonet").exists() else _open_web_cmd("https://aitherium.com/?app=elysium"),
         "saga": _open_web_cmd("https://saga.aitherium.com/?view=creative&embed=1&host=os"),
         "hearth": _open_web_cmd("https://aitherium.com/?app=hearth"),
-        "mediaforge": _open_web_cmd("https://app.aitherium.com/studio?mode=media&embed=1&host=os"),
-        "aitherone": _open_web_cmd("https://app.aitherium.com/workspace/one?embed=1&host=os"),
+        "mediaforge": _open_web_cmd("http://127.0.0.1:9446/studio"),
+        "media-studio": _open_web_cmd("http://127.0.0.1:9446/studio"),
+        "eusyra": _open_web_cmd("http://127.0.0.1:9446/studio"),
+        "aitherone": str(_bin / "awnix-aitherone") if _has_a1 else _open_web_cmd("http://127.0.0.1:8224/"),
+        "nexus": str(_bin / "awnix-nexus") if _has_nx else _open_web_cmd("http://127.0.0.1:8225/"),
+        "aitherone-publish": f'{shlex.quote(str(_bin / "awnix-aitherone"))} "#publish"' if _has_a1 else _open_web_cmd("http://127.0.0.1:8224/#publish"),
+        "agent-notebooks": f'{shlex.quote(str(_bin / "awnix-aitherone"))} "#agent-notebooks"' if _has_a1 else _open_web_cmd("http://127.0.0.1:8224/#agent-notebooks"),
+        "lyrawiki": f'{shlex.quote(str(_bin / "awnix-aitherone"))} "#lyrawiki"' if _has_a1 else _open_web_cmd("http://127.0.0.1:8224/#lyrawiki"),
         "artcraft": "artcraft",
-        "studio": _open_web_cmd("https://app.aitherium.com/studio?mode=world&embed=1&host=os"),
-        "image-studio": _open_web_cmd("https://aitherium.com/?app=image-studio"),
+        "studio": _open_web_cmd("http://127.0.0.1:9446/studio"),
+        "image-studio": _open_web_cmd("http://127.0.0.1:9446/studio"),
         "ide": "antigravity" if shutil.which("antigravity") or (_bin / "antigravity").exists() else _open_web_cmd("https://aitherium.com/?app=ide"),
         "terminal": "foot --app-id=awnix-awsh --title=awsh -e awsh",
-        "swarm": _open_web_cmd("https://app.aitherium.com/swarm"),
-        "mission-control": str(_bin / "awnix-mission-control"),
-        "strata": str(_bin / "awnix-strata-files"),
-        "brain": _open_web_cmd("http://127.0.0.1:9446/brain") if (_bin / "awnix-mission-control-server").exists() else _open_web_cmd("https://aitherium.com/?app=brain"),
-        "agents": _open_web_cmd("https://aitherium.com/?app=agents"),
-        "account": _open_web_cmd("https://aitherium.com/?app=account"),
+        "aither-tui": f"foot --app-id=awnix-aither-tui --title='Aither TUI' -e {shlex.quote(str(_bin / 'aither-tui'))}" if (_bin / "aither-tui").exists() else "foot --app-id=awnix-aither-tui --title='Aither TUI' -e aither-tui",
+        "swarm": _open_web_cmd("http://127.0.0.1:9446/swarm"),
+        "fusion-center": _open_web_cmd("http://127.0.0.1:9446/fusion"),
+        "ops-board": _open_web_cmd("http://127.0.0.1:9446/ops"),
+        "decisions": _open_web_cmd("http://127.0.0.1:9446/decisions"),
+        "share-vault": _open_web_cmd("http://127.0.0.1:9446/share"),
+        "mission-control": str(_bin / "awnix-mission-control") if _has_mc else _open_web_cmd("http://127.0.0.1:9446/"),
+        "strata": str(_bin / "awnix-strata-files") if _has_st else _open_web_cmd("http://127.0.0.1:9445/"),
+        "brain": _open_web_cmd("http://127.0.0.1:9446/brain"),
+        "agents": _open_web_cmd("http://127.0.0.1:9446/chat"),
+        "account": _open_web_cmd("http://127.0.0.1:9446/settings"),
+        "proton-mail": (
+            str(_bin / "proton-mail")
+            if (_bin / "proton-mail").exists()
+            else (
+                shutil.which("proton-mail")
+                or (str(_bin / "awnix-proton-mail") if (_bin / "awnix-proton-mail").exists() else _open_web_cmd("https://mail.proton.me/"))
+            )
+        ),
+        "obsidian": (
+            str(_bin / "obsidian")
+            if (_bin / "obsidian").exists()
+            else (shutil.which("obsidian") or "obsidian")
+        ),
+        "gargtracker": _open_web_cmd("http://127.0.0.1:8792/"),
+        "certtracker": _open_web_cmd("http://127.0.0.1:8792/"),
     }
     return app_map.get(t) or _open_web_cmd(f"https://aitherium.com/?app={t}")
 
 
-def migrate_rolodex_list(raw_items: Sequence[Dict[str, Any]], version: int = 1) -> List[Dict[str, Any]]:
+def migrate_rolodex_list(
+    raw_items: Sequence[Dict[str, Any]],
+    version: int = 1,
+    *,
+    customer_tenant: Optional[bool] = None,
+) -> List[Dict[str, Any]]:
+    is_cust = is_customer_tenant() if customer_tenant is None else bool(customer_tenant)
     seen: set[str] = set()
     upgraded: List[Dict[str, Any]] = []
     for i, r in enumerate(raw_items):
         if not isinstance(r, dict):
+            continue
+        if is_cust and is_internal_game_item(r):
             continue
         rid = str(r.get("id") or f"item-{i}").strip()[:64]
         if not rid or rid in seen:
@@ -539,9 +1457,19 @@ def migrate_rolodex_list(raw_items: Sequence[Dict[str, Any]], version: int = 1) 
             if title == "Media Forge":
                 title = "Iris Media Studio"
             if not subtitle or "private image, video" in subtitle.lower():
-                subtitle = "Generate, Gallery, Characters, Film & Audio — embedded Iris :8786"
+                subtitle = "Native Local Studio, Gallery, ComfyUI & embedded Iris :8786 (:9446)"
             if kind == "url":
-                target = "https://app.aitherium.com/studio?mode=media"
+                kind = "app"
+                target = "mediaforge"
+        if version < 4:
+            _v4_native = {
+                "ops-board": ("app", "ops-board", "Native Fleet Ops, Local Daemons & Live Decisions (:9446/ops)"),
+                "fusion-center": ("app", "fusion-center", "Native Local MicroScheduler, Model Tiers & Routing Policy (:9446/fusion)"),
+                "iris-media-web": ("app", "media-studio", "Native Local Iris / Eusyra Studio & Gallery (:9446/studio)"),
+                "eusyra-local": ("app", "eusyra", "Native Eusyra director & timeline studio (:9446/studio)"),
+            }
+            if rid in _v4_native and kind == "url":
+                kind, target, subtitle = _v4_native[rid]
         seen.add(rid)
         upgraded.append({
             "id": rid,
@@ -557,6 +1485,8 @@ def migrate_rolodex_list(raw_items: Sequence[Dict[str, Any]], version: int = 1) 
         })
     if version < ROLODEX_SCHEMA_VERSION:
         for d in DEFAULT_AWNIX_ROLODEX:
+            if is_cust and is_internal_game_item(d):
+                continue
             if d["id"] not in seen:
                 seen.add(d["id"])
                 upgraded.append({**d, "order": len(upgraded)})
@@ -565,24 +1495,29 @@ def migrate_rolodex_list(raw_items: Sequence[Dict[str, Any]], version: int = 1) 
     return upgraded[:120]
 
 
-def load_rolodex_items(cfg_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+def load_rolodex_items(
+    cfg_dir: Optional[Path] = None,
+    *,
+    customer_tenant: Optional[bool] = None,
+) -> List[Dict[str, Any]]:
+    is_cust = is_customer_tenant() if customer_tenant is None else bool(customer_tenant)
     p = _rolodex_file(cfg_dir)
     if p.is_file():
         try:
             data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
             if isinstance(data, dict) and isinstance(data.get("items"), list):
                 ver = int(data.get("version") or 1)
-                items = migrate_rolodex_list(data["items"], ver)
-                if ver < ROLODEX_SCHEMA_VERSION:
+                items = migrate_rolodex_list(data["items"], ver, customer_tenant=is_cust)
+                if ver < ROLODEX_SCHEMA_VERSION or (is_cust and len(items) != len(data["items"])):
                     save_rolodex_items(items, cfg_dir=cfg_dir)
                 return items
             if isinstance(data, list):
-                items = migrate_rolodex_list(data, 1)
+                items = migrate_rolodex_list(data, 1, customer_tenant=is_cust)
                 save_rolodex_items(items, cfg_dir=cfg_dir)
                 return items
         except Exception:
             pass
-    return [dict(x) for x in DEFAULT_AWNIX_ROLODEX]
+    return [dict(x) for x in DEFAULT_AWNIX_ROLODEX if not (is_cust and is_internal_game_item(x))]
 
 
 def save_rolodex_items(items: Sequence[Dict[str, Any]], cfg_dir: Optional[Path] = None) -> None:
@@ -687,10 +1622,15 @@ def build_catalog(
             "dispatch": "exec",
             "cmd": rolodex_cmd_for_item(r),
         })
+    _cust = is_customer_tenant()
     for q in QUICK_CONTROLS:
+        if _cust and is_internal_game_item(q):
+            continue
         kind_tag = {"web": "WEB", "agent": "AGENT"}.get(q.get("kind", ""), "CMD")
         items.append({**q, "badge": kind_tag, "dispatch": "exec"})
     for a in load_desktop_apps(app_dirs):
+        if _cust and is_internal_game_item(a):
+            continue
         items.append({**a, "badge": "APP"})
     for b in load_bindings_items(bindings_path):
         items.append({**b, "badge": "KEY"})
@@ -729,10 +1669,16 @@ def search_grouped(
     catalog: Sequence[Dict[str, str]],
     *,
     cap: int = CAP,
+    file_items: Optional[Sequence[Dict[str, str]]] = None,
 ) -> Tuple[str, str, List[Dict[str, Any]]]:
     mode, term = parse_query(query)
-    if mode in ("command", "ask", "spirit"):
+    if mode in ("command", "ask", "spirit", "calc", "emoji"):
         return mode, term, []
+    if mode == "files":
+        hits = list(file_items) if file_items is not None else search_files(term)
+        if not hits:
+            return mode, term, []
+        return mode, term, cap_groups([{"id": "files", "label": "Files", "items": hits}], cap=max(cap, 40))
     h_scores = _habit_scores_map() if not term else {}
     buckets: Dict[str, List[Tuple[int, int, Dict[str, str]]]] = {}
     order = ("Rolodex", "Quick Controls", "Apps", "Keybindings", "Capture", "Themes", "System")
@@ -742,7 +1688,7 @@ def search_grouped(
             continue
         grp = item.get("group") or "Actions"
         buckets.setdefault(grp, []).append((score, idx, item))
-    ordered_groups = list(order) + [g for g in sorted(buckets) if g not in order]
+    ordered_groups = list(order) + [g for g in sorted(buckets) if g not in order and g != "Files"]
     raw_groups: List[Dict[str, Any]] = []
     for grp in ordered_groups:
         rows = buckets.get(grp)
@@ -765,6 +1711,13 @@ def search_grouped(
             "label": grp,
             "items": [r[2] for r in rows],
         })
+    if file_items:
+        # Rank Files strictly below Rolodex / Quick Controls / Apps / Keybindings
+        raw_groups.append({
+            "id": "files",
+            "label": "Files",
+            "items": list(file_items),
+        })
     return mode, term, cap_groups(raw_groups, cap=cap)
 
 
@@ -783,8 +1736,13 @@ def run_item(item: Dict[str, str]) -> int:
         argv = ["sh", "-c", cmd]
     else:
         argv = ["hyprctl", "dispatch", dispatch] + ([cmd] if cmd else [])
+    env = dict(os.environ)
+    local_bin = str(Path.home() / ".local/bin")
+    if local_bin not in env.get("PATH", ""):
+        env["PATH"] = f"{local_bin}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
     subprocess.Popen(
         argv,
+        env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -1128,7 +2086,7 @@ def ai_transform_clipboard_text(text: str, instruction: str) -> Tuple[bool, str]
 
 
 def launch_image_markup(img_path: str, *, prefer_web: bool = False) -> str:
-    """Open clipboard image in swappy (if installed) or :9446/draw?img=<path> markup editor."""
+    """Open clipboard image in swappy, awnix-capture annotate, or :9446/draw markup editor."""
     p = Path(str(img_path or "").strip())
     if not p.is_file():
         return "Image file not found"
@@ -1137,19 +2095,35 @@ def launch_image_markup(img_path: str, *, prefer_web: bool = False) -> str:
     if local_bin not in env.get("PATH", ""):
         env["PATH"] = f"{local_bin}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
 
-    if not prefer_web and shutil.which("swappy"):
-        try:
-            subprocess.Popen(
-                ["swappy", "-f", str(p)],
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            return "Opened in Swappy"
-        except OSError:
-            pass
+    if not prefer_web:
+        swappy_bin = shutil.which("swappy", path=env["PATH"])
+        if swappy_bin:
+            try:
+                subprocess.Popen(
+                    [swappy_bin, "-f", str(p)],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return "Opened in Swappy"
+            except OSError:
+                pass
+        capture_bin = shutil.which("awnix-capture", path=env["PATH"])
+        if capture_bin:
+            try:
+                subprocess.Popen(
+                    [capture_bin, "annotate", str(p)],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return "Opened in awnix-capture"
+            except OSError:
+                pass
 
     qpath = urllib.parse.quote(str(p), safe="")
     draw_url = f"http://127.0.0.1:9446/draw?img={qpath}"
@@ -1399,8 +2373,235 @@ def toggle_existing_palette(
         return False
 
 
-def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
+def _palette_socket_path() -> Path:
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-palette.sock"
+
+
+def _ensure_wayland_hypr_env() -> None:
+    """Populate WAYLAND_DISPLAY and HYPRLAND_INSTANCE_SIGNATURE when launched by systemd --user."""
+    rt_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        for cand in sorted(rt_dir.glob("wayland-*")):
+            if cand.name.endswith(".lock"):
+                continue
+            os.environ["WAYLAND_DISPLAY"] = cand.name
+            break
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr_dir = rt_dir / "hypr"
+        if hypr_dir.is_dir():
+            for cand in sorted(hypr_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                if cand.is_dir() and (cand / ".socket.sock").exists():
+                    os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = cand.name
+                    break
+
+
+def _hypr_ipc_json(cmd: str) -> Optional[Any]:
+    """Direct Hyprland Unix IPC query (<0.5ms vs spawning hyprctl)."""
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if not sig:
+        return None
+    rt_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    sock_path = rt_dir / "hypr" / sig / ".socket.sock"
+    if not sock_path.exists():
+        return None
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(0.2)
+        sock.connect(str(sock_path))
+        sock.sendall(cmd.encode("utf-8"))
+        chunks: List[bytes] = []
+        while True:
+            buf = sock.recv(65536)
+            if not buf:
+                break
+            chunks.append(buf)
+        return json.loads(b"".join(chunks).decode("utf-8", errors="ignore"))
+    except Exception:
+        return None
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def _focused_hypr_monitor_name(monitors: Optional[Sequence[Dict[str, Any]]] = None) -> Optional[str]:
+    mons = monitors if monitors is not None else _hypr_ipc_json("j/monitors")
+    if mons is None and shutil.which("hyprctl") and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        try:
+            raw = subprocess.check_output(
+                ["hyprctl", "monitors", "-j"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=0.35,
+            )
+            mons = json.loads(raw)
+        except Exception:
+            mons = None
+    if isinstance(mons, (list, tuple)):
+        for m in mons:
+            if isinstance(m, dict) and m.get("focused"):
+                name = str(m.get("name") or "").strip()
+                if name:
+                    return name
+        for m in mons:
+            if isinstance(m, dict):
+                name = str(m.get("name") or "").strip()
+                if name:
+                    return name
+    return None
+
+
+def _resolve_focused_gdk_monitor(display: Any, hypr_monitors: Optional[Sequence[Dict[str, Any]]] = None) -> Any:
+    if display is None:
+        return None
+    try:
+        mons = display.get_monitors()
+        n = int(mons.get_n_items())
+    except Exception:
+        return None
+    if n <= 0:
+        return None
+    if n == 1 and hypr_monitors is None:
+        return mons.get_item(0)
+    target_name = _focused_hypr_monitor_name(hypr_monitors)
+    if target_name:
+        for i in range(n):
+            m = mons.get_item(i)
+            if m is None:
+                continue
+            try:
+                conn = str(m.get_connector() or "").strip()
+            except Exception:
+                conn = ""
+            if conn == target_name:
+                return m
+    return mons.get_item(0)
+
+
+def parse_daemon_command(raw: str) -> Tuple[str, Optional[str]]:
+    """Parse Unix socket command: 'toggle [mode]', 'show [mode]', 'hide', 'bench [mode]', or 'ping'."""
+    parts = (raw or "").strip().split(None, 1)
+    if not parts:
+        return ("toggle", None)
+    action = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+    if action not in ("toggle", "show", "hide", "bench", "ping"):
+        return ("toggle", None)
+    return (action, arg)
+
+
+def _send_daemon_command(
+    command: str, sock_path: Optional[Path] = None, timeout: float = 0.5
+) -> bool:
+    """Fast Unix socket client for pre-warmed awnix-palette --daemon."""
+    path = sock_path or _palette_socket_path()
+    if not path.exists():
+        return False
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(str(path))
+        sock.sendall((command.strip() + "\n").encode("utf-8"))
+        resp = sock.recv(64)
+        return resp.startswith(b"ok")
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+class PaletteSocketServer:
+    """Unix domain socket server dispatching toggle/show/hide/bench to the GTK main loop."""
+
+    def __init__(
+        self,
+        on_command: Any,
+        sock_path: Optional[Path] = None,
+    ) -> None:
+        self._on_command = on_command
+        self.sock_path = sock_path or _palette_socket_path()
+        self._sock: Optional[socket.socket] = None
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        self.sock_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if self.sock_path.exists():
+                self.sock_path.unlink()
+        except OSError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(self.sock_path))
+        try:
+            os.chmod(self.sock_path, 0o600)
+        except OSError:
+            pass
+        srv.listen(16)
+        srv.settimeout(0.25)
+        self._sock = srv
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._serve, name="awnix-palette-sock", daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        assert self._sock is not None
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.settimeout(0.5)
+                raw = conn.recv(256).decode("utf-8", errors="ignore")
+                action, arg = parse_daemon_command(raw)
+                if action != "ping":
+                    res = self._on_command(action, arg)
+                    if isinstance(res, threading.Event):
+                        res.wait(timeout=1.0)
+                conn.sendall(b"ok\n")
+            except Exception:
+                try:
+                    conn.sendall(b"err\n")
+                except OSError:
+                    pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=0.5)
+        self._thread = None
+        try:
+            if self.sock_path.exists():
+                self.sock_path.unlink()
+        except OSError:
+            pass
+
+
+def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: bool = False) -> int:
     initial_page = "radial" if start_radial else (start_mode if start_mode in ("search", "radial", "rolodex", "clipboard", "notes", "voice") else "search")
+    _ensure_wayland_hypr_env()
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        pass
     try:
         import gi  # type: ignore[import-not-found]
         gi.require_version("Gtk", "4.0")
@@ -1408,7 +2609,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
         from gi.repository import Gdk, Gio, GLib, Gtk  # type: ignore[import-not-found]
         Pango, PangoCairo = _load_pangocairo()
     except Exception as exc:
-        if shutil.which("awnix-keys"):
+        if not daemon and shutil.which("awnix-keys"):
             return subprocess.run(
                 ["awnix-keys", "menu"],
                 env={**os.environ, "AWNIX_KEYS_FUZZEL": "1"},
@@ -1417,14 +2618,22 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
         print(f"awnix-palette: GTK4 unavailable: {exc}", file=sys.stderr)
         return 1
 
-    if toggle_existing_palette():
+    layer_shell = None
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as layer_shell  # type: ignore
+    except Exception:
+        layer_shell = None
+
+    if not daemon and toggle_existing_palette():
         return 0
     pid_file = _palette_pid_path()
-    try:
-        pid_file.parent.mkdir(parents=True, exist_ok=True)
-        pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
-    except OSError:
-        pass
+    if not daemon:
+        try:
+            pid_file.parent.mkdir(parents=True, exist_ok=True)
+            pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        except OSError:
+            pass
 
     GLib.set_prgname("awnix-palette")
     GLib.set_application_name("Aither Launcher")
@@ -1443,15 +2652,15 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
         background-color: transparent;
     }}
     .obsidian-shell {{
-        background-color: {pal['deep']};
-        border: 1px solid {pal['border']};
+        background-color: rgba(7, 8, 11, 0.96);
+        border: 1px solid rgba(255, 255, 255, 0.09);
         border-radius: 12px;
         color: {pal['fg']};
         font-family: "Inter", "Noto Sans", sans-serif;
     }}
     .obsidian-titlebar {{
-        background-color: {pal['surface']};
-        border-bottom: 1px solid {pal['border']};
+        background-color: rgba(12, 14, 19, 0.92);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.09);
         border-top-left-radius: 12px;
         border-top-right-radius: 12px;
         padding: 6px 12px;
@@ -1512,19 +2721,19 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
         color: {pal['fg']};
     }}
     .obsidian-top {{
-        background-color: #090B10;
-        border-bottom: 1px solid {pal['border']};
+        background-color: rgba(9, 11, 16, 0.92);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.09);
         padding: 10px 16px;
     }}
     .obsidian-subbar {{
-        background-color: #080A0F;
-        border-bottom: 1px solid {pal['border']};
+        background-color: rgba(8, 10, 15, 0.92);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.09);
         padding: 7px 16px;
     }}
     .obsidian-chip {{
-        background-color: {pal['elevated']};
+        background-color: rgba(255, 255, 255, 0.05);
         color: {pal['muted']};
-        border: 1px solid {pal['border']};
+        border: 1px solid rgba(255, 255, 255, 0.09);
         border-radius: 5px;
         padding: 3px 8px;
         font-family: "JetBrains Mono", monospace;
@@ -1533,9 +2742,9 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
         letter-spacing: 0.6px;
     }}
     .obsidian-chip-active {{
-        background-color: rgba(56, 189, 248, 0.10);
+        background-color: rgba(255, 255, 255, 0.12);
         color: {pal['accent']};
-        border: 1px solid rgba(56, 189, 248, 0.35);
+        border: 1px solid rgba(255, 255, 255, 0.28);
         border-radius: 5px;
         padding: 3px 8px;
         font-family: "JetBrains Mono", monospace;
@@ -1549,9 +2758,11 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
         font-size: 10px;
     }}
     button.obsidian-mode-btn {{
-        background-color: {pal['elevated']};
+        background-color: rgba(255, 255, 255, 0.05);
+        background-image: none;
+        box-shadow: none;
         color: {pal['fg']};
-        border: 1px solid {pal['border']};
+        border: 1px solid rgba(255, 255, 255, 0.09);
         border-radius: 6px;
         padding: 4px 10px;
         min-height: 24px;
@@ -1559,14 +2770,16 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
         font-weight: 600;
     }}
     button.obsidian-mode-btn:hover {{
-        background-color: {pal['hover']};
-        border-color: {pal['border_focus']};
+        background-color: rgba(255, 255, 255, 0.10);
+        border-color: rgba(255, 255, 255, 0.22);
         color: {pal['fg']};
     }}
     button.obsidian-primary-btn {{
-        background-color: rgba(56, 189, 248, 0.10);
+        background-color: rgba(255, 255, 255, 0.10);
+        background-image: none;
+        box-shadow: none;
         color: {pal['accent']};
-        border: 1px solid rgba(56, 189, 248, 0.32);
+        border: 1px solid rgba(255, 255, 255, 0.24);
         border-radius: 6px;
         padding: 4px 10px;
         min-height: 24px;
@@ -1576,8 +2789,8 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
         letter-spacing: 0.4px;
     }}
     button.obsidian-primary-btn:hover {{
-        background-color: rgba(56, 189, 248, 0.18);
-        border-color: {pal['accent']};
+        background-color: rgba(255, 255, 255, 0.16);
+        border-color: rgba(255, 255, 255, 0.36);
         color: #FFFFFF;
     }}
     entry.obsidian-entry,
@@ -1650,13 +2863,13 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
     }}
     row.palette-row:selected,
     row.palette-row:selected:hover {{
-        background-color: {pal['elevated']};
-        border: 1px solid rgba(56, 189, 248, 0.38);
+        background-color: rgba(255, 255, 255, 0.08);
+        border: 1px solid rgba(255, 255, 255, 0.24);
     }}
     .row-badge {{
-        background-color: {pal['surface']};
+        background-color: rgba(255, 255, 255, 0.04);
         color: {pal['muted']};
-        border: 1px solid {pal['border']};
+        border: 1px solid rgba(255, 255, 255, 0.09);
         border-radius: 4px;
         padding: 2px 6px;
         min-width: 48px;
@@ -1666,9 +2879,9 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
         letter-spacing: 0.5px;
     }}
     .row-badge-rolodex {{
-        background-color: {pal['surface']};
+        background-color: rgba(255, 255, 255, 0.04);
         color: #93A3B8;
-        border: 1px solid #1E293B;
+        border: 1px solid rgba(255, 255, 255, 0.09);
         border-radius: 4px;
         padding: 2px 6px;
         min-width: 48px;
@@ -1679,9 +2892,9 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
     }}
     row.palette-row:selected .row-badge-rolodex,
     row.palette-row:selected .row-badge {{
-        background-color: rgba(56, 189, 248, 0.10);
+        background-color: rgba(255, 255, 255, 0.10);
         color: {pal['accent']};
-        border-color: rgba(56, 189, 248, 0.35);
+        border-color: rgba(255, 255, 255, 0.26);
     }}
     button.pin-pill-on {{
         background-color: {pal['surface']};
@@ -1725,9 +2938,9 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
     }}
     row.palette-row:selected button.row-open-btn,
     button.row-open-btn:hover {{
-        background-color: rgba(56, 189, 248, 0.12);
+        background-color: rgba(255, 255, 255, 0.12);
         color: {pal['accent']};
-        border-color: rgba(56, 189, 248, 0.40);
+        border-color: rgba(255, 255, 255, 0.28);
     }}
     .row-title {{
         color: {pal['fg']};
@@ -1779,14 +2992,36 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
         color: {pal['fg']};
     }}
     button.ring-pill-active {{
-        background-color: rgba(56, 189, 248, 0.10);
+        background-color: rgba(255, 255, 255, 0.12);
         color: {pal['accent']};
-        border: 1px solid rgba(56, 189, 248, 0.38);
+        border: 1px solid rgba(255, 255, 255, 0.28);
         border-radius: 5px;
         padding: 3px 10px;
         min-height: 24px;
         font-size: 11px;
         font-weight: 600;
+    }}
+    scale trough {{
+        background-color: rgba(255, 255, 255, 0.10);
+        background-image: none;
+        border: none;
+        border-radius: 4px;
+        min-height: 4px;
+    }}
+    scale highlight {{
+        background-color: {pal['accent']};
+        background-image: none;
+        border: none;
+        border-radius: 4px;
+    }}
+    scale slider {{
+        background-color: #F1F5F9;
+        background-image: none;
+        border: 1px solid rgba(255, 255, 255, 0.25);
+        border-radius: 999px;
+        min-width: 14px;
+        min-height: 14px;
+        box-shadow: none;
     }}
     .clip-paned > separator {{
         background-color: {pal['border']};
@@ -1817,13 +3052,22 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
         )
 
     app = Gtk.Application(
-        application_id="com.aitherium.awnix.palette",
+        application_id=(
+            f"com.aitherium.awnix.palette.p{os.getpid()}"
+            if daemon
+            else "com.aitherium.awnix.palette"
+        ),
         flags=Gio.ApplicationFlags.NON_UNIQUE,
     )
     active_win: List[Optional[Gtk.ApplicationWindow]] = [None]
+    sock_server_ref: List[Optional[PaletteSocketServer]] = [None]
 
     def on_activate(gtk_app: Gtk.Application) -> None:
-        if active_win[0] is not None:
+        if daemon and active_win[0] is not None:
+            return
+        if daemon:
+            gtk_app.hold()
+        elif active_win[0] is not None:
             active_win[0].close()
             active_win[0] = None
             return
@@ -1834,6 +3078,17 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
         win.set_decorated(False)
         win.set_resizable(True)
         win.set_default_size(780, 540)
+        if layer_shell is not None and layer_shell.is_supported():
+            layer_shell.init_for_window(win)
+            layer_shell.set_namespace(win, "awnix-palette")
+            layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
+            layer_shell.set_exclusive_zone(win, 0)
+            layer_shell.set_anchor(win, layer_shell.Edge.TOP, True)
+            layer_shell.set_margin(win, layer_shell.Edge.TOP, 88)
+            layer_shell.set_keyboard_mode(
+                win,
+                layer_shell.KeyboardMode.NONE if daemon else layer_shell.KeyboardMode.EXCLUSIVE,
+            )
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         outer.add_css_class("obsidian-shell")
@@ -1894,7 +3149,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
             win.minimize()
 
         min_btn.connect("clicked", minimize_window)
-        close_btn.connect("clicked", lambda _b: win.close())
+        close_btn.connect("clicked", lambda _b: _dismiss())
         title_bar.append(brand_lbl)
         title_bar.append(vsep)
         title_bar.append(top_nav_box)
@@ -1922,8 +3177,8 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
         entry = Gtk.Entry()
         entry.add_css_class("obsidian-entry")
         entry.set_hexpand(True)
-        entry.set_placeholder_text("Search Rolodex, apps, commands…")
-        prefix_hint_lbl = Gtk.Label(label="> cmd   ? ask   @ spirit", xalign=1.0)
+        entry.set_placeholder_text("Search Rolodex, apps, commands, =calc, :emoji, /files…")
+        prefix_hint_lbl = Gtk.Label(label="> cmd  = calc  : icon  / file  ? ask  @ spirit", xalign=1.0)
         prefix_hint_lbl.add_css_class("obsidian-hint")
         search_row.append(chip)
         search_row.append(entry)
@@ -1979,16 +3234,149 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
 
         expanded: set[str] = set()
         row_actions: List[Dict[str, Any]] = []
+        file_search_gen: List[int] = [0]
+        file_debounce_id: List[int] = [0]
+        file_cancel_ev: List[Optional[threading.Event]] = [None]
+        cached_file_hits: Dict[str, List[Dict[str, str]]] = {}
 
-        def populate() -> None:
+        def _cancel_pending_file_search() -> None:
+            file_search_gen[0] += 1
+            if file_debounce_id[0]:
+                try:
+                    GLib.source_remove(file_debounce_id[0])
+                except Exception:
+                    pass
+                file_debounce_id[0] = 0
+            if file_cancel_ev[0] is not None:
+                file_cancel_ev[0].set()
+                file_cancel_ev[0] = None
+
+        def _render_group(grp: Dict[str, Any], first_selectable: List[Optional[Gtk.ListBoxRow]]) -> None:
+            hdr = Gtk.ListBoxRow()
+            hdr.set_selectable(False)
+            hdr.set_activatable(False)
+            hlbl = Gtk.Label(label=f"{grp['label'].upper()}  ·  {grp['total']}", xalign=0.0)
+            hlbl.add_css_class("group-head")
+            hdr.set_child(hlbl)
+            listbox.append(hdr)
+            row_actions.append({"kind": "header"})
+
+            is_exp = grp["id"] in expanded
+            items = grp["items"] if is_exp else grp["shown"]
+            for item in items:
+                r = Gtk.ListBoxRow()
+                r.add_css_class("palette-row")
+                hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                hbox.set_hexpand(True)
+
+                badge_txt = item.get("badge") or ("APP" if item.get("kind") == "app" else "CMD")
+                badge_lbl = Gtk.Label(label=badge_txt, xalign=0.5)
+                badge_lbl.add_css_class("row-badge-rolodex" if item.get("kind") == "rolodex" else "row-badge")
+                badge_lbl.set_valign(Gtk.Align.CENTER)
+                hbox.append(badge_lbl)
+
+                vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                vbox.set_hexpand(True)
+                t = Gtk.Label(label=item["title"], xalign=0.0)
+                t.add_css_class("row-title")
+                t.set_single_line_mode(True)
+                if Pango is not None:
+                    t.set_ellipsize(Pango.EllipsizeMode.END)
+                vbox.append(t)
+
+                clean_sub, kbd_txt = _extract_shortcut_hint(item["title"], item.get("subtitle", ""))
+                if clean_sub:
+                    s = Gtk.Label(label=clean_sub, xalign=0.0)
+                    s.add_css_class("row-sub")
+                    s.set_single_line_mode(True)
+                    if Pango is not None:
+                        s.set_ellipsize(Pango.EllipsizeMode.END)
+                    vbox.append(s)
+                hbox.append(vbox)
+
+                if kbd_txt:
+                    kl = Gtk.Label(label=kbd_txt, xalign=1.0)
+                    kl.add_css_class("row-kbd")
+                    kl.set_valign(Gtk.Align.CENTER)
+                    hbox.append(kl)
+
+                r.set_child(hbox)
+                listbox.append(r)
+                row_actions.append({"kind": "item", "item": item})
+                if first_selectable[0] is None:
+                    first_selectable[0] = r
+
+            if grp["more"] > 0 and not is_exp:
+                r = Gtk.ListBoxRow()
+                r.add_css_class("palette-row")
+                mlbl = Gtk.Label(label=f"Show {grp['more']} more in {grp['label']}", xalign=0.0)
+                mlbl.add_css_class("row-sub")
+                r.set_child(mlbl)
+                listbox.append(r)
+                row_actions.append({"kind": "more", "group_id": grp["id"]})
+
+        def _schedule_bg_file_search(term: str, explicit: bool) -> None:
+            _cancel_pending_file_search()
+            if not term or (not explicit and len(term) < 3):
+                return
+            my_gen = file_search_gen[0]
+            ev = threading.Event()
+            file_cancel_ev[0] = ev
+
+            def _launch_worker() -> bool:
+                file_debounce_id[0] = 0
+                if file_search_gen[0] != my_gen or ev.is_set():
+                    return False
+
+                def _worker() -> None:
+                    hits = search_files(term, cancel_event=ev)
+                    if ev.is_set() or file_search_gen[0] != my_gen:
+                        return
+
+                    def _apply_hits() -> bool:
+                        if file_search_gen[0] != my_gen or logical_page[0] != "search":
+                            return False
+                        cur_mode, cur_term = parse_query(entry.get_text())
+                        if cur_term != term or (explicit and cur_mode != "files") or (not explicit and cur_mode != "all"):
+                            return False
+                        cached_file_hits[term] = hits
+                        if explicit:
+                            populate(skip_bg_files=True)
+                            return False
+                        if not hits:
+                            return False
+                        if any(a.get("kind") == "item" and a.get("item", {}).get("group") == "Files" for a in row_actions):
+                            return False
+                        grp = cap_groups([{"id": "files", "label": "Files", "items": hits}], cap=CAP)[0]
+                        first_sel: List[Optional[Gtk.ListBoxRow]] = [listbox.get_selected_row()]
+                        _render_group(grp, first_sel)
+                        if listbox.get_selected_row() is None and first_sel[0] is not None:
+                            listbox.select_row(first_sel[0])
+                        return False
+
+                    GLib.idle_add(_apply_hits)
+
+                threading.Thread(target=_worker, daemon=True).start()
+                return False
+
+            delay_ms = 60 if explicit else 130
+            file_debounce_id[0] = GLib.timeout_add(delay_ms, _launch_worker)
+
+        search_clean = [False]
+
+        def populate(skip_bg_files: bool = False) -> None:
             nonlocal row_actions
+            if not skip_bg_files:
+                _cancel_pending_file_search()
             while True:
                 child = listbox.get_first_child()
                 if child is None:
                     break
                 listbox.remove(child)
             row_actions = []
-            mode, term, groups = search_grouped(entry.get_text(), catalog)
+            raw_text = entry.get_text()
+            search_clean[0] = (not raw_text) and (not expanded)
+            mode, term = parse_query(raw_text)
             chip.set_text(PREFIX_LABELS.get(mode, PREFIX_LABELS["all"]))
             chip.remove_css_class("obsidian-chip")
             chip.remove_css_class("obsidian-chip-active")
@@ -2009,72 +3397,137 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
                 listbox.select_row(r)
                 return
 
-            first_selectable = None
-            for grp in groups:
-                hdr = Gtk.ListBoxRow()
-                hdr.set_selectable(False)
-                hdr.set_activatable(False)
-                hlbl = Gtk.Label(label=f"{grp['label'].upper()}  ·  {grp['total']}", xalign=0.0)
-                hlbl.add_css_class("group-head")
-                hdr.set_child(hlbl)
-                listbox.append(hdr)
-                row_actions.append({"kind": "header"})
+            if mode == "calc":
+                res = eval_calc_query(term)
+                r = Gtk.ListBoxRow()
+                r.add_css_class("palette-row")
+                hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                badge_lbl = Gtk.Label(label="CALC", xalign=0.5)
+                badge_lbl.add_css_class("row-badge-rolodex")
+                badge_lbl.set_valign(Gtk.Align.CENTER)
+                vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                vbox.set_hexpand(True)
+                if res.get("ok"):
+                    title_txt = f"= {res['formatted']}"
+                    sub_txt = f"{res['expr']}  ·  Enter copies `{res['copy_value']}` to clipboard"
+                else:
+                    title_txt = "= …"
+                    sub_txt = str(res.get("error") or "Type math or unit conversion (e.g. 100 km to mi, sqrt(144)*pi)")
+                tl = Gtk.Label(label=title_txt, xalign=0.0)
+                tl.add_css_class("row-title")
+                sl = Gtk.Label(label=sub_txt, xalign=0.0)
+                sl.add_css_class("row-sub")
+                vbox.append(tl)
+                vbox.append(sl)
+                hbox.append(badge_lbl)
+                hbox.append(vbox)
+                r.set_child(hbox)
+                listbox.append(r)
+                row_actions.append({"kind": "calc", "res": res})
+                listbox.select_row(r)
+                return
 
-                is_exp = grp["id"] in expanded
-                items = grp["items"] if is_exp else grp["shown"]
-                for item in items:
+            if mode == "emoji":
+                hits = search_emoji_picker(term, limit=40)
+                first_sel: List[Optional[Gtk.ListBoxRow]] = [None]
+                if not hits:
+                    r = Gtk.ListBoxRow()
+                    r.set_selectable(False)
+                    lbl = Gtk.Label(label="No matching emoji or Nerd Font glyphs", xalign=0.0)
+                    lbl.add_css_class("row-sub")
+                    r.set_child(lbl)
+                    listbox.append(r)
+                    row_actions.append({"kind": "header"})
+                    return
+                for it in hits:
                     r = Gtk.ListBoxRow()
                     r.add_css_class("palette-row")
                     hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-                    hbox.set_hexpand(True)
-
-                    badge_txt = item.get("badge") or ("APP" if item.get("kind") == "app" else "CMD")
-                    badge_lbl = Gtk.Label(label=badge_txt, xalign=0.5)
-                    badge_lbl.add_css_class("row-badge-rolodex" if item.get("kind") == "rolodex" else "row-badge")
+                    badge_lbl = Gtk.Label(label=it["badge"], xalign=0.5)
+                    badge_lbl.add_css_class("row-badge")
                     badge_lbl.set_valign(Gtk.Align.CENTER)
-                    hbox.append(badge_lbl)
-
                     vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
                     vbox.set_hexpand(True)
-                    t = Gtk.Label(label=item["title"], xalign=0.0)
-                    t.add_css_class("row-title")
-                    t.set_single_line_mode(True)
-                    if Pango is not None:
-                        t.set_ellipsize(Pango.EllipsizeMode.END)
-                    vbox.append(t)
-
-                    clean_sub, kbd_txt = _extract_shortcut_hint(item["title"], item.get("subtitle", ""))
-                    if clean_sub:
-                        s = Gtk.Label(label=clean_sub, xalign=0.0)
-                        s.add_css_class("row-sub")
-                        s.set_single_line_mode(True)
-                        if Pango is not None:
-                            s.set_ellipsize(Pango.EllipsizeMode.END)
-                        vbox.append(s)
+                    tl = Gtk.Label(label=it["title"], xalign=0.0)
+                    tl.add_css_class("row-title")
+                    sl = Gtk.Label(label=f"{it['subtitle']}  ·  Enter copies & pastes", xalign=0.0)
+                    sl.add_css_class("row-sub")
+                    vbox.append(tl)
+                    vbox.append(sl)
+                    hbox.append(badge_lbl)
                     hbox.append(vbox)
-
-                    if kbd_txt:
-                        kl = Gtk.Label(label=kbd_txt, xalign=1.0)
-                        kl.add_css_class("row-kbd")
-                        kl.set_valign(Gtk.Align.CENTER)
-                        hbox.append(kl)
-
                     r.set_child(hbox)
                     listbox.append(r)
-                    row_actions.append({"kind": "item", "item": item})
-                    if first_selectable is None:
-                        first_selectable = r
+                    row_actions.append({"kind": "emoji", "item": it})
+                    if first_sel[0] is None:
+                        first_sel[0] = r
+                if first_sel[0] is not None:
+                    listbox.select_row(first_sel[0])
+                return
 
-                if grp["more"] > 0 and not is_exp:
+            if mode == "files":
+                if not term:
                     r = Gtk.ListBoxRow()
-                    r.add_css_class("palette-row")
-                    mlbl = Gtk.Label(label=f"Show {grp['more']} more in {grp['label']}", xalign=0.0)
-                    mlbl.add_css_class("row-sub")
-                    r.set_child(mlbl)
+                    r.set_selectable(False)
+                    lbl = Gtk.Label(label="Type to search files under ~ via fd/scandir (e.g. / notes, ~ config, file:awnix)", xalign=0.0)
+                    lbl.add_css_class("row-sub")
+                    r.set_child(lbl)
                     listbox.append(r)
-                    row_actions.append({"kind": "more", "group_id": grp["id"]})
-            if first_selectable is not None:
-                listbox.select_row(first_selectable)
+                    row_actions.append({"kind": "header"})
+                    return
+                file_hits = cached_file_hits.get(term)
+                if file_hits is None:
+                    file_hits = []
+                    _schedule_bg_file_search(term, explicit=True)
+                _, _, groups = search_grouped(raw_text, catalog, file_items=file_hits)
+                if not groups:
+                    r = Gtk.ListBoxRow()
+                    r.set_selectable(False)
+                    lbl = Gtk.Label(label=f"Searching ~ for '{term}'…" if not skip_bg_files else f"No files matched '{term}'", xalign=0.0)
+                    lbl.add_css_class("row-sub")
+                    r.set_child(lbl)
+                    listbox.append(r)
+                    row_actions.append({"kind": "header"})
+                    return
+                first_sel = [None]
+                for grp in groups:
+                    _render_group(grp, first_sel)
+                if first_sel[0] is not None:
+                    listbox.select_row(first_sel[0])
+                return
+
+            cached_hits = cached_file_hits.get(term) if len(term) >= 3 else None
+            _, _, groups = search_grouped(raw_text, catalog, file_items=cached_hits)
+            first_selectable: List[Optional[Gtk.ListBoxRow]] = [None]
+            for grp in groups:
+                _render_group(grp, first_selectable)
+            if first_selectable[0] is not None:
+                listbox.select_row(first_selectable[0])
+            if not skip_bg_files and len(term) >= 3 and cached_hits is None:
+                _schedule_bg_file_search(term, explicit=False)
+
+        def _copy_to_clipboard_and_paste(text: str, *, auto_paste: bool = False) -> None:
+            disp = Gdk.Display.get_default()
+            if disp is not None:
+                try:
+                    disp.get_clipboard().set(text)
+                except Exception:
+                    pass
+            try:
+                _clipboard_module().copy_text(text)
+            except Exception:
+                pass
+            if auto_paste and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+                try:
+                    subprocess.Popen(
+                        [sys.executable, str(Path(__file__).resolve()), "--auto-paste"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                except OSError:
+                    pass
 
         def activate_row(row: Optional[Gtk.ListBoxRow]) -> None:
             if row is None:
@@ -2085,24 +3538,34 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
             act = row_actions[idx]
             if act["kind"] == "more":
                 expanded.add(act["group_id"])
-                populate()
+                populate(skip_bg_files=True)
+            elif act["kind"] == "calc":
+                res = act["res"]
+                if res.get("ok"):
+                    _copy_to_clipboard_and_paste(str(res.get("copy_value") or res.get("formatted") or ""), auto_paste=False)
+                    _dismiss()
+            elif act["kind"] == "emoji":
+                glyph = str(act["item"].get("glyph") or "")
+                if glyph:
+                    _copy_to_clipboard_and_paste(glyph, auto_paste=True)
+                    _dismiss()
             elif act["kind"] == "item":
                 int_pg = _internal_mode_for_cmd(act["item"].get("cmd", ""))
                 if int_pg:
                     switch_page(int_pg)
                 else:
                     run_item(act["item"])
-                    win.close()
+                    _dismiss()
             elif act["kind"] == "prefix":
                 mode, term = act["mode"], act["term"]
                 if not term:
                     return
                 if mode == "command":
                     run_item({"dispatch": "exec", "cmd": f"foot -e awnix-desktop-run {shlex.quote(term)}"})
-                    win.close()
+                    _dismiss()
                 elif mode == "spirit":
                     run_item({"dispatch": "exec", "cmd": f"foot --app-id=awnix-awsh --title=awsh -e awsh {shlex.quote(term)}"})
-                    win.close()
+                    _dismiss()
                 elif mode == "ask":
                     output_lbl.set_text("Asking local model…")
                     output_lbl.set_visible(True)
@@ -2130,7 +3593,10 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
         last_frame_us: List[int] = [0]
 
         def current_ring_slices() -> List[Dict[str, str]]:
-            return RADIAL_RINGS[ring_physics.active_index]["slices"]
+            raw_sl = RADIAL_RINGS[ring_physics.active_index]["slices"]
+            if is_customer_tenant():
+                return [sl for sl in raw_sl if not is_internal_game_item(sl)]
+            return raw_sl
 
         rtitle = Gtk.Label(label="", xalign=1.0)
         rtitle.add_css_class("obsidian-hint")
@@ -2139,7 +3605,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
         def refresh_ring_pills() -> None:
             active = ring_physics.active_index
             rlabel = RADIAL_RINGS[active]["label"]
-            scount = len(RADIAL_RINGS[active]["slices"])
+            scount = len(current_ring_slices())
             rtitle.set_text(f"{rlabel.upper()}  ·  {scount} SLICES  ·  RING {active + 1}/{len(RADIAL_RINGS)}")
             for ri, btn in enumerate(ring_pills):
                 btn.remove_css_class("ring-pill")
@@ -2329,7 +3795,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
                 switch_page(int_pg)
             else:
                 run_item({"dispatch": "exec", "cmd": cmd})
-                win.close()
+                _dismiss()
 
         def on_click(_g: Any, _n_press: int, x: float, y: float) -> None:
             w = area.get_width() or RING_SIZE
@@ -2690,7 +4156,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
             c_img_status.set_text(msg)
             if not msg.startswith("Launch failed") and msg != "Image file not found":
                 _stop_clip_watch()
-                win.close()
+                _dismiss()
 
         c_img_markup_btn.connect("clicked", lambda _b: _on_markup_click(False))
         c_img_web_btn.connect("clicked", lambda _b: _on_markup_click(True))
@@ -2719,8 +4185,18 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
                 p = Path(img_path)
                 selected_img_path[0] = str(p)
                 kb = max(1, p.stat().st_size // 1024)
+                iw = int(item.get("width") or 0)
+                ih = int(item.get("height") or 0)
+                if iw <= 0 or ih <= 0:
+                    try:
+                        cmod = _clipboard_module()
+                        if hasattr(cmod, "image_dimensions"):
+                            iw, ih = cmod.image_dimensions(p)
+                    except Exception:
+                        iw, ih = 0, 0
+                dim_tag = f" {iw}x{ih}" if (iw > 0 and ih > 0) else ""
                 c_prev_meta.set_text(
-                    f"#{item['id']} · Image · {kb} KB · {pinned_tag}"
+                    f"#{item['id']} · Image{dim_tag} · {kb} KB · {pinned_tag}"
                 )
                 try:
                     c_prev_picture.set_file(Gio.File.new_for_path(str(p)))
@@ -2782,7 +4258,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
                 except OSError:
                     pass
             if close_win:
-                win.close()
+                _dismiss()
             else:
                 c_prev_copy_btn.set_label("Copied ✓")
                 GLib.timeout_add(1200, lambda: (c_prev_copy_btn.set_label("Copy Only"), False)[1])
@@ -2846,7 +4322,10 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
                     ip = str(item.get("image_path") or str(item.get("content") or "")[6:])
                     try:
                         kb = max(1, Path(ip).stat().st_size // 1024)
-                        sub_txt = f"#{item['id']} · Screenshot/Image · {kb} KB"
+                        iw = int(item.get("width") or 0)
+                        ih = int(item.get("height") or 0)
+                        dim_str = f" · {iw}x{ih}" if (iw > 0 and ih > 0) else ""
+                        sub_txt = f"#{item['id']} · Image{dim_str} · {kb} KB"
                     except OSError:
                         sub_txt = f"#{item['id']} · Image"
                 else:
@@ -2979,7 +4458,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
             if selected_clip_item[0] is not None
             else None,
         )
-        c_prev_close_btn.connect("clicked", lambda _b: win.close())
+        c_prev_close_btn.connect("clicked", lambda _b: _dismiss())
         c_clear_btn.connect(
             "clicked",
             lambda _b: (_clipboard_module().clear_history(keep_pinned=True), populate_clipboard()),
@@ -3539,7 +5018,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
                 launch_btn.set_focusable(False)
                 cmd_str = rolodex_cmd_for_item(it)
                 launch_btn.set_tooltip_text(cmd_str)
-                launch_btn.connect("clicked", lambda _b, c=cmd_str: (run_item({"dispatch": "exec", "cmd": c}), win.close()))
+                launch_btn.connect("clicked", lambda _b, c=cmd_str: (run_item({"dispatch": "exec", "cmd": c}), _dismiss()))
 
                 hbox.append(deck_badge)
                 hbox.append(vbox)
@@ -3573,7 +5052,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
             idx = sel.get_index()
             if 0 <= idx < len(rolodex_visible_rows):
                 run_item({"dispatch": "exec", "cmd": rolodex_cmd_for_item(rolodex_visible_rows[idx])})
-                win.close()
+                _dismiss()
 
         def _refresh_rolodex_from_cloud() -> None:
             r_sync_lbl.set_text("SYNCING…")
@@ -3631,7 +5110,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
         r_new_save.connect("clicked", _save_new_rolodex_card)
         r_new_target.connect("activate", _save_new_rolodex_card)
         r_sync_btn.connect("clicked", lambda _b: _refresh_rolodex_from_cloud())
-        r_web_btn.connect("clicked", lambda _b: (run_item({"dispatch": "exec", "cmd": _open_web_cmd("https://aitherium.com/?app=rolodex")}), win.close()))
+        r_web_btn.connect("clicked", lambda _b: (run_item({"dispatch": "exec", "cmd": _open_web_cmd("https://aitherium.com/?app=rolodex")}), _dismiss()))
 
         stack.add_named(card, "search")
         stack.add_named(radial_box, "radial")
@@ -3682,7 +5161,15 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
                 v_sample_entry.grab_focus()
             else:
                 stack.set_visible_child_name("search")
-                populate()
+                if not search_clean[0]:
+                    populate()
+                else:
+                    for idx, act in enumerate(row_actions):
+                        if act.get("kind") != "header":
+                            r0 = listbox.get_row_at_index(idx)
+                            if r0 is not None:
+                                listbox.select_row(r0)
+                            break
                 entry.grab_focus()
 
         def toggle_mode() -> None:
@@ -3727,7 +5214,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
                     return True
                 if page == "notes":
                     save_notes_ui()
-                win.close()
+                _dismiss()
                 return True
             if keyval == Gdk.KEY_Tab and page in ("search", "radial"):
                 vim_state["pending_g"] = False
@@ -3754,7 +5241,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
                     if hot_idx[0] is not None and 0 <= hot_idx[0] < len(slices):
                         _dispatch_wheel_cmd(slices[hot_idx[0]]["cmd"])
                     else:
-                        win.close()
+                        _dismiss()
                     return True
                 return False
             if page == "clipboard":
@@ -3836,29 +5323,140 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
                     return True
             return False
 
+        def _hide_window() -> None:
+            _stop_clip_watch()
+            _cancel_pending_file_search()
+            if layer_shell is not None and layer_shell.is_supported():
+                layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)
+            win.set_visible(False)
+
+        def _show_window(mode_arg: Optional[str] = None) -> None:
+            target = (
+                mode_arg
+                if mode_arg in ("search", "radial", "rolodex", "clipboard", "notes", "voice")
+                else "search"
+            )
+            if layer_shell is not None and layer_shell.is_supported():
+                mon = _resolve_focused_gdk_monitor(Gdk.Display.get_default())
+                if mon is not None:
+                    layer_shell.set_monitor(win, mon)
+                layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
+            was_expanded = bool(expanded)
+            expanded.clear()
+            if was_expanded:
+                search_clean[0] = False
+            if output_lbl.get_visible():
+                output_lbl.set_text("")
+                output_lbl.set_visible(False)
+            if entry.get_text():
+                entry.set_text("")
+            if c_entry.get_text():
+                c_entry.set_text("")
+            if r_entry.get_text():
+                r_entry.set_text("")
+            switch_page(target)
+            win.set_visible(True)
+            win.present()
+            focus_widget = {
+                "search": entry,
+                "clipboard": c_entry,
+                "rolodex": r_entry,
+                "notes": n_view,
+                "voice": v_sample_entry,
+            }.get(target)
+            if focus_widget is not None:
+                focus_widget.grab_focus()
+                GLib.idle_add(lambda fw=focus_widget: (fw.grab_focus(), False)[1])
+
+        def _dismiss() -> None:
+            if daemon:
+                _hide_window()
+            else:
+                win.close()
+
         key_ctrl.connect("key-pressed", on_key)
         win.add_controller(key_ctrl)
-        win.connect("close-request", lambda _w: (_stop_clip_watch(), False)[1])
+
+        def _on_close_request(_w: Gtk.Window) -> bool:
+            if daemon:
+                _hide_window()
+                return True
+            _stop_clip_watch()
+            _cancel_pending_file_search()
+            return False
+
+        win.connect("close-request", _on_close_request)
 
         populate()
         outer.append(stack)
         win.set_child(outer)
-        win.present()
-        switch_page(initial_page)
-        if initial_page == "search":
-            entry.grab_focus()
-            GLib.idle_add(lambda: (entry.grab_focus(), False)[1])
-            GLib.timeout_add(80, lambda: (entry.grab_focus(), False)[1])
+
+        if daemon:
+            win.set_visible(False)
+
+            def _handle_daemon_cmd(action: str, arg: Optional[str]) -> Optional[threading.Event]:
+                done = threading.Event()
+
+                def _apply() -> bool:
+                    try:
+                        if action == "hide":
+                            _hide_window()
+                        elif action == "bench":
+                            _show_window(arg or "search")
+                            GLib.idle_add(lambda: (done.set(), False)[1])
+                            return False
+                        elif action == "show":
+                            _show_window(arg or "search")
+                        else:
+                            if win.get_visible():
+                                _hide_window()
+                            else:
+                                _show_window(arg or "search")
+                    finally:
+                        if action != "bench":
+                            done.set()
+                    return False
+
+                GLib.idle_add(_apply)
+                return done
+
+            srv = PaletteSocketServer(_handle_daemon_cmd)
+            srv.start()
+            sock_server_ref[0] = srv
+        else:
+            if layer_shell is not None and layer_shell.is_supported():
+                mon = _resolve_focused_gdk_monitor(Gdk.Display.get_default())
+                if mon is not None:
+                    layer_shell.set_monitor(win, mon)
+            win.present()
+            switch_page(initial_page)
+            if initial_page == "search":
+                entry.grab_focus()
+                GLib.idle_add(lambda: (entry.grab_focus(), False)[1])
+                GLib.timeout_add(80, lambda: (entry.grab_focus(), False)[1])
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        GLib.idle_add(app.quit)
+
+    if daemon:
+        try:
+            signal.signal(signal.SIGTERM, _on_signal)
+            signal.signal(signal.SIGINT, _on_signal)
+        except Exception:
+            pass
 
     app.connect("activate", on_activate)
     try:
         return app.run([])
     finally:
-        try:
-            if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
-                pid_file.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if sock_server_ref[0] is not None:
+            sock_server_ref[0].stop()
+        if not daemon:
+            try:
+                if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                    pid_file.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def self_test() -> int:
@@ -4091,16 +5689,56 @@ def self_test() -> int:
         rcfg = Path(rtd)
         def_items = load_rolodex_items(cfg_dir=rcfg)
         assert any(i["id"] == "darkmatters" for i in def_items)
-        assert any(i["id"] == "mediaforge" and i["title"] == "Iris Media Studio" for i in def_items)
+        assert any(i["id"] == "mediaforge" and "Iris" in i["title"] for i in def_items)
         assert any(i["id"] == "fusion-center" for i in def_items)
         mig = migrate_rolodex_list([{"id": "mediaforge", "title": "Media Forge", "kind": "app", "target": "mediaforge", "deck": "Create"}], 1)
-        assert next(i for i in mig if i["id"] == "mediaforge")["title"] == "Iris Media Studio"
+        assert "Iris" in next(i for i in mig if i["id"] == "mediaforge")["title"]
         assert any(i["id"] == "gobbonet" for i in mig)
         rcat = build_catalog(rolodex_cfg_dir=rcfg)
         _, _, r_groups = search_grouped("rolode", rcat)
         assert any(it["id"] == "ctrl-rolodex" for g in r_groups for it in g["items"])
         _, _, dm_groups = search_grouped("Dark Matters", rcat)
         assert any(g["id"] == "rolodex" for g in dm_groups)
+
+    # 14. Wave 1/2 QUICK_CONTROLS discoverability & new launcher features (=, :, /, socket)
+    for req_id in (
+        "ctrl-control-center",
+        "ctrl-theme-studio",
+        "ctrl-keyhud",
+        "ctrl-appify-gui",
+        "ctrl-capture",
+        "ctrl-install",
+        "ctrl-manual",
+        "ctrl-doctor",
+        "ctrl-aitherone",
+    ):
+        assert any(q["id"] == req_id for q in QUICK_CONTROLS), f"missing {req_id}"
+
+    assert parse_query("= 2 + 2") == ("calc", "2 + 2")
+    assert parse_query(": rocket") == ("emoji", "rocket")
+    assert parse_query("/ notes") == ("files", "notes")
+    assert parse_query("~/Downloads") == ("files", "Downloads")
+    assert parse_query("file:awnix") == ("files", "awnix")
+
+    c1 = eval_calc_query("sqrt(144) * 2")
+    assert c1["ok"] is True and c1["formatted"] == "24"
+    c2 = eval_calc_query("100 km to mi")
+    assert c2["ok"] is True and abs(float(c2["value"]) - 62.137119) < 0.01
+    c3 = eval_calc_query("__import__('os').system('echo pwn')")
+    assert c3["ok"] is False
+
+    assert len(EMOJI_NERD_TABLE) >= 300
+    em = search_emoji_picker("rocket")
+    assert any(it["glyph"] == "🚀" for it in em)
+
+    with tempfile.TemporaryDirectory(prefix="awnix-palette-files-") as ftd:
+        froot = Path(ftd)
+        (froot / "alpha_notes.md").write_text("hi", encoding="utf-8")
+        (froot / ".git").mkdir()
+        (froot / ".git" / "alpha_ignored.txt").write_text("no", encoding="utf-8")
+        fhits = search_files("alpha", root=froot)
+        assert any(h["title"] == "alpha_notes.md" for h in fhits)
+        assert not any("alpha_ignored" in h["title"] for h in fhits)
 
     print("awnix-palette self-test: PASS")
     return 0
@@ -4123,6 +5761,11 @@ def headless_search(query: str) -> List[Dict[str, str]]:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="awnix-palette")
+    ap.add_argument("--daemon", action="store_true", help="run pre-warmed Unix socket daemon")
+    ap.add_argument("--toggle", action="store_true", help="toggle pre-warmed palette daemon")
+    ap.add_argument("--show", action="store_true", help="show pre-warmed palette daemon")
+    ap.add_argument("--hide", action="store_true", help="hide pre-warmed palette daemon")
+    ap.add_argument("--bench", action="store_true", help="benchmark CLI -> socket -> frame ACK summon latency")
     ap.add_argument("--radial", action="store_true", help="open directly in radial ring mode")
     ap.add_argument("--rolodex", action="store_true", help="open directly in account-synced Rolodex deck")
     ap.add_argument("--clipboard", action="store_true", help="open directly in clipboard history view")
@@ -4175,7 +5818,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         )
     )
-    return _run_gtk(start_radial=args.radial, start_mode=mode)
+    if args.daemon:
+        return _run_gtk(start_radial=args.radial, start_mode=mode, daemon=True)
+    if args.bench:
+        t0 = time.perf_counter()
+        ok = _send_daemon_command(f"bench {mode}", timeout=2.0)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if not ok:
+            print("awnix-palette --bench: daemon unreachable (socket missing)", file=sys.stderr)
+            return 1
+        _send_daemon_command("hide", timeout=0.5)
+        status = "PASS" if elapsed_ms < 25.0 else "WARN"
+        print(f"awnix-palette --bench: {elapsed_ms:.2f} ms (<25ms target: {status})")
+        return 0
+    if args.hide:
+        _send_daemon_command("hide")
+        return 0
+    explicit_page = args.rolodex or args.voice or args.clipboard or args.notes or args.radial
+    sock_cmd = f"show {mode}" if (args.show or explicit_page) else f"toggle {mode}"
+    if _send_daemon_command(sock_cmd):
+        return 0
+    return _run_gtk(start_radial=args.radial, start_mode=mode, daemon=False)
 
 
 if __name__ == "__main__":

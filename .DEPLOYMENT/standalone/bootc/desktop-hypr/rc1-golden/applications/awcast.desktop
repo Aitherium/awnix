@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=awcast (Host & Share)
+GenericName=AitherMesh Display Host & Guest Share
+Comment=Open awcast host console (DESKTOP-EG38V5F) and manage gated guest shares
+Exec=adk mesh stream connect --webui
+Icon=awcast
+Terminal=false
+Categories=Network;RemoteAccess;Settings;
+Keywords=awcast;host;share;sunshine;aithermesh;awnboard;awiam;remote;
+StartupNotify=false

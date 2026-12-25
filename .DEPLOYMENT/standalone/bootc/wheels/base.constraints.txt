@@ -8,7 +8,7 @@ anyio==4.15.1
 attrs==26.1.0
 awbrain==0.1.0
 awbrowse==0.1.0
-awdk==3.8.29
+awdk==4.2.10
 awgit==1.12.0
 awgraph==1.4.12
 awm==0.3.1

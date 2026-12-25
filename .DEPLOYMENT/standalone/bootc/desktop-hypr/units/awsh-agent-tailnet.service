@@ -6,6 +6,7 @@
 # N×N signed A2A across AitherMesh.
 [Unit]
 Description=AitherMesh Tailnet-only A2A listener (dynamic tailscale ip -> 127.0.0.1)
+ConditionUser=!root
 After=awsh-agent.service network-online.target
 Requires=awsh-agent.service
 ConditionEnvironment=AWNIX_AGENT_PORT

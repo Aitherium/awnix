@@ -259,7 +259,7 @@ def _run_ui(start_full: bool = False) -> int:
             b.connect("clicked", lambda *_: cb())
             return b
 
-        strip.append(_mk_btn("🎙 Dictate", lambda: _spawn(["/home/wzns/.local/bin/awnix-dictate", "toggle"]), "voice", "Voice dictate straight into active window"))
+        strip.append(_mk_btn("🎙 Dictate", lambda: _spawn(["awnix-dictate", "toggle"]), "voice", "Voice dictate straight into active window"))
         strip.append(_mk_btn("⏎ Enter", lambda: (send_key(_active_mods(), "Return"), _clear_oneshot_mods()), "accent", "Send Return"))
         strip.append(_mk_btn("⌫", lambda: (send_key(_active_mods(), "BackSpace"), _clear_oneshot_mods()), "", "BackSpace"))
         strip.append(_mk_btn("⎋ Esc", lambda: (send_key("", "Escape"), _clear_oneshot_mods()), "", "Escape"))

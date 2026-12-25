@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Proton Mail
+GenericName=Official Encrypted Email & Calendar
+Comment=Official Proton Mail & Calendar desktop app (1st official 3rd-party app on awnix)
+Exec=awnix-proton-mail %U
+Icon=proton-mail
+Terminal=false
+StartupNotify=true
+Categories=Network;Email;
+MimeType=x-scheme-handler/mailto;
+Keywords=proton;mail;email;calendar;encrypted;sovereign;official;

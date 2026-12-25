@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=AitherBrowser
+GenericName=Untethered Agentic Browser
+Comment=Local Chromium automation and sovereign browsing backed by AitherBrowser (:8132) and pilot_* tools
+Exec=awnix-open-app "http://127.0.0.1:8132/" aither-browser
+Icon=web-browser
+Terminal=false
+Categories=Network;WebBrowser;
+Keywords=aitherbrowser;browser;pilot;chromium;automation;web;
+StartupWMClass=aither-browser
+StartupNotify=false

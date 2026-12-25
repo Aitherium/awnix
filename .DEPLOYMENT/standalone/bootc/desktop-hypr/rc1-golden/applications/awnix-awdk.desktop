@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=awdk · Agent Toolkit
+GenericName=Aither Agent Development Kit
+Comment=Interactive awdk (adk) shell, packs, skills, MCP tools, and local agent doctor
+Exec=foot --app-id=awnix-awdk --title="awdk · Aither Agent Toolkit" -e bash -lc "adk --version && echo && adk --help | head -n 35 && echo && exec bash"
+Icon=utilities-terminal
+Terminal=false
+Categories=Development;System;
+Keywords=awdk;adk;agent;packs;skills;mcp;aither;toolkit;
+StartupWMClass=awnix-awdk

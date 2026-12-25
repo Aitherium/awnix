@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Calendar, Tasks, Alarms, Timers & Timezone
+GenericName=Local-First Calendar & Time Tools
+Comment=Local-first Obsidian Dark Glass Calendar events, To-Do tasks, recurring Alarms, Countdown Timers, Stopwatch & Auto-Updating Timezone
+Exec=awnix-open-app "http://127.0.0.1:9446/calendar" calendar
+Icon=office-calendar
+Terminal=false
+Categories=Office;Calendar;
+Keywords=calendar;clock;time;timezone;alarm;alarms;timer;timers;stopwatch;todo;tasks;schedule;events;reminders;
+StartupNotify=false

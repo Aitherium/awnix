@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=AitherStrata Files
+GenericName=Mesh File Manager
+Comment=AitherStrata Mesh File Manager (local + fleet + S3)
+Exec=awnix-strata-files %f
+Icon=system-file-manager
+Terminal=false
+MimeType=inode/directory;
+Categories=System;FileTools;FileManager;
+Keywords=files;strata;aitherstrata;explorer;folder;mesh;storage;
+StartupNotify=true

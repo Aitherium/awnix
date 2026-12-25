@@ -105,7 +105,10 @@ PY
 }
 
 is_systemd_root() {  # is_systemd_root TARBALL -> exit 0 when it carries usr/lib/systemd/systemd
-  tar -tzf - < "$1" 2>/dev/null | grep -qE '^(\./)?usr/lib/systemd/systemd$'
+  # Do not use `grep -q` under `set -o pipefail`: on a real multi-GB rootfs with 100k+
+  # entries, `grep -q` closes the pipe on the first match and causes `tar -tzf` to exit
+  # 141 (SIGPIPE), falsely reporting a valid rootfs as missing systemd.
+  tar -tzf - < "$1" 2>/dev/null | grep -E '^(\./)?usr/lib/systemd/systemd$' >/dev/null
 }
 
 split_parts() {  # split_parts TARBALL STEM DIR
@@ -130,6 +133,15 @@ if [ "$SELFTEST" = "1" ]; then
   head -c 300000 /dev/urandom > "$T/root/etc/blob"
   ( cd "$T/root" && tar -czf "$T/out/fake.tar.gz" . )
   is_systemd_root "$T/out/fake.tar.gz"; chk "$?" 0 "a tarball with systemd is a systemd root"
+  "$PY" - "$T/out/large.tar.gz" <<'PY'
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w:gz") as tf:
+    ti = tarfile.TarInfo("usr/lib/systemd/systemd"); ti.size = 1; tf.addfile(ti, io.BytesIO(b"x"))
+    for i in range(6000):
+        ti = tarfile.TarInfo(f"usr/share/doc/pkg-{i:05d}/pipe-buffer-regression-{i:05d}.txt")
+        ti.size = 0; tf.addfile(ti, io.BytesIO(b""))
+PY
+  is_systemd_root "$T/out/large.tar.gz"; chk "$?" 0 "a large tarball with systemd does not SIGPIPE under pipefail"
   mkdir -p "$T/bare/etc"; printf 'y' > "$T/bare/etc/x"
   ( cd "$T/bare" && tar -czf "$T/bare.tar.gz" . )
   is_systemd_root "$T/bare.tar.gz"; chk "$?" 1 "a tarball without systemd is refused"

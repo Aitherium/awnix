@@ -17,7 +17,7 @@ awclassify==0.1.0
 awdecide==0.4.0
 awdelphi==0.1.0
 awdit==0.1.0
-awdk==3.8.108
+awdk==4.2.10
 awembed==0.1.4
 awevolve==0.1.0
 awfind==0.3.0

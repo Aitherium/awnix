@@ -30,6 +30,7 @@ import argparse
 import base64
 import html
 import hmac
+import inspect
 import io
 import json
 import os
@@ -42,6 +43,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -440,54 +442,268 @@ def _default_transcribe(wav_path: Path) -> str:
     return ""
 
 
-def _ask_local_llm(prompt: str) -> str:
-    tel = read_host_telemetry()
-    url = os.environ.get(
-        "AWNIX_LLM_URL",
-        f"http://127.0.0.1:{os.environ.get('AWNIX_MODEL_PORT', '10000')}/v1/chat/completions",
-    )
-    model = os.environ.get("AWNIX_LLM_MODEL", "bonsai-selfhost")
-    mem_str = f"{tel['mem_avail_gib']} GiB free of {tel['mem_total_gib']} GiB" if tel["mem_avail_gib"] else "unknown"
-    payload = {
-        "model": model,
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    f"You are Aither on {tel['node_id']}. Posture: {tel['posture']}. "
-                    f"Memory: {mem_str}. GPU: {tel['gpu'] or 'n/a'}. "
-                    "Reply in 1 to 2 crisp spoken sentences with zero markdown, zero bullets, and zero filler."
-                ),
-            },
-            {"role": "user", "content": prompt},
-        ],
-        "max_tokens": 512,
-        "temperature": 0.2,
-        "chat_template_kwargs": {"enable_thinking": False},
-    }
-    code, d = _http_json(url, method="POST", payload=payload, timeout=35.0)
-    if code == 200:
-        msg = (d.get("choices") or [{}])[0].get("message") or {}
-        text = str(msg.get("content") or msg.get("reasoning_content") or "").strip()
-        if text:
-            return text
-    return f"Local model on {tel['node_id']} did not answer ({d.get('error', f'HTTP {code}')})."
+_PRIMARY_THREAD_CTX_LOCK = threading.Lock()
+_PRIMARY_THREAD_CTX_CACHE: dict[str, Any] = {"ts": 0.0, "ttl": 8.0, "text": "", "key": ""}
+_ACTIVE_ERRAND_STATES = frozenset({"queued", "running", "in_progress", "pending"})
+_LOCAL_OS_ACTION_RE = re.compile(
+    r"^\s*(?:open|launch|close|kill|mute|unmute|set\s+volume|volume|brightness|"
+    r"switch\s+(?:to\s+)?(?:posture|workspace)|posture|workspace|lock|sleep|suspend|screenshot)\b",
+    re.I,
+)
 
 
-def _default_ask(prompt: str) -> str:
-    # Prefer awnix-voice on awnix-hypr desktops (handles deterministic Hyprland/posture/Sana OS intents).
-    vbin = _find_tool("awnix-voice")
-    if Path(vbin).is_file() or subprocess.run(["which", vbin], capture_output=True).returncode == 0:
+def _invalidate_primary_thread_context_cache() -> None:
+    with _PRIMARY_THREAD_CTX_LOCK:
+        _PRIMARY_THREAD_CTX_CACHE["ts"] = 0.0
+        _PRIMARY_THREAD_CTX_CACHE["text"] = ""
+        _PRIMARY_THREAD_CTX_CACHE["key"] = ""
+
+
+def _genesis_thread_candidates(genesis_url_override: str = "") -> list[str]:
+    ov = (genesis_url_override or "").strip().rstrip("/")
+    if ov:
+        return [ov]
+    env_url = os.environ.get("GENESIS_URL", "").strip().rstrip("/")
+    mesh_host = os.environ.get("AWNIX_5090_HOST", "").strip()
+    if not mesh_host:
         try:
-            rc, out, _ = _run_voice_tool(
-                ["ask", prompt],
-                env_extra={"PATH": f"{Path.home() / '.local' / 'bin'}:{os.environ.get('PATH', '')}"},
-            )
-            if rc == 0 and out:
-                return out.splitlines()[-1].strip()
-        except Exception:
+            mp = Path.home() / ".config" / "awnix" / "mesh.env"
+            if mp.is_file():
+                for ln in mp.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if ln.startswith("AWNIX_5090_HOST="):
+                        mesh_host = ln.split("=", 1)[1].strip().strip('"').strip("'")
+                        break
+        except OSError:
             pass
-    return _ask_local_llm(prompt)
+    cands = [env_url, "https://127.0.0.1:8001"]
+    if mesh_host:
+        cands.append(f"https://{mesh_host}:8001")
+    cands.append("https://100.64.0.2:8001")
+    return list(dict.fromkeys([u for u in cands if u]))
+
+
+def _genesis_thread_headers() -> dict[str, str]:
+    hdrs: dict[str, str] = {"Content-Type": "application/json", "Accept": "application/json"}
+    for p in (Path.home() / ".aither" / "session-bearer", Path("/root/.aither/session-bearer")):
+        try:
+            if p.is_file():
+                tok_val = p.read_text(encoding="utf-8").strip()
+                if tok_val:
+                    hdrs["Authorization"] = f"Bearer {tok_val}"
+                    return hdrs
+        except OSError:
+            pass
+    for ap in (Path.home() / ".aither" / "auth.json", Path("/root/.aither/auth.json")):
+        try:
+            if not ap.is_file():
+                continue
+            j = json.loads(ap.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(j, dict):
+                continue
+            tok_val = str(j.get("access_token") or j.get("token") or "").strip()
+            if not tok_val and isinstance(j.get("profiles"), dict):
+                profs = j["profiles"]
+                active = str(j.get("active_profile") or "").strip()
+                order = ([active] if active else []) + [k for k in profs.keys() if k != active]
+                for pname in order:
+                    if pname == "local":
+                        continue
+                    prof = profs.get(pname)
+                    if isinstance(prof, dict):
+                        cand = str(prof.get("access_token") or prof.get("token") or "").strip()
+                        if len(cand) >= 24:
+                            tok_val = cand
+                            break
+            if tok_val:
+                hdrs["Authorization"] = f"Bearer {tok_val}"
+                return hdrs
+        except Exception:
+            continue
+    for env_k in ("AITHER_INTERNAL_SECRET", "AITHER_MASTER_KEY"):
+        sec = os.environ.get(env_k, "").strip()
+        if sec:
+            hdrs["X-Internal-Key"] = sec
+            hdrs["X-Caller-Type"] = "platform"
+            hdrs["X-Aither-Caller"] = "platform"
+            return hdrs
+    return hdrs
+
+
+def _format_primary_thread_context(
+    payload: dict[str, Any] | None,
+    *,
+    max_turns: int = 6,
+    max_chars: int = 1200,
+) -> str:
+    """Build a compact cross-device thread context block from Genesis /conversation/primary."""
+    if not isinstance(payload, dict):
+        return ""
+    turns: list[str] = []
+    raw_msgs = payload.get("messages") or []
+    if isinstance(raw_msgs, list):
+        for m in raw_msgs[-max(1, int(max_turns)):]:
+            if not isinstance(m, dict):
+                continue
+            content = " ".join(str(m.get("content") or "").split()).strip()
+            if not content:
+                continue
+            role_raw = str(m.get("role") or "user").strip().lower()
+            if role_raw == "user":
+                who = "User"
+            elif role_raw == "assistant":
+                agent = str(m.get("agent_id") or "aither").strip()
+                who = "Aither" if agent.lower() in ("", "aither") else agent.title()
+            else:
+                who = role_raw.title()
+            orig = m.get("origin_device")
+            dev_lbl = ""
+            if isinstance(orig, dict):
+                dev_lbl = str(orig.get("label") or orig.get("kind") or orig.get("node_id") or "").strip()
+            elif isinstance(orig, str):
+                dev_lbl = orig.strip()
+            if not dev_lbl:
+                dev_lbl = str(m.get("source") or m.get("modality") or "").strip()
+            tag = f"{who} ({dev_lbl})" if dev_lbl else who
+            turns.append(f"- {tag}: {content[:180]}")
+
+    active_errands: list[str] = []
+    raw_errands = payload.get("errands") or []
+    if isinstance(raw_errands, list):
+        for er in raw_errands:
+            if not isinstance(er, dict):
+                continue
+            st = str(er.get("status") or er.get("state") or "").strip().lower()
+            if st not in _ACTIVE_ERRAND_STATES:
+                continue
+            lbl = " ".join(str(er.get("label") or er.get("title") or er.get("prompt") or er.get("id") or "errand").split()).strip()[:80]
+            node = str(er.get("target_node") or er.get("node_id") or "").strip()
+            meta = f"{st}, {node}" if node else st
+            active_errands.append(f"{lbl} ({meta})")
+
+    if not turns and not active_errands:
+        return ""
+
+    lines = ["[Recent continuous Aither thread across your devices (Veil/Phone/Mesh)]"]
+    lines.extend(turns)
+    if active_errands:
+        lines.append("Active background errands: " + " | ".join(active_errands[:4]))
+    out = "\n".join(lines)
+    if len(out) > max_chars:
+        out = out[: max(64, max_chars - 1)].rstrip() + "…"
+    return out
+
+
+def _fetch_primary_thread_context(
+    limit: int = 6,
+    timeout: float = 1.5,
+    *,
+    cache_ttl: float = 8.0,
+    force: bool = False,
+    genesis_url: str = "",
+) -> str:
+    """Fast fail-soft fetch of recent cross-device primary thread turns before answering."""
+    cache_key = f"{genesis_url.strip().rstrip('/')}|{limit}"
+    now = time.monotonic()
+    with _PRIMARY_THREAD_CTX_LOCK:
+        cached_ts = float(_PRIMARY_THREAD_CTX_CACHE.get("ts") or 0.0)
+        cached_ttl = float(_PRIMARY_THREAD_CTX_CACHE.get("ttl") or cache_ttl)
+        if not force and cached_ts > 0.0 and _PRIMARY_THREAD_CTX_CACHE.get("key") == cache_key and (now - cached_ts) < cached_ttl:
+            return str(_PRIMARY_THREAD_CTX_CACHE.get("text") or "")
+
+    hdrs = _genesis_thread_headers()
+    if not genesis_url and "Authorization" not in hdrs and "X-Internal-Key" not in hdrs:
+        return ""
+
+    formatted = ""
+    ttl_use = min(4.0, cache_ttl)
+    path = f"/conversation/primary?limit={max(1, int(limit))}&include_errands=true"
+    for base in _genesis_thread_candidates(genesis_url):
+        code, resp = _http_json(f"{base}{path}", method="GET", headers=hdrs, timeout=timeout)
+        if code == 200 and isinstance(resp, dict):
+            formatted = _format_primary_thread_context(resp, max_turns=limit)
+            ttl_use = cache_ttl
+            break
+
+    with _PRIMARY_THREAD_CTX_LOCK:
+        _PRIMARY_THREAD_CTX_CACHE["ts"] = time.monotonic()
+        _PRIMARY_THREAD_CTX_CACHE["ttl"] = ttl_use
+        _PRIMARY_THREAD_CTX_CACHE["text"] = formatted
+        _PRIMARY_THREAD_CTX_CACHE["key"] = cache_key
+    return formatted
+
+
+def _ask_local_llm(prompt: str, *, thread_context: str = "") -> str:
+    tel = read_host_telemetry()
+    mem_str = f"{tel['mem_avail_gib']} GiB free of {tel['mem_total_gib']} GiB" if tel["mem_avail_gib"] else "unknown"
+    sys_msg = (
+        f"You are Aither on {tel['node_id']}. Posture: {tel['posture']}. "
+        f"Memory: {mem_str}. GPU: {tel['gpu'] or 'n/a'}. "
+        "Reply in 1 to 2 crisp spoken sentences with zero markdown, zero bullets, and zero filler."
+    )
+    if thread_context.strip():
+        sys_msg = f"{sys_msg}\n\n{thread_context.strip()}"
+    candidates: list[tuple[str, str]] = []
+    env_url = os.environ.get("AWNIX_LLM_URL", "").strip()
+    env_model = os.environ.get("AWNIX_LLM_MODEL", "").strip()
+    if env_url:
+        candidates.append((env_url, env_model or "aitherzeal-35b"))
+    # Live sovereign awzeal / MicroScheduler endpoints (5090 :8126, DGX Spark :8124, Router :8150, laptop :10000)
+    candidates.extend([
+        ("http://127.0.0.1:8126/v1/chat/completions", "aitherzeal-35b"),
+        ("http://127.0.0.1:8124/v1/chat/completions", "aitherzeal-35b-dgx"),
+        ("https://127.0.0.1:8150/v1/chat/completions", "aitherzeal-35b"),
+        (
+            f"http://127.0.0.1:{os.environ.get('AWNIX_MODEL_PORT', '10000')}/v1/chat/completions",
+            env_model or "bonsai-selfhost",
+        ),
+    ])
+    seen: set[tuple[str, str]] = set()
+    last_err = "no local LLM reachable"
+    for url, model in candidates:
+        if (url, model) in seen:
+            continue
+        seen.add((url, model))
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": prompt},
+            ],
+            "max_tokens": 512,
+            "temperature": 0.2,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        code, d = _http_json(url, method="POST", payload=payload, timeout=35.0)
+        if code == 200:
+            msg = (d.get("choices") or [{}])[0].get("message") or {}
+            text = str(msg.get("content") or msg.get("reasoning_content") or "").strip()
+            if text:
+                return text
+        last_err = str(d.get("error") or f"HTTP {code}")
+    return f"Local model on {tel['node_id']} did not answer ({last_err})."
+
+
+def _default_ask(prompt: str, *, thread_context: str = "") -> str:
+    # Prefer awnix-voice on awnix-hypr desktops for deterministic Hyprland/posture OS intents;
+    # when hydrated cross-device thread context is present on conversational queries, route through
+    # _ask_local_llm so the full continuous-thread context is cleanly injected into the system prompt.
+    use_os_tool = (not thread_context.strip()) or bool(_LOCAL_OS_ACTION_RE.match(prompt or ""))
+    if use_os_tool:
+        vbin = _find_tool("awnix-voice")
+        if Path(vbin).is_file() or subprocess.run(["which", vbin], capture_output=True).returncode == 0:
+            try:
+                env_extra = {"PATH": f"{Path.home() / '.local' / 'bin'}:{os.environ.get('PATH', '')}"}
+                if thread_context.strip():
+                    env_extra["AWNIX_THREAD_CONTEXT"] = thread_context.strip()
+                rc, out, _ = _run_voice_tool(["ask", prompt], env_extra=env_extra)
+                if rc == 0 and out:
+                    ans = out.splitlines()[-1].strip()
+                    low = ans.lower()
+                    if ans and "local model error" not in low and "connection refused" not in low:
+                        return ans
+            except Exception:
+                pass
+    return _ask_local_llm(prompt, thread_context=thread_context)
 
 
 def _synth_wav_b64(text: str, play_on_host: bool = False) -> str:
@@ -940,6 +1156,8 @@ def make_handler(
     synth_fn=None,
     posture_fn=None,
     allow_loopback_pair: bool = True,
+    genesis_url: str = "",
+    disable_thread_sync: bool = False,
 ):
     """Build a request handler bound to one auth token and mesh peer map."""
     node_id = self_id or _node_id()
@@ -956,6 +1174,79 @@ def make_handler(
             else:
                 parts.append(f"{r['label']} offline")
         return "Mesh status: " + "; ".join(parts) + "."
+
+    def _proxy_genesis_json(method: str, path: str, payload: dict[str, Any] | None = None, timeout: float = 12.0) -> tuple[int, dict[str, Any]]:
+        hdrs = _genesis_thread_headers()
+        last_code, last_resp = 503, {"ok": False, "error": "genesis unreachable"}
+        for base in _genesis_thread_candidates(genesis_url):
+            code, resp = _http_json(f"{base}{path}", method=method, payload=payload, headers=hdrs, timeout=timeout)
+            if code > 0:
+                return code, resp if isinstance(resp, dict) else {"ok": code < 400, "data": resp}
+            last_code, last_resp = code, resp if isinstance(resp, dict) else {"ok": False}
+        return last_code, last_resp
+
+    def _mirror_to_continuous_thread(
+        prompt: str,
+        reply: str,
+        *,
+        target_node: str,
+        modality: str = "voice",
+        origin_kind: str = "phone",
+        session_id: str = "",
+    ) -> None:
+        """Fire-and-forget mirror of voice/watch/chat turns onto Genesis's canonical primary thread."""
+        if disable_thread_sync or (not prompt and not reply):
+            return
+
+        def _worker() -> None:
+            try:
+                sid = session_id.strip()
+                if not sid:
+                    c0, r0 = _proxy_genesis_json("GET", "/conversation/primary?limit=1&include_errands=false", timeout=5.0)
+                    if c0 == 200 and isinstance(r0, dict):
+                        sid = str(r0.get("session_id") or "").strip()
+                if not sid:
+                    return
+                msgs = []
+                origin = {"kind": origin_kind, "label": f"Mesh ({target_node or node_id})", "node_id": target_node or node_id}
+                if prompt:
+                    msgs.append({
+                        "role": "user",
+                        "content": prompt,
+                        "modality": modality,
+                        "origin_device": origin,
+                        "source": "awnix-voice-remote",
+                    })
+                if reply:
+                    msgs.append({
+                        "role": "assistant",
+                        "content": reply,
+                        "agent_id": "aither",
+                        "model": os.environ.get("AWNIX_LLM_MODEL", "") or None,
+                        "modality": modality,
+                        "origin_device": origin,
+                        "source": "awnix-voice-remote",
+                    })
+                if msgs:
+                    _proxy_genesis_json("POST", "/conversation/append", {"session_id": sid, "messages": msgs}, timeout=6.0)
+                    _invalidate_primary_thread_context_cache()
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="vr-thread-mirror").start()
+
+    def _call_ask(cleaned_prompt: str, thread_ctx: str) -> str:
+        if ask_fn is None:
+            return _default_ask(cleaned_prompt, thread_context=thread_ctx)
+        try:
+            sig = inspect.signature(ask_fn)
+            if "thread_context" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return ask_fn(cleaned_prompt, thread_context=thread_ctx)
+        except Exception:
+            pass
+        return ask_fn(cleaned_prompt)
 
     def _dispatch_ask(prompt: str, target: str, *, forwarded: bool, play_host: bool) -> tuple[str, str]:
         low = prompt.strip().lower()
@@ -983,7 +1274,8 @@ def make_handler(
                 return peer["id"], str(data["reply"])
             return peer["id"], f"{peer['label']} is unreachable ({data.get('error', f'HTTP {code}')})."
 
-        reply = ask_fn(cleaned) if ask_fn else _default_ask(cleaned)
+        thread_ctx = "" if disable_thread_sync else _fetch_primary_thread_context(limit=6, timeout=1.5, genesis_url=genesis_url)
+        reply = _call_ask(cleaned, thread_ctx)
         return node_id, reply
 
     class VoiceRemoteHandler(BaseHTTPRequestHandler):
@@ -1085,10 +1377,60 @@ def make_handler(
                 ]
                 self._send_json(200, {"node_id": node_id, "nodes": nodes_rows})
                 return
+            if parsed.path == "/api/thread/primary":
+                limit = (qs.get("limit") or ["30"])[0]
+                code, resp = _proxy_genesis_json("GET", f"/conversation/primary?limit={urllib.parse.quote(limit)}&include_errands=true", timeout=8.0)
+                self._send_json(code if code > 0 else 503, resp)
+                return
+            if parsed.path == "/api/thread/presence":
+                code, resp = _proxy_genesis_json("GET", "/conversation/presence", timeout=5.0)
+                self._send_json(code if code > 0 else 503, resp)
+                return
+            if parsed.path == "/api/thread/events":
+                sid = (qs.get("session_id") or [""])[0].strip()
+                dev_id = (qs.get("device_id") or [f"mesh-{node_id}"])[0].strip()
+                after_seq = (qs.get("after_seq") or ["0"])[0].strip()
+                if not sid:
+                    c0, r0 = _proxy_genesis_json("GET", "/conversation/primary?limit=1&include_errands=false", timeout=5.0)
+                    sid = str((r0 or {}).get("session_id") or "").strip() if c0 == 200 else ""
+                if not sid:
+                    self._send_json(503, {"ok": False, "error": "primary thread unavailable"})
+                    return
+                hdrs = _genesis_thread_headers()
+                hdrs["Accept"] = "text/event-stream"
+                last_id = self.headers.get("Last-Event-ID", "").strip()
+                if last_id:
+                    hdrs["Last-Event-ID"] = last_id
+                qstr = urllib.parse.urlencode({"session_id": sid, "device_id": dev_id, "after_seq": after_seq})
+                opened = False
+                for base in _genesis_thread_candidates(genesis_url):
+                    try:
+                        req = urllib.request.Request(f"{base}/chat/session-events?{qstr}", headers=hdrs, method="GET")
+                        with urllib.request.urlopen(req, context=_unverified_ssl_ctx(), timeout=65.0) as upstream:
+                            self.send_response(200)
+                            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                            self.send_header("Cache-Control", "no-cache")
+                            self.send_header("Connection", "keep-alive")
+                            self.end_headers()
+                            opened = True
+                            while True:
+                                chunk = upstream.readline()
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                                self.wfile.flush()
+                        return
+                    except Exception:
+                        if opened:
+                            return
+                        continue
+                self._send_json(503, {"ok": False, "error": "thread event stream unreachable"})
+                return
             if parsed.path == "/api/watch":
                 q = ((qs.get("q") or qs.get("prompt") or ["mesh status"])[0]).strip()
                 target = ((qs.get("target") or ["auto"])[0]).strip()
                 used_target, reply = _dispatch_ask(q, target, forwarded=False, play_host=False)
+                _mirror_to_continuous_thread(q, reply, target_node=used_target, modality="voice", origin_kind="watch")
                 if (qs.get("format") or [""])[0].lower() == "text":
                     self._send_text(200, reply)
                 else:
@@ -1141,6 +1483,15 @@ def make_handler(
                 default_audio = parsed.path in ("/api/ask", "/api/chat")
                 want_audio = bool(data.get("audio", data.get("speak", default_audio)))
                 used_target, reply = _dispatch_ask(prompt, target, forwarded=forwarded, play_host=play_host)
+                if not forwarded:
+                    _mirror_to_continuous_thread(
+                        prompt,
+                        reply,
+                        target_node=used_target,
+                        modality="voice" if want_audio or parsed.path == "/api/watch" else "text",
+                        origin_kind="watch" if parsed.path == "/api/watch" else "phone",
+                        session_id=str(data.get("session_id") or ""),
+                    )
                 wav_b64 = ""
                 if want_audio:
                     wav_b64 = synth_fn(reply, play_host) if synth_fn else _synth_wav_b64(reply, play_on_host=play_host)
@@ -1205,10 +1556,31 @@ def make_handler(
                     self._send_json(200, {"target": node_id, "transcript": "", "reply": "", "audio_wav_b64": "", "error": "no speech detected"})
                     return
                 used_target, reply = _dispatch_ask(transcript, target, forwarded=forwarded, play_host=play_host)
+                if not forwarded:
+                    _mirror_to_continuous_thread(transcript, reply, target_node=used_target, modality="voice", origin_kind="phone")
                 wav_b64 = ""
                 if want_audio:
                     wav_b64 = synth_fn(reply, play_host) if synth_fn else _synth_wav_b64(reply, play_on_host=play_host)
                 self._send_json(200, {"target": used_target, "transcript": transcript, "reply": reply, "audio_wav_b64": wav_b64})
+                return
+
+            if parsed.path in ("/api/thread/presence", "/api/thread/errand", "/api/thread/append"):
+                try:
+                    data = json.loads(body.decode("utf-8"))
+                except Exception:
+                    self._send_json(400, {"ok": False, "error": "invalid json"})
+                    return
+                if not isinstance(data, dict):
+                    self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
+                    return
+                if parsed.path == "/api/thread/presence":
+                    code, resp = _proxy_genesis_json("POST", "/conversation/presence", data, timeout=5.0)
+                elif parsed.path == "/api/thread/append":
+                    code, resp = _proxy_genesis_json("POST", "/conversation/append", data, timeout=8.0)
+                else:
+                    ep = "/chat/errand/detach" if data.get("detach") or data.get("detached_from_voice") else "/chat/errand"
+                    code, resp = _proxy_genesis_json("POST", ep, data, timeout=12.0)
+                self._send_json(code if code > 0 else 503, resp)
                 return
 
             self._send_json(404, {"error": "not found"})
@@ -1495,6 +1867,7 @@ def self_test() -> int:
             ask_fn=lambda p: f"SPARK_DID:{p}",
             synth_fn=lambda txt, _h: base64.b64encode(f"WAV:{txt}".encode()).decode("ascii"),
             posture_fn=lambda p: (p in ("fleet-multi", "heavy-moe"), f"APPLIED:{p}" if p in ("fleet-multi", "heavy-moe") else f"unknown:{p}"),
+            disable_thread_sync=True,
         ),
     )
     port_b = srv_b.server_address[1]
@@ -1513,6 +1886,7 @@ def self_test() -> int:
             ask_fn=lambda p: f"PC_DID:{p}",
             transcribe_fn=lambda _p: "on the spark, switch to quiet posture",
             synth_fn=lambda txt, _h: base64.b64encode(f"WAV:{txt}".encode()).decode("ascii"),
+            disable_thread_sync=True,
         ),
     )
     port_a = srv_a.server_address[1]
@@ -1605,6 +1979,110 @@ def self_test() -> int:
             headers={"Authorization": f"Bearer {tok}"},
         )
         assert code_bad == 400 and ps_bad["ok"] is False, (code_bad, ps_bad)
+
+        # 8. Two-way primary thread context hydration + mirror on /api/ask, /api/watch, /api/chat
+        mock_state: dict[str, Any] = {"primary_hits": 0, "appended": [], "seen_contexts": []}
+
+        class _MockGenesisHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path.startswith("/conversation/primary"):
+                    mock_state["primary_hits"] += 1
+                    body = json.dumps({
+                        "ok": True,
+                        "session_id": "primary-test",
+                        "messages": [
+                            {"role": "user", "content": "Review the Q4 deployment plan", "origin_device": {"kind": "web", "label": "Veil"}},
+                            {"role": "assistant", "content": "Deployment plan looks green on staging.", "agent_id": "aither", "origin_device": {"kind": "web", "label": "Veil"}},
+                        ],
+                        "errands": [
+                            {"id": "err-99", "status": "running", "label": "Scanning fleet health", "target_node": "dgx-spark"},
+                        ],
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:  # noqa: N802
+                ln = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(ln) if ln > 0 else b"{}"
+                if self.path == "/conversation/append":
+                    mock_state["appended"].append(json.loads(raw.decode("utf-8")))
+                    body = b'{"ok":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+        srv_gen = ThreadingHTTPServer(("127.0.0.1", 0), _MockGenesisHandler)
+        gen_port = srv_gen.server_address[1]
+        threading.Thread(target=srv_gen.serve_forever, daemon=True).start()
+
+        def _hydrated_ask(p: str, *, thread_context: str = "") -> str:
+            mock_state["seen_contexts"].append((p, thread_context))
+            return f"HYDRATED:{p}"
+
+        srv_h = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            make_handler(
+                tok,
+                peers={},
+                self_id="pc",
+                ask_fn=_hydrated_ask,
+                synth_fn=lambda txt, _h: "",
+                genesis_url=f"http://127.0.0.1:{gen_port}",
+                disable_thread_sync=False,
+            ),
+        )
+        port_h = srv_h.server_address[1]
+        threading.Thread(target=srv_h.serve_forever, daemon=True).start()
+        try:
+            _invalidate_primary_thread_context_cache()
+            c_ask, r_ask = _http_json(
+                f"http://127.0.0.1:{port_h}/api/ask",
+                method="POST",
+                payload={"prompt": "What did we decide?", "audio": False},
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert c_ask == 200 and r_ask["reply"] == "HYDRATED:What did we decide?", (c_ask, r_ask)
+            c_chat, r_chat = _http_json(
+                f"http://127.0.0.1:{port_h}/api/chat",
+                method="POST",
+                payload={"message": "Continue the check", "speak": False},
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert c_chat == 200 and r_chat["reply"] == "HYDRATED:Continue the check", (c_chat, r_chat)
+            w_res = urllib.request.urlopen(
+                f"http://127.0.0.1:{port_h}/api/watch?q=status+update&format=text&token={tok}", timeout=5
+            ).read().decode()
+            assert w_res == "HYDRATED:status update", w_res
+            assert mock_state["primary_hits"] >= 1, mock_state
+            assert len(mock_state["seen_contexts"]) == 3, mock_state
+            for _q, ctx_str in mock_state["seen_contexts"]:
+                assert "[Recent continuous Aither thread across your devices (Veil/Phone/Mesh)]" in ctx_str, ctx_str
+                assert "Review the Q4 deployment plan" in ctx_str, ctx_str
+                assert "Scanning fleet health (running, dgx-spark)" in ctx_str, ctx_str
+            # Give fire-and-forget mirror worker a brief moment to POST /conversation/append
+            for _ in range(20):
+                if mock_state["appended"]:
+                    break
+                time.sleep(0.05)
+            assert len(mock_state["appended"]) >= 1, "expected mirrored turns on /conversation/append"
+        finally:
+            srv_h.shutdown()
+            srv_gen.shutdown()
+            _invalidate_primary_thread_context_cache()
 
         print("SELF-TEST PASS")
         return 0

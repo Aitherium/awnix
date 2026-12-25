@@ -1,0 +1,22 @@
+[Unit]
+Description=AitherOS Consolidated GTK4 LayerShell Overlay Host (radial, right-handle, window-fx, desktop-scrubber)
+ConditionUser=!root
+ConditionEnvironment=WAYLAND_DISPLAY
+PartOf=graphical-session.target
+After=graphical-session.target aither-desktop.service aitherd-user.service
+Wants=aither-desktop.service
+Conflicts=awnix-radial.service awnix-right-handle.service awnix-window-fx.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/awnix-shell-ui --daemon
+Restart=on-failure
+RestartSec=2
+Environment=PYTHONUNBUFFERED=1
+Environment=GDK_BACKEND=wayland
+Environment=GDK_DISABLE=vulkan
+Environment=GTK_USE_PORTAL=0
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=graphical-session.target

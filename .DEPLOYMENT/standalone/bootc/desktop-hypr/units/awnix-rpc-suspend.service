@@ -1,0 +1,11 @@
+[Unit]
+Description=Stop awnix-rpc.service before system sleep to release /dev/nvidia-uvm
+DefaultDependencies=no
+Before=sleep.target systemd-suspend.service systemd-hibernate.service systemd-hybrid-sleep.service systemd-suspend-then-hibernate.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'if [ -x /usr/libexec/awnix/awnix-rpc-sleep-guard ]; then exec /usr/libexec/awnix/awnix-rpc-sleep-guard pre suspend; elif [ -x /etc/systemd/system-sleep/50-awnix-rpc-gpu-guard ]; then exec /etc/systemd/system-sleep/50-awnix-rpc-gpu-guard pre suspend; fi'
+
+[Install]
+WantedBy=sleep.target

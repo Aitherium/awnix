@@ -7,7 +7,7 @@ Wants=aither-dns.service
 
 [Container]
 ContainerName=aitheros-veil
-Image=aitheros-veil:latest
+Image=ghcr.io/aitherium/aitheros-veil:latest
 PublishPort=127.0.0.1:3000:3000
 Environment=AITHER_PORT=3000
 Environment=MALLOC_ARENA_MAX=2
@@ -68,11 +68,17 @@ Environment=AITHER_SIGNING_DIR=/app/data/signing
 Environment=NODE_EXTRA_CA_CERTS=/app/AitherOS/Library/Data/tls/ca-chain.pem
 Environment=UPLOAD_DIR=/app/AitherOS/Library/Output/uploads
 EnvironmentFile=/etc/aither/aitheros-veil.env
-Volume=/var/lib/aitheros/data/signing:/app/data/signing
-Volume=/var/lib/aitheros/data/polls:/app/data/polls
-Volume=/var/lib/aitheros/data/portal-artifacts:/app/data/portal-artifacts
-Volume=/var/lib/aitheros/AitherOS/Library:/app/AitherOS/Library:cached
-Volume=/var/lib/aitheros/data/persona-characters:/persona/characters:ro
+Volume=/var/lib/aitheros/data/signing:/app/data/signing:Z
+Volume=/var/lib/aitheros/data/polls:/app/data/polls:Z
+Volume=/var/lib/aitheros/data/portal-artifacts:/app/data/portal-artifacts:Z
+Volume=/var/lib/aitheros/AitherOS/Library/Data/tls:/app/AitherOS/Library/Data/tls:ro,Z
+Volume=/var/lib/aitheros/AitherOS/Library/Output/uploads:/app/AitherOS/Library/Output/uploads:Z
+Volume=/var/lib/aitheros/data/persona-characters:/persona/characters:ro,Z
+HealthCmd=/bin/sh -c 'wget -qO- http://127.0.0.1:3000/api/health >/dev/null 2>&1 || exit 1'
+HealthInterval=30s
+HealthTimeout=10s
+HealthStartPeriod=60s
+HealthRetries=3
 Network=aither-network.network
 NetworkAlias=veil
 NetworkAlias=aither-veil

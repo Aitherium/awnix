@@ -44,7 +44,7 @@
       "description": "This page: setup, activation, updates, components.",
       "baked_proof": [
         "awnix-console",
-        "systemctl enable[^\n]*awnix-console\\.service"
+        "systemctl enable[^\n]*(awnix-console|aitherd-host)\\.service"
       ]
     },
     "awsh": {
@@ -134,7 +134,11 @@
     "localhost/aitheros-bootc-base:latest": "Containerfile.base",
     "localhost/aitheros-bootc-desktop:latest": "Containerfile.desktop",
     "localhost/aitheros-bootc-gpu:latest": "Containerfile.gpu-nvidia",
-    "localhost/awnix-gpu:latest": "Containerfile.gpu-nvidia"
+    "localhost/awnix-gpu:latest": "Containerfile.gpu-nvidia",
+    "localhost/awnix-layer-base:latest": "Containerfile.awnix-layer-base",
+    "localhost/awnix-layer-gpu-nvidia:latest": "Containerfile.awnix-layer-gpu-nvidia",
+    "localhost/awnix-layer-desktop:latest": "Containerfile.awnix-layer-desktop",
+    "localhost/awnix-layer-airgap:latest": "Containerfile.awnix-layer-airgap"
   },
   "variants": {
     "awnix": {
@@ -381,6 +385,38 @@
         }
       }
     },
+    "awnix-phoneos": {
+      "console": {
+        "bind": "absent",
+        "profile": "none",
+        "brand": "none",
+        "debt": "D-2662",
+        "reason": "FROM awnix-desktop-open: does not inherit Containerfile.awnix's license/update/console plane in v1"
+      },
+      "surfaces": {
+        "console": {
+          "delivery": "absent"
+        },
+        "awsh": {
+          "delivery": "baked"
+        },
+        "awdesk": {
+          "delivery": "absent"
+        },
+        "living_desktop": {
+          "delivery": "link"
+        },
+        "aol": {
+          "delivery": "link"
+        },
+        "veil": {
+          "delivery": "link"
+        },
+        "gargbot_ui": {
+          "delivery": "absent"
+        }
+      }
+    },
     "awnix-hypr": {
       "console": {
         "bind": "127.0.0.1",
@@ -412,6 +448,36 @@
       }
     },
     "awnix-hypr-gpu": {
+      "console": {
+        "bind": "127.0.0.1",
+        "profile": "awnix",
+        "brand": "awnix"
+      },
+      "surfaces": {
+        "console": {
+          "delivery": "baked"
+        },
+        "awsh": {
+          "delivery": "baked"
+        },
+        "awdesk": {
+          "delivery": "absent"
+        },
+        "living_desktop": {
+          "delivery": "link"
+        },
+        "aol": {
+          "delivery": "link"
+        },
+        "veil": {
+          "delivery": "link"
+        },
+        "gargbot_ui": {
+          "delivery": "absent"
+        }
+      }
+    },
+    "awnix-hypr-gaming": {
       "console": {
         "bind": "127.0.0.1",
         "profile": "awnix",
@@ -618,6 +684,126 @@
         },
         "veil": {
           "delivery": "image-private"
+        },
+        "gargbot_ui": {
+          "delivery": "absent"
+        }
+      }
+    },
+    "awnix-layer-base": {
+      "console": {
+        "bind": "127.0.0.1",
+        "profile": "awnix",
+        "brand": "awnix"
+      },
+      "surfaces": {
+        "console": {
+          "delivery": "baked"
+        },
+        "awsh": {
+          "delivery": "baked"
+        },
+        "awdesk": {
+          "delivery": "absent"
+        },
+        "living_desktop": {
+          "delivery": "link"
+        },
+        "aol": {
+          "delivery": "link"
+        },
+        "veil": {
+          "delivery": "link"
+        },
+        "gargbot_ui": {
+          "delivery": "absent"
+        }
+      }
+    },
+    "awnix-layer-gpu-nvidia": {
+      "console": {
+        "bind": "127.0.0.1",
+        "profile": "awnix",
+        "brand": "awnix"
+      },
+      "surfaces": {
+        "console": {
+          "delivery": "baked"
+        },
+        "awsh": {
+          "delivery": "baked"
+        },
+        "awdesk": {
+          "delivery": "absent"
+        },
+        "living_desktop": {
+          "delivery": "link"
+        },
+        "aol": {
+          "delivery": "link"
+        },
+        "veil": {
+          "delivery": "link"
+        },
+        "gargbot_ui": {
+          "delivery": "absent"
+        }
+      }
+    },
+    "awnix-layer-desktop": {
+      "console": {
+        "bind": "127.0.0.1",
+        "profile": "awnix",
+        "brand": "awnix"
+      },
+      "surfaces": {
+        "console": {
+          "delivery": "baked"
+        },
+        "awsh": {
+          "delivery": "baked"
+        },
+        "awdesk": {
+          "delivery": "absent"
+        },
+        "living_desktop": {
+          "delivery": "link"
+        },
+        "aol": {
+          "delivery": "link"
+        },
+        "veil": {
+          "delivery": "link"
+        },
+        "gargbot_ui": {
+          "delivery": "absent"
+        }
+      }
+    },
+    "awnix-layer-airgap": {
+      "console": {
+        "bind": "127.0.0.1",
+        "profile": "awnix",
+        "brand": "awnix"
+      },
+      "surfaces": {
+        "console": {
+          "delivery": "baked"
+        },
+        "awsh": {
+          "delivery": "baked"
+        },
+        "awdesk": {
+          "delivery": "absent"
+        },
+        "living_desktop": {
+          "delivery": "link"
+        },
+        "aol": {
+          "delivery": "link"
+        },
+        "veil": {
+          "delivery": "link"
         },
         "gargbot_ui": {
           "delivery": "absent"

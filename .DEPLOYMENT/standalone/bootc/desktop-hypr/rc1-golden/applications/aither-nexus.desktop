@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=AitherNexus
+GenericName=Tiered Memory, Semantic Search & Company Brain
+Comment=Native AitherNexus Desktop App (:8225) — Live Tiered Memory (L1-L4), Fused Semantic Search, Knowledge Base & Collections, and Tenant-Scoped Company Brain
+Exec=awnix-nexus %U
+Icon=applications-science
+Terminal=false
+Categories=Development;Office;Utility;
+Keywords=aithernexus;nexus;memory;tiered;semantic;search;knowledge;collections;brain;fts5;

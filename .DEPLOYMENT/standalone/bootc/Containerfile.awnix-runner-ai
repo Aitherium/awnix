@@ -131,7 +131,8 @@ RUN chmod 755 /opt/bonsai/lib/*.so* \
 COPY --chown=root:root serve-awnix-bonsai.sh /usr/local/sbin/serve-awnix-bonsai.sh
 COPY --chown=root:root awnix-model-select.py /usr/local/sbin/awnix-model-select.py
 COPY --chown=root:root awnix-models.yaml /usr/local/sbin/awnix-models.yaml
-RUN chmod 755 /usr/local/sbin/serve-awnix-bonsai.sh              /usr/local/sbin/awnix-model-select.py     && chmod 644 /usr/local/sbin/awnix-models.yaml
+COPY --chown=root:root os-tier-postures.yaml /usr/local/sbin/os-tier-postures.yaml
+RUN chmod 755 /usr/local/sbin/serve-awnix-bonsai.sh              /usr/local/sbin/awnix-model-select.py     && chmod 644 /usr/local/sbin/awnix-models.yaml /usr/local/sbin/os-tier-postures.yaml
 
 # The image must LOAD a model, not merely start llama-server: on 2026-09-27 this
 # image passed every other check and shipped unable to load any model (#9468).
@@ -160,11 +161,19 @@ RUN python3.11 -c "import awgit, awm, awgraph, adk; print('awnix-runner-ai: inhe
 # layer drops privileges to the runner account it already has, not the `bonsai` system
 # account awnix-ai-full creates, and the serve script REFUSES to start when the named
 # user is missing. The drop-in wins over the unit's `BONSAI_USER=bonsai` default.
+COPY --chown=root:root aither-ai.slice /usr/lib/systemd/system/aither-ai.slice
+COPY --chown=root:root aither-ai.slice /usr/lib/systemd/user/aither-ai.slice
 COPY --chown=root:root awnix-bonsai.service /usr/lib/systemd/system/awnix-bonsai.service
 RUN mkdir -p /usr/lib/systemd/system/awnix-bonsai.service.d \
-    && printf '[Service]\nEnvironment=BONSAI_USER=runner\n' \
+    && printf '[Service]\nUser=runner\nGroup=runner\nEnvironment=BONSAI_USER=runner\n' \
         > /usr/lib/systemd/system/awnix-bonsai.service.d/10-bonsai-user.conf \
-    && sed -i 's/\r$//' /usr/lib/systemd/system/awnix-bonsai.service \
+    && sed -i 's/\r$//' /usr/lib/systemd/system/aither-ai.slice \
+        /usr/lib/systemd/user/aither-ai.slice \
+        /usr/lib/systemd/system/awnix-bonsai.service \
+    && chmod 0644 /usr/lib/systemd/system/aither-ai.slice \
+        /usr/lib/systemd/user/aither-ai.slice \
+        /usr/lib/systemd/system/awnix-bonsai.service \
+        /usr/lib/systemd/system/awnix-bonsai.service.d/10-bonsai-user.conf \
     && systemctl enable awnix-bonsai.service \
     && test "$(systemctl is-enabled awnix-bonsai.service)" = enabled
 
@@ -173,13 +182,28 @@ RUN mkdir -p /usr/lib/systemd/system/awnix-bonsai.service.d \
 # the historical :8150 default or a second server nobody started. Same files and same
 # :8199 env as awnix-ai-full; check_awdk_on_awnix.py AWK005 enforces every line of this
 # block, so the daemon, the profile and the env cannot drift out of the image again.
-COPY --chown=root:root awdk/awdk-local.service awdk/awdk-local-health.service /usr/lib/systemd/system/
+COPY --chown=root:root awdk/aitherd-agent-key-init.service awdk/aitherd-agent.service awdk/awdk-local.service awdk/awdk-local-health.service /usr/lib/systemd/system/
 COPY --chown=root:root awdk/air_gap.yaml awdk/awdk.env /usr/lib/awdk/
 COPY --chown=root:root awdk/awnix-awdk.py /usr/libexec/awnix/awnix-awdk
 RUN sed -i 's/\r$//' /usr/libexec/awnix/awnix-awdk /usr/lib/awdk/awdk.env \
+        /usr/lib/systemd/system/aitherd-agent-key-init.service \
+        /usr/lib/systemd/system/aitherd-agent.service \
+    && chmod 0644 /usr/lib/systemd/system/aitherd-agent-key-init.service \
+        /usr/lib/systemd/system/aitherd-agent.service \
     && chmod 0755 /usr/libexec/awnix/awnix-awdk \
+    && (aitherd_bin="$(command -v aitherd 2>/dev/null || true)"; \
+        if [ -n "$aitherd_bin" ] && [ -x "$aitherd_bin" ] && [ "$aitherd_bin" != "/usr/bin/aitherd" ]; then \
+            ln -sfn "$aitherd_bin" /usr/bin/aitherd; \
+        elif [ ! -x /usr/bin/aitherd ]; then \
+            printf '#!/bin/sh\nexec /usr/bin/python3.11 -m adk.aitherd.cli "$@"\n' > /usr/bin/aitherd; \
+            chmod 0755 /usr/bin/aitherd; \
+        fi) \
+    && test -x /usr/bin/aitherd \
+    && /usr/bin/aitherd --help >/dev/null \
+    && python3.11 -c "import adk.aitherd" \
     && /usr/libexec/awnix/awnix-awdk --self-test \
-    && systemctl enable awdk-local.service awdk-local-health.service
+    && systemctl enable aitherd-agent.service awdk-local-health.service aitherd-agent-key-init.service \
+    && systemctl is-enabled awdk-local.service >/dev/null
 
 LABEL com.aitheros.layer="awnix-runner-ai" \
       com.aitheros.description="awnix-runner + PrismML llama.cpp binary (Bonsai-capable, model fetched at first boot)" \

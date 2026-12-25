@@ -3,33 +3,41 @@
 
 Lightweight local-first daemon exposing:
   - HTTP/SSE on 127.0.0.1:9447 (configurable via AWNIX_CONTEXTD_PORT; 9448 is reserved by awnix-voice-remote)
+      * Hard HTTP 403 on ANY `Origin` header (cross-origin browser requests forbidden)
+      * Mandatory `X-Aither-Local-Token` (`~/.aither/daemon-token`, 0600 in 0700 dir)
       * GET  /health     -> service health, uptime, SSE subscriber count
       * GET  /context    -> active app/title/workspace/fullscreen, dwell, idle_s, audio/mic busy, recent events, attention
       * GET  /attention  -> {can_interrupt, reason, budget_remaining, urgency}
       * GET  /events     -> Server-Sent Events (SSE) live stream
       * POST /event      -> ingest external event ({type, payload, source}) onto the bus
-  - Unix socket at $XDG_RUNTIME_DIR/awnix-contextd.sock (fast <10ms local IPC)
+  - Unix socket at $XDG_RUNTIME_DIR/awnix-contextd.sock (0600 + SO_PEERCRED UID verification)
 
 Sensors:
   - Hyprland socket2 listener (activewindow, workspace, fullscreen, focus dwell)
   - PipeWire / ALSA / dictation mic-busy & audio-busy detector
-  - Optional fail-soft aither-mail (:8205) poller emitting `mail.meeting_invite` events
+  - Optional fail-soft aither-mail (:8202) poller emitting `mail.meeting_invite` events
 """
 
 from __future__ import annotations
 
 import collections
+import hmac
+import http.client
 import http.server
 import json
 import os
 import queue
 import re
+import secrets
 import shutil
 import socket
 import socketserver
 import ssl
+import stat
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -40,9 +48,83 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 PORT = int(os.environ.get("AWNIX_CONTEXTD_PORT", "9447"))
 HOST = os.environ.get("AWNIX_CONTEXTD_HOST", "127.0.0.1")
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
-SOCK_PATH = RUNTIME_DIR / "awnix-contextd.sock"
-MAIL_URL = os.environ.get("AITHER_MAIL_URL", "https://127.0.0.1:8205").rstrip("/")
+SOCK_PATH = Path(os.environ.get("AWNIX_CONTEXTD_SOCK") or (RUNTIME_DIR / "awnix-contextd.sock"))
+MAIL_URL = os.environ.get("AITHER_MAIL_URL", "https://127.0.0.1:8202").rstrip("/")
 MEETING_RE = re.compile(r"\b(invite|invitation|meeting|calendar|\.ics|zoom\.us|meet\.google|teams\.microsoft|sync|standup|review)\b", re.I)
+
+TOKEN_HEADER = "X-Aither-Local-Token"
+MAX_HTTP_BODY_BYTES = 65536
+
+
+def token_path(home: Optional[Path] = None) -> Path:
+    explicit = os.environ.get("AITHER_LOCAL_TOKEN_FILE", "").strip()
+    if explicit:
+        return Path(explicit)
+    return (home or Path.home()) / ".aither" / "daemon-token"
+
+
+def read_local_token(path: Optional[Path] = None) -> Optional[str]:
+    p = token_path() if path is None else path
+    try:
+        val = p.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return val or None
+
+
+def ensure_local_token(path: Optional[Path] = None) -> str:
+    """Return the local daemon token, minting it (0600 in 0700 dir) if absent or over-permissive."""
+    p = token_path() if path is None else path
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(p.parent, 0o700)
+        try:
+            exposed = bool(stat.S_IMODE(p.stat().st_mode) & 0o077)
+        except FileNotFoundError:
+            exposed = False
+        if exposed:
+            p.unlink()
+    try:
+        fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(secrets.token_urlsafe(32) + "\n")
+    val = read_local_token(p)
+    if not val:
+        raise OSError(f"{p} is empty or unreadable")
+    return val
+
+
+def token_matches(given: str, expected: Optional[str]) -> bool:
+    if not given or not expected:
+        return False
+    return hmac.compare_digest(
+        given.encode("utf-8", "surrogateescape"),
+        str(expected).encode("utf-8", "surrogateescape"),
+    )
+
+
+def _presented_token(headers: Any) -> str:
+    val = headers.get(TOKEN_HEADER) or headers.get(TOKEN_HEADER.lower()) or ""
+    if val:
+        return str(val).strip()
+    auth = headers.get("Authorization") or headers.get("authorization") or ""
+    if str(auth).startswith("Bearer "):
+        return str(auth)[7:].strip()
+    return ""
+
+
+def _peer_uid(conn: socket.socket) -> Optional[int]:
+    if not hasattr(socket, "SO_PEERCRED"):
+        return None
+    try:
+        cred = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        _pid, uid, _gid = struct.unpack("3i", cred)
+        return int(uid)
+    except OSError:
+        return None
 
 
 def _hypr_env() -> Dict[str, str]:
@@ -336,12 +418,25 @@ class ContextBus:
         return self.governor.evaluate(snap, urgency=urgency, consume=consume)
 
     def poll_mail_once(self) -> int:
-        """Fail-soft poll of aither-mail (:8205) for unread meeting invites."""
+        """Fail-soft poll of aither-mail (:8202) for unread meeting invites."""
         if not MAIL_URL:
             return 0
         ctx_ssl = ssl.create_default_context()
-        ctx_ssl.check_hostname = False
-        ctx_ssl.verify_mode = ssl.CERT_NONE
+        for ca_cand in (
+            os.environ.get("AITHER_CA_BUNDLE", ""),
+            "/etc/aither/tls/ca-bundle-with-fleet.pem",
+            "/etc/aither/tls/combined-ca-bundle.pem",
+            "/etc/aither/tls/ca-chain.pem",
+            "/etc/aither/tls/ca.crt",
+            "/etc/pki/ca-trust/source/anchors/aither-ca.crt",
+            "/etc/ssl/certs/aither-ca.crt",
+        ):
+            if ca_cand and Path(ca_cand).is_file():
+                try:
+                    ctx_ssl.load_verify_locations(cafile=ca_cand)
+                    break
+                except OSError:
+                    pass
         emitted = 0
         for path in ("/api/messages?unread=true&limit=10", "/messages?unread=true&limit=10"):
             url = f"{MAIL_URL}{path}"
@@ -375,7 +470,17 @@ class ContextBus:
         return emitted
 
 
-def _make_handler(bus: ContextBus):
+def _make_handler(
+    bus: ContextBus,
+    *,
+    tok_path: Optional[Path] = None,
+    fallback_token: Optional[str] = None,
+):
+    resolved_tok_path = token_path() if tok_path is None else tok_path
+
+    def _expected_token() -> Optional[str]:
+        return read_local_token(resolved_tok_path) or fallback_token
+
     class ContextHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -391,7 +496,41 @@ def _make_handler(bus: ContextBus):
             self.end_headers()
             self.wfile.write(raw)
 
+        def _authorize_http(self) -> bool:
+            # Hard HTTP 403 on ANY Origin header (browser cross-origin / localhost CSRF defense).
+            if self.headers.get("Origin") is not None:
+                self._send_json(403, {"ok": False, "error": "origin header forbidden"})
+                return False
+            expected = _expected_token()
+            presented = _presented_token(self.headers)
+            if not token_matches(presented, expected):
+                self._send_json(401, {"ok": False, "error": f"unauthorized: valid {TOKEN_HEADER} required"})
+                return False
+            return True
+
+        def do_OPTIONS(self) -> None:
+            if not self._authorize_http():
+                return
+            self._send_json(405, {"ok": False, "error": "method not allowed"})
+
+        def do_HEAD(self) -> None:
+            if not self._authorize_http():
+                return
+            self._send_json(405, {"ok": False, "error": "method not allowed"})
+
+        def do_PUT(self) -> None:
+            if not self._authorize_http():
+                return
+            self._send_json(405, {"ok": False, "error": "method not allowed"})
+
+        def do_DELETE(self) -> None:
+            if not self._authorize_http():
+                return
+            self._send_json(405, {"ok": False, "error": "method not allowed"})
+
         def do_GET(self) -> None:
+            if not self._authorize_http():
+                return
             parsed = urllib.parse.urlparse(self.path)
             p = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
@@ -440,12 +579,26 @@ def _make_handler(bus: ContextBus):
             self._send_json(404, {"ok": False, "error": "not found"})
 
         def do_POST(self) -> None:
+            if not self._authorize_http():
+                return
             p = urllib.parse.urlparse(self.path).path
-            n = int(self.headers.get("Content-Length", "0") or 0)
+            raw_len = self.headers.get("Content-Length", "0") or "0"
+            try:
+                n = int(raw_len)
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                return
+            if n < 0 or n > MAX_HTTP_BODY_BYTES:
+                self._send_json(413, {"ok": False, "error": "payload too large"})
+                return
             try:
                 body = json.loads(self.rfile.read(n).decode("utf-8", errors="ignore")) if n else {}
             except Exception:
-                body = {}
+                self._send_json(400, {"ok": False, "error": "invalid json"})
+                return
+            if not isinstance(body, dict):
+                self._send_json(400, {"ok": False, "error": "json object required"})
+                return
             if p == "/event":
                 etype = str(body.get("type") or "").strip()
                 if not etype:
@@ -527,20 +680,43 @@ def _start_hypr_sensor(bus: ContextBus) -> None:
     threading.Thread(target=_periodic_poll, daemon=True).start()
 
 
-def _start_unix_socket(bus: ContextBus) -> None:
-    def _serve() -> None:
+def _start_unix_socket(
+    bus: ContextBus,
+    sock_path: Optional[Path] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> Optional[socket.socket]:
+    target = SOCK_PATH if sock_path is None else sock_path
+    owner_uid = os.getuid() if hasattr(os, "getuid") else None
+    require_peercred = hasattr(socket, "SO_PEERCRED") and owner_uid is not None
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.unlink(missing_ok=True)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old_umask = os.umask(0o177)
         try:
-            SOCK_PATH.unlink(missing_ok=True)
-            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            srv.bind(str(SOCK_PATH))
-            os.chmod(SOCK_PATH, 0o600)
-            srv.listen(16)
-        except OSError:
-            return
-        while True:
+            srv.bind(str(target))
+        finally:
+            os.umask(old_umask)
+        os.chmod(target, 0o600)
+        srv.listen(16)
+        srv.settimeout(0.5)
+    except OSError:
+        return None
+
+    def _serve() -> None:
+        while not (stop_event and stop_event.is_set()):
             try:
                 conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
                 with conn:
+                    puid = _peer_uid(conn)
+                    if require_peercred and (puid is None or puid != owner_uid):
+                        conn.sendall(b'{"ok":false,"error":"peer uid verification failed"}\n')
+                        continue
                     raw = conn.recv(4096).decode("utf-8", errors="ignore").strip()
                     req = json.loads(raw) if raw else {"cmd": "context"}
                     cmd = str(req.get("cmd") or "context")
@@ -557,6 +733,7 @@ def _start_unix_socket(bus: ContextBus) -> None:
                 continue
 
     threading.Thread(target=_serve, daemon=True).start()
+    return srv
 
 
 def _self_test() -> int:
@@ -566,23 +743,98 @@ def _self_test() -> int:
     assert gov.evaluate({"fullscreen": 0, "mic_busy": False, "focus_dwell_s": 1.0, "idle_s": 10.0})["can_interrupt"] is False
     assert gov.evaluate({"fullscreen": 1, "mic_busy": True, "focus_dwell_s": 0.5, "idle_s": 0.5}, urgency="critical")["can_interrupt"] is True
     assert gov.evaluate({"fullscreen": 0, "mic_busy": False, "focus_dwell_s": 10.0, "idle_s": 10.0})["can_interrupt"] is True
-    print("awnix-contextd --self-test: PASS (AttentionGovernor + ContextBus verified)")
+
+    # Verify HTTP X-Aither-Local-Token enforcement, hard HTTP 403 on ANY Origin, and Unix socket IPC.
+    bus = ContextBus()
+    with tempfile.TemporaryDirectory(prefix="contextd-selftest-") as td:
+        tp = Path(td)
+        tok_file = tp / ".aither" / "daemon-token"
+        tok = ensure_local_token(tok_file)
+        assert (stat.S_IMODE(tok_file.stat().st_mode) & 0o077) == 0
+
+        srv = ReusableThreadingHTTPServer(("127.0.0.1", 0), _make_handler(bus, tok_path=tok_file, fallback_token=tok))
+        port = srv.server_address[1]
+        t_http = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_http.start()
+
+        stop_uds = threading.Event()
+        uds_path = tp / "contextd.sock"
+        uds_srv = _start_unix_socket(bus, sock_path=uds_path, stop_event=stop_uds)
+        try:
+            def _req(method: str, path: str, headers: Optional[Dict[str, str]] = None, body: str = "") -> Tuple[int, Dict[str, Any]]:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    conn.request(method, path, body=body.encode("utf-8") if body else None, headers=headers or {})
+                    resp = conn.getresponse()
+                    data = json.loads(resp.read().decode("utf-8"))
+                    return resp.status, data
+                finally:
+                    conn.close()
+
+            # Missing / wrong token -> 401
+            st, _ = _req("GET", "/health")
+            assert st == 401, f"expected 401 without token on /health, got {st}"
+            st, _ = _req("GET", "/context")
+            assert st == 401, f"expected 401 without token on /context, got {st}"
+            st, _ = _req("GET", "/context", headers={TOKEN_HEADER: "wrong-token"})
+            assert st == 401, f"expected 401 on bad token, got {st}"
+
+            # ANY Origin header -> hard 403 (even with valid token and loopback Origin)
+            st, _ = _req("GET", "/context", headers={TOKEN_HEADER: tok, "Origin": "https://evil.example"})
+            assert st == 403, f"expected 403 on cross-origin Origin, got {st}"
+            st, _ = _req("GET", "/context", headers={TOKEN_HEADER: tok, "Origin": "http://127.0.0.1"})
+            assert st == 403, f"expected 403 on loopback Origin, got {st}"
+            st, _ = _req("OPTIONS", "/context", headers={"Origin": "https://evil.example"})
+            assert st == 403, f"expected 403 on OPTIONS Origin, got {st}"
+
+            # Valid X-Aither-Local-Token without Origin -> 200
+            st, data = _req("GET", "/health", headers={TOKEN_HEADER: tok})
+            assert st == 200 and data.get("ok") is True, (st, data)
+            st, data = _req("GET", "/context", headers={TOKEN_HEADER: tok})
+            assert st == 200 and data.get("ok") is True, (st, data)
+            st, data = _req("POST", "/event", headers={TOKEN_HEADER: tok, "Content-Type": "application/json"}, body='{"type":"selftest.ping","payload":{"ok":true}}')
+            assert st == 200 and data.get("ok") is True, (st, data)
+
+            # Unix socket IPC (0600 + SO_PEERCRED)
+            if uds_srv is not None:
+                assert (stat.S_IMODE(uds_path.stat().st_mode) & 0o077) == 0
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+                    cli.settimeout(2.0)
+                    cli.connect(str(uds_path))
+                    cli.sendall(b'{"cmd":"health"}\n')
+                    uds_resp = json.loads(cli.recv(4096).decode("utf-8"))
+                    assert uds_resp.get("ok") is True, uds_resp
+        finally:
+            stop_uds.set()
+            if uds_srv is not None:
+                uds_srv.close()
+            srv.shutdown()
+            srv.server_close()
+
+    print("awnix-contextd --self-test: PASS (AttentionGovernor + ContextBus + Token/Origin/UDS auth verified)")
     return 0
 
 
 def main(argv: List[str]) -> int:
     if "--self-test" in argv:
         return _self_test()
+    tok_file = token_path()
+    startup_token = ensure_local_token(tok_file)
     bus = ContextBus()
     _start_hypr_sensor(bus)
-    _start_unix_socket(bus)
-    srv = ReusableThreadingHTTPServer((HOST, PORT), _make_handler(bus))
+    uds_srv = _start_unix_socket(bus)
+    srv = ReusableThreadingHTTPServer(
+        (HOST, PORT),
+        _make_handler(bus, tok_path=tok_file, fallback_token=startup_token),
+    )
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         srv.server_close()
+        if uds_srv is not None:
+            uds_srv.close()
         SOCK_PATH.unlink(missing_ok=True)
     return 0
 

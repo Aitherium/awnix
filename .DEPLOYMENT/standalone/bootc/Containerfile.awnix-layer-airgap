@@ -1,0 +1,48 @@
+# ==============================================================================
+# Layer 1 Overlay: awnix-layer-airgap -- Zero-Open-Ports & Zero-Egress Profile.
+#
+# Composable Layer-1 overlay built FROM localhost/awnix-layer-base:latest (or
+# any Layer-1 GPU/Desktop combination via --build-arg BASE_IMAGE=...).
+#
+# Applies the AFRL G2/G10 airgap profile via `awnix-zero-ports apply --profile airgap`
+# and proves it statically at build time via `verify-static --profile airgap`:
+#   - firewalld default zone = awnix (zero services, zero ports)
+#   - cockpit.socket masked; sshd key-only on loopback only
+#   - outbound timers and call-home units masked (AIRGAP_MASK)
+#   - NetworkManager no-auto-default + link-local only; mDNS/LLMNR off
+#   - aitherd-agent.service verified to enforce IPAddressDeny=any + IPAddressAllow=localhost
+#   - Zero EXPOSE directives
+#
+# Build:
+#   podman build -f Containerfile.awnix-layer-airgap \
+#       -t localhost/awnix-layer-airgap:latest .
+# ==============================================================================
+ARG BASE_IMAGE=localhost/awnix-layer-base:latest
+FROM ${BASE_IMAGE}
+
+COPY awnix-zero-ports.sh /usr/libexec/awnix/awnix-zero-ports
+COPY awnix-zero-ports/ /usr/share/awnix/zero-ports/
+
+RUN set -eu; \
+    sed -i 's/\r$//' /usr/libexec/awnix/awnix-zero-ports /usr/share/awnix/zero-ports/*; \
+    chmod 0755 /usr/libexec/awnix/awnix-zero-ports; \
+    chmod 0644 /usr/share/awnix/zero-ports/*; \
+    /usr/libexec/awnix/awnix-zero-ports --self-test; \
+    if ! command -v firewall-offline-cmd >/dev/null 2>&1; then \
+        dnf -y install --setopt=install_weak_deps=False firewalld && dnf clean all; \
+    fi; \
+    systemctl enable firewalld.service; \
+    /usr/libexec/awnix/awnix-zero-ports apply --profile airgap; \
+    /usr/libexec/awnix/awnix-zero-ports verify-static --profile airgap; \
+    grep -qx 'IPAddressDeny=any' /usr/lib/systemd/system/aitherd-agent.service; \
+    grep -qx 'IPAddressAllow=localhost' /usr/lib/systemd/system/aitherd-agent.service; \
+    test -s /usr/share/aither/aitherd.lock.json; \
+    systemctl is-enabled aitherd-broker.socket aitherd-host.service aitherd-agent.service; \
+    bootc container lint
+
+LABEL com.aitheros.layer="awnix-layer-airgap" \
+      com.aitheros.matrix-tier="layer-1" \
+      awnix.profile="airgap" \
+      com.aitheros.description="awnix Layer-1 airgap overlay: zero non-loopback listeners, zero outbound egress, AFRL G2/G10" \
+      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1" \
+      com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, inherited from awnix-layer-base. Licence texts ship in /usr/share/licenses/awnix/."

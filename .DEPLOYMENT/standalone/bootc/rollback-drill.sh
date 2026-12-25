@@ -23,7 +23,10 @@ WORK="${AWNIX_DRILL_WORK:-/var/tmp/awnix-rollback-drill}"
 STORAGE="${AWNIX_DRILL_STORAGE:-/var/lib/containers/storage}"
 BIB="${AWNIX_DRILL_BIB:-quay.io/centos-bootc/bootc-image-builder:latest}"
 SERIAL="$WORK/serial.log"
-rm -rf "$WORK"; mkdir -p "$WORK/n1" "$WORK/n" "$WORK/out"
+rm -rf "$WORK"; mkdir -p "$WORK/n1" "$WORK/n" "$WORK/out" "$WORK/tmp" "$WORK/xdg"
+chmod 0700 "$WORK/xdg"
+export TMPDIR="$WORK/tmp"
+export XDG_RUNTIME_DIR="$WORK/xdg"
 
 if ! podman image exists "$BASE"; then
   case "$BASE" in

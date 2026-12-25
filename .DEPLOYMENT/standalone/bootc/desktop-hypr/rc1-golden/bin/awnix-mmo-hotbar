@@ -50,6 +50,614 @@ from typing import Any, Dict, List, Optional, Tuple
 RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
 PID_FILE = RT_DIR / "awnix-mmo-hotbar.pid"
 SOCK_PATH = RT_DIR / "awnix-mmo-hotbar.sock"
+
+
+def _load_activity_rings_mod():
+    """Load sibling awnix_activity_rings.py even when hotbar is imported via SourceFileLoader."""
+    here = Path(__file__).resolve().parent
+    p = here / "awnix_activity_rings.py"
+    if not p.is_file():
+        p = Path.home() / ".local/bin/awnix_activity_rings.py"
+    if not p.is_file():
+        return None
+    if str(p.parent) not in sys.path:
+        sys.path.insert(0, str(p.parent))
+    try:
+        import awnix_activity_rings as _arm  # type: ignore
+        return _arm
+    except Exception:
+        return None
+
+
+ACTIVITY_STATE_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-activity.state.json"
+
+
+def _current_ui_shell() -> str:
+    try:
+        p = Path.home() / ".config/awnix/desktop.json"
+        if p.is_file():
+            d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(d, dict):
+                s = str(d.get("ui_shell") or "aitheros").strip().lower()
+                if s in ("uprizeos", "uprize", "new", "activity"):
+                    return "uprizeos"
+    except Exception:
+        pass
+    return "aitheros"
+
+
+def _activity_verbs_allowed_in_current_shell(home: Optional[Path] = None) -> bool:
+    """UprizeOS uses Activity Verbs by default; Classic AitherOS keeps its classic taskbar unless opted in."""
+    h = home or Path.home()
+    try:
+        p = h / ".config/awnix/desktop.json"
+        if p.is_file():
+            d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(d, dict):
+                s = str(d.get("ui_shell") or "aitheros").strip().lower()
+                if s in ("uprizeos", "uprize", "new", "activity"):
+                    return True
+                return bool(d.get("activity_verbs_in_aitheros", False))
+    except Exception:
+        pass
+    return False
+
+
+def _read_activity_state() -> Dict[str, Any]:
+    try:
+        if ACTIVITY_STATE_FILE.is_file():
+            d = json.loads(ACTIVITY_STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {"active": False}
+
+
+def _activity_verb_pip_index(act_state: Dict[str, Any], pip_count: int) -> int:
+    """Map the active Activity verb (0..10) to a visible 1-based pip index so the pagination dot always moves."""
+    if pip_count <= 0:
+        return 1
+    verb = str(act_state.get("verb") or "").strip().lower()
+    verbs = ["shop", "create", "research", "news", "watch", "listen", "read", "fix", "locate", "social", "finance"]
+    arm = _load_activity_rings_mod()
+    if arm is not None:
+        try:
+            tree_ids = [str(v.get("id") or "").strip().lower() for v in getattr(arm, "DEFAULT_ACTIVITY_VERBS", []) if isinstance(v, dict)]
+            if tree_ids:
+                verbs = tree_ids
+        except Exception:
+            pass
+    if verb in verbs:
+        idx = verbs.index(verb)
+    else:
+        try:
+            idx = max(0, int(act_state.get("focused_index") or 0))
+        except Exception:
+            idx = 0
+    return (idx % pip_count) + 1
+
+
+def build_activity_deck_slots(act_state: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Build the 10 adaptive middle-deck slots (F1..F10) when Activity Mode is active."""
+    raw_slots = act_state.get("slots")
+    if isinstance(raw_slots, list) and len(raw_slots) >= 10:
+        out: List[Dict[str, Any]] = []
+        for s in raw_slots[:10]:
+            if isinstance(s, dict):
+                out.append(
+                    {
+                        "action": str(s.get("action") or "exec"),
+                        "node_id": str(s.get("node_id") or ""),
+                        "icon": str(s.get("icon") or "✦"),
+                        "label": str(s.get("label") or "—")[:11],
+                        "active": bool(s.get("active", False)),
+                        "color": str(s.get("color") or act_state.get("accent") or "#00E5FF"),
+                        "desc": str(s.get("desc") or s.get("label") or ""),
+                        "cmd": str(s.get("cmd") or ""),
+                        "verb": str(s.get("verb") or act_state.get("verb") or "watch"),
+                    }
+                )
+        if len(out) == 10:
+            return out
+    arm = _load_activity_rings_mod()
+    if arm is not None:
+        nav = arm.ActivityRingNavigator()
+        verb = str(act_state.get("verb") or "").strip()
+        if verb:
+            nav.focus_verb(verb)
+        path = act_state.get("path")
+        if isinstance(path, list) and path:
+            nav.path = [str(seg) for seg in path]
+        deck_mode = str(act_state.get("deck_mode") or "suggestions").lower()
+        return nav.build_deck_slots(deck_mode)
+    return [
+        {"action": "noop", "node_id": "", "icon": "·", "label": "—", "active": False, "color": "#475569", "desc": "Activity slot", "cmd": "", "verb": "watch"}
+        for _ in range(10)
+    ]
+
+
+def build_magnify_deck_slots(mag_state: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Build the 10 adaptive middle-deck slots (F1..F10) when Magnify is active."""
+    zoom = float(mag_state.get("zoom") or 2.0)
+    mode = str(mag_state.get("mode") or "zoom")
+    frozen = bool(mag_state.get("frozen", False))
+    size_lbl = str(mag_state.get("loupe_size_label") or ("S" if mag_state.get("loupe_size") == 220 else ("L" if mag_state.get("loupe_size") == 360 else "M")))
+    is_loupe = mode == "loupe"
+    return [
+        {"action": "out",    "icon": "−",  "label": "Out",         "active": False,    "color": "#E2E8F0", "desc": "Zoom Out (Super + -)"},
+        {"action": "cycle",  "icon": "🔍", "label": f"{zoom:.1f}×","active": True,     "color": "#00E5FF", "desc": "Cycle zoom level (1.5× / 2× / 3× / 4×)"},
+        {"action": "in",     "icon": "+",  "label": "In",          "active": False,    "color": "#E2E8F0", "desc": "Zoom In (Super + =)"},
+        {"action": "loupe",  "icon": "◎",  "label": "Loupe" if is_loupe else "Full", "active": is_loupe, "color": "#00E5FF" if is_loupe else "#CBD5E1", "desc": "Toggle Cursor Loupe vs Full-Screen Zoom"},
+        {"action": "size",   "icon": "⬚",  "label": f"Size {size_lbl}", "active": False, "color": "#CBD5E1", "desc": "Cycle Loupe size (S 220 / M 280 / L 360)"},
+        {"action": "freeze", "icon": "❄",  "label": "Frozen" if frozen else "Freeze", "active": frozen, "color": "#FBBF24" if frozen else "#CBD5E1", "desc": "Freeze / unfreeze Loupe frame"},
+        {"action": "read",   "icon": "🔊", "label": "Read",        "active": False,    "color": "#38BDF8", "desc": "OCR under lens & read aloud via chatterbox:aither"},
+        {"action": "copy",   "icon": "📋", "label": "Copy",        "active": False,    "color": "#34D399", "desc": "OCR under lens → clipboard"},
+        {"action": "ask_ai", "icon": "✦",  "label": "Ask AI",      "active": False,    "color": "#C4B5FD", "desc": "Send magnified region to Aither Vision"},
+        {"action": "reset",  "icon": "✕",  "label": "Exit",        "active": False,    "color": "#FB7185", "desc": "Reset zoom to 1.0×, close Loupe & restore normal hotbar"},
+    ]
+
+
+# ── UprizeOS Context-Aware Adaptive Action Bar (F1-F10 per focused app) ──────
+CONTEXT_ORDER: Tuple[str, ...] = ("browser", "code", "terminal", "files", "media", "chat", "desktop")
+
+CONTEXT_META: Dict[str, Dict[str, str]] = {
+    "browser":  {"label": "BROWSER",  "color": "#38BDF8", "icon": "\uf0ac"},
+    "code":     {"label": "CODE",     "color": "#10B981", "icon": "\uf121"},
+    "terminal": {"label": "TERMINAL", "color": "#22D3EE", "icon": "\uf120"},
+    "files":    {"label": "FILES",    "color": "#F59E0B", "icon": "\uf07c"},
+    "media":    {"label": "MEDIA",    "color": "#F472B6", "icon": "\uf008"},
+    "chat":     {"label": "CHAT",     "color": "#A78BFA", "icon": "\uf086"},
+    "desktop":  {"label": "DESKTOP",  "color": "#10B981", "icon": "\uf108"},
+}
+
+CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
+    "browser": [
+        [
+            {"key": "F1",  "id": "br_newtab",   "icon": "\uf067", "color": "#38BDF8", "label": "New Tab",    "desc": "Open a new browser tab (Ctrl+T)",                "cmd": "wtype -M ctrl -k t -m ctrl"},
+            {"key": "F2",  "id": "br_back",     "icon": "\uf060", "color": "#94A3B8", "label": "Back",       "desc": "Navigate back (Alt+Left)",                       "cmd": "wtype -M alt -k Left -m alt"},
+            {"key": "F3",  "id": "br_reload",   "icon": "\uf021", "color": "#22D3EE", "label": "Reload",     "desc": "Reload current page (Ctrl+R)",                   "cmd": "wtype -M ctrl -k r -m ctrl"},
+            {"key": "F4",  "id": "br_find",     "icon": "\uf002", "color": "#FACC15", "label": "Find",       "desc": "Find on page (Ctrl+F)",                          "cmd": "wtype -M ctrl -k f -m ctrl"},
+            {"key": "F5",  "id": "br_bookmark", "icon": "\uf02e", "color": "#F59E0B", "label": "Bookmark",   "desc": "Bookmark page (Ctrl+D)",                         "cmd": "wtype -M ctrl -k d -m ctrl"},
+            {"key": "F6",  "id": "br_read",     "icon": "\uf028", "color": "#34D399", "label": "Read Page",  "desc": "Read selection or page aloud locally",           "cmd": "~/.local/bin/awnix-read-aloud toggle"},
+            {"key": "F7",  "id": "br_copilot",  "icon": "\uf0e7", "color": "#10B981", "label": "Copilot",    "desc": "Toggle local awcopilot rail",                    "cmd": "~/.local/bin/awnix-shell-mode copilot"},
+            {"key": "F8",  "id": "br_snip",     "icon": "\uf0c4", "color": "#FB7185", "label": "Snip AI",    "desc": "Snip region & ask local Aither Vision",          "cmd": "~/.local/bin/awnix-vision region"},
+            {"key": "F9",  "id": "br_a2ui",     "icon": "\uf192", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn native Dynamic AI Window for this page",   "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
+            {"key": "F10", "id": "br_close",    "icon": "\uf00d", "color": "#FB7185", "label": "Close Tab",  "desc": "Close active tab (Ctrl+W)",                      "cmd": "wtype -M ctrl -k w -m ctrl"},
+        ],
+        [
+            {"key": "F1",  "id": "br_reopen",   "icon": "\uf0e2", "color": "#38BDF8", "label": "Reopen",     "desc": "Reopen closed tab (Ctrl+Shift+T)",               "cmd": "wtype -M ctrl -M shift -k t -m shift -m ctrl"},
+            {"key": "F2",  "id": "br_dev",      "icon": "\uf121", "color": "#10B981", "label": "DevTools",   "desc": "Toggle browser DevTools (F12)",                  "cmd": "wtype -k F12"},
+            {"key": "F3",  "id": "br_zoom_in",  "icon": "\uf00e", "color": "#22D3EE", "label": "Zoom +",     "desc": "Zoom in (Ctrl+=)",                               "cmd": "wtype -M ctrl -k equal -m ctrl"},
+            {"key": "F4",  "id": "br_zoom_out", "icon": "\uf010", "color": "#94A3B8", "label": "Zoom -",     "desc": "Zoom out (Ctrl+-)",                              "cmd": "wtype -M ctrl -k minus -m ctrl"},
+            {"key": "F5",  "id": "br_pin",      "icon": "\uf08d", "color": "#F59E0B", "label": "Pin URL",    "desc": "Copy URL & pin to desktop canvas",               "cmd": "wtype -M ctrl -k l -m ctrl"},
+            {"key": "F6",  "id": "br_dictate",  "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "desc": "Voice dictate into focused input",               "cmd": "~/.local/bin/awnix-dictate toggle"},
+            {"key": "F7",  "id": "br_clip",     "icon": "\uf328", "color": "#A3E635", "label": "Clipboard",  "desc": "Open clipboard history",                         "cmd": "~/.local/bin/awnix-palette --clipboard"},
+            {"key": "F8",  "id": "br_globe",    "icon": "\uf57d", "color": "#10B981", "label": "Earth",      "desc": "Show 3D Planet Earth OSINT Globe",               "cmd": "hyprctl dispatch workspace empty"},
+            {"key": "F9",  "id": "br_radial",   "icon": "\uf192", "color": "#C084FC", "label": "Rings",      "desc": "Open UprizeOS concentric radial menu",           "cmd": "~/.local/bin/awnix-radial --rings"},
+            {"key": "F10", "id": "br_full",     "icon": "\uf065", "color": "#38BDF8", "label": "FullScr",    "desc": "Toggle Hyprland fullscreen",                     "cmd": "hyprctl dispatch fullscreen 1"},
+        ],
+    ],
+    "code": [
+        [
+            {"key": "F1",  "id": "cd_palette",  "icon": "\uf120", "color": "#10B981", "label": "CmdPal",     "desc": "IDE command palette (Ctrl+Shift+P)",             "cmd": "wtype -M ctrl -M shift -k p -m shift -m ctrl"},
+            {"key": "F2",  "id": "cd_files",    "icon": "\uf002", "color": "#38BDF8", "label": "QuickOpen",  "desc": "Quick open file (Ctrl+P)",                       "cmd": "wtype -M ctrl -k p -m ctrl"},
+            {"key": "F3",  "id": "cd_term",     "icon": "\uf544", "color": "#22D3EE", "label": "Term",       "desc": "Toggle integrated terminal (Ctrl+`)",            "cmd": "wtype -M ctrl -k grave -m ctrl"},
+            {"key": "F4",  "id": "cd_awcode",   "icon": "\uf121", "color": "#10B981", "label": "AwCode",     "desc": "Open native AwCode / awsh coding harness",       "cmd": "foot --app-id=awcode --title='AwCode' -e bash -lc 'command -v awcode >/dev/null && exec awcode || exec awsh'"},
+            {"key": "F5",  "id": "cd_test",     "icon": "\uf058", "color": "#34D399", "label": "Run Tests",  "desc": "Run test suite in local terminal",               "cmd": "foot --title='Tests' -e bash -lc 'pytest -q; exec bash'"},
+            {"key": "F6",  "id": "cd_git",      "icon": "\uf126", "color": "#FB923C", "label": "awGit",      "desc": "Inspect git / awgit working tree status",        "cmd": "foot --title='Git Status' -e bash -lc 'git status -sb; echo; exec bash'"},
+            {"key": "F7",  "id": "cd_format",   "icon": "\uf0d0", "color": "#A78BFA", "label": "Format",     "desc": "Format document (Ctrl+Shift+I)",                 "cmd": "wtype -M ctrl -M shift -k i -m shift -m ctrl"},
+            {"key": "F8",  "id": "cd_agent",    "icon": "\uf0e7", "color": "#00E5FF", "label": "Agent Do",   "desc": "Run local computer-use agent on editor",         "cmd": "~/.local/bin/awnix-agent-do"},
+            {"key": "F9",  "id": "cd_a2ui",     "icon": "\uf192", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn native Dynamic AI code helper window",     "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
+            {"key": "F10", "id": "cd_save",     "icon": "\uf0c7", "color": "#FACC15", "label": "Save All",   "desc": "Save current file (Ctrl+S)",                     "cmd": "wtype -M ctrl -k s -m ctrl"},
+        ],
+        [
+            {"key": "F1",  "id": "cd_search",   "icon": "\uf002", "color": "#38BDF8", "label": "Grep All",   "desc": "Workspace search (Ctrl+Shift+F)",                "cmd": "wtype -M ctrl -M shift -k f -m shift -m ctrl"},
+            {"key": "F2",  "id": "cd_split",    "icon": "\uf0db", "color": "#22D3EE", "label": "Split",      "desc": "Split editor (Ctrl+\\)",                         "cmd": "wtype -M ctrl -k backslash -m ctrl"},
+            {"key": "F3",  "id": "cd_sidebar",  "icon": "\uf0c9", "color": "#94A3B8", "label": "Sidebar",    "desc": "Toggle sidebar (Ctrl+B)",                        "cmd": "wtype -M ctrl -k b -m ctrl"},
+            {"key": "F4",  "id": "cd_brain",    "icon": "\uf5dc", "color": "#34D399", "label": "6-Pillars",  "desc": "Open local 6-Pillars cognitive HUD (:9446)",     "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain"},
+            {"key": "F5",  "id": "cd_doctor",   "icon": "\uf0f0", "color": "#4ADE80", "label": "Doctor",     "desc": "Run local adk doctor diagnostics",               "cmd": "foot --title='AitherOS Doctor' -e bash -lc 'adk doctor; read -n1 -r -p \"Press key...\"'"},
+            {"key": "F6",  "id": "cd_dictate",  "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "desc": "Dictate comments or prompts into editor",        "cmd": "~/.local/bin/awnix-dictate toggle"},
+            {"key": "F7",  "id": "cd_snip",     "icon": "\uf0c4", "color": "#F87171", "label": "Snip Err",   "desc": "Capture error region for local Vision AI",       "cmd": "~/.local/bin/awnix-vision region"},
+            {"key": "F8",  "id": "cd_strata",   "icon": "\uf07c", "color": "#38BDF8", "label": "Strata",     "desc": "Open local AitherStrata files",                  "cmd": "~/.local/bin/awnix-strata-files"},
+            {"key": "F9",  "id": "cd_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open UprizeOS concentric radial menu",           "cmd": "~/.local/bin/awnix-radial --rings"},
+            {"key": "F10", "id": "cd_tile",     "icon": "\uf24d", "color": "#F59E0B", "label": "Float/Tile", "desc": "Toggle floating window state",                   "cmd": "hyprctl dispatch togglefloating"},
+        ],
+    ],
+    "terminal": [
+        [
+            {"key": "F1",  "id": "tm_new",      "icon": "\uf120", "color": "#22D3EE", "label": "New Term",   "desc": "Open new native foot terminal",                  "cmd": "foot --app-id=aither-tui --title='Aither Terminal'"},
+            {"key": "F2",  "id": "tm_awsh",     "icon": "\uf544", "color": "#10B981", "label": "awsh",       "desc": "Open awsh local agent shell",                    "cmd": "foot --app-id=awnix-awsh --title=awsh -e $HOME/.local/bin/awsh"},
+            {"key": "F3",  "id": "tm_copy",     "icon": "\uf0c5", "color": "#38BDF8", "label": "Copy",       "desc": "Copy terminal selection (Ctrl+Shift+C)",         "cmd": "wtype -M ctrl -M shift -k c -m shift -m ctrl"},
+            {"key": "F4",  "id": "tm_paste",    "icon": "\uf0ea", "color": "#34D399", "label": "Paste",      "desc": "Paste into terminal (Ctrl+Shift+V)",             "cmd": "wtype -M ctrl -M shift -k v -m shift -m ctrl"},
+            {"key": "F5",  "id": "tm_clear",    "icon": "\uf12d", "color": "#94A3B8", "label": "Clear",      "desc": "Clear terminal scrollback (Ctrl+L)",             "cmd": "wtype -M ctrl -k l -m ctrl"},
+            {"key": "F6",  "id": "tm_int",      "icon": "\uf04d", "color": "#FB7185", "label": "Stop ^C",    "desc": "Send SIGINT (Ctrl+C)",                           "cmd": "wtype -M ctrl -k c -m ctrl"},
+            {"key": "F7",  "id": "tm_history",  "icon": "\uf1da", "color": "#FACC15", "label": "Search ^R",  "desc": "Reverse command history search (Ctrl+R)",        "cmd": "wtype -M ctrl -k r -m ctrl"},
+            {"key": "F8",  "id": "tm_dictate",  "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "desc": "Voice dictate shell command",                    "cmd": "~/.local/bin/awnix-dictate toggle"},
+            {"key": "F9",  "id": "tm_a2ui",     "icon": "\uf192", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn Dynamic AI Window from prompt",            "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
+            {"key": "F10", "id": "tm_top",      "icon": "\uf201", "color": "#F59E0B", "label": "Sys HUD",    "desc": "Open native System HUD",                         "cmd": "~/.local/bin/awnix-shell-mode system"},
+        ],
+        [
+            {"key": "F1",  "id": "tm_git",      "icon": "\uf126", "color": "#FB923C", "label": "Git Diff",   "desc": "Open git status & diff terminal",                "cmd": "foot --title='Git Diff' -e bash -lc 'git status -sb; git diff --stat; exec bash'"},
+            {"key": "F2",  "id": "tm_doctor",   "icon": "\uf0f0", "color": "#4ADE80", "label": "Doctor",     "desc": "Run adk doctor diagnostics",                     "cmd": "foot --title='AitherOS Doctor' -e bash -lc 'adk doctor; exec bash'"},
+            {"key": "F3",  "id": "tm_zoom_in",  "icon": "\uf00e", "color": "#22D3EE", "label": "Font +",     "desc": "Increase terminal font size",                    "cmd": "wtype -M ctrl -k plus -m ctrl"},
+            {"key": "F4",  "id": "tm_zoom_out", "icon": "\uf010", "color": "#94A3B8", "label": "Font -",     "desc": "Decrease terminal font size",                    "cmd": "wtype -M ctrl -k minus -m ctrl"},
+            {"key": "F5",  "id": "tm_clip",     "icon": "\uf328", "color": "#A3E635", "label": "Clipboard",  "desc": "Open clipboard manager",                         "cmd": "~/.local/bin/awnix-palette --clipboard"},
+            {"key": "F6",  "id": "tm_strata",   "icon": "\uf07c", "color": "#38BDF8", "label": "Strata",     "desc": "Open Strata Files",                              "cmd": "~/.local/bin/awnix-strata-files"},
+            {"key": "F7",  "id": "tm_mc",       "icon": "\uf14e", "color": "#00E5FF", "label": "CmdCtr",     "desc": "Open local Mission Control (:9446)",             "cmd": "~/.local/bin/awnix-mission-control"},
+            {"key": "F8",  "id": "tm_awcode",   "icon": "\uf121", "color": "#10B981", "label": "AwCode",     "desc": "Launch AwCode CLI",                              "cmd": "foot --app-id=awcode --title='AwCode' -e bash -lc 'command -v awcode >/dev/null && exec awcode || exec awsh'"},
+            {"key": "F9",  "id": "tm_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open UprizeOS concentric radial menu",           "cmd": "~/.local/bin/awnix-radial --rings"},
+            {"key": "F10", "id": "tm_full",     "icon": "\uf065", "color": "#38BDF8", "label": "FullScr",    "desc": "Toggle terminal maximize",                       "cmd": "hyprctl dispatch fullscreen 1"},
+        ],
+    ],
+    "files": [
+        [
+            {"key": "F1",  "id": "fl_strata",   "icon": "\uf07c", "color": "#38BDF8", "label": "Strata",     "desc": "Open native AitherStrata File Manager",          "cmd": "~/.local/bin/awnix-strata-files"},
+            {"key": "F2",  "id": "fl_home",     "icon": "\uf015", "color": "#10B981", "label": "Home",       "desc": "Open Home directory",                            "cmd": "xdg-open ~"},
+            {"key": "F3",  "id": "fl_dl",       "icon": "\uf019", "color": "#22D3EE", "label": "Downloads",  "desc": "Open ~/Downloads",                               "cmd": "xdg-open ~/Downloads"},
+            {"key": "F4",  "id": "fl_newdir",   "icon": "\uf65e", "color": "#F59E0B", "label": "New Dir",    "desc": "Create new folder (Ctrl+Shift+N)",               "cmd": "wtype -M ctrl -M shift -k n -m shift -m ctrl"},
+            {"key": "F5",  "id": "fl_rename",   "icon": "\uf044", "color": "#FACC15", "label": "Rename",     "desc": "Rename selected item (F2)",                      "cmd": "wtype -k F2"},
+            {"key": "F6",  "id": "fl_search",   "icon": "\uf002", "color": "#38BDF8", "label": "Find File",  "desc": "Search files (Ctrl+F)",                          "cmd": "wtype -M ctrl -k f -m ctrl"},
+            {"key": "F7",  "id": "fl_term",     "icon": "\uf120", "color": "#22D3EE", "label": "Term Here",  "desc": "Open native terminal",                           "cmd": "foot --app-id=aither-tui --title='Aither Terminal'"},
+            {"key": "F8",  "id": "fl_snip",     "icon": "\uf0c4", "color": "#FB7185", "label": "Snip",       "desc": "Capture screenshot to ~/Screenshots",            "cmd": "~/.local/bin/awnix-screenshot region"},
+            {"key": "F9",  "id": "fl_a2ui",     "icon": "\uf192", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn Dynamic AI Window to organize files",      "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
+            {"key": "F10", "id": "fl_clip",     "icon": "\uf328", "color": "#A3E635", "label": "Clipboard",  "desc": "Open clipboard history",                         "cmd": "~/.local/bin/awnix-palette --clipboard"},
+        ],
+        [
+            {"key": "F1",  "id": "fl_hidden",   "icon": "\uf06e", "color": "#94A3B8", "label": "Hidden",     "desc": "Toggle hidden dotfiles (Ctrl+H)",                "cmd": "wtype -M ctrl -k h -m ctrl"},
+            {"key": "F2",  "id": "fl_copy",     "icon": "\uf0c5", "color": "#38BDF8", "label": "Copy",       "desc": "Copy selected file (Ctrl+C)",                    "cmd": "wtype -M ctrl -k c -m ctrl"},
+            {"key": "F3",  "id": "fl_paste",    "icon": "\uf0ea", "color": "#34D399", "label": "Paste",      "desc": "Paste file (Ctrl+V)",                            "cmd": "wtype -M ctrl -k v -m ctrl"},
+            {"key": "F4",  "id": "fl_trash",    "icon": "\uf2ed", "color": "#FB7185", "label": "Delete",     "desc": "Move selected item to trash (Delete)",           "cmd": "wtype -k Delete"},
+            {"key": "F5",  "id": "fl_iris",     "icon": "\uf03e", "color": "#F472B6", "label": "Iris",       "desc": "Open Iris local Media Director",                 "cmd": "~/.local/bin/awnix-media-director"},
+            {"key": "F6",  "id": "fl_notes",    "icon": "\uf249", "color": "#FACC15", "label": "Notes",      "desc": "Open Quick Notes palette",                       "cmd": "~/.local/bin/awnix-palette --notes"},
+            {"key": "F7",  "id": "fl_agent",    "icon": "\uf0e7", "color": "#00E5FF", "label": "Agent Do",   "desc": "Let local agent act on files",                   "cmd": "~/.local/bin/awnix-agent-do"},
+            {"key": "F8",  "id": "fl_beads",    "icon": "\uf542", "color": "#10B981", "label": "BeadSpace",  "desc": "Show live BeadSpace desktop canvas",             "cmd": "hyprctl dispatch workspace empty"},
+            {"key": "F9",  "id": "fl_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open UprizeOS concentric radial menu",           "cmd": "~/.local/bin/awnix-radial --rings"},
+            {"key": "F10", "id": "fl_refresh",  "icon": "\uf021", "color": "#22D3EE", "label": "Refresh",    "desc": "Reload directory view (F5)",                     "cmd": "wtype -k F5"},
+        ],
+    ],
+    "media": [
+        [
+            {"key": "F1",  "id": "md_play",     "icon": "\uf04b", "color": "#10B981", "label": "Play/Pause", "desc": "Toggle media playback",                          "cmd": "playerctl play-pause"},
+            {"key": "F2",  "id": "md_prev",     "icon": "\uf048", "color": "#94A3B8", "label": "Prev",       "desc": "Previous track",                                 "cmd": "playerctl previous"},
+            {"key": "F3",  "id": "md_next",     "icon": "\uf051", "color": "#94A3B8", "label": "Next",       "desc": "Next track",                                     "cmd": "playerctl next"},
+            {"key": "F4",  "id": "md_voldown",  "icon": "\uf027", "color": "#38BDF8", "label": "Vol -",      "desc": "Lower volume 5%",                                "cmd": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"},
+            {"key": "F5",  "id": "md_volup",    "icon": "\uf028", "color": "#38BDF8", "label": "Vol +",      "desc": "Raise volume 5%",                                "cmd": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+"},
+            {"key": "F6",  "id": "md_mute",     "icon": "\uf6a9", "color": "#FB7185", "label": "Mute",       "desc": "Toggle audio mute",                              "cmd": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"},
+            {"key": "F7",  "id": "md_record",   "icon": "\uf03d", "color": "#FB7185", "label": "Record",     "desc": "Toggle screen recording",                        "cmd": "~/.local/bin/awnix-record"},
+            {"key": "F8",  "id": "md_snip",     "icon": "\uf0c4", "color": "#F59E0B", "label": "Snip Edit",  "desc": "Capture & annotate region",                      "cmd": "~/.local/bin/awnix-screenshot edit"},
+            {"key": "F9",  "id": "md_iris",     "icon": "\uf03e", "color": "#F472B6", "label": "Iris",       "desc": "Open local Iris Media Director",                 "cmd": "~/.local/bin/awnix-media-director"},
+            {"key": "F10", "id": "md_full",     "icon": "\uf065", "color": "#22D3EE", "label": "FullScr",    "desc": "Toggle fullscreen playback",                     "cmd": "hyprctl dispatch fullscreen 1"},
+        ],
+        [
+            {"key": "F1",  "id": "md_draw",     "icon": "\uf303", "color": "#FBBF24", "label": "Draw",       "desc": "Open native Kids Draw / Stylus Studio",          "cmd": "~/.local/bin/awnix-kids-draw"},
+            {"key": "F2",  "id": "md_micmute",  "icon": "\uf131", "color": "#FB7185", "label": "Mic Mute",   "desc": "Toggle microphone mute",                         "cmd": "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"},
+            {"key": "F3",  "id": "md_voice",    "icon": "\uf130", "color": "#10B981", "label": "Voice",      "desc": "Toggle local Aither voice assistant",            "cmd": "~/.local/bin/awnix-voice toggle"},
+            {"key": "F4",  "id": "md_studio",   "icon": "\uf008", "color": "#F472B6", "label": "Studio",     "desc": "Open local Mission Control Studio (:9446)",      "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/studio"},
+            {"key": "F5",  "id": "md_vision",   "icon": "\uf06e", "color": "#38BDF8", "label": "Vision",     "desc": "Ask local Vision AI about frame",                "cmd": "~/.local/bin/awnix-vision region"},
+            {"key": "F6",  "id": "md_strata",   "icon": "\uf07c", "color": "#38BDF8", "label": "Media Dir",  "desc": "Open local AitherStrata Files",                  "cmd": "~/.local/bin/awnix-strata-files"},
+            {"key": "F7",  "id": "md_a2ui",     "icon": "\uf192", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn Dynamic AI Window for storyboard/notes",   "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
+            {"key": "F8",  "id": "md_beads",    "icon": "\uf542", "color": "#10B981", "label": "BeadSpace",  "desc": "Focus BeadSpace canvas",                         "cmd": "hyprctl dispatch workspace empty"},
+            {"key": "F9",  "id": "md_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open UprizeOS concentric radial menu",           "cmd": "~/.local/bin/awnix-radial --rings"},
+            {"key": "F10", "id": "md_audio",    "icon": "\uf013", "color": "#94A3B8", "label": "Audio Cfg",  "desc": "Open native Aither Settings",                    "cmd": "~/.local/bin/awnix-settings"},
+        ],
+    ],
+    "chat": [
+        [
+            {"key": "F1",  "id": "ch_dictate",  "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "desc": "Voice dictate message directly into reply box",  "cmd": "~/.local/bin/awnix-dictate toggle"},
+            {"key": "F2",  "id": "ch_read",     "icon": "\uf028", "color": "#38BDF8", "label": "Read Msg",   "desc": "Read highlighted message aloud",                 "cmd": "~/.local/bin/awnix-read-aloud toggle"},
+            {"key": "F3",  "id": "ch_voice",    "icon": "\uf0c0", "color": "#10B981", "label": "VoiceRoom",  "desc": "Open local Mission Control Voice Room (:9446)",  "cmd": "~/.local/bin/awnix-mission-control"},
+            {"key": "F4",  "id": "ch_decide",   "icon": "\uf0f3", "color": "#FACC15", "label": "Decisions",  "desc": "Open local Decisions Inbox (:9446)",             "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions"},
+            {"key": "F5",  "id": "ch_card",     "icon": "\uf028", "color": "#A78BFA", "label": "ReadCard",   "desc": "Summarize top decision aloud",                   "cmd": "~/.local/bin/awnix-fairy-voice --read-now"},
+            {"key": "F6",  "id": "ch_clip",     "icon": "\uf328", "color": "#A3E635", "label": "Clipboard",  "desc": "Paste from clipboard history",                   "cmd": "~/.local/bin/awnix-palette --clipboard"},
+            {"key": "F7",  "id": "ch_snip",     "icon": "\uf0c4", "color": "#F87171", "label": "Snip",       "desc": "Capture screenshot to share in chat",            "cmd": "~/.local/bin/awnix-screenshot region"},
+            {"key": "F8",  "id": "ch_micmute",  "icon": "\uf131", "color": "#FB7185", "label": "Mic Mute",   "desc": "Mute/unmute microphone for calls",               "cmd": "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"},
+            {"key": "F9",  "id": "ch_a2ui",     "icon": "\uf192", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn Dynamic AI Window to draft/summarize",     "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
+            {"key": "F10", "id": "ch_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open UprizeOS concentric radial menu",           "cmd": "~/.local/bin/awnix-radial --rings"},
+        ],
+        [
+            {"key": "F1",  "id": "ch_search",   "icon": "\uf002", "color": "#38BDF8", "label": "Find Chat",  "desc": "Quick jump / search chat (Ctrl+K)",              "cmd": "wtype -M ctrl -k k -m ctrl"},
+            {"key": "F2",  "id": "ch_notes",    "icon": "\uf249", "color": "#FACC15", "label": "QuickNote",  "desc": "Save meeting note locally",                      "cmd": "~/.local/bin/awnix-palette --notes"},
+            {"key": "F3",  "id": "ch_cal",      "icon": "\uf073", "color": "#34D399", "label": "Calendar",   "desc": "Open local Calendar (:9446/calendar)",           "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/calendar"},
+            {"key": "F4",  "id": "ch_crm",      "icon": "\uf0b1", "color": "#F59E0B", "label": "SalesCompel","desc": "Launch native SalesCompel integration window",   "cmd": "~/.local/bin/awnix-a2ui-host launch --app salescompel"},
+            {"key": "F5",  "id": "ch_auth",     "icon": "\uf023", "color": "#22D3EE", "label": "ZeroAuthy",  "desc": "Launch native ZeroAuthy identity window",        "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
+            {"key": "F6",  "id": "ch_copilot",  "icon": "\uf0e7", "color": "#10B981", "label": "Copilot",    "desc": "Toggle awcopilot desktop rail",                  "cmd": "~/.local/bin/awnix-shell-mode copilot"},
+            {"key": "F7",  "id": "ch_agent",    "icon": "\uf0e7", "color": "#00E5FF", "label": "Agent Do",   "desc": "Ask local agent to act on active chat",          "cmd": "~/.local/bin/awnix-agent-do"},
+            {"key": "F8",  "id": "ch_beads",    "icon": "\uf542", "color": "#10B981", "label": "BeadSpace",  "desc": "Show live BeadSpace agents",                     "cmd": "hyprctl dispatch workspace empty"},
+            {"key": "F9",  "id": "ch_rolodex",  "icon": "\uf02e", "color": "#38BDF8", "label": "Rolodex",    "desc": "Open native Rolodex deck",                       "cmd": "~/.local/bin/awnix-palette --rolodex"},
+            {"key": "F10", "id": "ch_keys",     "icon": "\uf11c", "color": "#94A3B8", "label": "TouchKeys",  "desc": "Toggle non-focus-stealing touch keys",           "cmd": "~/.local/bin/awnix-touch-keys toggle"},
+        ],
+    ],
+    "desktop": [
+        [
+            {"key": "F1",  "id": "dk_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open UprizeOS concentric 3-ring radial menu",    "cmd": "~/.local/bin/awnix-radial --rings"},
+            {"key": "F2",  "id": "dk_beads",    "icon": "\uf542", "color": "#22D3EE", "label": "BeadSpace",  "desc": "Focus live agent BeadSpace desktop canvas",      "cmd": "hyprctl dispatch workspace empty"},
+            {"key": "F3",  "id": "dk_globe",    "icon": "\uf57d", "color": "#10B981", "label": "Earth 3D",   "desc": "Focus interactive 3D Planet Earth OSINT globe",  "cmd": "hyprctl dispatch workspace empty"},
+            {"key": "F4",  "id": "dk_a2ui",     "icon": "\uf0e7", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn a native Dynamic AI OS Window",            "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
+            {"key": "F5",  "id": "dk_files",    "icon": "\uf07c", "color": "#38BDF8", "label": "Files",      "desc": "Open local AitherStrata Files",                  "cmd": "~/.local/bin/awnix-strata-files"},
+            {"key": "F6",  "id": "dk_term",     "icon": "\uf120", "color": "#22D3EE", "label": "Terminal",   "desc": "Open native Aither Terminal",                    "cmd": "foot --app-id=aither-tui --title='Aither Terminal'"},
+            {"key": "F7",  "id": "dk_browser",  "icon": "\uf0ac", "color": "#60A5FA", "label": "Browser",    "desc": "Open native local browser",                      "cmd": "~/.local/bin/awnix-open-browser"},
+            {"key": "F8",  "id": "dk_voice",    "icon": "\uf130", "color": "#FB7185", "label": "Voice",      "desc": "Toggle local Aither voice assistant",            "cmd": "~/.local/bin/awnix-voice toggle"},
+            {"key": "F9",  "id": "dk_rolodex",  "icon": "\uf02e", "color": "#F59E0B", "label": "Rolodex",    "desc": "Open synced Rolodex launcher",                   "cmd": "~/.local/bin/awnix-palette --rolodex"},
+            {"key": "F10", "id": "dk_settings", "icon": "\uf013", "color": "#94A3B8", "label": "Settings",   "desc": "Open native Aither Settings",                    "cmd": "~/.local/bin/awnix-settings"},
+        ],
+        [
+            {"key": "F1",  "id": "dk_awcode",   "icon": "\uf121", "color": "#10B981", "label": "AwCode",     "desc": "Launch native AwCode CLI",                       "cmd": "foot --app-id=awcode --title='AwCode' -e bash -lc 'command -v awcode >/dev/null && exec awcode || exec awsh'"},
+            {"key": "F2",  "id": "dk_auth",     "icon": "\uf023", "color": "#22D3EE", "label": "ZeroAuthy",  "desc": "Launch native ZeroAuthy integration window",     "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
+            {"key": "F3",  "id": "dk_crm",      "icon": "\uf0b1", "color": "#F59E0B", "label": "SalesCompel","desc": "Launch native SalesCompel integration window",   "cmd": "~/.local/bin/awnix-a2ui-host launch --app salescompel"},
+            {"key": "F4",  "id": "dk_copilot",  "icon": "\uf0e6", "color": "#38BDF8", "label": "Copilot",    "desc": "Toggle local awcopilot rail",                    "cmd": "~/.local/bin/awnix-shell-mode copilot"},
+            {"key": "F5",  "id": "dk_mc",       "icon": "\uf14e", "color": "#00E5FF", "label": "CmdCtr",     "desc": "Open local Mission Control (:9446)",             "cmd": "~/.local/bin/awnix-mission-control"},
+            {"key": "F6",  "id": "dk_snip",     "icon": "\uf0c4", "color": "#F87171", "label": "Snip",       "desc": "Freeze-screen region snip",                      "cmd": "~/.local/bin/awnix-screenshot region"},
+            {"key": "F7",  "id": "dk_record",   "icon": "\uf03d", "color": "#FB7185", "label": "Record",     "desc": "Start/stop screen recording",                    "cmd": "~/.local/bin/awnix-record"},
+            {"key": "F8",  "id": "dk_magnify",  "icon": "\uf00e", "color": "#00E5FF", "label": "Magnify",    "desc": "Toggle cursor loupe & zoom",                     "cmd": "~/.local/bin/awnix-magnify toggle"},
+            {"key": "F9",  "id": "dk_shell",    "icon": "\uf0db", "color": "#FACC15", "label": "AitherOS",   "desc": "Switch shell between UprizeOS and AitherOS",     "cmd": "~/.local/bin/aither-desktop toggle-ui"},
+            {"key": "F10", "id": "dk_lock",     "icon": "\uf023", "color": "#94A3B8", "label": "Lock",       "desc": "Lock session",                                   "cmd": "~/.local/bin/awnix-power lock"},
+        ],
+    ],
+}
+
+
+A2UI_PROJECTION_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-a2ui" / "active-actions.json"
+
+
+def load_a2ui_projected_deck(path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """Load the focused Dynamic AI Window's projected F1-F10 actions written by awnix-a2ui-host."""
+    p = path if path is not None else A2UI_PROJECTION_FILE
+    if not p.is_file():
+        return None
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    accent = str(doc.get("accent") or "#10B981")
+    title = str(doc.get("title") or "AI Window").strip()
+    raw_actions = [a for a in (doc.get("actions") or []) if isinstance(a, dict) and str(a.get("label") or "").strip()]
+    slots: List[Dict[str, str]] = []
+    for idx, act in enumerate(raw_actions[:8]):
+        slots.append({
+            "key": f"F{idx + 1}",
+            "id": f"a2ui_act_{idx}",
+            "icon": "\uf0e7",
+            "color": accent,
+            "label": str(act.get("label") or f"Action {idx + 1}")[:24],
+            "desc": str(act.get("desc") or act.get("label") or ""),
+            "cmd": str(act.get("cmd") or ""),
+        })
+    while len(slots) < 8:
+        slots.append({
+            "key": f"F{len(slots) + 1}",
+            "id": f"a2ui_noop_{len(slots)}",
+            "icon": "\u00b7",
+            "color": "#475569",
+            "label": "—",
+            "desc": "Unused slot",
+            "cmd": "",
+        })
+    slots.append({
+        "key": "F9",
+        "id": "a2ui_prompt",
+        "icon": "\uf192",
+        "color": "#C084FC",
+        "label": "New AI Win",
+        "desc": "Spawn another Dynamic AI Window",
+        "cmd": "~/.local/bin/awnix-a2ui-host prompt",
+    })
+    slots.append({
+        "key": "F10",
+        "id": "a2ui_close",
+        "icon": "\uf00d",
+        "color": "#FB7185",
+        "label": "Close Win",
+        "desc": "Close active Dynamic AI Window",
+        "cmd": "hyprctl dispatch closewindow activewindow",
+    })
+    short_t = re.sub(r"^[^\w]+", "", title)[:10].upper() or "A2UI"
+    return {
+        "context": "a2ui",
+        "label": f"Dynamic AI · {title[:26]}",
+        "code": f"✦ AI·{short_t}",
+        "color": accent,
+        "page": 0,
+        "page_count": 1,
+        "slots": slots,
+    }
+
+
+def classify_focused_app_context(win_class: str, win_title: str = "") -> str:
+    """Classify a focused native Hyprland window into one of the UprizeOS Adaptive Action Bar contexts."""
+    cls = str(win_class or "").strip().lower()
+    title = str(win_title or "").strip().lower()
+    hay = f"{cls} {title}".strip()
+    if any(k in cls for k in ("org.aitheros.a2ui", "awnix-a2ui", "com.aitherium.uprize.a2ui")):
+        return "a2ui"
+    if not hay or any(k in cls for k in ("desktop-canvas", "awnix-desktop-canvas", "awnix-uprize-desktop", "hyprpaper", "swww", "waybar")):
+        return "desktop"
+    if any(k in hay for k in ("code", "vscodium", "antigravity", "cursor", "zed", "neovim", "nvim", "jetbrains", "pycharm", "intellij", "clion", "goland", "sublime", "emacs", "kate", "awcode", "forgeide")):
+        return "code"
+    if any(k in hay for k in ("foot", "kitty", "alacritty", "wezterm", "ghostty", "konsole", "gnome-terminal", "xterm", "tmux", "awsh", "aither-tui", "terminal")):
+        return "terminal"
+    if any(k in hay for k in ("strata", "nautilus", "thunar", "dolphin", "nemo", "pcmanfm", "ranger", "yazi", "org.gnome.files", "files")):
+        return "files"
+    if any(k in hay for k in ("discord", "slack", "telegram", "signal", "element", "matrix", "thunderbird", "whatsapp", "teams", "zoom", "mattermost", "awnix-chat", "aither-chat", "aitherchat", "mail")):
+        return "chat"
+    if any(k in hay for k in ("mpv", "vlc", "obs", "blender", "gimp", "inkscape", "krita", "kdenlive", "audacity", "spotify", "media-director", "iris", "eusyra", "darktable", "imv", "loupe", "kids-draw")):
+        return "media"
+    if any(k in hay for k in ("chromium", "chrome", "brave", "firefox", "librewolf", "vivaldi", "edge", "floorp", "zen-browser", "browser", "navigator")):
+        return "browser"
+    return "desktop"
+
+
+def read_active_window_context(
+    *,
+    contextd_sock: Optional[Path] = None,
+    contextd_url: str = "http://127.0.0.1:9447/context",
+    hypr_fetcher: Optional[Any] = None,
+    http_timeout: float = 0.12,
+) -> Dict[str, Any]:
+    """Read focused native window class/title from awnix-contextd (socket/HTTP) with hyprctl activewindow -j fallback."""
+    sock_p = contextd_sock if contextd_sock is not None else (RT_DIR / "awnix-contextd.sock")
+    if sock_p and sock_p.exists():
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(http_timeout)
+                s.connect(str(sock_p))
+                s.sendall(b'{"cmd":"context"}\n')
+                raw = s.recv(8192).decode("utf-8", errors="replace").strip()
+            if raw:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    cls = str(data.get("active_app") or data.get("class") or "")
+                    title = str(data.get("active_title") or data.get("title") or "")
+                    return {
+                        "class": cls,
+                        "title": title,
+                        "context": classify_focused_app_context(cls, title),
+                        "source": "awnix-contextd-sock",
+                        "raw": data,
+                    }
+        except Exception:
+            pass
+    if contextd_url:
+        try:
+            import urllib.request
+            _hdrs = {"Accept": "application/json"}
+            _tok_p = Path(os.environ.get("AITHER_LOCAL_TOKEN_FILE", "").strip() or (Path.home() / ".aither" / "daemon-token"))
+            try:
+                _tok = _tok_p.read_text(encoding="utf-8").strip()
+                if _tok:
+                    _hdrs["X-Aither-Local-Token"] = _tok
+            except OSError:
+                pass
+            req = urllib.request.Request(contextd_url, headers=_hdrs)
+            with urllib.request.urlopen(req, timeout=http_timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(data, dict):
+                cls = str(data.get("active_app") or data.get("class") or "")
+                title = str(data.get("active_title") or data.get("title") or "")
+                return {
+                    "class": cls,
+                    "title": title,
+                    "context": classify_focused_app_context(cls, title),
+                    "source": "awnix-contextd-http",
+                    "raw": data,
+                }
+        except Exception:
+            pass
+    try:
+        raw_aw = hypr_fetcher() if callable(hypr_fetcher) else _hyprctl("activewindow", "-j")
+        aw = json.loads(raw_aw) if isinstance(raw_aw, str) and raw_aw.strip() else (raw_aw if isinstance(raw_aw, dict) else {})
+        if isinstance(aw, dict):
+            cls = str(aw.get("class") or aw.get("initialClass") or "")
+            title = str(aw.get("title") or "")
+            return {
+                "class": cls,
+                "title": title,
+                "context": classify_focused_app_context(cls, title),
+                "source": "hyprctl",
+                "raw": aw,
+            }
+    except Exception:
+        pass
+    return {"class": "", "title": "", "context": "desktop", "source": "fallback", "raw": {}}
+
+
+def get_adaptive_context_deck(context: str, page: int = 0) -> Dict[str, Any]:
+    """Return the normalized 10-slot (F1-F10) adaptive action deck for the given focused app context and vertical page."""
+    ctx = str(context or "desktop").strip().lower()
+    if ctx not in CONTEXT_DECKS:
+        ctx = "desktop"
+    pages = CONTEXT_DECKS[ctx]
+    p_idx = int(page) % len(pages)
+    meta = CONTEXT_META[ctx]
+    slots = [dict(s) for s in pages[p_idx][:10]]
+    return {
+        "context": ctx,
+        "label": meta["label"],
+        "color": meta["color"],
+        "icon": meta["icon"],
+        "page": p_idx,
+        "page_count": len(pages),
+        "code": f"▲ {meta['label']} {p_idx + 1}/{len(pages)}",
+        "slots": slots,
+    }
+
+
+class AdaptiveDeckController:
+    """State machine for the UprizeOS Adaptive Action Bar (context-switching + 2D horizontal/vertical deck cycling)."""
+
+    def __init__(self, initial_context: str = "desktop") -> None:
+        ctx = initial_context if initial_context in CONTEXT_DECKS else "desktop"
+        self.detected_context: str = ctx
+        self.active_context: str = ctx
+        self.manual_override: bool = False
+        self.pages_by_context: Dict[str, int] = {k: 0 for k in CONTEXT_ORDER}
+        self.last_win_class: str = ""
+        self.last_win_title: str = ""
+
+    def on_focus_change(self, win_class: str, win_title: str = "") -> bool:
+        """Update focused window context; returns True if the visible F1-F10 deck changed."""
+        cls = str(win_class or "").strip()
+        title = str(win_title or "").strip()
+        if cls == self.last_win_class and title == self.last_win_title:
+            return False
+        self.last_win_class = cls
+        self.last_win_title = title
+        detected = classify_focused_app_context(cls, title)
+        self.detected_context = detected
+        if detected != self.active_context or self.manual_override:
+            self.active_context = detected
+            self.manual_override = False
+            return True
+        return False
+
+    def cycle_horizontal(self, step: int = 1) -> Dict[str, Any]:
+        """Cycle horizontally across app-context decks (browser -> code -> terminal -> files -> media -> chat -> desktop)."""
+        idx = CONTEXT_ORDER.index(self.active_context) if self.active_context in CONTEXT_ORDER else 0
+        nxt = CONTEXT_ORDER[(idx + (1 if step >= 0 else -1)) % len(CONTEXT_ORDER)]
+        self.active_context = nxt
+        self.manual_override = (nxt != self.detected_context)
+        return self.current_deck()
+
+    def cycle_vertical(self, step: int = 1) -> Dict[str, Any]:
+        """Cycle vertically across pages (1/2 <-> 2/2) within the active context deck."""
+        pages = CONTEXT_DECKS[self.active_context]
+        cur_p = self.pages_by_context.get(self.active_context, 0)
+        nxt_p = (cur_p + (1 if step >= 0 else -1)) % len(pages)
+        self.pages_by_context[self.active_context] = nxt_p
+        return self.current_deck()
+
+    def set_context(self, context: str, *, page: Optional[int] = None) -> Dict[str, Any]:
+        ctx = str(context or "desktop").strip().lower()
+        if ctx not in CONTEXT_DECKS:
+            ctx = classify_focused_app_context(ctx)
+        self.active_context = ctx
+        self.manual_override = (ctx != self.detected_context)
+        if page is not None:
+            self.pages_by_context[ctx] = int(page) % len(CONTEXT_DECKS[ctx])
+        return self.current_deck()
+
+    def current_deck(self) -> Dict[str, Any]:
+        return get_adaptive_context_deck(self.active_context, self.pages_by_context.get(self.active_context, 0))
+
+    def slot(self, idx: int) -> Optional[Dict[str, str]]:
+        slots = self.current_deck()["slots"]
+        if 0 <= idx < len(slots):
+            return slots[idx]
+        return None
+
+    def status(self) -> Dict[str, Any]:
+        deck = self.current_deck()
+        return {
+            "context": deck["context"],
+            "detected_context": self.detected_context,
+            "manual_override": self.manual_override,
+            "page": deck["page"] + 1,
+            "page_count": deck["page_count"],
+            "code": deck["code"],
+            "win_class": self.last_win_class,
+        }
 CFG_PATH = Path.home() / ".config/awnix/mmo-hotbar-v2.json"
 
 BAR_H = 56
@@ -100,7 +708,7 @@ def _monitor_logical_width(mon: Optional[Dict[str, Any]], default: int = 1920) -
     raw_w = mon.get("height") if (transform % 2 == 1) else mon.get("width")
     w = float(raw_w or default)
     sc = _snap_scale(float(mon.get("scale") or 1.0))
-    return max(1280, min(5120, int(round(w / sc))))
+    return max(320, min(5120, int(round(w / sc))))
 
 
 def _select_gdk_monitor(gdk_monitors: Any, target_name: Optional[str] = None) -> Any:
@@ -130,13 +738,22 @@ def _select_gdk_monitor(gdk_monitors: Any, target_name: Optional[str] = None) ->
 
 
 def _compute_bar_layout(bar_w: int) -> Dict[str, int]:
-    bw = max(1280, min(5120, int(bar_w)))
-    left_wing_x, left_wing_w = 8, 286
-    right_wing_w = 424
-    right_wing_x = max(left_wing_x + left_wing_w + 860, bw - right_wing_w - 8)
-    middle_x = left_wing_x + left_wing_w + 8
-    middle_w = max(844, right_wing_x - middle_x - 8)
-    pod_w = 114
+    bw = max(320, min(5120, int(bar_w)))
+    left_wing_x = 8
+    if bw >= 1600:
+        left_wing_w = 286
+        right_wing_w = 424
+        right_wing_x = bw - right_wing_w - 8
+        middle_x = left_wing_x + left_wing_w + 8
+        middle_w = max(844, right_wing_x - middle_x - 8)
+        pod_w = 114
+    else:
+        left_wing_w = min(286, max(112, int(bw * 0.18)))
+        right_wing_w = min(424, max(152, int(bw * 0.26)))
+        right_wing_x = max(left_wing_x + left_wing_w + 16, bw - right_wing_w - 8)
+        middle_x = left_wing_x + left_wing_w + 8
+        middle_w = max(120, right_wing_x - middle_x - 8)
+        pod_w = min(114, max(64, int(middle_w * 0.14)))
     slots_x0 = middle_x + pod_w + 10
     return {
         "BAR_W": bw,
@@ -207,14 +824,14 @@ POD_W = 114
 SLOTS_X0 = 426
 _apply_bar_layout(_detect_bar_width())
 
-AWCONNECT_CLASS = "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default"
-TASKBAR_CLASS = "chrome-app.aitherium.com__embed_taskbar-Default"
+AWCONNECT_CLASS = "chrome-127.0.0.1__copilot_sidepanel.html-Default"
+TASKBAR_CLASS = "chrome-127.0.0.1__embed_taskbar-Default"
 
 LEVEL_META: List[Dict[str, str]] = [
-    {"id": "1",  "code": "APPS 1/2",   "cat": "APPS",    "cat_idx": "0", "page_idx": "0", "page_cnt": "2", "kind": "apps",            "key": "apps1",       "color": "#00E5FF", "css": "lvl-1"},
-    {"id": "2",  "code": "APPS 2/2",   "cat": "APPS",    "cat_idx": "0", "page_idx": "1", "page_cnt": "2", "kind": "apps",            "key": "apps2",       "color": "#38BDF8", "css": "lvl-2"},
-    {"id": "3",  "code": "DOCK 1/2",   "cat": "DOCK",    "cat_idx": "1", "page_idx": "0", "page_cnt": "2", "kind": "dock",            "key": "dock1",       "color": "#FACC15", "css": "lvl-3"},
-    {"id": "4",  "code": "DOCK 2/2",   "cat": "DOCK",    "cat_idx": "1", "page_idx": "1", "page_cnt": "2", "kind": "dock",            "key": "dock2",       "color": "#FB923C", "css": "lvl-4"},
+    {"id": "1",  "code": "DOCK 1/2",   "cat": "DOCK",    "cat_idx": "0", "page_idx": "0", "page_cnt": "2", "kind": "dock",            "key": "dock1",       "color": "#00E5FF", "css": "lvl-1"},
+    {"id": "2",  "code": "DOCK 2/2",   "cat": "DOCK",    "cat_idx": "0", "page_idx": "1", "page_cnt": "2", "kind": "dock",            "key": "dock2",       "color": "#38BDF8", "css": "lvl-2"},
+    {"id": "3",  "code": "APPS 1/2",   "cat": "APPS",    "cat_idx": "1", "page_idx": "0", "page_cnt": "2", "kind": "apps",            "key": "apps1",       "color": "#FACC15", "css": "lvl-3"},
+    {"id": "4",  "code": "APPS 2/2",   "cat": "APPS",    "cat_idx": "1", "page_idx": "1", "page_cnt": "2", "kind": "apps",            "key": "apps2",       "color": "#FB923C", "css": "lvl-4"},
     {"id": "5",  "code": "INPUT 1/2",  "cat": "INPUT",   "cat_idx": "2", "page_idx": "0", "page_cnt": "2", "kind": "cmd",             "key": "input1",      "color": "#FB7185", "css": "lvl-10"},
     {"id": "6",  "code": "NAV 2/2",    "cat": "INPUT",   "cat_idx": "2", "page_idx": "1", "page_cnt": "2", "kind": "cmd",             "key": "input2",      "color": "#38BDF8", "css": "lvl-11"},
     {"id": "7",  "code": "SKL 1/2",    "cat": "SKILLS",  "cat_idx": "3", "page_idx": "0", "page_cnt": "2", "kind": "adaptive_skills", "key": "skills_live", "color": "#C084FC", "css": "lvl-5"},
@@ -223,10 +840,13 @@ LEVEL_META: List[Dict[str, str]] = [
     {"id": "10", "code": "SPIRIT 1/2", "cat": "SPIRITS", "cat_idx": "5", "page_idx": "0", "page_cnt": "2", "kind": "cmd",             "key": "spirits",     "color": "#F472B6", "css": "lvl-8"},
     {"id": "11", "code": "CREW 2/2",   "cat": "SPIRITS", "cat_idx": "5", "page_idx": "1", "page_cnt": "2", "kind": "cmd",             "key": "crew",        "color": "#FB7185", "css": "lvl-9"},
 ]
+DOCK_LAYER_1 = 1
+DOCK_LAYER_2 = 2
+SMART_APPS_LAYER = 3
 # 2D Category -> list of 1-based layer indices (Horizontal scroll switches Category; Vertical scroll switches Page!)
 CATEGORY_LAYERS: List[List[int]] = [
-    [1, 2],    # APPS
-    [3, 4],    # DOCK
+    [1, 2],    # DOCK (Default first layer: live + minimized/docked windows)
+    [3, 4],    # APPS (SMART adaptive + Studio apps)
     [5, 6],    # INPUT (Voice Dictate + Control/Nav Keys — zero screen overlap!)
     [7, 8],    # SKILLS (Live Adaptive + Packs)
     [9],       # 6-PILLARS BRAIN
@@ -261,7 +881,7 @@ WING_SHORTCUT_META: Dict[str, Dict[str, str]] = {
 ADAPTIVE_SKILL_POOL: List[Dict[str, Any]] = [
     {"id": "voice_dictate", "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "domains": ["code", "web", "files", "comms", "ops"], "base": 92, "desc": "1-Click Voice Dictation straight into active cursor (no keyboard)", "cmd": "~/.local/bin/awnix-dictate toggle", "rclick_cmd": "~/.local/bin/awnix-dictate continuous"},
     {"id": "sys_magnify",   "icon": "\uf00e", "color": "#00E5FF", "label": "Magnify",    "domains": ["code", "web", "files", "comms", "ops"], "base": 91, "desc": "System Magnifying Glass & Loupe (OCR Read/Copy + Ask AI) · Right-click: Loupe", "cmd": "~/.local/bin/awnix-magnify toggle", "rclick_cmd": "~/.local/bin/awnix-magnify loupe"},
-    {"id": "agent_do",      "icon": "\uf0e7", "color": "#00E5FF", "label": "AgentDo",    "domains": ["code", "web", "files", "comms", "ops"], "base": 90, "desc": "Context-Aware Computer-Use Agent — tell Aither to act on your active window", "cmd": "~/.local/bin/awnix-agent-do"},
+    {"id": "agent_do",      "icon": "\uf0e7", "color": "#00E5FF", "label": "Agent",      "domains": ["code", "web", "files", "comms", "ops"], "base": 90, "desc": "Context-Aware Computer-Use Agent — tell Aither to act on your active window", "cmd": "~/.local/bin/awnix-agent-do"},
     {"id": "read_aloud",    "icon": "\uf028", "color": "#38BDF8", "label": "Read",       "domains": ["web", "comms", "files", "code", "ops"], "base": 85, "desc": "Left: Read highlighted text or screen aloud · Right: Toggle Auto-Read on highlight", "cmd": "~/.local/bin/awnix-read-aloud toggle", "rclick_cmd": "~/.local/bin/awnix-read-aloud watch-toggle"},
     {"id": "touch_keys",    "icon": "\uf11c", "color": "#00E5FF", "label": "Keys",       "domains": ["code", "web", "files", "comms", "ops"], "base": 84, "desc": "Non-focus-stealing Obsidian Touch-Key & QWERTY Overlay", "cmd": "~/.local/bin/awnix-touch-keys toggle"},
     {"id": "screen_ai",     "icon": "\uf06e", "color": "#60A5FA", "label": "ScreenAI",   "domains": ["web", "code", "files", "comms", "ops"], "base": 84, "desc": "Capture screen region & ask local vision agent to explain or act", "cmd": "~/.local/bin/awnix-vision region"},
@@ -289,6 +909,8 @@ ADAPTIVE_SKILL_POOL: List[Dict[str, Any]] = [
     {"id": "clipboard_hist","icon": "\uf328", "color": "#A3E635", "label": "Clipboard",  "domains": ["web", "code", "files", "comms", "ops"], "base": 72, "desc": "Clipboard history & 1-click AI text/image transform", "cmd": "~/.local/bin/awnix-palette --clipboard"},
     {"id": "record_screen", "icon": "\uf03d", "color": "#FB7185", "label": "Record",     "domains": ["files", "web", "ops"],                  "base": 65, "desc": "Start/stop screen recording", "cmd": "~/.local/bin/awnix-record"},
     {"id": "wing-copilot",  "icon": "\uf0e6", "color": "#38BDF8", "label": "Copilot",    "domains": ["code", "web", "files", "comms", "ops"], "base": 83, "desc": "Toggle live awcopilot browser & desktop agent rail", "cmd": "~/.local/bin/awnix-shell-mode copilot"},
+    {"id": "awbeam",        "icon": "\uf108", "color": "#00E5FF", "label": "awbeam",     "domains": ["ops", "code", "files", "web", "comms"], "base": 86, "desc": "awbeam — 1-click AitherMesh Remote Desktop (DESKTOP-EG38V5F)", "cmd": "~/.local/bin/adk mesh stream connect"},
+    {"id": "awcast",        "icon": "\uf519", "color": "#10B981", "label": "awcast",     "domains": ["ops", "comms", "code"],                 "base": 76, "desc": "awcast — Host Console & awnboard/awiam/awshare Guest Shares", "cmd": "~/.local/bin/adk mesh stream connect --webui"},
 ]
 
 # Left Wing (3 slots/page, scrollable vertically & horizontally, customizable via Middle-click / Shift+Right-click)
@@ -305,7 +927,7 @@ DOMAIN_WING_ORDER: Dict[str, List[str]] = {
     "web":   ["agent_do", "deep_research", "voice_council", "wing-copilot", "screen_ai", "rolodex_deck", "decisions_hub", "brain_pillars"],
     "comms": ["agent_do", "read_card", "voice_council", "decisions_hub", "hera_comms", "wing-copilot", "brain_pillars", "deep_research"],
     "files": ["agent_do", "media_gen", "strata_files", "wing-copilot", "screen_ai", "snip_region", "clipboard_hist", "atlas_ops"],
-    "ops":   ["agent_do", "adk_doctor", "brain_pillars", "decisions_hub", "fleet_pulse", "atlas_ops", "warm_kv", "awrise_wakes"],
+    "ops":   ["agent_do", "awbeam", "awcast", "adk_doctor", "brain_pillars", "decisions_hub", "fleet_pulse", "atlas_ops"],
 }
 
 MAGNIFY_STATE_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-magnify.state.json"
@@ -325,7 +947,7 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
     "apps1": [
         {"key": "F1",  "icon": "\uf0e7", "color": "#FACC15", "label": "AGY",      "cmd": "antigravity", "match": "antigravity"},
         {"key": "F2",  "icon": "\uf14e", "color": "#00E5FF", "label": "CmdCtr",   "cmd": "~/.local/bin/awnix-mission-control", "match": "command center"},
-        {"key": "F3",  "icon": "\uf544", "color": "#22D3EE", "label": "awsh",     "cmd": "foot --app-id=awnix-awsh --title=awsh -e awsh", "match": "awnix-awsh"},
+        {"key": "F3",  "icon": "\uf544", "color": "#22D3EE", "label": "awsh",     "cmd": "foot --app-id=awnix-awsh --title=awsh -e $HOME/.local/bin/awsh", "match": "awnix-awsh"},
         {"key": "F4",  "icon": "\uf0ac", "color": "#60A5FA", "label": "Browser",  "cmd": "~/.local/bin/awnix-open-browser", "match": "chromium-browser"},
         {"key": "F5",  "icon": "\uf07c", "color": "#38BDF8", "label": "Strata",   "cmd": "~/.local/bin/awnix-strata-files", "match": "strata"},
         {"key": "F6",  "icon": "\uf008", "color": "#F472B6", "label": "Iris",     "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'", "match": "media-director"},
@@ -395,7 +1017,7 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
         {"key": "F10", "icon": "\uf0ae", "color": "#4ADE80", "label": "Tasks",      "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/tasks", "match": ""},
     ],
     "spirits": [
-        {"key": "F1",  "icon": "\uf005", "color": "#00E5FF", "label": "Aither",    "cmd": "~/.local/bin/awnix-mission-control", "match": ""},
+        {"key": "F1",  "icon": "\uf005", "color": "#00E5FF", "label": "Aither",    "cmd": "~/.local/bin/awnix-mission-control", "match": "command center"},
         {"key": "F2",  "icon": "\uf57d", "color": "#38BDF8", "label": "Atlas",     "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/atlas?embed=1&host=os'", "match": ""},
         {"key": "F3",  "icon": "\uf121", "color": "#F59E0B", "label": "Demiurge",  "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/demiurge?embed=1&host=os'", "match": ""},
         {"key": "F4",  "icon": "\uf02d", "color": "#A78BFA", "label": "Lyra",      "cmd": "~/.local/bin/awnix-open-app 'https://lyra.aitherium.com/lyra?embed=1&host=os'", "match": ""},
@@ -407,37 +1029,99 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
         {"key": "F10", "icon": "\uf2d2", "color": "#94A3B8", "label": "Shell",     "cmd": "~/.local/bin/awnix-shell-mode toggle", "match": ""},
     ],
     "crew": [
-        {"key": "F1",  "icon": "\uf3ed", "color": "#38BDF8", "label": "Athena",     "cmd": "foot --app-id=awnix-awsh --title=athena -e awsh --agent athena", "match": ""},
-        {"key": "F2",  "icon": "\uf0e7", "color": "#FACC15", "label": "Apollo",     "cmd": "foot --app-id=awnix-awsh --title=apollo -e awsh --agent apollo", "match": ""},
-        {"key": "F3",  "icon": "\uf188", "color": "#FB7185", "label": "Chaos",      "cmd": "foot --app-id=awnix-awsh --title=chaos -e awsh --agent chaos", "match": ""},
-        {"key": "F4",  "icon": "\uf06d", "color": "#FB923C", "label": "Prometheus", "cmd": "foot --app-id=awnix-awsh --title=prometheus -e awsh --agent prometheus", "match": ""},
-        {"key": "F5",  "icon": "\uf085", "color": "#22D3EE", "label": "Genesis",    "cmd": "foot --app-id=awnix-awsh --title=genesis -e awsh --agent genesis", "match": ""},
-        {"key": "F6",  "icon": "\uf303", "color": "#C084FC", "label": "Scribe",     "cmd": "foot --app-id=awnix-awsh --title=scribe -e awsh --agent scribe", "match": ""},
-        {"key": "F7",  "icon": "\uf233", "color": "#4ADE80", "label": "Terra",      "cmd": "foot --app-id=awnix-awsh --title=terra -e awsh --agent terra", "match": ""},
-        {"key": "F8",  "icon": "\uf06d", "color": "#F87171", "label": "Ignis",      "cmd": "foot --app-id=awnix-awsh --title=ignis -e awsh --agent ignis", "match": ""},
-        {"key": "F9",  "icon": "\uf126", "color": "#60A5FA", "label": "Hydra",      "cmd": "foot --app-id=awnix-awsh --title=hydra -e awsh --agent hydra", "match": ""},
-        {"key": "F10", "icon": "\uf72e", "color": "#34D399", "label": "Aeros",      "cmd": "foot --app-id=awnix-awsh --title=aeros -e awsh --agent aeros", "match": ""},
+        {"key": "F1",  "icon": "\uf3ed", "color": "#38BDF8", "label": "Athena",     "cmd": "foot --app-id=awnix-awsh --title=athena -e $HOME/.local/bin/awsh --agent athena", "match": ""},
+        {"key": "F2",  "icon": "\uf0e7", "color": "#FACC15", "label": "Apollo",     "cmd": "foot --app-id=awnix-awsh --title=apollo -e $HOME/.local/bin/awsh --agent apollo", "match": ""},
+        {"key": "F3",  "icon": "\uf188", "color": "#FB7185", "label": "Chaos",      "cmd": "foot --app-id=awnix-awsh --title=chaos -e $HOME/.local/bin/awsh --agent chaos", "match": ""},
+        {"key": "F4",  "icon": "\uf06d", "color": "#FB923C", "label": "Prometheus", "cmd": "foot --app-id=awnix-awsh --title=prometheus -e $HOME/.local/bin/awsh --agent prometheus", "match": ""},
+        {"key": "F5",  "icon": "\uf085", "color": "#22D3EE", "label": "Genesis",    "cmd": "foot --app-id=awnix-awsh --title=genesis -e $HOME/.local/bin/awsh --agent genesis", "match": ""},
+        {"key": "F6",  "icon": "\uf303", "color": "#C084FC", "label": "Scribe",     "cmd": "foot --app-id=awnix-awsh --title=scribe -e $HOME/.local/bin/awsh --agent scribe", "match": ""},
+        {"key": "F7",  "icon": "\uf233", "color": "#4ADE80", "label": "Terra",      "cmd": "foot --app-id=awnix-awsh --title=terra -e $HOME/.local/bin/awsh --agent terra", "match": ""},
+        {"key": "F8",  "icon": "\uf06d", "color": "#F87171", "label": "Ignis",      "cmd": "foot --app-id=awnix-awsh --title=ignis -e $HOME/.local/bin/awsh --agent ignis", "match": ""},
+        {"key": "F9",  "icon": "\uf126", "color": "#60A5FA", "label": "Hydra",      "cmd": "foot --app-id=awnix-awsh --title=hydra -e $HOME/.local/bin/awsh --agent hydra", "match": ""},
+        {"key": "F10", "icon": "\uf72e", "color": "#34D399", "label": "Aeros",      "cmd": "foot --app-id=awnix-awsh --title=aeros -e $HOME/.local/bin/awsh --agent aeros", "match": ""},
     ],
 }
 
-# Real AitherVeil taskbar action bridges (live pixel-measured on eDP-1 2560x1600@1.33 -> 1920x56).
-# Left clusters:  Ai=18..32 | Chat=72..86 | Heart=111..125 | Layers=150..164 | Rocket=190..204
-# Right clusters: node=1498..1587 | Mic=1614..1621 | Audio=1645..1655 | Bell=1677..1686 | DAVID=1711..1755 | Chat=1780..1822 | Clock=1846..1900 (pass-through!)
-TASKBAR_BRIDGES: List[Tuple[int, int, str, str, str]] = [
-    # Left icons
+# Real AitherVeil taskbar action bridges calibrated for both 32px unified bar and 56px/58px dual bar.
+# Unified 32px single bar: Ai=8..40 | Chat=46..76 | Heart=82..112 | Layers=118..148 | Rocket=154..184
+# Dual 56px/58px bar:      Ai=10..46 | Chat=64..96 | Heart=103..135 | Layers=142..174 | Rocket=182..214
+_TASKBAR_BRIDGES_LEFT_UNIFIED: List[Tuple[int, int, str, str, str]] = [
+    (8, 32, "Aither Command Center · Right-click: Radial Constellation", "~/.local/bin/awnix-mission-control", "~/.local/bin/awnix-radial"),
+    (46, 30, "awcopilot · Right-click: Workspace Chats", "~/.local/bin/awnix-shell-mode copilot", "~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats?embed=1 aitherchat"),
+    (82, 30, "AitherOS Control Center (:9444) · Right-click: Fleet Pulse", "~/.local/bin/awnix-console-app", "~/.local/bin/awnix-open-app 'https://pulse.aitherium.com/?embed=1&host=os'"),
+    (118, 30, "AitherStrata Mesh Files (:9445) · Right-click: Command Center", "~/.local/bin/awnix-strata-files", "~/.local/bin/awnix-mission-control"),
+    (154, 30, "Iris Media Director · Right-click: Eusyra Studio (:8765)", "~/.local/bin/awnix-media-director", "~/.local/bin/awnix-open-app http://127.0.0.1:8765/eusyra-studio"),
+]
+
+_TASKBAR_BRIDGES_LEFT_DUAL: List[Tuple[int, int, str, str, str]] = [
     (10, 36, "Aither Command Center · Right-click: Radial Constellation", "~/.local/bin/awnix-mission-control", "~/.local/bin/awnix-radial"),
     (64, 32, "awcopilot · Right-click: Workspace Chats", "~/.local/bin/awnix-shell-mode copilot", "~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats?embed=1 aitherchat"),
     (103, 32, "AitherOS Control Center (:9444) · Right-click: Fleet Pulse", "~/.local/bin/awnix-console-app", "~/.local/bin/awnix-open-app 'https://pulse.aitherium.com/?embed=1&host=os'"),
     (142, 32, "AitherStrata Mesh Files (:9445) · Right-click: Command Center", "~/.local/bin/awnix-strata-files", "~/.local/bin/awnix-mission-control"),
     (182, 32, "Iris Media Director · Right-click: Eusyra Studio (:8765)", "~/.local/bin/awnix-media-director", "~/.local/bin/awnix-open-app http://127.0.0.1:8765/eusyra-studio"),
-    # Right tray (Clock 1840..1920 intentionally left outside input region so native AitherVeil Calendar opens!)
-    (1488, 108, "Local Node (awnix0) — Control Center · Right-click: awcopilot", "~/.local/bin/awnix-console-app", "~/.local/bin/awnix-shell-mode copilot"),
-    (1602, 30, "Toggle Mic Mute · Right-click: Voice Dictate into Active Cursor", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+9 waybar", "~/.local/bin/awnix-dictate toggle"),
-    (1635, 30, "Audio Mixer (pavucontrol) · Right-click: Mute Speakers", "pavucontrol", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),
-    (1667, 30, "Obsidian Decision Center · Right-click: Command Center", "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions", "~/.local/bin/awnix-mission-control"),
-    (1703, 62, "David User Hub (Profile · Settings · Telemetry · Command) · Right-click: Toggle Left Rail", "~/.local/bin/awnix-shell-mode user-hub", "~/.local/bin/awnix-mmo-hotbar --toggle-left"),
-    (1772, 58, "awcopilot · Right-click: Workspace Chats", "~/.local/bin/awnix-shell-mode copilot", "~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats?embed=1 aitherchat"),
 ]
+
+_TASKBAR_BRIDGES_RIGHT_OFFSETS: List[Tuple[int, int, str, str, str]] = [
+    (432, 108, "Local Node (awnix0) — Control Center · Right-click: awcopilot", "~/.local/bin/awnix-console-app", "~/.local/bin/awnix-shell-mode copilot"),
+    (318, 30, "Toggle Mic Mute · Right-click: Voice Dictate into Active Cursor", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+9 waybar", "~/.local/bin/awnix-dictate toggle"),
+    (285, 30, "Audio Mixer (pavucontrol) · Right-click: Mute Speakers", "pavucontrol", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),
+    (253, 30, "Obsidian Decision Center · Right-click: Command Center", "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions", "~/.local/bin/awnix-mission-control"),
+    (217, 62, "David User Hub (Profile · Settings · Telemetry · Command) · Right-click: Toggle Left Rail", "~/.local/bin/awnix-shell-mode user-hub", "~/.local/bin/awnix-mmo-hotbar --toggle-left"),
+    (148, 58, "awcopilot · Right-click: Workspace Chats", "~/.local/bin/awnix-shell-mode copilot", "~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats?embed=1 aitherchat"),
+]
+
+
+def _detect_top_bar_height(
+    home: Optional[Path] = None,
+    mons: Optional[List[Dict[str, Any]]] = None,
+) -> int:
+    """Return active top-bar height (32 for unified single bar, 56/58 for dual bar)."""
+    if mons is None:
+        try:
+            mons = json.loads(_hyprctl("monitors", "-j") or "[]")
+        except Exception:
+            mons = []
+    mon = _select_hypr_monitor(mons or [], None)
+    if mon:
+        res = mon.get("reserved") or [0, 0, 0, 0]
+        top_r = int(res[1]) if len(res) > 1 else 0
+        if top_r > 0:
+            return top_r
+    h = home or Path.home()
+    dp = h / ".config/awnix/desktop.json"
+    if dp.is_file():
+        try:
+            d = json.loads(dp.read_text(encoding="utf-8"))
+            tbm = str(d.get("top_bar_mode") or "single").strip().lower()
+            lm = str(d.get("layout_mode") or "command").strip().lower()
+            if tbm == "single" or lm in ("zen", "minimal"):
+                return 32
+            return 58
+        except Exception:
+            pass
+    return 32
+
+
+def calibrate_taskbar_bridges(
+    top_bar_h: Optional[int] = None,
+    bar_w: int = 1920,
+    *,
+    home: Optional[Path] = None,
+    mons: Optional[List[Dict[str, Any]]] = None,
+) -> List[Tuple[int, int, str, str, str]]:
+    """Calibrate taskbar action bridges for 32px unified bar vs 56px/58px dual bar and bar width."""
+    tb_h = _detect_top_bar_height(home=home, mons=mons) if top_bar_h is None else int(top_bar_h)
+    bw = max(320, min(5120, int(bar_w or 1920)))
+    left_src = _TASKBAR_BRIDGES_LEFT_UNIFIED if tb_h <= 32 else _TASKBAR_BRIDGES_LEFT_DUAL
+    bridges: List[Tuple[int, int, str, str, str]] = list(left_src)
+    max_left_end = max((x + w for x, w, *_ in bridges), default=220)
+    for r_off, rw, tip, lcmd, rcmd in _TASKBAR_BRIDGES_RIGHT_OFFSETS:
+        rx = max(max_left_end + 8, min(bw - rw - 4, bw - r_off))
+        bridges.append((rx, rw, tip, lcmd, rcmd))
+    return bridges
+
+
+TASKBAR_BRIDGES: List[Tuple[int, int, str, str, str]] = calibrate_taskbar_bridges(top_bar_h=None, bar_w=BAR_W)
 
 CSS = b"""
 window, .background {
@@ -451,7 +1135,7 @@ window, .background {
     border-left: 1px solid rgba(255, 255, 255, 0.08);
     border-right: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 10px 10px 0 0;
-    padding: 3px 7px;
+    padding: 2px 6px;
     box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.65);
 }
 .mmo-frame.lvl-1, .mmo-frame.lvl-2, .mmo-frame.lvl-3, .mmo-frame.lvl-4,
@@ -517,9 +1201,9 @@ button.mmo-slot {
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-bottom: 2px solid rgba(255, 255, 255, 0.05);
     border-radius: 8px;
-    padding: 0;
+    padding: 1px 2px;
     min-width: 68px;
-    min-height: 46px;
+    min-height: 42px;
     color: #E2E8F0;
     transition: all 100ms ease;
 }
@@ -529,13 +1213,19 @@ button.mmo-slot:hover {
     color: #FFFFFF;
 }
 button.mmo-slot.running {
-    border-bottom: 2px solid rgba(255, 255, 255, 0.45);
+    border-bottom: 2px solid rgba(56, 189, 248, 0.55);
     background: rgba(255, 255, 255, 0.055);
 }
+button.mmo-slot.focused-win {
+    border-color: rgba(0, 229, 255, 0.72);
+    border-bottom: 2px solid #00E5FF;
+    background: linear-gradient(180deg, rgba(14, 34, 48, 0.96) 0%, rgba(10, 18, 28, 0.98) 100%);
+    color: #FFFFFF;
+}
 button.mmo-slot.docked {
-    border-color: rgba(250, 204, 21, 0.55);
+    border-color: rgba(250, 204, 21, 0.62);
     border-bottom: 2px solid #FACC15;
-    background: linear-gradient(180deg, rgba(39, 33, 16, 0.95) 0%, rgba(18, 15, 9, 0.98) 100%);
+    background: linear-gradient(180deg, rgba(44, 36, 15, 0.96) 0%, rgba(20, 16, 9, 0.98) 100%);
 }
 button.mmo-slot.empty-slot {
     background: rgba(9, 12, 20, 0.55);
@@ -543,8 +1233,8 @@ button.mmo-slot.empty-slot {
     border-bottom-color: rgba(30, 41, 59, 0.45);
 }
 button.mmo-slot.selected {
-    border: 1.5px solid #FACC15;
-    box-shadow: 0 0 8px rgba(250, 204, 21, 0.50);
+    border: 1px solid rgba(0, 229, 255, 0.72);
+    box-shadow: 0 0 6px rgba(0, 229, 255, 0.28);
 }
 button.mmo-slot.flash {
     background: linear-gradient(180deg, rgba(0, 229, 255, 0.42), rgba(124, 77, 255, 0.34));
@@ -625,13 +1315,15 @@ button.dock-handle.adaptive-on {
 }
 .slot-ico {
     font-family: "Symbols Nerd Font Mono", "Font Awesome 6 Free Solid", "Font Awesome 6 Free", "JetBrains Mono", sans-serif;
-    font-size: 17px;
+    font-size: 14px;
     font-weight: 900;
     color: #F1F5F9;
+    margin-top: 1px;
+    margin-bottom: -1px;
 }
 .slot-lbl {
     font-family: "Inter", sans-serif;
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 600;
     color: #E2E8F0;
 }
@@ -714,8 +1406,8 @@ def _hypr_env() -> Dict[str, str]:
         if entries:
             env["HYPRLAND_INSTANCE_SIGNATURE"] = entries[0].name
     lb = str(Path.home() / ".local/bin")
-    if lb not in env.get("PATH", ""):
-        env["PATH"] = f"{lb}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    parts = [p for p in env.get("PATH", "/usr/local/bin:/usr/bin:/bin").split(":") if p and p != lb]
+    env["PATH"] = ":".join([lb, *parts])
     return env
 
 
@@ -776,49 +1468,200 @@ def _is_tile_layout_mode() -> bool:
     return True
 
 
+def _matches_window_needle(c: Dict[str, Any], needle: str) -> bool:
+    cls = str(c.get("class") or "").strip().lower()
+    title = str(c.get("title") or "").strip().lower()
+    hay = f"{cls} {title}"
+    if needle in ("chromium-browser", "chromium", "google-chrome"):
+        return cls in ("chromium-browser", "chromium", "google-chrome")
+    if needle == "command center":
+        if cls in ("chrome-127.0.0.1__-default", "awnix-app-127-0-0-1-9446"):
+            return True
+        if any(sub in cls for sub in ("__chat", "__copilot", "__decisions", "__brain", "__calendar", "__tasks")):
+            return False
+        if "aitherchat" in title:
+            return False
+        return ("command center" in title or "mission control" in title) and ("127.0.0.1" in cls or "awnix-app" in cls or not cls.startswith("chrome-"))
+    return needle in hay
+
+
+def _is_stage_manager_active() -> bool:
+    try:
+        p = Path.home() / ".config/awnix/layout-mode.json"
+        if p.is_file():
+            m = str(json.loads(p.read_text(encoding="utf-8")).get("mode") or "").strip().lower()
+            return m in ("cascade", "stage")
+    except Exception:
+        pass
+    return False
+
+
+def _is_portal_or_modal_client(c: Dict[str, Any]) -> bool:
+    cls = str(c.get("class") or "").strip().lower()
+    return (
+        cls.startswith("xdg-desktop-portal")
+        or cls.startswith("org.freedesktop.impl.portal.")
+        or cls in ("zenity", "kdialog")
+        or bool(c.get("modal"))
+    )
+
+
+def _is_stage_exempt_client(c: Dict[str, Any]) -> bool:
+    cls = str(c.get("class") or "").strip().lower()
+    return (
+        _is_portal_or_modal_client(c)
+        or cls in ("com.moonlight_stream.moonlight", "moonlight", "awbeam", "desk")
+        or bool(c.get("pinned"))
+    )
+
+
+def _focus_window_respecting_stage(
+    addr: str,
+    clients: Optional[List[Dict[str, Any]]] = None,
+    *,
+    move_to_active_ws: bool = False,
+    switch_to_window_ws: bool = False,
+    retile_in_tile_mode: bool = False,
+) -> bool:
+    """Focus `addr` while respecting active Stage Manager (`cascade`), portal z-order, and monitor bounds."""
+    if not addr:
+        return False
+    all_clients = clients if clients is not None else _list_hypr_clients()
+    c = next((x for x in all_clients if str(x.get("address") or "") == addr), None)
+    if c is None:
+        _hyprctl("--batch", f"dispatch focuswindow address:{addr};dispatch alterzorder top,address:{addr}")
+        return True
+
+    active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
+    ws_id = int((c.get("workspace") or {}).get("id") or active_ws)
+    ws_name = str((c.get("workspace") or {}).get("name") or "")
+    stage_on = _is_stage_manager_active()
+    stage_bin = Path.home() / ".local/bin/awnix-stage"
+
+    # When Stage Manager is active and target is a stageable app window, ALWAYS promote via awnix-stage
+    # so the outgoing app parks cleanly to the Stage Strip instead of piling up behind the new app!
+    if stage_on and not _is_stage_exempt_client(c) and stage_bin.is_file():
+        if ws_name.startswith("special:hotbar") or ws_name.startswith("special:minimized") or (move_to_active_ws and ws_id != active_ws and not ws_name.startswith("special:stage-")):
+            _hyprctl("dispatch", "movetoworkspacesilent", f"{active_ws},address:{addr}")
+        elif switch_to_window_ws and ws_id > 0 and ws_id != active_ws:
+            _hyprctl("dispatch", "workspace", str(ws_id))
+        subprocess.run(
+            [str(stage_bin), "promote", addr],
+            env=_hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+        )
+        return True
+
+    cmds: List[str] = []
+    target_ws = active_ws
+    if ws_name.startswith("special:"):
+        hws = int((_load_minimized_homes().get(_norm_min_addr(addr)) or {}).get("home_ws") or 0)
+        dest_ws = hws if (hws > 0 and not move_to_active_ws) else active_ws
+        cmds.append(f"dispatch movetoworkspacesilent {dest_ws},address:{addr}")
+        if dest_ws != active_ws:
+            cmds.append(f"dispatch workspace {dest_ws}")
+        target_ws = dest_ws
+        _release_minimized_home(addr)
+    elif switch_to_window_ws and ws_id > 0 and ws_id != active_ws:
+        cmds.append(f"dispatch workspace {ws_id}")
+        target_ws = ws_id
+    elif move_to_active_ws and ws_id != active_ws:
+        cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{addr}")
+    elif ws_id > 0:
+        target_ws = ws_id
+
+    sz = c.get("size") or [999, 999]
+    at = c.get("at") or [0, 0]
+    is_explicit_tiled = ("floating" in c and not c.get("floating"))
+    if _is_tile_layout_mode() and c.get("floating") and not _is_portal_or_modal_client(c) and (
+        retile_in_tile_mode or int(sz[0]) < 680 or int(sz[1]) < 460
+    ):
+        cmds.append(f"dispatch settiled address:{addr}")
+    elif _is_tile_layout_mode() and is_explicit_tiled:
+        # Focusing a tiled window (e.g. awbeam) covered by stray floating app(s): retile covering float(s)!
+        ax, ay = int(at[0] or 0), int(at[1] or 0)
+        aw, ah = int(sz[0] or 0), int(sz[1] or 0)
+        for other in all_clients:
+            oaddr = str(other.get("address") or "")
+            if not oaddr or oaddr == addr or not other.get("floating") or _is_stage_exempt_client(other):
+                continue
+            if int((other.get("workspace") or {}).get("id") or 0) != target_ws:
+                continue
+            oat = other.get("at") or [0, 0]
+            osz = other.get("size") or [0, 0]
+            bx, by, bw, bh = int(oat[0] or 0), int(oat[1] or 0), int(osz[0] or 0), int(osz[1] or 0)
+            if aw <= 0 or bw <= 0 or not (ax + aw <= bx or bx + bw <= ax or ay + ah <= by or by + bh <= ay):
+                cmds.append(f"dispatch settiled address:{oaddr}")
+    else:
+        try:
+            mons = json.loads(_hyprctl("monitors", "-j") or "[]")
+        except Exception:
+            mons = []
+        mon = _select_hypr_monitor(mons if isinstance(mons, list) else [], None)
+        if mon and isinstance(sz, list) and len(sz) >= 2 and isinstance(at, list) and len(at) >= 2:
+            sc = _snap_scale(float(mon.get("scale") or 1.0))
+            tr = int(mon.get("transform") or 0)
+            rw = mon.get("height") if (tr % 2 == 1) else mon.get("width")
+            rh = mon.get("width") if (tr % 2 == 1) else mon.get("height")
+            mw = max(320, int(round(float(rw or 1920) / sc)))
+            mh = max(240, int(round(float(rh or 1080) / sc)))
+            mx, my = int(mon.get("x") or 0), int(mon.get("y") or 0)
+            res = mon.get("reserved") or [0, 32, 0, 56]
+            left_r = max(0, int(res[0]) if len(res) > 0 else 0)
+            top_h = max(32, int(res[1]) if len(res) > 1 else 32)
+            right_r = max(0, int(res[2]) if len(res) > 2 else 0)
+            bot_r = max(0, int(res[3]) if len(res) > 3 else 0)
+            cw, ch = int(sz[0]), int(sz[1])
+            cx, cy = int(at[0]), int(at[1])
+            if cw > 0 and ch > 0:
+                wx = mx + left_r
+                wy = my + top_h
+                ww = max(1, mw - left_r - right_r)
+                wh = max(1, mh - top_h - bot_r)
+                nw = min(cw, ww)
+                nh = min(ch, wh)
+                nx = max(wx, min(cx, wx + ww - nw))
+                ny = max(wy, min(cy, wy + wh - nh))
+                if nw != cw or nh != ch:
+                    cmds.append(f"dispatch resizewindowpixel exact {nw} {nh},address:{addr}")
+                if nx != cx or ny != cy or nw != cw or nh != ch:
+                    cmds.append(f"dispatch movewindowpixel exact {nx} {ny},address:{addr}")
+
+    cmds.append(f"dispatch focuswindow address:{addr}")
+    cmds.append(f"dispatch alterzorder top,address:{addr}")
+    if not _is_portal_or_modal_client(c):
+        for p in all_clients:
+            paddr = str(p.get("address") or "")
+            if paddr and paddr != addr and _is_portal_or_modal_client(p) and int((p.get("workspace") or {}).get("id") or 0) == target_ws:
+                cmds.append(f"dispatch alterzorder top,address:{paddr}")
+    _hyprctl("--batch", ";".join(cmds))
+    return True
+
+
 def _focus_existing_window(match_needle: str) -> bool:
     needle = (match_needle or "").strip().lower()
     if not needle:
         return False
     is_normal_browser = needle in ("chromium-browser", "chromium", "google-chrome")
     clients = _list_hypr_clients()
-    matches: List[Dict[str, Any]] = []
-    for c in clients:
-        cls = str(c.get("class") or "").strip().lower()
-        hay = (cls + " " + str(c.get("title") or "")).lower()
-        addr = str(c.get("address") or "")
-        if not addr:
-            continue
-        if is_normal_browser:
-            if cls in ("chromium-browser", "chromium", "google-chrome"):
-                matches.append(c)
-        elif needle in hay:
-            matches.append(c)
+    matches: List[Dict[str, Any]] = [
+        c for c in clients if str(c.get("address") or "") and _matches_window_needle(c, needle)
+    ]
     if not matches:
         return False
     matches.sort(key=lambda c: int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 999))
     c = matches[0]
     addr = str(c.get("address") or "")
-    ws_id = int((c.get("workspace") or {}).get("id") or 1)
-    ws_name = str((c.get("workspace") or {}).get("name") or "")
-    active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
-    cmds: List[str] = []
-    if is_normal_browser:
-        if ws_name.startswith("special:"):
-            cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{addr}")
-        elif ws_id > 0 and ws_id != active_ws:
-            cmds.append(f"dispatch workspace {ws_id}")
-        if _is_tile_layout_mode() and c.get("floating"):
-            cmds.append(f"dispatch settiled address:{addr}")
-    else:
-        if ws_id != active_ws:
-            cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{addr}")
-        sz = c.get("size") or [999, 999]
-        if _is_tile_layout_mode() and c.get("floating") and (int(sz[0]) < 680 or int(sz[1]) < 460):
-            cmds.append(f"dispatch settiled address:{addr}")
-    cmds.append(f"dispatch focuswindow address:{addr}")
-    _hyprctl("--batch", ";".join(cmds))
-    return True
+    return _focus_window_respecting_stage(
+        addr,
+        clients=clients,
+        move_to_active_ws=not is_normal_browser,
+        switch_to_window_ws=is_normal_browser,
+        retile_in_tile_mode=is_normal_browser,
+    )
 
 
 def _launch(cmd: str, match_hint: str = "") -> None:
@@ -891,7 +1734,7 @@ def _normalize_slot_cmd(slot: Dict[str, str]) -> bool:
     elif lbl == "AGY" and cmd == "chromium-browser" and slot.get("key") == "F2":
         slot["label"] = "awsh"
         slot["icon"] = "\uf544"
-        slot["cmd"] = "foot --app-id=awnix-awsh --title=awsh -e awsh"
+        slot["cmd"] = "foot --app-id=awnix-awsh --title=awsh -e $HOME/.local/bin/awsh"
         slot["match"] = "awnix-awsh"
         changed = True
     return changed
@@ -907,7 +1750,7 @@ def _load_hotbar_manifest() -> Optional[Dict[str, Any]]:
         try:
             if p.is_file():
                 d = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(d, dict) and d.get("version") == 1:
+                if isinstance(d, dict) and d.get("version") in (1, 2):
                     return d
         except Exception:
             continue
@@ -952,9 +1795,97 @@ def _apply_hotbar_manifest() -> None:
 _apply_hotbar_manifest()
 
 
+_PLATFORM_TENANTS = frozenset({"", "platform", "aither", "aitheros", "aitherium", "tnt_aitherium", "default", "local"})
+_PLATFORM_BRANDS = frozenset({"", "aither", "aitheros", "aitherium"})
+
+
+def is_customer_tenant(home: Optional[Path] = None) -> bool:
+    h = home or Path.home()
+    for rel, brand_keys, tenant_keys in (
+        (".config/awnix/desktop.json", ("brand",), ("tenant", "tenant_id")),
+        (".aither/desk-tenant.json", ("name", "brand"), ("tenant_id", "tenant")),
+        (".aither/workspace.json", ("brand", "name"), ("tenant_id", "tenant")),
+    ):
+        p = h / rel
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                continue
+            if str(data.get("theme") or "").strip().lower() == "gargbot":
+                return True
+            for tk in tenant_keys:
+                tv = str(data.get(tk) or "").strip().lower()
+                if tv and tv not in _PLATFORM_TENANTS:
+                    return True
+            for bk in brand_keys:
+                bv = str(data.get(bk) or "").strip().lower()
+                if bv and bv not in _PLATFORM_BRANDS:
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+def _resolve_tenant_portal_url(home: Optional[Path] = None) -> str:
+    """Resolve the active tenant portal URL from tenant configs, or '' if none configured."""
+    h = home or Path.home()
+    for rel in (".config/awnix/desktop.json", ".aither/workspace.json", ".aither/desk-tenant.json"):
+        p = h / rel
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                continue
+            url = str(data.get("portal_url") or "").strip()
+            if url:
+                return url
+            host = str(data.get("host") or "").strip()
+            if host:
+                return f"https://{host}" if "://" not in host else host
+        except Exception:
+            pass
+    return ""
+
+
+def sanitize_slot_for_tenant(
+    slot: Dict[str, Any],
+    *,
+    customer_tenant: Optional[bool] = None,
+    portal_url: Optional[str] = None,
+    home: Optional[Path] = None,
+) -> bool:
+    """Replace internal game/RPG hotbar entries (Dark Matters, Saga) for customer tenants."""
+    is_cust = is_customer_tenant(home=home) if customer_tenant is None else bool(customer_tenant)
+    if not is_cust or not isinstance(slot, dict):
+        return False
+    lbl = str(slot.get("label") or "").strip().lower()
+    cmd = str(slot.get("cmd") or "").strip().lower()
+    if "darkmatter" in lbl or "dark matters" in lbl or "darkmatters" in cmd or "dark-matters" in cmd:
+        slot["label"] = "Workspace Desk"
+        slot["cmd"] = "/usr/bin/awdesk"
+        slot["match"] = "Desk"
+        return True
+    if lbl == "saga" or "saga.aitherium.com" in cmd:
+        url = (_resolve_tenant_portal_url(home=home) if portal_url is None else portal_url).strip()
+        if url:
+            slot["label"] = "Portal"
+            slot["cmd"] = f"~/.local/bin/awnix-open-app {url}"
+            slot["match"] = url.replace("https://", "").replace("http://", "").split("/")[0]
+        else:
+            slot["label"] = "Workspace Desk"
+            slot["cmd"] = "/usr/bin/awdesk"
+            slot["match"] = "Desk"
+        return True
+    return False
+
+
 def _load_cfg() -> Dict[str, List[Dict[str, str]]]:
     cfg = {k: [dict(x) for x in v] for k, v in DEFAULT_PAGES.items()}
     migrated = False
+    is_cust = is_customer_tenant()
     try:
         if CFG_PATH.is_file():
             raw = json.loads(CFG_PATH.read_text(encoding="utf-8"))
@@ -967,6 +1898,11 @@ def _load_cfg() -> Dict[str, List[Dict[str, str]]]:
                                 migrated = True
     except Exception:
         pass
+    if is_cust:
+        for k in cfg:
+            for slot in cfg[k]:
+                if sanitize_slot_for_tenant(slot, customer_tenant=True):
+                    migrated = True
     if migrated:
         _save_cfg(cfg)
     return cfg
@@ -980,17 +1916,51 @@ def _save_cfg(cfg: Dict[str, Any]) -> None:
         pass
 
 
+REGULAR_BROWSER_CLASSES = {
+    "chromium-browser",
+    "chromium",
+    "google-chrome",
+    "firefox",
+    "brave-browser",
+}
+
+
+def _is_regular_browser(cls_name: str) -> bool:
+    return cls_name.strip().lower() in REGULAR_BROWSER_CLASSES
+
+
 def _icon_styled(cls_name: str, title: str) -> Tuple[str, str]:
-    c = (cls_name + " " + title).lower()
-    if "antigravity" in c:
+    cl = cls_name.strip().lower()
+    tl = title.strip().lower()
+    c = f"{cl} {tl}"
+    # Regular web browsers ALWAYS keep a distinct browser icon — never impersonate standalone AGY app
+    if _is_regular_browser(cl):
+        if "youtube" in tl:
+            return ("\uf167", "#F87171")
+        if "github" in tl:
+            return ("\uf121", "#E2E8F0")
+        if "discord" in tl:
+            return ("\uf075", "#818CF8")
+        if "mail" in tl or "gmail" in tl:
+            return ("\uf0e0", "#38BDF8")
+        return ("\uf0ac", "#60A5FA")
+    if "antigravity" in cl:
         return ("\uf0e7", "#FACC15")
-    if "awconnect" in c or "sidepanel" in c or "hlmfknhcfhjjngckfpacg" in c:
+    if "awconnect" in c or "awcopilot" in c or "sidepanel" in cl or "hlmfknhcfhjjngckfpacg" in c:
         return ("\uf1e6", "#22D3EE")
+    if "aitherone" in c:
+        return ("\uf15c", "#38BDF8")
+    if "fusion" in c:
+        return ("\uf0e8", "#A78BFA")
+    if "dreams" in c or "daydream" in c or "slumber" in c:
+        return ("\uf186", "#C084FC")
+    if "six pillars" in c or "6-pillars" in c or "cognitive" in c or "__brain" in cl:
+        return ("\uf5dc", "#34D399")
     if "strata" in c or "thunar" in c or "files" in c:
         return ("\uf07c", "#38BDF8")
-    if "mediadirector" in c or "media director" in c or "iris" in c or "eusyra" in c:
+    if "mediadirector" in c or "media director" in c or "iris" in c or "eusyra" in c or "artcraft" in c:
         return ("\uf008", "#F472B6")
-    if "command center" in c or "mission" in c:
+    if "command center" in c or "mission" in c or cl == "chrome-127.0.0.1__-default":
         return ("\uf14e", "#00E5FF")
     if "control center" in c:
         return ("\uf1de", "#94A3B8")
@@ -1025,20 +1995,49 @@ def _short_label(cls_name: str, title: str) -> str:
     t = title.strip()
     cl = cls_name.strip().lower()
     tl = t.lower()
-    if "antigravity" in cl or "antigravity" in tl:
-        # Distinguish multiple Antigravity windows by their project/tab title instead of repeating "AGY"
-        cleaned = re.sub(r"\s*[-—·]\s*(Google\s+Antigravity|Chromium|Google\s+Chrome)\b.*", "", t, flags=re.I)
-        cleaned = re.sub(r"^Google\s+Antigravity\s*[-—·]\s*", "", cleaned, flags=re.I).strip()
-        if cleaned and cleaned.lower() not in ("antigravity", "google antigravity", "chromium"):
-            return cleaned[:10]
+    # Check regular web browsers FIRST so an Antigravity tab inside Chromium NEVER displays as "AGY"
+    if _is_regular_browser(cl):
+        if "antigravity" in tl:
+            return "Web·AGY"
+        if "kaggle" in tl:
+            return "Kaggle"
+        if "github" in tl:
+            return "GitHub"
+        if "linkedin" in tl:
+            return "LinkedIn"
+        if "openaw" in tl:
+            return "openAW"
+        if "youtube" in tl:
+            return "YouTube"
+        if "discord" in tl:
+            return "Discord"
+        if "gmail" in tl or "mail" in tl:
+            return "Mail"
+        clean = re.sub(r"\s*[-—·]\s*(Chromium|Google Chrome|Mozilla Firefox|Brave)\b.*", "", t, flags=re.I).strip()
+        if not clean or clean.lower() in ("new tab", "chromium", "google chrome") or clean.startswith("chrome-extension://"):
+            return "Browser"
+        return clean[:9]
+    if "antigravity" in cl:
         return "AGY"
     if "awconnect" in cl or "awconnect" in tl or "awcopilot" in cl or "awcopilot" in tl or "sidepanel" in cl or "hlmfknhcfhjjngckfpacg" in tl:
         return "Copilot"
-    if "strata" in tl:
+    if "aitherone" in cl or "aitherone" in tl:
+        return "AitherOne"
+    if "fusion" in cl or "fusion" in tl:
+        return "Fusion"
+    if "dreams" in cl or "dreams" in tl or "daydream" in tl:
+        return "Dreams"
+    if "six pillars" in tl or "6-pillars" in tl:
+        return "6-Pillars"
+    if "strata" in cl or "strata" in tl:
         return "Strata"
-    if "mediadirector" in cl or "media director" in tl:
+    if "mediadirector" in cl or "media director" in tl or "iris" in tl:
         return "Iris"
-    if "command center" in tl:
+    if "eusyra" in cl or "eusyra" in tl:
+        return "Eusyra"
+    if "artcraft" in cl or "artcraft" in tl:
+        return "ArtCraft"
+    if "command center" in tl or cl == "chrome-127.0.0.1__-default":
         return "CmdCtr"
     if "control center" in tl:
         return "CtrlCtr"
@@ -1057,26 +2056,14 @@ def _short_label(cls_name: str, title: str) -> str:
     if "foot" in cl:
         return t[:9] if t and tl != "foot" else "Terminal"
     if "chromium" in cl or "chrome" in cl:
-        if "kaggle" in tl:
-            return "Kaggle"
-        if "github" in tl:
-            return "GitHub"
-        if "linkedin" in tl:
-            return "LinkedIn"
-        if "openaw" in tl:
-            return "openAW"
-        if "youtube" in tl:
-            return "YouTube"
-        if "gmail" in tl or "mail" in tl:
-            return "Mail"
-        clean = t.replace(" - Chromium", "").strip()
+        clean = re.sub(r"\s*[-—·]\s*(Chromium|Google Chrome)\b.*", "", t, flags=re.I).strip()
         if not clean or clean.startswith("chrome-extension://"):
             if "127.0.0.1" in cl:
                 return "LocalApp"
             if "aitherium" in cl:
                 return "Aither"
             return "Browser"
-        return (clean[:9] or "Browser")
+        return clean[:9]
     return (t.split()[0][:9] if t else cls_name[:9]) or "Window"
 
 
@@ -1348,6 +2335,14 @@ def _match_window_to_slot(
     return None
 
 
+def exclusive_zone_for_edge(edge: str) -> int:
+    """Return Hyprland LayerShell exclusive_zone px so tiled/maximized windows never slide under the dock."""
+    e = str(edge or "bottom").strip().lower()
+    if e in ("left", "right"):
+        return int(SIDE_RAIL_W)
+    return int(BAR_H)
+
+
 def _choose_dynamic_edge(
     dock_mode: str,
     active_win: Optional[Dict[str, Any]],
@@ -1494,7 +2489,14 @@ def _list_hypr_clients() -> List[Dict[str, Any]]:
         out = []
         for c in clients:
             cls = str(c.get("class") or "")
+            cl = cls.lower()
+            ws_name = str((c.get("workspace") or {}).get("name") or "")
             if cls in (AWCONNECT_CLASS, TASKBAR_CLASS, "Desk", "desk"):
+                continue
+            # Exclude internal shell rails/drawers so they never clutter the DOCK slots
+            if ws_name in ("special:awnix-right", "special:awnix-left", "special:desk-nudge-muted"):
+                continue
+            if "copilot_sidepanel" in cl or "sidepanel.html" in cl:
                 continue
             out.append(c)
         return out
@@ -1502,20 +2504,299 @@ def _list_hypr_clients() -> List[Dict[str, Any]]:
         return []
 
 
-def _send_ipc(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _configure_gtk_renderer_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Pin non-GLArea GTK4 LayerShell overlays to Cairo/wl_shm so NVIDIA Wayland Vulkan syncobj never deadlocks."""
+    target = os.environ if env is None else env
+    target.setdefault("GDK_DISABLE", "vulkan")
+    target.setdefault("GSK_RENDERER", "cairo")
+    return target
+
+
+def _send_ipc(payload: Dict[str, Any], timeout: float = 1.8) -> Optional[Dict[str, Any]]:
     try:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(1.8)
+        s.settimeout(timeout)
         s.connect(str(SOCK_PATH))
         s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
         data = s.recv(8192).decode("utf-8", errors="replace").strip()
         s.close()
-        return json.loads(data) if data else {"ok": True}
+        if not data:
+            return None
+        parsed = json.loads(data)
+        return parsed if isinstance(parsed, dict) else None
     except Exception:
         return None
 
 
-def _run_daemon(monitor_name: Optional[str] = None) -> int:
+def _close_special_hotbar_direct() -> bool:
+    try:
+        mons = json.loads(_hyprctl("monitors", "-j") or "[]")
+    except Exception:
+        mons = []
+    for m in mons if isinstance(mons, list) else []:
+        sp = (m.get("specialWorkspace") or {}).get("name") or ""
+        if sp == "special:hotbar":
+            _hyprctl("dispatch", "togglespecialworkspace", "hotbar")
+            return True
+    return False
+
+
+MINIMIZED_HOMES_FILE = Path.home() / ".local/state/awnix/minimized-homes.json"
+
+
+def _norm_min_addr(addr: Any) -> str:
+    s = str(addr or "").strip().lower()
+    if not s:
+        return ""
+    return s if s.startswith("0x") else f"0x{s}"
+
+
+def _load_minimized_homes() -> Dict[str, Dict[str, Any]]:
+    try:
+        if MINIMIZED_HOMES_FILE.is_file():
+            raw = json.loads(MINIMIZED_HOMES_FILE.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict):
+                return {_norm_min_addr(k): v for k, v in raw.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+def _record_minimized_home(addr: str, home_ws: int, cls: str = "", title: str = "") -> None:
+    if not addr or int(home_ws or 0) <= 0:
+        return
+    ws_strip = Path.home() / ".local/bin/awnix-window-strip"
+    if ws_strip.is_file():
+        try:
+            subprocess.run(
+                [str(ws_strip), "record-home", addr, str(int(home_ws)), cls, title],
+                env=_hypr_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+                check=False,
+            )
+            return
+        except Exception:
+            pass
+    if int(home_ws) > 1:
+        _hyprctl("keyword", "workspace", f"{int(home_ws)}, persistent:true")
+
+
+def _release_minimized_home(addr: str) -> None:
+    if not addr:
+        return
+    ws_strip = Path.home() / ".local/bin/awnix-window-strip"
+    if ws_strip.is_file():
+        try:
+            subprocess.Popen(
+                [str(ws_strip), "release-home", addr],
+                env=_hypr_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:
+            pass
+
+
+def _fire_window_fx_direct(x: float, y: float, w: float, h: float, kind: str, snap: bool = False) -> None:
+    if w < 16 or h < 16 or kind not in ("in", "out"):
+        return
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    sock_path = rt / "awnix-window-fx.sock"
+    if not sock_path.exists():
+        return
+    snap_path = ""
+    if snap and kind == "out":
+        tmp_snap = f"/tmp/awnix-fx-snap-{os.getpid()}.png"
+        try:
+            geom = f"{int(x)},{int(y)} {int(w)}x{int(h)}"
+            res = subprocess.run(
+                ["grim", "-g", geom, tmp_snap],
+                env=_hypr_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=0.35,
+            )
+            if res.returncode == 0 and Path(tmp_snap).is_file():
+                snap_path = tmp_snap
+        except Exception:
+            snap_path = ""
+    payload = f"{int(x)},{int(y)},{int(w)},{int(h)},{kind}"
+    if snap_path:
+        payload += f",{snap_path}"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.15)
+            s.connect(str(sock_path))
+            s.sendall((payload + "\n").encode("utf-8"))
+    except OSError:
+        pass
+
+
+def _recover_hung_hotbar() -> None:
+    """Force-kill a wedged awnix-mmo-hotbar daemon, clear its stale socket, and respawn cleanly."""
+    old_pid = 0
+    try:
+        if PID_FILE.is_file():
+            old_pid = int(PID_FILE.read_text(encoding="utf-8").strip() or "0")
+    except Exception:
+        old_pid = 0
+    if old_pid > 1 and old_pid != os.getpid():
+        try:
+            os.kill(old_pid, signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.monotonic() + 0.30
+        while time.monotonic() < deadline:
+            try:
+                os.kill(old_pid, 0)
+            except OSError:
+                break
+            time.sleep(0.05)
+        try:
+            os.kill(old_pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        SOCK_PATH.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        PID_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        env = _configure_gtk_renderer_env(_hypr_env())
+        log_fh = open("/tmp/awnix-mmo-hotbar.log", "a", encoding="utf-8")
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve())],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=log_fh,
+            start_new_session=True,
+            close_fds=True,
+        )
+        log_fh.close()
+    except Exception:
+        pass
+
+
+def _direct_dock_action(act: str, *, target_addr: str = "") -> Dict[str, Any]:
+    """Direct Hyprland fallback for dock/recall gestures when hotbar daemon is offline or recovering."""
+    ignored = {AWCONNECT_CLASS, TASKBAR_CLASS, "Desk", "desk"}
+    if act == "send-active":
+        aw: Dict[str, Any] = {}
+        wanted = str(target_addr or "").strip()
+        if wanted:
+            aw = next((c for c in _list_hypr_clients() if str(c.get("address") or "") == wanted), {})
+        if not aw:
+            try:
+                aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
+            except Exception:
+                aw = {}
+        addr = str(aw.get("address") or "")
+        cls = str(aw.get("class") or "")
+        title = str(aw.get("title") or cls or "window")
+        ws_name = str((aw.get("workspace") or {}).get("name") or "")
+        if not addr or cls in ignored:
+            try:
+                active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
+            except Exception:
+                active_ws = 1
+            cand = next(
+                (
+                    c for c in _list_hypr_clients()
+                    if int((c.get("workspace") or {}).get("id") or 0) == active_ws
+                    and str(c.get("class") or "") not in ignored
+                    and not c.get("pinned")
+                ),
+                None,
+            )
+            if cand is None:
+                _close_special_hotbar_direct()
+                return {"ok": True, "fallback": True, "action": act, "docked": None}
+            aw = cand
+            addr = str(cand.get("address") or "")
+            cls = str(cand.get("class") or "")
+            title = str(cand.get("title") or cls or "window")
+            ws_name = str((cand.get("workspace") or {}).get("name") or "")
+        if ws_name != "special:hotbar":
+            home_ws_id = int((aw.get("workspace") or {}).get("id") or 0)
+            if home_ws_id > 0:
+                _record_minimized_home(addr, home_ws_id, cls, title)
+            at = aw.get("at") or [0, 0]
+            sz = aw.get("size") or [0, 0]
+            if len(at) >= 2 and len(sz) >= 2:
+                _fire_window_fx_direct(float(at[0]), float(at[1]), float(sz[0]), float(sz[1]), "out", snap=True)
+            _hyprctl("dispatch", "movetoworkspacesilent", f"special:hotbar,address:{addr}")
+        _close_special_hotbar_direct()
+        _osd("⬇ Minimized to Dock", f"↓{_short_label(cls, title)} → DOCK")
+        return {"ok": True, "fallback": True, "action": act, "address": addr}
+
+    if act == "send-all":
+        try:
+            active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
+        except Exception:
+            active_ws = 1
+        ws_clients = [c for c in _list_hypr_clients() if int((c.get("workspace") or {}).get("id") or 0) == active_ws]
+        for c in ws_clients:
+            if c.get("address"):
+                _record_minimized_home(str(c["address"]), active_ws, str(c.get("class") or ""), str(c.get("title") or ""))
+        cmds = [f"dispatch movetoworkspacesilent special:hotbar,address:{c['address']}" for c in ws_clients if c.get("address")]
+        if cmds:
+            _hyprctl("--batch", ";".join(cmds))
+            _osd("⬇ Shelved to Dock", f"{len(cmds)} app{'s' if len(cmds) != 1 else ''} → DOCK (Desktop {active_ws} kept)")
+        return {"ok": True, "fallback": True, "action": act, "shelved": len(cmds)}
+
+    if act in ("recall", "recall-all"):
+        try:
+            active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
+        except Exception:
+            active_ws = 1
+        docked_clients = [
+            c for c in _list_hypr_clients()
+            if str((c.get("workspace") or {}).get("name") or "") in ("special:hotbar", "special:minimized")
+        ]
+        if not docked_clients:
+            return {"ok": True, "fallback": True, "action": act, "restored": 0}
+        homes = _load_minimized_homes()
+        on_active = [c for c in docked_clients if int((homes.get(_norm_min_addr(c.get("address"))) or {}).get("home_ws") or 0) == active_ws]
+        targets = (on_active or docked_clients)[:1] if act == "recall" else (on_active or docked_clients)
+        cmds: List[str] = []
+        last_addr = ""
+        for t in targets:
+            taddr = str(t.get("address") or "")
+            if not taddr:
+                continue
+            last_addr = taddr
+            cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{taddr}")
+            if t.get("floating"):
+                cmds.append(f"dispatch settiled address:{taddr}")
+            _release_minimized_home(taddr)
+        if last_addr:
+            cmds.append(f"dispatch focuswindow address:{last_addr}")
+        if cmds:
+            _hyprctl("--batch", ";".join(cmds))
+        _close_special_hotbar_direct()
+        if act == "recall" and targets:
+            t0 = targets[0]
+            at = t0.get("at") or [0, 0]
+            sz = t0.get("size") or [0, 0]
+            if len(at) >= 2 and len(sz) >= 2:
+                _fire_window_fx_direct(float(at[0]), float(at[1]), float(sz[0]), float(sz[1]), "in")
+            _osd("⬆ Restored Window", str(t0.get("title") or t0.get("class") or "App")[:48])
+        else:
+            _osd("⬆ Restored & Tiled", f"Brought back {len(targets)} app{'s' if len(targets) != 1 else ''}")
+        return {"ok": True, "fallback": True, "action": act, "restored": len(targets)}
+
+    return {"ok": False, "error": f"unsupported direct fallback action: {act}"}
+
+
+def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False) -> int:
+    _configure_gtk_renderer_env()
     req_mon = (monitor_name or os.environ.get("AWNIX_HOTBAR_MONITOR") or "").strip() or None
     target_mon_name, target_bar_w, target_mon_x = _resolve_target_monitor(req_mon)
     _apply_bar_layout(target_bar_w)
@@ -1559,9 +2840,11 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
     _init_edge = _init_dock_mode if _init_dock_mode in ("bottom", "top", "left", "right") else "bottom"
     _init_adaptive = bool(cfg.get("adaptive_mode", True))
     state: Dict[str, Any] = {
-        "layer": 1,  # 1..11 across 6 Categories x Pages
+        "layer": DOCK_LAYER_1,  # Default to DOCK 1/2 (live + minimized/docked windows first)
         "cat_last_page": {0: 1, 1: 3, 2: 5, 3: 7, 4: 9, 5: 10},
-        "selected": 0,
+        "selected": -1,
+        "active_win_addr": "",
+        "active_ws_id": 1,
         "hovered_idx": -1,
         "hover_ts": 0.0,
         "docked": [],
@@ -1571,6 +2854,8 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
         "active_win_class": "",
         "adaptive_skills": _ranked_adaptive_skills("web"),
         "adaptive_mode": _init_adaptive,
+        "adaptive_context_deck": bool(adaptive_deck) or (_current_ui_shell() == "uprizeos" and adaptive_deck),
+        "adaptive_deck_ctrl": AdaptiveDeckController(),
         "dock_mode": _init_dock_mode,
         "current_edge": _init_edge,
         "last_edge_switch_ts": 0.0,
@@ -1595,10 +2880,32 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
     app = Gtk.Application(application_id="com.aitherium.awnix.mmohotbar")
 
     def _on_activate(a: Gtk.Application) -> None:
+        live_acc = "#00E5FF"
+        live_bg = "#07080B"
+        try:
+            dg_p = Path.home() / ".config" / "awnix" / "theme" / "darkglass-live.json"
+            if dg_p.is_file():
+                dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(dg, dict):
+                    raw_a = str(dg.get("accent") or "").strip()
+                    if raw_a.startswith("#") and len(raw_a) == 7:
+                        live_acc = raw_a.upper()
+                    raw_b = str(dg.get("bg_deep") or "").strip()
+                    if raw_b.startswith("#") and len(raw_b) == 7:
+                        live_bg = raw_b.upper()
+        except Exception:
+            pass
+        h_a = live_acc.lstrip("#")
+        ar, ag, ab = (int(h_a[0:2], 16), int(h_a[2:4], 16), int(h_a[4:6], 16)) if len(h_a) == 6 else (0, 229, 255)
+        dyn_css = CSS.decode("utf-8")
+        if live_acc != "#00E5FF":
+            dyn_css = dyn_css.replace("#00E5FF", live_acc).replace("#00e5ff", live_acc).replace("rgba(0, 229, 255,", f"rgba({ar}, {ag}, {ab},")
+        if live_bg != "#07080B":
+            dyn_css = dyn_css.replace("#07080B", live_bg)
         prov = Gtk.CssProvider()
-        prov.load_from_data(CSS)
+        prov.load_from_data(dyn_css.encode("utf-8"))
         Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 100
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_USER
         )
 
         win = Gtk.ApplicationWindow(application=a)
@@ -1632,7 +2939,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
         ls.set_anchor(win, ls.Edge.BOTTOM, True)
         ls.set_anchor(win, ls.Edge.LEFT, True)
         ls.set_anchor(win, ls.Edge.RIGHT, True)
-        ls.set_exclusive_zone(win, -1)
+        ls.set_exclusive_zone(win, exclusive_zone_for_edge("bottom"))
         ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
 
         fixed = Gtk.Fixed()
@@ -1838,15 +3145,15 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             b.add_css_class("mmo-slot")
             b.set_hexpand(True)
             b.set_valign(Gtk.Align.CENTER)
-            b.set_size_request(58, 46)
+            b.set_size_request(58, 42)
             ov = Gtk.Overlay()
             ov.set_hexpand(True)
             ov.set_vexpand(True)
-            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
             col.set_halign(Gtk.Align.CENTER)
             col.set_valign(Gtk.Align.CENTER)
             ico = Gtk.Label()
-            ico.add_css_class("slot-icon")
+            ico.add_css_class("slot-ico")
             ico.set_halign(Gtk.Align.CENTER)
             lbl = Gtk.Label()
             lbl.add_css_class("slot-lbl")
@@ -1922,17 +3229,17 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
         mmo_frame.set_size_request(MIDDLE_W, BAR_H)
 
         # Level switcher pod (◀ 1/6 APPS I ▶ + 6 clickable level pips)
-        lpod = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        lpod = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         lpod.add_css_class("layer-ctrl")
         lpod.set_valign(Gtk.Align.CENTER)
-        lpod.set_size_request(POD_W, 44)
+        lpod.set_size_request(POD_W, 42)
 
         ltop = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
         ltop.set_halign(Gtk.Align.CENTER)
         prev_btn = Gtk.Button(label="◀")
         prev_btn.add_css_class("layer-arrow")
         prev_btn.set_tooltip_text("Previous level (Super+F11 or Scroll Up)")
-        layer_lbl = Gtk.Label(label="1/6 APPS I")
+        layer_lbl = Gtk.Label(label="DOCK 1/2")
         layer_lbl.add_css_class("layer-badge")
         layer_lbl.set_hexpand(True)
         next_btn = Gtk.Button(label="▶")
@@ -1990,7 +3297,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             ov.set_hexpand(True)
             ov.set_vexpand(True)
 
-            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
             vb.set_valign(Gtk.Align.CENTER)
             vb.set_halign(Gtk.Align.CENTER)
 
@@ -2040,7 +3347,54 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
         #   - Vertical 2-finger swipe / wheel (dy): switch PAGE within the active Category (e.g. 1/2 ↔ 2/2)
         scroll_ctrl = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
 
+        def _activity_nav_from_state() -> Any:
+            arm = _load_activity_rings_mod()
+            if arm is None:
+                return None
+            act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
+            nav = arm.ActivityRingNavigator()
+            verb = str(act_st.get("verb") or "").strip()
+            if verb:
+                nav.focus_verb(verb)
+            path = act_st.get("path")
+            if isinstance(path, list) and path:
+                nav.path = [str(seg) for seg in path]
+            try:
+                nav.focused_index = int(act_st.get("focused_index") or 0)
+            except Exception:
+                pass
+            try:
+                nav.deck_mode_index = int(act_st.get("deck_index") or 0)
+            except Exception:
+                pass
+            return nav
+
+        def _commit_activity_nav(nav: Any, *, active: bool = True) -> None:
+            arm = _load_activity_rings_mod()
+            if arm is None or nav is None:
+                return
+            exported = nav.export_state(active=active)
+            state["activity_state"] = exported
+            state["activity_deck_bypass"] = False
+            try:
+                arm.write_activity_state(exported)
+            except Exception:
+                pass
+            _render()
+
         def _switch_category(step: int) -> None:
+            act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
+            if bool(act_st.get("active")) and not bool(state.get("activity_deck_bypass")):
+                nav = _activity_nav_from_state()
+                if nav is not None:
+                    nav.rotate(step)
+                    _commit_activity_nav(nav, active=True)
+                    return
+            if bool(state.get("adaptive_context_deck")):
+                ctrl = state["adaptive_deck_ctrl"]
+                ctrl.cycle_horizontal(step)
+                _render()
+                return
             meta_cur = LEVEL_META[state["layer"] - 1]
             c_idx = int(meta_cur["cat_idx"])
             state["cat_last_page"][c_idx] = state["layer"]
@@ -2051,6 +3405,18 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             _set_layer(target_layer)
 
         def _switch_page_in_category(step: int) -> None:
+            act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
+            if bool(act_st.get("active")) and not bool(state.get("activity_deck_bypass")):
+                nav = _activity_nav_from_state()
+                if nav is not None:
+                    nav.flip_deck(step)
+                    _commit_activity_nav(nav, active=True)
+                    return
+            if bool(state.get("adaptive_context_deck")):
+                ctrl = state["adaptive_deck_ctrl"]
+                ctrl.cycle_vertical(step)
+                _render()
+                return
             meta_cur = LEVEL_META[state["layer"] - 1]
             c_idx = int(meta_cur["cat_idx"])
             pages = CATEGORY_LAYERS[c_idx]
@@ -2098,20 +3464,47 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             clients = state["live_clients"]
             by_addr = {str(c.get("address") or ""): c for c in clients}
             state["docked"] = [d for d in state["docked"] if d["address"] in by_addr]
+            active_addr = str(state.get("active_win_addr") or "")
             entries: List[Dict[str, Any]] = []
             seen = set()
-            for d in state["docked"]:
-                c = by_addr[d["address"]]
-                seen.add(d["address"])
-                ws_id = (c.get("workspace") or {}).get("id", 1)
-                entries.append({
+
+            homes_map = _load_minimized_homes()
+
+            def _make_entry(c: Dict[str, Any]) -> Dict[str, Any]:
+                addr_c = str(c.get("address") or "")
+                ws_obj = c.get("workspace") or {}
+                ws_id = int(ws_obj.get("id") or 0)
+                ws_name = str(ws_obj.get("name") or "")
+                home_ws_c = int((homes_map.get(_norm_min_addr(addr_c)) or {}).get("home_ws") or 0) if ws_id < 0 else (ws_id if ws_id > 0 else 0)
+                return {
                     "kind": "window",
-                    "address": d["address"],
+                    "address": addr_c,
                     "class": str(c.get("class") or ""),
                     "title": str(c.get("title") or ""),
+                    "ws_id": ws_id,
+                    "ws_name": ws_name,
+                    "home_ws": home_ws_c,
                     "docked": ws_id < 0,
+                    "focused": bool(active_addr and addr_c == active_addr and ws_id > 0),
                     "running": True,
-                })
+                }
+
+            # 1) Most recently gesture-docked windows FIRST so minimized apps never vanish
+            for d in state["docked"]:
+                c = by_addr[d["address"]]
+                ws_id = int((c.get("workspace") or {}).get("id") or 0)
+                if ws_id < 0:
+                    seen.add(d["address"])
+                    entries.append(_make_entry(c))
+            # 2) Any other minimized/special-workspace windows (e.g. special:scratch / special:minimized)
+            for c in clients:
+                addr = str(c.get("address") or "")
+                ws_id = int((c.get("workspace") or {}).get("id") or 0)
+                if addr not in seen and ws_id < 0:
+                    seen.add(addr)
+                    entries.append(_make_entry(c))
+
+            # 3) Live visible windows sorted by workspace then spatial position
             def _spatial_key(c: Dict[str, Any]) -> Tuple[int, int, int, str]:
                 ws_id = int((c.get("workspace") or {}).get("id") or 0)
                 at = c.get("at") or [0, 0]
@@ -2123,27 +3516,20 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 addr = str(c.get("address") or "")
                 if addr in seen:
                     continue
-                ws_id = (c.get("workspace") or {}).get("id", 1)
-                entries.append({
-                    "kind": "window",
-                    "address": addr,
-                    "class": str(c.get("class") or ""),
-                    "title": str(c.get("title") or ""),
-                    "docked": ws_id < 0,
-                    "running": True,
-                })
+                seen.add(addr)
+                entries.append(_make_entry(c))
                 if len(entries) >= 20:
                     break
-            return entries
+            return entries[:20]
 
         def _get_dock_page(page_num: int) -> List[Optional[Dict[str, Any]]]:
             all_e = _get_all_dock_entries()
-            start = 0 if page_num == 3 else 10
+            start = 0 if page_num == DOCK_LAYER_1 else 10
             chunk: List[Optional[Dict[str, Any]]] = list(all_e[start:start + 10])
             while len(chunk) < 10:
                 chunk.append(None)
-            # On DOCK II (level 4), fill trailing slots F6..F10 with instant Workspace 1..5 jumps if empty!
-            if page_num == 4:
+            # On DOCK 2/2, fill trailing slots F6..F10 with instant Workspace 1..5 jumps if empty!
+            if page_num == DOCK_LAYER_2:
                 for ws_i in range(5):
                     slot_i = 5 + ws_i
                     if chunk[slot_i] is None:
@@ -2182,6 +3568,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             ls.set_anchor(win, ls.Edge.TOP, e in ("top", "left", "right"))
             ls.set_anchor(win, ls.Edge.LEFT, e in ("bottom", "top", "left"))
             ls.set_anchor(win, ls.Edge.RIGHT, e in ("bottom", "top", "right"))
+            ls.set_exclusive_zone(win, exclusive_zone_for_edge(e))
 
             mw, mh = state.get("monitor_geom") or (BAR_W, 1080)
             bridge_rects.clear()
@@ -2204,8 +3591,9 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     (RIGHT_WING_X, 0, RIGHT_WING_W, BAR_H),
                 ])
             else:
-                rail_h = max(620, min(mh - 96, 760))
-                rail_y = max(48, (mh - rail_h) // 2)
+                top_h = _detect_top_bar_height()
+                rail_h = min(max(360, mh - top_h - 16), max(420, min(mh - top_h - 40, 760)))
+                rail_y = max(top_h + 4, (mh - rail_h) // 2)
                 mmo_frame.set_orientation(Gtk.Orientation.VERTICAL)
                 slots_box.set_orientation(Gtk.Orientation.VERTICAL)
                 left_wing.set_visible(False)
@@ -2282,16 +3670,11 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             if meta["kind"] == "adaptive_skills":
                 dom_tag = str(state.get("active_domain") or "web").upper()[:4]
                 layer_lbl.set_text(f"SKL·{dom_tag} 1/2")
-            elif layer == 1 and state.get("adaptive_mode", True):
+            elif layer == SMART_APPS_LAYER and state.get("adaptive_mode", True):
                 layer_lbl.set_text("SMART 1/2")
             else:
                 layer_lbl.set_text(meta["code"])
             _update_dock_handle()
-            for i_pip, pb in enumerate(pip_btns, start=1):
-                if i_pip == layer:
-                    pb.add_css_class("active")
-                else:
-                    pb.remove_css_class("active")
 
             live_classes = " ".join(
                 (str(c.get("class") or "") + " " + str(c.get("title") or "")).lower()
@@ -2314,10 +3697,31 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
 
             all_pool = list(ADAPTIVE_SKILL_POOL) + _discover_local_skill_packs()
             pool_by_id = {str(sk.get("id") or ""): dict(sk) for sk in all_pool}
-            mag_st = _read_magnify_state()
+            mag_st = state.get("magnify_state") if isinstance(state.get("magnify_state"), dict) else _read_magnify_state()
             mag_active = bool(mag_st.get("active"))
             mag_zoom = float(mag_st.get("zoom") or 1.0)
             mag_mode = str(mag_st.get("mode") or "zoom")
+            mag_deck_active = mag_active and not bool(state.get("magnify_deck_bypass"))
+            act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
+            act_allowed = _activity_verbs_allowed_in_current_shell() or bool(state.get("activity_explicit_ipc"))
+            act_deck_active = (
+                (not mag_deck_active)
+                and act_allowed
+                and bool(act_st.get("active"))
+                and not bool(state.get("activity_deck_bypass"))
+            )
+            if mag_deck_active:
+                layer_lbl.set_text("🔍 MAGNIFY")
+            elif act_deck_active:
+                v_lbl = str(act_st.get("verb_label") or act_st.get("verb") or "ACTIVITY").upper()
+                d_mode = str(act_st.get("deck_mode") or "ring").strip().upper()
+                layer_lbl.set_text(f"✦ {v_lbl} · {d_mode}")
+            active_pip = _activity_verb_pip_index(act_st, len(pip_btns)) if act_deck_active else layer
+            for i_pip, pb in enumerate(pip_btns, start=1):
+                if i_pip == active_pip:
+                    pb.add_css_class("active")
+                else:
+                    pb.remove_css_class("active")
             _ra_watch = False
             try:
                 _ra_p = Path.home() / ".local/state/awnix/read-aloud-state.json"
@@ -2388,7 +3792,95 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     hint_cust = "Middle-click or Shift+Right-click to customize" if wit.get("rclick_cmd") else "Right-click or Middle-click to customize"
                     wb.set_tooltip_text(f"[{dom_now_w}] {wit.get('label', '')} — {wit.get('desc', '')}\n{shortcut_line}{hint_cust}")
 
-            if meta["kind"] in ("adaptive_skills", "skills_packs"):
+            a2ui_deck = (
+                load_a2ui_projected_deck()
+                if (not mag_deck_active and classify_focused_app_context(str(state.get("active_win_class") or ""), str(state.get("active_win_title") or "")) == "a2ui")
+                else None
+            )
+            state["a2ui_projected_deck"] = a2ui_deck
+            if mag_deck_active:
+                mag_slots = build_magnify_deck_slots(mag_st)
+                for i, sw in enumerate(slot_widgets):
+                    b = sw["btn"]
+                    b.remove_css_class("docked")
+                    b.remove_css_class("running")
+                    b.remove_css_class("selected")
+                    b.remove_css_class("empty-slot")
+                    sw["lbl"].remove_css_class("muted")
+                    ms = mag_slots[i]
+                    if ms.get("active"):
+                        b.add_css_class("running")
+                    if i == state["selected"]:
+                        b.add_css_class("selected")
+                    ico = GLib.markup_escape_text(ms["icon"])
+                    col = ms["color"]
+                    sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
+                    sw["lbl"].set_text(ms["label"])
+                    b.set_tooltip_text(f"F{i + 1} · {ms['label']} — {ms['desc']}")
+            elif a2ui_deck is not None:
+                layer_lbl.set_text(a2ui_deck["code"])
+                for i, sw in enumerate(slot_widgets):
+                    b = sw["btn"]
+                    b.remove_css_class("docked")
+                    b.remove_css_class("running")
+                    b.remove_css_class("selected")
+                    b.remove_css_class("empty-slot")
+                    sw["lbl"].remove_css_class("muted")
+                    asl = a2ui_deck["slots"][i]
+                    if not asl.get("cmd"):
+                        b.add_css_class("empty-slot")
+                        sw["lbl"].add_css_class("muted")
+                    elif i == state["selected"]:
+                        b.add_css_class("selected")
+                    ico = GLib.markup_escape_text(asl["icon"])
+                    col = asl["color"]
+                    sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
+                    sw["lbl"].set_text(asl["label"][:11])
+                    b.set_tooltip_text(f"[{a2ui_deck['label']}] F{i + 1} · {asl['label']} — {asl['desc']}")
+            elif bool(state.get("adaptive_context_deck")):
+                adeck = state["adaptive_deck_ctrl"].current_deck()
+                layer_lbl.set_text(adeck["code"])
+                for i, sw in enumerate(slot_widgets):
+                    b = sw["btn"]
+                    b.remove_css_class("docked")
+                    b.remove_css_class("running")
+                    b.remove_css_class("selected")
+                    b.remove_css_class("empty-slot")
+                    sw["lbl"].remove_css_class("muted")
+                    asl = adeck["slots"][i]
+                    if i == state["selected"]:
+                        b.add_css_class("selected")
+                    ico = GLib.markup_escape_text(asl["icon"])
+                    col = asl["color"]
+                    sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
+                    sw["lbl"].set_text(asl["label"][:11])
+                    b.set_tooltip_text(
+                        f"[{adeck['label']}] F{i + 1} · {asl['label']} — {asl['desc']}\n"
+                        "←→ Cycle App Contexts · ⇅ Flip Deck Page"
+                    )
+            elif act_deck_active:
+                act_slots = build_activity_deck_slots(act_st)
+                for i, sw in enumerate(slot_widgets):
+                    b = sw["btn"]
+                    b.remove_css_class("docked")
+                    b.remove_css_class("running")
+                    b.remove_css_class("selected")
+                    b.remove_css_class("empty-slot")
+                    sw["lbl"].remove_css_class("muted")
+                    asl = act_slots[i]
+                    if asl.get("action") == "noop":
+                        b.add_css_class("empty-slot")
+                        sw["lbl"].add_css_class("muted")
+                    elif asl.get("active"):
+                        b.add_css_class("running")
+                    if i == state["selected"] and asl.get("action") != "noop":
+                        b.add_css_class("selected")
+                    ico = GLib.markup_escape_text(asl["icon"])
+                    col = asl["color"]
+                    sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
+                    sw["lbl"].set_text(asl["label"])
+                    b.set_tooltip_text(f"F{i + 1} · {asl['label']} — {asl['desc']}\n←→ Switch Activity · ⇅ Flip Ring/Tasks/Apps")
+            elif meta["kind"] in ("adaptive_skills", "skills_packs"):
                 ranked = state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web"))
                 chunk = ranked[:10] if meta["kind"] == "adaptive_skills" else ranked[10:20]
                 dom_now = str(state.get("active_domain") or "web").upper()
@@ -2418,13 +3910,25 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     b.set_tooltip_text(f"{it.get('label', '')} — {it.get('desc', '')}\n{why}")
             elif meta["kind"] == "dock":
                 entries = _get_dock_page(layer)
+                active_ws_now = int(state.get("active_ws_id") or 1)
+                # Count base labels to disambiguate duplicate windows cleanly
+                base_counts: Dict[str, int] = {}
+                for _e in entries:
+                    if _e and _e.get("kind") == "window":
+                        bl = _short_label(_e["class"], _e["title"])
+                        base_counts[bl] = base_counts.get(bl, 0) + 1
+                seen_counts: Dict[str, int] = {}
                 for i, sw in enumerate(slot_widgets):
                     ent = entries[i]
                     b = sw["btn"]
                     b.remove_css_class("docked")
+                    b.remove_css_class("focused-win")
                     b.remove_css_class("running")
                     b.remove_css_class("selected")
                     b.remove_css_class("empty-slot")
+                    b.remove_css_class("heat-hot")
+                    b.remove_css_class("heat-warm")
+                    b.remove_css_class("heat-cold")
                     sw["lbl"].remove_css_class("muted")
                     if i == state["selected"]:
                         b.add_css_class("selected")
@@ -2436,20 +3940,47 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                         b.set_tooltip_text("Empty dock slot · 3F Swipe Down or Super+Shift+Down docks active window here")
                     elif ent.get("kind") == "workspace":
                         ico = GLib.markup_escape_text(ent["icon"])
-                        sw["ico"].set_markup(f"<span foreground='#CBD5E1'>{ico}</span>")
+                        sw["ico"].set_markup(f"<span foreground='#FB923C'>{ico}</span>")
                         sw["lbl"].set_text(ent["label"])
                         b.set_tooltip_text(f"Switch to Desktop {ent['ws']}")
                     else:
+                        ico_raw, ico_col = _icon_styled(ent["class"], ent["title"])
+                        base_lbl = _short_label(ent["class"], ent["title"])
+                        if base_counts.get(base_lbl, 0) > 1:
+                            seen_counts[base_lbl] = seen_counts.get(base_lbl, 0) + 1
+                            disp_base = f"{base_lbl[:7]}#{seen_counts[base_lbl]}"
+                        else:
+                            disp_base = base_lbl
+                        ws_id_e = int(ent.get("ws_id") or 0)
                         if ent["docked"]:
                             b.add_css_class("docked")
+                            ico_fg = "#FACC15"
+                            hws = int(ent.get("home_ws") or 0)
+                            disp_lbl = f"D{hws}↓{disp_base}" if hws > 0 else f"↓{disp_base}"
+                            state_hdr = f"⬇ MINIMIZED (Desktop {hws})" if hws > 0 else "⬇ MINIMIZED (Docked)"
+                            action_hint = (
+                                f"Click or Super+F{i + 1} to restore to Desktop {hws} · Right-click to close"
+                                if hws > 0
+                                else f"Click or Super+F{i + 1} to restore · Right-click to close"
+                            )
+                        elif ent.get("focused"):
+                            b.add_css_class("focused-win")
+                            ico_fg = "#00E5FF"
+                            disp_lbl = disp_base
+                            state_hdr = f"● ACTIVE (Desktop {ws_id_e})"
+                            action_hint = "Click to minimize to dock · Right-click to close"
                         else:
                             b.add_css_class("running")
-                        ico_raw, _col = _icon_styled(ent["class"], ent["title"])
-                        sw["ico"].set_markup(f"<span foreground='#CBD5E1'>{GLib.markup_escape_text(ico_raw)}</span>")
-                        sw["lbl"].set_text(_short_label(ent["class"], ent["title"]))
-                        b.set_tooltip_text(f"{ent['title'] or ent['class']}\nClick to focus/recall · Right-click to close")
+                            ico_fg = ico_col
+                            disp_lbl = f"{ws_id_e}·{disp_base}" if (ws_id_e > 0 and ws_id_e != active_ws_now) else disp_base
+                            state_hdr = f"○ OPEN (Desktop {ws_id_e})" if ws_id_e > 0 else "○ OPEN"
+                            action_hint = f"Click or Super+F{i + 1} to focus · 3F↓ to dock · Right-click to close"
+                        sw["ico"].set_markup(f"<span foreground='{ico_fg}'>{GLib.markup_escape_text(ico_raw)}</span>")
+                        sw["lbl"].set_text(disp_lbl)
+                        full_title = (ent.get("title") or ent.get("class") or "Window").strip()
+                        b.set_tooltip_text(f"{state_hdr} · {base_lbl}\n{full_title}\n{action_hint}")
             else:
-                if layer == 1:
+                if layer == SMART_APPS_LAYER:
                     items = state.get("smart_layer1") or _rank_adaptive_layer1(
                         cfg, state.get("hotbar_usage") or {}, adaptive_mode=bool(state.get("adaptive_mode", True))
                     )
@@ -2462,6 +3993,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     it = items[i]
                     b = sw["btn"]
                     b.remove_css_class("docked")
+                    b.remove_css_class("focused-win")
                     b.remove_css_class("running")
                     b.remove_css_class("selected")
                     b.remove_css_class("empty-slot")
@@ -2494,20 +4026,84 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     )
 
         def _hover_select(idx: int) -> None:
+            # Track hover for scroll/tooltip without freezing a permanent selected border box on mouse-out
             state["hovered_idx"] = idx
             state["hover_ts"] = time.monotonic()
-            if state["selected"] != idx:
-                state["selected"] = idx
-                _render()
 
         def _set_layer(n: int) -> None:
+            act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
+            if bool(act_st.get("active")) and not bool(state.get("activity_deck_bypass")):
+                nav = _activity_nav_from_state()
+                if nav is not None:
+                    verbs = nav.ring1_nodes() if hasattr(nav, "ring1_nodes") else []
+                    if verbs:
+                        target_v = verbs[(max(1, int(n)) - 1) % len(verbs)]
+                        vid = str(target_v.get("id") or "").strip()
+                        if vid:
+                            nav.path = []
+                            nav.focus_verb(vid)
+                            _commit_activity_nav(nav, active=True)
+                            return
             state["layer"] = max(1, min(NUM_LEVELS, int(n)))
             _render()
 
         def _activate_slot(idx: int) -> None:
             idx = max(0, min(9, int(idx)))
-            state["selected"] = idx
+            state["selected"] = -1
             _flash_slot(idx)
+            mag_st = state.get("magnify_state") if isinstance(state.get("magnify_state"), dict) else _read_magnify_state()
+            if bool(mag_st.get("active")) and not bool(state.get("magnify_deck_bypass")):
+                mag_slots = build_magnify_deck_slots(mag_st)
+                act_m = mag_slots[idx]["action"]
+                mag_bin = str(Path.home() / ".local/bin/awnix-magnify")
+                subprocess.Popen(
+                    [mag_bin, act_m],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return
+            act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
+            if bool(act_st.get("active")) and not bool(state.get("activity_deck_bypass")):
+                act_slots = build_activity_deck_slots(act_st)
+                asl = act_slots[idx]
+                a_kind = asl.get("action")
+                if a_kind == "dive":
+                    nav = _activity_nav_from_state()
+                    if nav is not None:
+                        outcome, node = nav.dive(str(asl.get("node_id") or ""))
+                        if outcome == "dived":
+                            _commit_activity_nav(nav, active=True)
+                        elif outcome == "execute" and node is not None:
+                            arm = _load_activity_rings_mod()
+                            if arm is not None:
+                                _launch(arm.resolve_node_command(node, str(asl.get("verb") or "watch")))
+                elif a_kind == "pop":
+                    nav = _activity_nav_from_state()
+                    if nav is not None and nav.pop():
+                        _commit_activity_nav(nav, active=True)
+                elif a_kind == "flip_deck":
+                    nav = _activity_nav_from_state()
+                    if nav is not None:
+                        nav.flip_deck(1)
+                        _commit_activity_nav(nav, active=True)
+                elif asl.get("cmd"):
+                    _launch(str(asl["cmd"]))
+                return
+            a2ui_deck = state.get("a2ui_projected_deck")
+            if isinstance(a2ui_deck, dict):
+                a2_slots = a2ui_deck.get("slots") or []
+                if 0 <= idx < len(a2_slots) and a2_slots[idx].get("cmd"):
+                    _launch(str(a2_slots[idx]["cmd"]))
+                _render()
+                return
+            if bool(state.get("adaptive_context_deck")):
+                asl = state["adaptive_deck_ctrl"].slot(idx)
+                if asl and asl.get("cmd"):
+                    _record_hotbar_use(str(asl.get("id") or f"ctx_{idx}"), str(asl.get("label") or ""), 1.0)
+                    _launch(str(asl["cmd"]))
+                _render()
+                return
             layer = state["layer"]
             meta = LEVEL_META[layer - 1]
             if meta["kind"] in ("adaptive_skills", "skills_packs"):
@@ -2528,19 +4124,19 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     _hyprctl("dispatch", "workspace", str(ent["ws"]))
                 elif ent and ent.get("address"):
                     addr = ent["address"]
-                    active_ws = json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id", 1)
-                    if ent["docked"]:
-                        _hyprctl("dispatch", "movetoworkspacesilent", f"{active_ws},address:{addr}")
-                    for c in state["live_clients"]:
-                        if c.get("address") == addr:
-                            sz = c.get("size") or [999, 999]
-                            if c.get("floating") and (int(sz[0]) < 680 or int(sz[1]) < 460):
-                                _hyprctl("dispatch", "settiled", f"address:{addr}")
-                            break
-                    _hyprctl("dispatch", "focuswindow", f"address:{addr}")
+                    if ent.get("focused") and not ent.get("docked"):
+                        # Click on the already-focused window toggles minimize -> dock cleanly
+                        _send_active_to_dock()
+                        return
+                    _focus_window_respecting_stage(
+                        addr,
+                        clients=state.get("live_clients") or _list_hypr_clients(),
+                        move_to_active_ws=bool(ent.get("docked")),
+                        switch_to_window_ws=not bool(ent.get("docked")),
+                    )
                     _refresh_clients()
             else:
-                if layer == 1:
+                if layer == SMART_APPS_LAYER:
                     items_l1 = state.get("smart_layer1") or _rank_adaptive_layer1(
                         cfg, state.get("hotbar_usage") or {}, adaptive_mode=bool(state.get("adaptive_mode", True))
                     )
@@ -2605,11 +4201,16 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             except OSError:
                 pass
 
-        def _send_active_to_dock() -> None:
-            try:
-                aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
-            except Exception:
-                aw = {}
+        def _send_active_to_dock(target_addr: str = "") -> None:
+            aw: Dict[str, Any] = {}
+            wanted = str(target_addr or "").strip()
+            if wanted:
+                aw = next((c for c in _list_hypr_clients() if str(c.get("address") or "") == wanted), {})
+            if not aw:
+                try:
+                    aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
+                except Exception:
+                    aw = {}
             addr = str(aw.get("address") or "")
             cls = str(aw.get("class") or "")
             title = str(aw.get("title") or cls or "window")
@@ -2618,6 +4219,9 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 _close_special_hotbar_if_open()
                 return
             if ws_name != "special:hotbar":
+                home_ws_id = int((aw.get("workspace") or {}).get("id") or 0)
+                if home_ws_id > 0:
+                    _record_minimized_home(addr, home_ws_id, cls, title)
                 at = aw.get("at") or [0, 0]
                 sz = aw.get("size") or [0, 0]
                 if len(at) >= 2 and len(sz) >= 2:
@@ -2627,11 +4231,11 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             state["docked"] = [d for d in state["docked"] if d["address"] != addr]
             state["docked"].insert(0, {"address": addr, "class": cls, "title": title})
             state["docked"] = state["docked"][:20]
-            state["layer"] = 3
+            state["layer"] = DOCK_LAYER_1
             state["selected"] = 0
             _refresh_clients()
             _flash_slot(0)
-            _osd("⬇ Docked to MMO Bar", f"{_short_label(cls, title)} → 3/6 DOCK I [F1]")
+            _osd("⬇ Minimized to Dock", f"↓{_short_label(cls, title)} → DOCK 1/2 [F1]")
 
         def _send_all_to_dock() -> int:
             try:
@@ -2649,17 +4253,18 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 title = str(c.get("title") or cls or "window")
                 if not addr:
                     continue
+                _record_minimized_home(addr, active_ws, cls, title)
                 cmds.append(f"dispatch movetoworkspacesilent special:hotbar,address:{addr}")
                 state["docked"] = [d for d in state["docked"] if d["address"] != addr]
                 state["docked"].insert(0, {"address": addr, "class": cls, "title": title})
             if cmds:
                 _hyprctl("--batch", ";".join(cmds))
             state["docked"] = state["docked"][:20]
-            state["layer"] = 3
+            state["layer"] = DOCK_LAYER_1
             state["selected"] = 0
             _refresh_clients()
             _flash_slot(0)
-            _osd("⬇ Shelved to MMO Bar", f"{len(cmds)} app{'s' if len(cmds)!=1 else ''} → 3/6 DOCK I")
+            _osd("⬇ Shelved to Dock", f"{len(cmds)} app{'s' if len(cmds)!=1 else ''} → DOCK 1/2 (Desktop {active_ws} kept)")
             return len(cmds)
 
         def _recall_all_docked() -> int:
@@ -2670,13 +4275,16 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             clients = _list_hypr_clients()
             docked_clients = [
                 c for c in clients
-                if str((c.get("workspace") or {}).get("name") or "") == "special:hotbar"
+                if str((c.get("workspace") or {}).get("name") or "") in ("special:hotbar", "special:minimized")
             ]
             if not docked_clients:
                 return 0
+            homes = _load_minimized_homes()
+            on_active = [c for c in docked_clients if int((homes.get(_norm_min_addr(c.get("address"))) or {}).get("home_ws") or 0) == active_ws]
+            targets = on_active if on_active else docked_clients
             cmds = []
             last_addr = ""
-            for c in docked_clients:
+            for c in targets:
                 addr = str(c.get("address") or "")
                 if not addr:
                     continue
@@ -2684,13 +4292,14 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{addr}")
                 if c.get("floating"):
                     cmds.append(f"dispatch settiled address:{addr}")
+                _release_minimized_home(addr)
             if last_addr:
                 cmds.append(f"dispatch focuswindow address:{last_addr}")
             _hyprctl("--batch", ";".join(cmds))
             _close_special_hotbar_if_open()
             _refresh_clients()
-            _osd("⬆ Restored & Tiled", f"Brought back {len(docked_clients)} app{'s' if len(docked_clients)!=1 else ''}")
-            return len(docked_clients)
+            _osd("⬆ Restored & Tiled", f"Brought back {len(targets)} app{'s' if len(targets)!=1 else ''}")
+            return len(targets)
 
         def _recall_last_docked() -> None:
             _refresh_clients()
@@ -2705,14 +4314,19 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             ]
             if not docked_clients:
                 return
-            # Prefer most recently minimized address from state["docked"], else top live docked client
+            homes = _load_minimized_homes()
+            # Prefer a minimized window that belongs to the active desktop first, else most recently docked
             by_addr = {str(c.get("address") or ""): c for c in docked_clients}
-            target = None
-            for d in state.get("docked") or []:
-                cand = by_addr.get(str(d.get("address") or ""))
-                if cand is not None:
-                    target = cand
-                    break
+            target = next(
+                (c for c in docked_clients if int((homes.get(_norm_min_addr(c.get("address"))) or {}).get("home_ws") or 0) == active_ws),
+                None,
+            )
+            if target is None:
+                for d in state.get("docked") or []:
+                    cand = by_addr.get(str(d.get("address") or ""))
+                    if cand is not None:
+                        target = cand
+                        break
             if target is None:
                 target = docked_clients[0]
             addr = str(target.get("address") or "")
@@ -2724,6 +4338,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             cmds.append(f"dispatch focuswindow address:{addr}")
             _hyprctl("--batch", ";".join(cmds))
             _close_special_hotbar_if_open()
+            _release_minimized_home(addr)
             state["docked"] = [d for d in (state.get("docked") or []) if d.get("address") != addr]
             _refresh_clients()
             for c in _list_hypr_clients():
@@ -2750,7 +4365,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             if cls == "chromium-browser" or cls.startswith("chrome-"):
                 cmd = "chromium-browser"
             elif cls == "awnix-awsh":
-                cmd = "foot --app-id=awnix-awsh --title=awsh -e awsh"
+                cmd = "foot --app-id=awnix-awsh --title=awsh -e $HOME/.local/bin/awsh"
             ico, col = _icon_styled(cls, title)
             cfg[page_key][idx] = {
                 "key": f"F{idx + 1}",
@@ -2821,7 +4436,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     _hyprctl("dispatch", "closewindow", f"address:{ent['address']}")
                     _refresh_clients()
             else:
-                if state["layer"] == 1:
+                if state["layer"] == SMART_APPS_LAYER:
                     cur_items = state.get("smart_layer1") or cfg[meta["key"]]
                 else:
                     cur_items = cfg[meta["key"]]
@@ -2837,17 +4452,50 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
         next_btn.set_tooltip_text("Next Category (Horizontal Swipe Right)")
         prev_btn.connect("clicked", lambda *_: _switch_category(-1))
         next_btn.connect("clicked", lambda *_: _switch_category(1))
+        def _on_cat_label_click(*_):
+            mag_st = state.get("magnify_state") if isinstance(state.get("magnify_state"), dict) else _read_magnify_state()
+            if bool(mag_st.get("active")):
+                state["magnify_deck_bypass"] = not bool(state.get("magnify_deck_bypass"))
+                _render()
+                return
+            _switch_page_in_category(1)
+
         lbl_click = Gtk.GestureClick.new()
-        lbl_click.connect("pressed", lambda *_: _switch_page_in_category(1))
+        lbl_click.connect("pressed", _on_cat_label_click)
         layer_lbl.add_controller(lbl_click)
-        layer_lbl.set_tooltip_text("Horizontal scroll: switch Category · Vertical scroll / click: switch Page")
+
+        def _on_cat_label_rclick(*_):
+            act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
+            if bool(act_st.get("active")):
+                state["activity_state"] = {"active": False}
+                state["activity_deck_bypass"] = True
+                arm = _load_activity_rings_mod()
+                if arm is not None:
+                    try:
+                        arm.write_activity_state({"active": False})
+                    except Exception:
+                        pass
+                _render()
+
+        lbl_rclick = Gtk.GestureClick.new()
+        lbl_rclick.set_button(3)
+        lbl_rclick.connect("pressed", _on_cat_label_rclick)
+        layer_lbl.add_controller(lbl_rclick)
+        layer_lbl.set_tooltip_text("Horizontal scroll: switch Category · Click: flip Page · Right-click: exit Activity deck")
 
         def _refresh_clients() -> bool:
             state["live_clients"] = _list_hypr_clients()
             try:
-                aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
-                acls = str(aw.get("class") or "")
-                atitle = str(aw.get("title") or "")
+                aw_ctx = read_active_window_context()
+                aw = aw_ctx.get("raw") if isinstance(aw_ctx.get("raw"), dict) and aw_ctx.get("source") == "hyprctl" else json.loads(_hyprctl("activewindow", "-j") or "{}")
+                aws = json.loads(_hyprctl("activeworkspace", "-j") or "{}")
+                state["active_win_addr"] = str(aw.get("address") or "")
+                if isinstance(aws, dict) and aws.get("id"):
+                    state["active_ws_id"] = int(aws.get("id") or 1)
+                acls = str(aw_ctx.get("class") or aw.get("class") or "")
+                atitle = str(aw_ctx.get("title") or aw.get("title") or "")
+                if acls not in (AWCONNECT_CLASS, TASKBAR_CLASS, "Desk", "desk"):
+                    state["adaptive_deck_ctrl"].on_focus_change(acls, atitle)
                 if acls and acls not in (AWCONNECT_CLASS, TASKBAR_CLASS, "Desk", "desk"):
                     dom = _detect_window_domain(acls, atitle)
                     changed = (dom != state["active_domain"]) or (atitle[:60] != state["active_win_title"][:60])
@@ -2974,12 +4622,12 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 if ent and ent.get("address"):
                     addr = ent["address"]
                     active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
-                    cmds = [
-                        f"dispatch movetoworkspacesilent {active_ws},address:{addr}",
-                        f"dispatch settiled address:{addr}",
-                        f"dispatch focuswindow address:{addr}",
-                    ]
-                    _hyprctl("--batch", ";".join(cmds))
+                    _focus_window_respecting_stage(
+                        addr,
+                        clients=state.get("live_clients") or _list_hypr_clients(),
+                        move_to_active_ws=True,
+                        retile_in_tile_mode=True,
+                    )
                     _refresh_clients()
                     lbl = _short_label(ent["class"], ent["title"])
                     _osd("⬆ Brought Up", f"{lbl} → Desktop {active_ws}")
@@ -2998,7 +4646,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 _set_layer(((state["layer"] - 2) % NUM_LEVELS) + 1)
             elif act == "layer":
                 name_map = {
-                    "apps": 1, "dock": 3, "input": 5, "nav": 6,
+                    "dock": 1, "apps": 3, "smart": 3, "input": 5, "nav": 6,
                     "skills": 7, "pillars": 9, "brain": 9, "spirits": 10, "crew": 11,
                 }
                 raw_v = str(cmd.get("value") or "1").strip().lower()
@@ -3025,7 +4673,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     cx = cx - target_mon_x
                 return _summon_hovered_or_selected(cx)
             elif act == "send-active":
-                _send_active_to_dock()
+                _send_active_to_dock(str(cmd.get("value") or ""))
             elif act == "send-all":
                 cnt = _send_all_to_dock()
                 return {"ok": True, "shelved": cnt, "layer": state["layer"], "levels": NUM_LEVELS, "docked_count": len(state["docked"])}
@@ -3070,10 +4718,92 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 _set_dock_mode(str(cmd.get("value") or "bottom"), announce=True)
             elif act == "adaptive":
                 _set_adaptive_mode(str(cmd.get("value") or "on"), announce=True)
+            elif act == "adaptive-deck":
+                dv = str(cmd.get("value") or "toggle").strip().lower()
+                if dv in ("on", "true", "1", "enable"):
+                    state["adaptive_context_deck"] = True
+                elif dv in ("off", "false", "0", "disable"):
+                    state["adaptive_context_deck"] = False
+                elif dv == "toggle":
+                    state["adaptive_context_deck"] = not bool(state.get("adaptive_context_deck"))
+                _render()
+            elif act == "adaptive-cycle-h":
+                dv = str(cmd.get("value") or "next").strip().lower()
+                state["adaptive_deck_ctrl"].cycle_horizontal(-1 if dv in ("prev", "left", "-1") else 1)
+                state["adaptive_context_deck"] = True
+                _render()
+            elif act == "adaptive-cycle-v":
+                dv = str(cmd.get("value") or "next").strip().lower()
+                state["adaptive_deck_ctrl"].cycle_vertical(-1 if dv in ("prev", "up", "-1") else 1)
+                state["adaptive_context_deck"] = True
+                _render()
+            elif act == "adaptive-context":
+                state["adaptive_deck_ctrl"].set_context(str(cmd.get("value") or "desktop"))
+                state["adaptive_context_deck"] = True
+                _render()
+            elif act == "magnify_update":
+                m_active = bool(cmd.get("active", False))
+                state["magnify_state"] = {
+                    "active": m_active,
+                    "zoom": float(cmd.get("zoom") or 1.0),
+                    "mode": str(cmd.get("mode") or "zoom"),
+                    "frozen": bool(cmd.get("frozen", False)),
+                    "loupe_size": int(cmd.get("loupe_size") or 280),
+                    "loupe_size_label": str(cmd.get("loupe_size_label") or "M"),
+                }
+                if not m_active:
+                    state["magnify_deck_bypass"] = False
+                _render()
+            elif act == "activity_update":
+                a_active = bool(cmd.get("active", False))
+                state["activity_state"] = dict(cmd)
+                state["activity_state"]["active"] = a_active
+                state["activity_explicit_ipc"] = a_active
+                if not a_active:
+                    state["activity_deck_bypass"] = False
+                _render()
+            elif act in ("activity_deck_next", "activity_deck_prev"):
+                nav = _activity_nav_from_state()
+                if nav is not None:
+                    nav.flip_deck(1 if act == "activity_deck_next" else -1)
+                    _commit_activity_nav(nav, active=True)
+            elif act == "activity_verb":
+                nav = _activity_nav_from_state()
+                if nav is not None:
+                    val = str(cmd.get("value") or "").strip()
+                    if val:
+                        nav.focus_verb(val)
+                    _commit_activity_nav(nav, active=True)
+            elif act == "activity_exit":
+                state["activity_state"] = {"active": False}
+                state["activity_explicit_ipc"] = False
+                state["activity_deck_bypass"] = False
+                arm = _load_activity_rings_mod()
+                if arm is not None:
+                    try:
+                        arm.write_activity_state({"active": False})
+                    except Exception:
+                        pass
+                _render()
+            mag_cur = state.get("magnify_state") if isinstance(state.get("magnify_state"), dict) else _read_magnify_state()
+            mag_deck_on = bool(mag_cur.get("active")) and not bool(state.get("magnify_deck_bypass"))
+            act_cur = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
+            act_deck_on = (not mag_deck_on) and bool(act_cur.get("active")) and not bool(state.get("activity_deck_bypass"))
             return {
                 "ok": True,
                 "layer": state["layer"],
-                "level_code": "SMART 1/2" if (state["layer"] == 1 and state.get("adaptive_mode", True)) else LEVEL_META[state["layer"] - 1]["code"],
+                "level_code": (
+                    "🔍 MAGNIFY"
+                    if mag_deck_on
+                    else (
+                        f"✦ {str(act_cur.get('verb_label') or act_cur.get('verb') or 'ACTIVITY').upper()} {int(act_cur.get('deck_index') or 0) + 1}/{max(1, int(act_cur.get('deck_count') or 3))}"
+                        if act_deck_on
+                        else ("SMART 1/2" if (state["layer"] == SMART_APPS_LAYER and state.get("adaptive_mode", True)) else LEVEL_META[state["layer"] - 1]["code"])
+                    )
+                ),
+                "magnify_deck_active": mag_deck_on,
+                "activity_deck_active": act_deck_on,
+                "activity_verb": str(act_cur.get("verb") or "") if act_deck_on else "",
                 "levels": NUM_LEVELS,
                 "selected": state["selected"] + 1,
                 "docked_count": len(state["docked"]),
@@ -3082,6 +4812,8 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 "dock_mode": state.get("dock_mode", "bottom"),
                 "current_edge": state.get("current_edge", "bottom"),
                 "adaptive_mode": bool(state.get("adaptive_mode", True)),
+                "adaptive_context_deck": bool(state.get("adaptive_context_deck", False)),
+                "adaptive_deck": state["adaptive_deck_ctrl"].status(),
                 "top_used": _top_used_summary(state.get("hotbar_usage") or {}, limit=6),
                 "left_wing_page": int(state.get("left_wing_page") or 0) + 1,
                 "right_wing_page": int(state.get("right_wing_page") or 0) + 1,
@@ -3092,25 +4824,53 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             srv.bind(str(SOCK_PATH))
             srv.listen(8)
+            hung_strikes = 0
             while True:
+                conn = None
                 try:
                     conn, _ = srv.accept()
+                    conn.settimeout(1.0)
                     raw = conn.recv(4096).decode("utf-8", errors="replace").strip()
                     cmd = json.loads(raw) if raw else {}
                     done = threading.Event()
                     res_box: Dict[str, Any] = {}
 
                     def _on_main():
-                        res_box["res"] = _handle_ipc_cmd(cmd)
-                        done.set()
+                        try:
+                            res_box["res"] = _handle_ipc_cmd(cmd)
+                        except Exception as exc:
+                            res_box["res"] = {"ok": False, "error": str(exc)}
+                        finally:
+                            done.set()
                         return False
 
                     GLib.idle_add(_on_main)
-                    done.wait(timeout=1.5)
-                    conn.sendall((json.dumps(res_box.get("res", {"ok": True})) + "\n").encode("utf-8"))
+                    completed = done.wait(timeout=1.5)
+                    if not completed:
+                        hung_strikes += 1
+                        reply: Dict[str, Any] = {
+                            "ok": False,
+                            "error": "hotbar main loop unresponsive",
+                            "hung": True,
+                        }
+                    else:
+                        hung_strikes = 0
+                        reply = res_box.get("res") or {"ok": False, "error": "empty ipc result"}
+                    conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
                     conn.close()
+                    conn = None
+                    if hung_strikes >= 2:
+                        try:
+                            SOCK_PATH.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        os._exit(2)
                 except Exception:
-                    pass
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
 
         threading.Thread(target=_ipc_server, daemon=True).start()
 
@@ -3131,9 +4891,10 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
     return 0
 
 
-def _parse_monitor_arg(argv: List[str]) -> Tuple[Optional[str], List[str]]:
-    """Extract optional `--monitor <name>` / `--monitor=<name>` flag from CLI args."""
+def _parse_cli_flags(argv: List[str]) -> Tuple[Optional[str], bool, List[str]]:
+    """Extract optional `--monitor <name>` and `--adaptive` flags from CLI args."""
     monitor_name: Optional[str] = None
+    adaptive_flag = False
     rest: List[str] = [argv[0]] if argv else []
     i = 1
     while i < len(argv):
@@ -3146,15 +4907,31 @@ def _parse_monitor_arg(argv: List[str]) -> Tuple[Optional[str], List[str]]:
             monitor_name = tok.split("=", 1)[1].strip() or None
             i += 1
             continue
+        if tok == "--adaptive":
+            adaptive_flag = True
+            i += 1
+            continue
         rest.append(tok)
         i += 1
+    return monitor_name, adaptive_flag, rest
+
+
+def _parse_monitor_arg(argv: List[str]) -> Tuple[Optional[str], List[str]]:
+    """Extract optional `--monitor <name>` / `--monitor=<name>` flag from CLI args."""
+    monitor_name, _adaptive, rest = _parse_cli_flags(argv)
     return monitor_name, rest
 
 
 def main(argv: List[str]) -> int:
-    monitor_name, clean_argv = _parse_monitor_arg(argv)
+    monitor_name, adaptive_flag, clean_argv = _parse_cli_flags(argv)
     if len(clean_argv) == 1:
-        return _run_daemon(monitor_name=monitor_name)
+        if adaptive_flag:
+            # If daemon is already running and healthy, toggle adaptive-deck live; otherwise start daemon in adaptive mode
+            existing = _send_ipc({"action": "adaptive-deck", "value": "on"}, timeout=0.6)
+            if existing is not None and existing.get("ok"):
+                print(json.dumps(existing))
+                return 0
+        return _run_daemon(monitor_name=monitor_name, adaptive_deck=adaptive_flag)
     act = clean_argv[1]
     if act == "--toggle-left":
         _launch("awnix-mmo-hotbar --toggle-left")
@@ -3163,11 +4940,25 @@ def main(argv: List[str]) -> int:
     if len(clean_argv) >= 3:
         payload["value"] = clean_argv[2]
     res = _send_ipc(payload)
+    target_addr = str(payload.get("value") or "").strip() if act == "send-active" else ""
+    if res is not None and res.get("hung"):
+        _recover_hung_hotbar()
+        if act in ("send-active", "send-all", "recall", "recall-all"):
+            fb = _direct_dock_action(act, target_addr=target_addr)
+            fb["recovered_hung_daemon"] = True
+            print(json.dumps(fb))
+            return 0 if fb.get("ok") else 1
+        print(json.dumps(res))
+        return 1
     if res is None:
+        if act in ("send-active", "send-all", "recall", "recall-all"):
+            fb = _direct_dock_action(act, target_addr=target_addr)
+            print(json.dumps(fb))
+            return 0 if fb.get("ok") else 1
         print(json.dumps({"ok": False, "error": "awnix-mmo-hotbar daemon not running"}))
         return 1
     print(json.dumps(res))
-    return 0
+    return 0 if res.get("ok", True) else 1
 
 
 if __name__ == "__main__":

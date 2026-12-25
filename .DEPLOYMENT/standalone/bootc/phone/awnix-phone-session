@@ -1,0 +1,9 @@
+#!/bin/sh
+# The phone session greetd starts: Phosh on the phoc compositor.
+# Phosh starts LOCKED by default (it takes --unlocked to do otherwise), so the automatic
+# login in /etc/greetd/config.toml lands on the lock screen and the PIN, never a home screen.
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=Phosh:GNOME
+export MOZ_ENABLE_WAYLAND=1
+export QT_QPA_PLATFORM=wayland
+exec phosh-session

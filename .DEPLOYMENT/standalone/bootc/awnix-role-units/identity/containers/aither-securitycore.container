@@ -7,10 +7,11 @@ Wants=aither-dns.service
 
 [Container]
 ContainerName=aitheros-security-core
-Image=aitheros-security-core:latest
+Image=ghcr.io/aitherium/aitheros-security-core:latest
 Environment=AITHER_SERVICE=security_core
 PublishPort=127.0.0.1:8115:8115
 Environment=AITHER_PORT=8115
+Environment=AITHERSECRETS_URL=https://aitheros-secrets:8111
 Environment=AITHER_EMBEDDINGS_URL=http://aither-vllm-code-embed:8229
 Environment=AITHER_VLLMEMBEDDINGS_URL=http://aither-vllm-code-embed:8229
 Environment=AITHER_EMBED_SPACE=aither-code-embed
@@ -33,7 +34,6 @@ Environment=PYTHONIOENCODING=utf-8
 Environment=LANG=en_US.UTF-8
 Environment=LC_ALL=en_US.UTF-8
 Environment=AITHERZERO_ROOT=/app
-Environment=SECRETS_PATH=/data/secrets
 Environment=AITHER_LOG_LEVEL=INFO
 Environment=AITHER_PHONEHOME_ENABLED=false
 Environment=AITHER_DOCKER_MODE=true
@@ -141,11 +141,15 @@ Environment=AITHER_PG_DUMP_STAGE_DIR=/var/lib/aither/pgdump-stage
 EnvironmentFile=/etc/aither/aitheros-security-core.env
 Volume=/var/lib/aitheros/AitherOS/Library:/app/AitherOS/Library
 Volume=/var/lib/aitheros/data:/app/data
-Volume=/var/lib/aitheros/AitherOS/Library/Data/secrets:/data/secrets:ro
 Volume=/var/lib/aitheros/AitherOS/Library/Data/identity:/data/identity
 Volume=/var/lib/aitheros/data/backups:/data/backups
 Volume=aither-pgdump-stage:/var/lib/aither/pgdump-stage
 Volume=aither-webauthn:/data/webauthn
+HealthCmd=healthcheck.sh 8115 /identity/auth/methods
+HealthInterval=20s
+HealthTimeout=30s
+HealthStartPeriod=300s
+HealthRetries=3
 Network=aither-network.network
 NetworkAlias=aitheros-security-core-lb
 NetworkAlias=aitheros-identity

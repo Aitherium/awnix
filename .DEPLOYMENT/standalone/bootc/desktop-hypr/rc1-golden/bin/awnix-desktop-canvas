@@ -1030,7 +1030,7 @@ class DesktopCanvasApp(Gtk.Application):
         if kind == "image":
             b_open = Gtk.Button(label="Iris")
             b_open.add_css_class("sticky-mini")
-            b_open.connect("clicked", lambda *_: _spawn(["/home/wzns/.local/bin/awnix-media-director", pin["path"]]))
+            b_open.connect("clicked", lambda *_: _spawn(["awnix-media-director", pin["path"]]))
             hdr.append(b_open)
         elif kind == "link":
             b_open = Gtk.Button(label="Open")

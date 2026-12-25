@@ -5,7 +5,7 @@ awnix-mission-control-server — AitherOS Command Center & Live Hands-Free Multi
 A real room full of collaborating Spirits (Aither, Atlas, Demiurge, Lyra, Iris, Vera, Saga, Hera):
   - Hands-Free Live Mic (`pw-record` + RMS VAD + warm Whisper `:10004/v1/audio/transcriptions`)
     auto-pauses while Spirits speak so there is ZERO echo loop, then auto-resumes listening!
-  - Smart Natural Room Router (backed by /home/wzns/.local/lib/awnix-voice-room):
+  - Smart Natural Room Router (backed by ~/.local/lib/awnix-voice-room):
       * Direct address ("Demiurge, ...", "Atlas and Iris, ...") -> those Spirits respond in turn
       * Domain keywords (code -> Demiurge, GPU/ops -> Atlas, visual -> Iris, research -> Lyra, etc.)
       * Roundtable ("hey team", "everyone", "brainstorm", "what do you all think") -> sequential
@@ -2087,7 +2087,7 @@ HTML_PAGE = r"""<!doctype html>
       <div class="sec-hdr" style="margin-top:auto">Open Externally</div>
       <div style="display:flex;gap:6px">
         <button class="btn" style="flex:1;justify-content:center" onclick="act('launch',{url:'https://app.aitherium.com/workspace/chats'})">AitherChat</button>
-        <button class="btn" style="flex:1;justify-content:center" onclick="act('cmd',{cmd:'/home/wzns/.local/bin/awnix-strata-files'})">Strata</button>
+        <button class="btn" style="flex:1;justify-content:center" onclick="act('cmd',{cmd:'awnix-strata-files'})">Strata</button>
       </div>
     </div>
   </aside>
@@ -5264,7 +5264,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
 
         if p == "/api/decisions/read":
             cid = str(data.get("id") or "").strip()
-            cmd = ["/home/wzns/.local/bin/awnix-fairy-voice", "--read-card", cid] if cid else ["/home/wzns/.local/bin/awnix-fairy-voice", "--read-now"]
+            cmd = ["awnix-fairy-voice", "--read-card", cid] if cid else ["awnix-fairy-voice", "--read-now"]
             _spawn(cmd)
             self._json(200, {"ok": True})
             return
@@ -5332,7 +5332,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
 
         if p == "/api/layout/toggle":
             try:
-                tool = "/home/wzns/.local/bin/aither-desktop"
+                tool = "/usr/bin/aither-desktop"
                 if not os.path.isfile(tool):
                     tool = "aither-desktop"
                 out = subprocess.check_output(
@@ -5433,7 +5433,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 if ws > 0:
                     _spawn(["hyprctl", "--batch", f"dispatch workspace {ws} ; dispatch focuswindow address:{addr} ; dispatch alterzorder top,address:{addr}"])
                 else:
-                    _spawn(["/home/wzns/.local/bin/awnix-mmo-hotbar", "recall"])
+                    _spawn(["awnix-mmo-hotbar", "recall"])
                 self._json(200, {"ok": True})
                 return
             if act == "close" and addr:
@@ -5443,7 +5443,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             if act == "launch":
                 url = str(data.get("url") or "")
                 if url:
-                    _spawn(["/home/wzns/.local/bin/awnix-open-app", url, "aitherchat"])
+                    _spawn(["awnix-open-app", url, "aitherchat"])
                 self._json(200, {"ok": True})
                 return
             if act == "cmd":

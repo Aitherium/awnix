@@ -7,7 +7,7 @@
     "spacing": 4,
     "modules-left": ["custom/menu", "custom/files", "custom/terminal", "hyprland/workspaces"],
     "modules-center": ["clock"],
-    "modules-right": ["custom/vision", "custom/voice", "custom/posture", "custom/agent", "custom/awsh", "custom/clipboard", "custom/theme", "pulseaudio", "bluetooth", "network", "battery", "tray"],
+    "modules-right": ["custom/vision", "custom/voice", "custom/health", "custom/posture", "custom/agent", "custom/awsh", "custom/clipboard", "custom/theme", "pulseaudio", "bluetooth", "network", "battery", "tray"],
 
     "custom/menu": {
         "format": "\uf30a awnix",
@@ -18,13 +18,14 @@
     "custom/files": {
         "format": "\udb80\ude4b files",
         "tooltip-format": "Files (Thunar \u2014 Super+E)",
-        "on-click": "thunar"
+        "on-click": "hyprctl dispatch exec -- thunar"
     },
     "custom/terminal": {
         "format": "\udb80\udd8d term",
-        "tooltip-format": "Terminal \u2014 Left: bash (Super+Enter) | Right: pwsh (Super+Shift+Enter)",
-        "on-click": "foot",
-        "on-click-right": "foot --app-id=awnix-pwsh --title=pwsh -e pwsh"
+        "tooltip-format": "Terminal \u2014 Left: bash (Super+Enter) | Middle: awsh | Right: pwsh (Super+Shift+Enter)",
+        "on-click": "hyprctl dispatch exec -- foot",
+        "on-click-middle": "hyprctl dispatch exec -- 'foot --app-id=awnix-awsh --title=awsh -e awsh'",
+        "on-click-right": "hyprctl dispatch exec -- 'foot --app-id=awnix-pwsh --title=pwsh -e pwsh'"
     },
     "custom/vision": {
         "exec": "sh -c 'if command -v awnix-vision >/dev/null 2>&1; then awnix-vision status --waybar || printf \"{\\\"text\\\":\\\"\\\",\\\"class\\\":\\\"hidden\\\"}\\n\"; else printf \"{\\\"text\\\":\\\"\udb80\ude08 vision\\\",\\\"tooltip\\\":\\\"Vision & OmniVision (Left: region | Right: OmniVision watch | Middle: full)\\\",\\\"class\\\":\\\"ready\\\"}\\n\"; fi'",
@@ -41,6 +42,14 @@
         "interval": 10,
         "signal": 10,
         "on-click": "awnix-voice toggle"
+    },
+    "custom/health": {
+        "exec": "awnix-calm status --waybar",
+        "return-type": "json",
+        "interval": 10,
+        "signal": 12,
+        "on-click": "awnix-settings --tab care",
+        "on-click-right": "sh -c 'awnix-calm toggle && pkill -RTMIN+12 waybar'"
     },
     "custom/posture": {
         "exec": "awnix-posture status --waybar",
@@ -73,8 +82,38 @@
         "on-click-right": "awnix-theme next"
     },
     "hyprland/workspaces": {
-        "format": "{id}",
-        "on-click": "activate"
+        "format": "{id}{windows}",
+        "format-window-separator": "",
+        "window-rewrite-default": " \udb80\uddaf",
+        "window-rewrite": {
+            "class<foot|awnix-awsh|awnix-pwsh|kitty|alacritty|wezterm|ghostty>": " \udb80\udd8d",
+            "class<antigravity>": " \u26a1",
+            "class<chrome-.*aitherone.*>": " \udb80\ude19",
+            "class<chrome-.*strata.*>": " \udb80\ude4b",
+            "class<chrome-.*mail.*|chrome-.*aithermail.*|thunderbird>": " \udb80\uddee",
+            "class<chrome-.*salescompel.*>": " \udb82\udcbb",
+            "class<chrome-.*zeroauthy.*>": " \udb80\udf0b",
+            "class<chrome-.*eusyra.*|chrome-.*comfy.*>": " \udb81\udd67",
+            "class<chrome-.*uprize.*>": " \u2726",
+            "class<chrome-.*(gargtracker|certtracker).*>": " \udb80\udd2c",
+            "class<chrome-.*gobbo.*>": " \udb81\udd9f",
+            "class<chrome-.*aitherium.*>": " \u25c8",
+            "class<chromium-browser|chromium|google-chrome|brave-browser|firefox|chrome-.*>": " \udb80\udeaf",
+            "class<code|Code|cursor|awcode|aither-code>": " \udb82\ude1e",
+            "class<obsidian|Obsidian>": " \udb85\udce7",
+            "class<thunar|Thunar|nautilus|dolphin>": " \udb80\ude4b",
+            "class<discord|Discord|vesktop>": " \udb81\ude6f",
+            "class<blender>": " \udb80\udcab",
+            "class<spotify|Spotify>": " \udb81\udcc7",
+            "class<vlc|mpv>": " \udb81\udc0c",
+            "class<steam|Steam>": " \udb81\udcd3",
+            "class<gimp|Gimp.*>": " \udb80\udfd8",
+            "class<libreoffice.*>": " \udb80\ude19",
+            "class<Desk|desk|aitheros>": " \u2726"
+        },
+        "on-click": "activate",
+        "on-scroll-up": "hyprctl dispatch workspace r-1",
+        "on-scroll-down": "hyprctl dispatch workspace r+1"
     },
     "clock": {
         "format": "{:%a %d %b  %H:%M}",

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Web App Installer
+GenericName=Install Web App (URL -> Native App)
+Comment=Turn any URL into an isolated desktop app in Rolodex, Launcher & Hotbar
+Exec=awnix-appify --gui
+Icon=web-browser
+Terminal=false
+Categories=Utility;Network;Settings;
+Keywords=webapp;appify;install;url;chromium;site;
+StartupNotify=false

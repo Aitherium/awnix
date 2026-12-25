@@ -1,5 +1,6 @@
 [Unit]
 Description=Run AitherOS Sovereign Node Self-Heal Probe every 30s
+ConditionPathExists=!/run/aitherd/scheduler.active
 
 [Timer]
 OnBootSec=45s

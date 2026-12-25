@@ -1,0 +1,220 @@
+# Canonical awnix Bootc / First-Boot 4-Tier OS Posture Matrix.
+#
+# Config, not shell code. Consumed declaratively by:
+#   - AitherOS/lib/cognitive/os_tier_profiles.py (load_bootc_tier_posture, apply_os_tier_posture_plan)
+#   - awsettings (`os.tier` domain in ~/.aither/os-tier.json)
+#   - awnix bootc / first-boot auto-pull & awzeal-d launcher posture
+#
+# Formatting rule: nested maps, scalars, and flow lists [a, b] ONLY (zero YAML
+# block sequences) so minimal bootc boxes without PyYAML can parse this file
+# cleanly via stdlib _mini_yaml as well as PyYAML yaml.safe_load.
+
+version: 1
+schema_version: "awnix.os_tier_postures.v1"
+awsettings_key: "os.tier"
+awseal_pubkey: "0805de8b51c7dc0af15c695d04076b775b4e6abe8e41e2ade4da667c0be7571c"
+ladder: [homeos, aitheros, upriseos, fairies]
+
+tiers:
+  homeos:
+    id: homeos
+    rank: 1
+    display_name: "HomeOS"
+    aliases: [home, home-os, hearth, edge, tier1]
+    deployment_class: smart-home-edge
+    hardware:
+      min_vram_gb: 4
+      max_vram_gb: 12
+      recommended_vram_gb: 8
+      min_ram_gb: 8
+    omni_bundle:
+      base_model_id: "AitherBits-4B-Omni"
+      base_gguf: "v3-omni/AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf"
+      compact_base_model_id: "AitherCore-3B-Omni"
+      compact_base_gguf: "aithercore-omni/AitherCore-3B-Hadamard-Mixed.gguf"
+      vision_mmproj: "aithercore-omni/AitherCore-3B-Pixtral-mmproj-Q8_0.gguf"
+      audio_proj: "v3-omni/AitherBits-4B-v3-WhisperBase-AudioProj.audioproj.gguf"
+      omni_lora: "v3-omni/AitherBits-4B-v3-Omni-GUI-AudioVision-LoRA.gguf"
+      compression_profile: "ptq1_0_h128"
+    default_lora_cartridges: [aithercore/homeos, voice-aither-spoken]
+    sealed_cartridges:
+      homeos:
+        cartridge_id: homeos
+        subject: "aithercore/homeos"
+        sealed_dir: "/srv/aither-models/cartridges/homeos/sealed"
+        lora_gguf: "homeos.lora.gguf"
+        require_verified: true
+    awseal:
+      require_verified: true
+      expected_pubkey: "0805de8b51c7dc0af15c695d04076b775b4e6abe8e41e2ade4da667c0be7571c"
+    awzeal_d:
+      host: "127.0.0.1"
+      port: 8199
+      max_ctx: 32768
+      n_slots: 2
+      interactive_slots: 1
+      kv_quant: "tq2"
+      dynamic_loras_enabled: true
+      max_dynamic_loras: 4
+      flags: ["--host", "127.0.0.1", "--port", "8199", "--max-ctx", "32768", "--n-slots", "2", "--interactive-slots", "1", "--kv-quant", "tq2", "--model-id", "aitherbits-4b-omni"]
+    aithermesh:
+      escalation_target: aitheros
+      allowed_targets: [aitheros, upriseos, fairies]
+      transport: aithermesh
+      fail_closed_privacy: true
+      requires_b2_spend_gate: false
+    services: [awnix-hearth, awnix-model-serve, aither-voice-local]
+
+  aitheros:
+    id: aitheros
+    rank: 2
+    display_name: "AitherOS"
+    aliases: [aither, aither-os, workstation, dev, pro, awdesk, tier2]
+    deployment_class: developer-workstation
+    hardware:
+      min_vram_gb: 12
+      max_vram_gb: 32
+      recommended_vram_gb: 24
+      min_ram_gb: 32
+    omni_bundle:
+      base_model_id: "AitherZeal-35B-v3-Omni"
+      base_gguf: "v3-omni/AitherZeal-35B-v3-Hadamard-Zipf.gguf"
+      compact_base_model_id: "AitherCore-14B-Omni"
+      compact_base_gguf: "aithercore-omni/AitherCore-14B-Anima-Spine-v3-Hadamard-Mixed.gguf"
+      vision_mmproj: "aitherzeal-35b/mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+      audio_proj: "v3-omni/AitherZeal-35B-v3-WhisperV3-AudioProj.audioproj.gguf"
+      omni_lora: "v3-omni/AitherZeal-35B-v3-Omni-AudioVision-LoRA.gguf"
+      compression_profile: "zipf_mckp_v3"
+    default_lora_cartridges: [aithercore/aitheros, aithercore/coding, metaskills-v1, ignis-adversarial-verifier]
+    sealed_cartridges:
+      aitheros:
+        cartridge_id: aitheros
+        subject: "aithercore/aitheros"
+        sealed_dir: "/srv/aither-models/cartridges/aitheros/sealed"
+        lora_gguf: "aitheros.lora.gguf"
+        require_verified: true
+    awseal:
+      require_verified: true
+      expected_pubkey: "0805de8b51c7dc0af15c695d04076b775b4e6abe8e41e2ade4da667c0be7571c"
+    awzeal_d:
+      host: "127.0.0.1"
+      port: 8126
+      max_ctx: 262144
+      n_slots: 8
+      interactive_slots: 2
+      kv_quant: "tq2"
+      dynamic_loras_enabled: true
+      max_dynamic_loras: 16
+      flags: ["--host", "127.0.0.1", "--port", "8126", "--max-ctx", "262144", "--n-slots", "8", "--interactive-slots", "2", "--kv-quant", "tq2", "--model-id", "aitherzeal-35b-v3-omni"]
+    aithermesh:
+      escalation_target: upriseos
+      allowed_targets: [upriseos, fairies]
+      transport: aithermesh
+      fail_closed_privacy: true
+      requires_b2_spend_gate: false
+    services: [aither-awzeal-35b, aitheros-microscheduler, adk-harness, aither-modelforge]
+
+  upriseos:
+    id: upriseos
+    rank: 3
+    display_name: "UpriseOS"
+    aliases: [uprizeos, UpRizeOS, UpriseOS, enterprise, corporate, beadspace, tier3]
+    deployment_class: enterprise-corporate
+    hardware:
+      min_vram_gb: 64
+      max_vram_gb: 128
+      recommended_vram_gb: 128
+      min_ram_gb: 128
+    omni_bundle:
+      base_model_id: "AitherZeal-35B-v3-Omni"
+      base_gguf: "v3-omni/AitherZeal-35B-v3-Hadamard-Zipf.gguf"
+      flagship_base_model_id: "AitherGale-95B"
+      flagship_base_gguf: "aithergale/AitherGale-95B-H128-Zipf-v3.gguf"
+      vision_mmproj: "aitherzeal-35b/mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+      audio_proj: "v3-omni/AitherZeal-35B-v3-WhisperV3-AudioProj.audioproj.gguf"
+      omni_lora: "v3-omni/AitherZeal-35B-v3-Omni-AudioVision-LoRA.gguf"
+      compression_profile: "zipf_mckp_v3"
+    default_lora_cartridges: [aithercore/uprizeos, aithercore/business-ops, aithercore/engineering, tenant-company-brain]
+    sealed_cartridges:
+      uprizeos:
+        cartridge_id: uprizeos
+        subject: "aithercore/uprizeos"
+        sealed_dir: "/srv/aither-models/cartridges/uprizeos/sealed"
+        lora_gguf: "uprizeos.lora.gguf"
+        require_verified: true
+    awseal:
+      require_verified: true
+      expected_pubkey: "0805de8b51c7dc0af15c695d04076b775b4e6abe8e41e2ade4da667c0be7571c"
+    awzeal_d:
+      host: "0.0.0.0"
+      port: 8124
+      max_ctx: 1048576
+      n_slots: 16
+      interactive_slots: 4
+      kv_quant: "tq2"
+      dynamic_loras_enabled: true
+      max_dynamic_loras: 32
+      flags: ["--host", "0.0.0.0", "--port", "8124", "--max-ctx", "1048576", "--n-slots", "16", "--interactive-slots", "4", "--kv-quant", "tq2", "--model-id", "aitherzeal-35b-v3-omni"]
+    aithermesh:
+      escalation_target: fairies
+      allowed_targets: [fairies]
+      transport: aithermesh
+      fail_closed_privacy: true
+      requires_b2_spend_gate: false
+    services: [aither-awzeal-35b, aitheros-microscheduler, aitheros-genesis, aitheros-strata, aitheros-nexus, auto-ontology, aither-threatfeed-8240, aitheros-strata-mesh-repl]
+
+  fairies:
+    id: fairies
+    rank: 4
+    display_name: "Fairies"
+    aliases: [fairies-os, fairies.space, hpc, awnix-hpc, cluster, autonomous-compute, tier4]
+    deployment_class: hpc-autonomous-compute
+    hardware:
+      min_vram_gb: 192
+      max_vram_gb: null
+      recommended_vram_gb: 384
+      min_ram_gb: 256
+    omni_bundle:
+      base_model_id: "AitherGale-422B"
+      base_gguf: "aithergale/AitherGale-422B-H128-Zipf-v3.gguf"
+      frontier_base_model_id: "AitherApex-552B"
+      frontier_base_gguf: "aitherapex/AitherApex-552B-PTQ1_0-Mixed-v3.gguf"
+      local_lora_host_gguf: "aitherzeal-35b/AitherZeal-35B-v2-PTQ1_0-MoTE-body.gguf"
+      vision_mmproj: "aitherzeal-35b/mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+      audio_proj: "v3-omni/AitherZeal-35B-v3-WhisperV3-AudioProj.audioproj.gguf"
+      compression_profile: "ptq1_0_mixed_v3"
+    default_lora_cartridges: [aithercore/fairies, formal-math-science, aithercore/engineering, swarm100k-orchestrator, math-swarm]
+    sealed_cartridges:
+      fairies:
+        cartridge_id: fairies
+        subject: "aithercore/fairies"
+        sealed_dir: "/srv/aither-models/cartridges/fairies/sealed"
+        lora_gguf: "fairies.lora.gguf"
+        lora_gguf_path: "/srv/aither-models/cartridges/fairies/sealed/fairies.lora.gguf"
+        receipt_path: "/srv/aither-models/cartridges/fairies/build_receipt.json"
+        size_bytes: 36404960
+        sha256: "56b12801e3cc91c2ca1bd9c907297cf1b9041a7feb3f58e4706e823222cfabce"
+        architecture: "qwen4exp"
+        n_pairs: 220
+        awseal_tree_digest: "15b83322d76981d1cb995b55e17353f5a945e3e60b65423a18924bcc32308511"
+        require_verified: true
+    awseal:
+      require_verified: true
+      expected_pubkey: "0805de8b51c7dc0af15c695d04076b775b4e6abe8e41e2ade4da667c0be7571c"
+    awzeal_d:
+      host: "0.0.0.0"
+      port: 8124
+      max_ctx: 1048576
+      n_slots: 32
+      interactive_slots: 4
+      kv_quant: "tq2"
+      dynamic_loras_enabled: true
+      max_dynamic_loras: 64
+      flags: ["--host", "0.0.0.0", "--port", "8124", "--max-ctx", "1048576", "--n-slots", "32", "--interactive-slots", "4", "--kv-quant", "tq2", "--model-id", "aitherapex-552b", "--lora", "/srv/aither-models/cartridges/fairies/sealed/fairies.lora.gguf"]
+    aithermesh:
+      escalation_target: null
+      allowed_targets: []
+      transport: aithermesh
+      fail_closed_privacy: true
+      requires_b2_spend_gate: true
+    services: [awnix-hpc, aither-awzeal-pool, aither-modelforge, aither-trainer-qat, swarm100k-grid, math-swarm, awboot-pxe, aither-threatfeed-8240]

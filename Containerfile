@@ -73,6 +73,7 @@ RUN dnf install -y --setopt=install_weak_deps=False \
 #   awresearch navigate the knowledge base      -- papers, repos, documentation
 #   awkno      man pages for the aw family      -- offline, self-describing
 #   awbrain    your history as a wiki           -- claims pinned to the evidence
+#   awpredict  World Models v2 (H/LV/Slot-JEPA) -- lazy torch; zero base deps
 #
 # --no-cache-dir because this is an immutable image: a pip cache baked into /usr
 # is dead weight in every layer and every rollback. Most tools install from git
@@ -120,7 +121,9 @@ RUN pip3 install --no-cache-dir \
         git+https://github.com/Aitherium/awrepl \
         git+https://github.com/Aitherium/awresearch \
         git+https://github.com/Aitherium/awkno \
-        git+https://github.com/Aitherium/awbrain
+        git+https://github.com/Aitherium/awbrain \
+        git+https://github.com/Aitherium/awrise \
+        awpredict==0.3.0
 
 # ── Node 20, NOT the default ───────────────────────────────────────────────
 # Stream 9's default `nodejs` package is v16.20.2. `@aitherium/awsh`
@@ -152,40 +155,37 @@ RUN rm -f /usr/local/bin/aither /usr/local/bin/aither-shell /usr/local/bin/awsh 
     npm install -g @aitherium/awsh@1.19.0 && \
     command -v aither && command -v aither-shell && command -v awsh
 
-# ── awdk daemon systemd unit ────────────────────────────────────────────────
-# awdk is installed but UNCONFIGURED. It is present and its daemon systemd unit
-# is installed and enabled, but it will not connect to a backend or run any code
-# until you point it at one. This keeps the base image free from secrets and
-# credentials while shipping the capability pre-built.
-#
-# The architectural choice: tooling goes in the base (that is what these eighteen
-# do, and awdk/awsh are tools by the same test), but no agent identity, no
-# backend URL, and no account are baked. The daemon is enabled and will start
-# on boot, and it is inert until configured -- an enabled unit that silently
-# does nothing is transparent only if this is stated plainly in the README.
-#
-# Operators who layer on top can configure it by writing /etc/awdk/config.yaml
-# before starting the container or host, or by running awdk configure from
-# the command line.
-RUN mkdir -p /etc/awdk && \
-    # ExecStart is `adk up`, NOT `awdk-daemon`. There has never been an
-    # `awdk-daemon` executable: awdk's console scripts are adk, adk-py,
-    # aither-adk, awdk, adk-serve, adk-workspace, adk-bug and adk-shell
-    # (awdk/pyproject.toml [project.scripts]) and nothing installs that name.
-    # The unit was enabled and would have failed on first boot with
-    # status=203/EXEC. `adk` is chosen over the newer `awdk` alias because this
-    # image installs awdk from PyPI and `adk` is the entry point present in
-    # every published version -- an ExecStart is not the place to bet on the
-    # most recently added alias. `up` is the daemon verb, spelled as
-    # packaging/daemon_entry.py mirrors it.
-    printf '[Unit]\nDescription=Aither World Development Kit daemon\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/adk up\nRestart=on-failure\nStandardOutput=journal\nStandardError=journal\n\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/awdk-daemon.service && \
-    # NO `systemctl daemon-reload` here. There is no running systemd during a
-    # container build -- no PID 1, no D-Bus -- so it exits 1 and takes the whole
-    # RUN with it. Measured 2026-08-20: the image could not build at all.
-    # `systemctl enable` is fine offline (it just writes the wants/ symlink),
-    # which is why the cockpit and firewalld lines below have always worked
-    # without a reload. The reload happens on first boot, for free.
-    systemctl enable awdk-daemon
+# ── aitherd agent & per-UID user session units (AFRL G2/G10) ────────────────
+# Retires the legacy inline root `awdk-daemon.service` in favor of:
+#   - `aitherd-agent.service` (Alias=awdk-local.service): DynamicUser=yes,
+#     loopback-only (IPAddressDeny=any + IPAddressAllow=localhost),
+#     LoadCredential=audit-signing-key, SystemCallFilter=@system-service.
+#     Inert until /etc/awdk/config.yaml is provisioned.
+#   - `aitherd-user.service`: per-UID Unix-first session daemon ($XDG_RUNTIME_DIR/aither/user.sock).
+COPY units/aitherd-agent-key-init.service /usr/lib/systemd/system/aitherd-agent-key-init.service
+COPY units/aitherd-agent.service /usr/lib/systemd/system/aitherd-agent.service
+COPY units/aitherd-user.service /usr/lib/systemd/user/aitherd-user.service
+RUN set -eu; \
+    mkdir -p /etc/awdk /usr/lib/awdk /etc/aither; \
+    aitherd_bin="$(command -v aitherd 2>/dev/null || true)"; \
+    if [ -n "$aitherd_bin" ] && [ -x "$aitherd_bin" ] && [ "$aitherd_bin" != "/usr/bin/aitherd" ]; then \
+        ln -sfn "$aitherd_bin" /usr/bin/aitherd; \
+    elif [ ! -x /usr/bin/aitherd ]; then \
+        printf '#!/bin/sh\nexec /usr/bin/python3 -m adk.aitherd.cli "$@"\n' > /usr/bin/aitherd; \
+        chmod 0755 /usr/bin/aitherd; \
+    fi; \
+    test -x /usr/bin/aitherd; \
+    /usr/bin/aitherd --help >/dev/null; \
+    python3 -c "import adk.aitherd"; \
+    test "$(readlink -f /usr/bin/aitherd)" != "$(readlink -f "$(command -v adk 2>/dev/null || true)" 2>/dev/null || true)"; \
+    sed -i 's/\r$//' /usr/lib/systemd/system/aitherd-agent-key-init.service \
+        /usr/lib/systemd/system/aitherd-agent.service \
+        /usr/lib/systemd/user/aitherd-user.service; \
+    chmod 0644 /usr/lib/systemd/system/aitherd-agent-key-init.service \
+        /usr/lib/systemd/system/aitherd-agent.service \
+        /usr/lib/systemd/user/aitherd-user.service; \
+    systemctl enable aitherd-agent.service aitherd-agent-key-init.service; \
+    systemctl --global enable aitherd-user.service
 
 # ── Proof step ─────────────────────────────────────────────────────────────
 # Prove the tools are actually THERE. A pip step that resolved is not the same
@@ -199,7 +199,7 @@ RUN mkdir -p /etc/awdk && \
 # `import adk` -> ok). The same trap cost a build one layer up, where the awm
 # git URL installed `aither-world-model` and provided no `awm` module at all.
 # Both failures look identical from the pip log, which reports success.
-RUN for m in awgit awgraph awrelay awshare awseal awm awrecover awbrowse awfind awnest awnboard awmail awreason awrecurse awprism awrepl awresearch awkno awbrain adk; do python3 -c "import $m" || { echo "FATAL: $m did not install"; exit 1; }; done && echo "aw family (Python): all 20 import"
+RUN for m in awgit awgraph awrelay awshare awseal awm awrecover awbrowse awfind awnest awnboard awmail awreason awrecurse awprism awrepl awresearch awkno awbrain awrise awpredict adk; do python3 -c "import $m" || { echo "FATAL: $m did not install"; exit 1; }; done && echo "aw family (Python): all 22 import"
 
 # Verify console scripts exist on PATH for the tools that provide them.
 # EXECUTE it, do not just resolve it. `command -v` proves a file exists on
@@ -222,13 +222,18 @@ RUN command -v awsh >/dev/null 2>&1 || { echo "FATAL: awsh not on PATH"; exit 1;
 #
 # Parse the path back OUT of the written unit rather than hardcoding it here, so
 # the check cannot drift from the ExecStart above the way the old one did.
-RUN systemctl is-enabled awdk-daemon >/dev/null 2>&1 || { echo "FATAL: awdk-daemon unit not enabled"; exit 1; } && \
-    execstart="$(sed -n 's/^ExecStart=//p' /etc/systemd/system/awdk-daemon.service)" && \
+RUN systemctl is-enabled aitherd-agent.service >/dev/null 2>&1 || { echo "FATAL: aitherd-agent.service unit not enabled"; exit 1; } && \
+    systemctl is-enabled aitherd-agent-key-init.service >/dev/null 2>&1 || { echo "FATAL: aitherd-agent-key-init.service unit not enabled"; exit 1; } && \
+    systemctl is-enabled awdk-local.service >/dev/null 2>&1 || { echo "FATAL: awdk-local.service alias not active"; exit 1; } && \
+    systemctl --global is-enabled aitherd-user.service >/dev/null 2>&1 || { echo "FATAL: aitherd-user.service not globally enabled"; exit 1; } && \
+    test ! -e /etc/systemd/system/awdk-daemon.service && \
+    execstart="$(sed -n 's/^ExecStart=//p' /usr/lib/systemd/system/aitherd-agent.service)" && \
     execbin="${execstart%% *}" && \
-    [ -x "$execbin" ] || { echo "FATAL: awdk-daemon ExecStart '$execbin' is not an executable file -- the unit would fail on first boot (203/EXEC)"; exit 1; } && \
-    $execstart --help >/dev/null 2>&1 || $execbin --help >/dev/null 2>&1 || \
-      { echo "FATAL: awdk-daemon ExecStart '$execstart' exists but cannot execute"; exit 1; } && \
-    echo "awdk-daemon: enabled, and ExecStart ($execstart) resolves and executes"
+    [ -x "$execbin" ] || { echo "FATAL: aitherd-agent ExecStart '$execbin' is not an executable file (203/EXEC)"; exit 1; } && \
+    test "$(readlink -f "$execbin")" != "$(readlink -f "$(command -v adk 2>/dev/null || true)" 2>/dev/null || true)" && \
+    "$execbin" agent --help >/dev/null 2>&1 || \
+      { echo "FATAL: aitherd-agent ExecStart '$execstart' exists but cannot execute 'agent --help'"; exit 1; } && \
+    echo "aitherd-agent + aitherd-user: enabled, and ExecStart ($execstart) resolves and executes"
 
 # ── Awzeal MicroSec (zero-libc static ELF) + awpatch + boot verification ───
 # Ships the freestanding zero-libc C99 security triage micro-agent compiled
@@ -347,6 +352,19 @@ RUN cd /tmp && \
 COPY LICENSE /usr/share/licenses/awnix/LICENSE.Apache-2.0
 COPY licenses/LICENSE.BUSL-1.1.awdk /usr/share/licenses/awnix/LICENSE.BUSL-1.1.awdk
 COPY licenses/LICENSE.BUSL-1.1.awsh /usr/share/licenses/awnix/LICENSE.BUSL-1.1.awsh
+
+# ── World Models v2 ("AWWM" v2) + Cognitive Stack declarative defaults ────
+COPY files/world-model-v2.env /etc/awnix/world-model-v2.env
+COPY files/cognitive-stack.env /etc/awnix/cognitive-stack.env
+COPY files/awnix-world-model.tmpfiles.conf /usr/lib/tmpfiles.d/awnix-world-model.conf
+COPY units/world-model-v2.conf /etc/systemd/system/aitherd-agent.service.d/10-world-model-v2.conf
+COPY units/cognitive-stack.conf /etc/systemd/system/aitherd-agent.service.d/15-cognitive-stack.conf
+RUN mkdir -p /etc/awnix /srv/aither-models/worldmodel
+ENV AITHER_WM_FAST_URL=http://127.0.0.1:8126 \
+    AITHER_WM_FAST_FALLBACK_URL=http://127.0.0.1:8098 \
+    AITHER_AGENT_WM_ENABLED=observe \
+    AITHER_WM_PRETOOL_MODE=warn \
+    AITHER_WM_CARTRIDGE_REFRESH_ENABLED=1
 
 # ── Rootless podman ────────────────────────────────────────────────────────
 COPY storage.conf /etc/containers/storage.conf

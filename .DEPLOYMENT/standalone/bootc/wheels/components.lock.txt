@@ -12,7 +12,7 @@
 # target awdecide==0.4.0
 # target awdelphi==0.1.0
 # target awdit==0.1.0
-# target awdk==3.8.29
+# target awdk==4.2.10
 # target awembed==0.1.1
 # target awevolve==0.1.0
 # target awfind==0.2.1
@@ -71,7 +71,7 @@ awclassify==0.1.0 --hash=sha256:c9c2d09b325c83e76477a781cfea7f23e82031848d94434a
 awdecide==0.4.0 --hash=sha256:a0859ffd954acc1d85b0ab52a7ebcaf7ae2c4e56131b190637a7721ce4ff2112  # file=awdecide-0.4.0-py3-none-any.whl
 awdelphi==0.1.0 --hash=sha256:10ed1c924e8a6ea1ae93d5b91a5f5ec68afca19d67c71c9cbe17cf1b55d438d6  # file=awdelphi-0.1.0-py3-none-any.whl
 awdit==0.1.0 --hash=sha256:896d23f20592bc7027d2ca2c6bae4e058a7b33e02865d510394fb792f0b7403d  # file=awdit-0.1.0-py3-none-any.whl
-awdk==3.8.29 --hash=sha256:066a2635c08e176a5cde798f15785c298d7171f81d1dee0072e886e06a0ffef2  # file=awdk-3.8.29-py3-none-any.whl
+awdk==4.2.10 --hash=sha256:b9272f4091ce25283f97844109b9261ebb50b7df3cdbf7881daf34c318071a6a  # file=awdk-4.2.10-py3-none-any.whl
 awembed==0.1.1 --hash=sha256:a03a1834d6b43d42106b86ad523341b19b1ae48df07760bf54284fe9fc9d83a2  # file=awembed-0.1.1-py3-none-any.whl
 awevolve==0.1.0 --hash=sha256:20de8360ae5a7bd58afa99c837d1b275076044b1f662a14307a0a1fa6998a4a5  # file=awevolve-0.1.0-py3-none-any.whl
 awfind==0.2.1 --hash=sha256:565bc8242c10c4cf3c6b076b92803f9310d1f0bc5a40dc834b58521bbb3381b4  # file=awfind-0.2.1-py3-none-any.whl

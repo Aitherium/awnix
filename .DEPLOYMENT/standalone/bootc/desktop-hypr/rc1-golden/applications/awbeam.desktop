@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=awbeam (Remote Desktop)
+GenericName=AitherMesh Remote Desktop Client
+Comment=Beam into DESKTOP-EG38V5F or any authorized awcast peer over AitherMesh
+Exec=adk mesh stream connect
+Icon=awbeam
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=awbeam;remote;desktop;windows;sunshine;moonlight;aithermesh;rdp;pc;stream;
+StartupNotify=false

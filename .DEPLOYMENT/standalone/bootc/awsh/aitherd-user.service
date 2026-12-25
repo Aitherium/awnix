@@ -1,0 +1,35 @@
+# /usr/lib/systemd/user/aitherd-user.service -- per-UID Unix-first user session daemon.
+#
+# Primary transport: $XDG_RUNTIME_DIR/aither/user.sock (0600, SO_PEERCRED verified).
+# Optional Phase-1 compatibility loopback listeners bind strictly to 127.0.0.1.
+# Deliberately WantedBy=default.target without graphical-session coupling so
+# headless SSH logins and lingering user sessions run cleanly without Hyprland.
+[Unit]
+Description=AitherOS per-UID Unix-first user session daemon (aitherd user)
+Documentation=man:awnix-awsh(8)
+ConditionUser=!root
+# Keep out of ordering cycles with default.target (WantedBy already orders it).
+
+[Service]
+Type=notify
+WatchdogSec=30s
+Environment=AITHER_OFFLINE=1
+Environment=AITHER_A2A_REQUIRE_TRUST=true
+Environment=PYTHONUSERBASE=/nonexistent
+Environment=PYTHONUNBUFFERED=1
+ExecStartPre=-/usr/libexec/awnix/awnix-awsh first-run --quiet
+EnvironmentFile=-%h/.aither/awsh-agent.env
+ExecStart=/usr/bin/python3.11 -m adk.aitherd.user serve --host 127.0.0.1
+Restart=on-failure
+RestartSec=5
+OOMScoreAdjust=-100
+NoNewPrivileges=yes
+PrivateTmp=yes
+# AWH007: narrow seccomp DENY-list preserving CPython, child MCP stdio bricks,
+# sockets, and signals while failing denied syscalls cleanly with EPERM.
+SystemCallFilter=~@module @reboot @swap @obsolete:ENOSYS @cpu-emulation @raw-io
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=default.target

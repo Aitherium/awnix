@@ -2,6 +2,7 @@
 Description=AitherOS awpack: trigger non-blocking sync after system resume from sleep
 After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
 ConditionPathExists=/usr/libexec/awnix/awpack-sync
+ConditionPathExists=!/run/aitherd/scheduler.active
 
 [Service]
 Type=oneshot

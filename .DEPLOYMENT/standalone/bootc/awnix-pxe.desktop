@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Portable PXE Boot
+GenericName=AitherOS Field Netboot Console
+Comment=Boot and provision bare-metal PCs over Ethernet (direct DHCP or ProxyDHCP, TFTP, iPXE, awnix-seed)
+Exec=/bin/sh -lc "PATH=\\"\\$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:\\$PATH\\"; exec adk mesh pxe ui --open"
+Icon=network-server
+Terminal=false
+Categories=Network;
+Keywords=pxe;ipxe;netboot;bootc;awnix;dhcp;tftp;ethernet;provision;

@@ -3,6 +3,7 @@
 [Unit]
 Description=AitherMesh retry and heartbeat timer (awnix mesh)
 Documentation=man:awnix-mesh(8)
+ConditionPathExists=!/run/aitherd/scheduler.active
 
 [Timer]
 OnBootSec=2min

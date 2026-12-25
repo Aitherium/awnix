@@ -34,14 +34,20 @@ ZONE=awnix
 PROG=awnix-zero-ports
 
 # Demo Step 2 (no egress for 30 minutes, tap capture) allows only ARP, IPv6 ND and
-# MLD on the wire. These units call home or advertise on a timer and ignore the
-# profile, so the airgap profile MASKS them: awnix-update.timer (skopeo to ghcr.io
-# every 6 h), aither-license.timer (POSTs to the license exchange every 45 min),
-# awnix-mesh.timer (mesh heartbeat), garg-update.timer (superseded, masked in case
-# an old base still ships it), avahi (mDNS). Updates on an airgap box are offline
-# bundles (awnix-offline-update). check_awnix_zero_ports.py ZP010 requires every
-# timer the base enables to be listed here or declared offline-safe there.
-AIRGAP_MASK="awnix-update.timer aither-license.timer awnix-mesh.timer awnix-reconcile.timer aither-beacon-refresh.timer garg-update.timer avahi-daemon.service avahi-daemon.socket"
+# MLD on the wire. These units call home, wake on resume, probe geolocation/endpoints,
+# or advertise on a timer and ignore the profile, so the airgap profile MASKS them:
+# awnix-update.timer (skopeo to ghcr.io every 6 h), aither-license.timer (POSTs to
+# the license exchange every 45 min), awnix-mesh.timer (mesh heartbeat),
+# awpack-sync.{timer,service} + awpack-sync-wake.service (repo sync on timer/resume/NM),
+# aither-spark-selfheal.timer (Headscale HTTPS probe), awnix-tz-auto.service (IP
+# geolocation lookup), aither-endpoint.service (outbound endpoint agent),
+# garg-update.timer (superseded, masked in case an old base still ships it), avahi
+# (mDNS), rpcbind.{socket,service} (SunRPC portmapper listening on 0.0.0.0:111 and
+# [::]:111 TCP/UDP in the Fedora bootc base). Updates on an airgap box are offline
+# bundles (awnix-offline-update).
+# check_awnix_zero_ports.py ZP010 requires every timer the base enables (plus the
+# non-timer outbound services) to be listed here or declared offline-safe there.
+AIRGAP_MASK="awnix-update.timer aither-license.timer awnix-mesh.timer awnix-reconcile.timer aither-beacon-refresh.timer awpack-sync.timer awpack-sync-wake.service awpack-sync.service aither-spark-selfheal.timer awnix-tz-auto.service aither-endpoint.service garg-update.timer avahi-daemon.service avahi-daemon.socket rpcbind.socket rpcbind.service"
 # Where the network half of the profile lands (no DHCP, no mDNS/LLMNR, no probe).
 NM_CONF=/usr/lib/NetworkManager/conf.d/90-awnix-airgap.conf
 NM_WIRED=/usr/lib/NetworkManager/system-connections/awnix-airgap-wired.nmconnection
@@ -778,6 +784,9 @@ EOS
     [ -L "$T/root/etc/systemd/system/cockpit.socket" ] && chk 1 1 "cockpit.socket masked" || chk 1 0 "cockpit.socket masked"
     [ -L "$T/root/etc/systemd/system/awnix-update.timer" ] && chk 1 1 "awnix-update.timer masked" || chk 1 0 "awnix-update.timer masked"
     [ -L "$T/root/etc/systemd/system/aither-license.timer" ] && chk 1 1 "aither-license.timer masked" || chk 1 0 "aither-license.timer masked"
+    for _u in awpack-sync.timer awpack-sync-wake.service awpack-sync.service aither-spark-selfheal.timer awnix-tz-auto.service aither-endpoint.service rpcbind.socket rpcbind.service; do
+        [ -L "$T/root/etc/systemd/system/$_u" ] && chk 1 1 "$_u masked" || chk 1 0 "$_u masked"
+    done
     rm -f "$T/root/etc/systemd/system/aither-license.timer"
     chk 1 "$(run verify-static --profile airgap)" "verify-static FAIL when aither-license.timer is unmasked"
     run apply --profile airgap >/dev/null

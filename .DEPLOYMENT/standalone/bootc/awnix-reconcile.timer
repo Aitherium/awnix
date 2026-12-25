@@ -4,6 +4,7 @@
 [Unit]
 Description=Workspace desired-state reconcile timer (awnix enroll reconcile)
 Documentation=man:awnix-enroll(8)
+ConditionPathExists=!/run/aitherd/scheduler.active
 
 [Timer]
 OnBootSec=3min

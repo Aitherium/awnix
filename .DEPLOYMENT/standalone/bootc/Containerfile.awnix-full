@@ -23,11 +23,14 @@ FROM localhost/awnix-base:latest
 # so it goes first and stays a separate layer from the source installs below -- a PyPI
 # outage and a GitHub outage should not invalidate each other's cache.
 #
-# awgit awgraph awrelay awm awshare are already in the base; the rest are added here.
+# Constrained by the SAME awnix-components.constraints.txt the base image uses so this
+# layer never clobbers Containerfile.awnix's pinned brick versions (awdk, awnode, etc.).
 # `awsync` is NOT on this line on purpose: the PyPI project of that name belongs to a
 # third party (dependency confusion, D-2700). Ours ships only once it has a name we own.
+COPY awnix-components.constraints.txt /usr/share/awnix/components.constraints.txt
 RUN python3.11 -m pip install --no-cache-dir \
-        awdk awnode awprism awreason awrecurse awrepl \
+        -c /usr/share/awnix/components.constraints.txt \
+        awdk awnode awprism awreason awrecurse awrepl "awpredict==0.3.0" \
     && python3.11 -m pip list 2>/dev/null | grep -qi '^awprism' \
     || (echo "awprism did not install" >&2; exit 1)
 
@@ -120,27 +123,18 @@ RUN command -v aither && command -v aither-shell && command -v awsh \
 # changes what awnix IS. -full is the batteries-included variant, which is
 # exactly where a runtime belongs.
 
-# From source. Pinned to a branch rather than floating on a default: an image that
-# resolves differently on every rebuild is not immutable, which is the one property
-# awnix sells. Bump these deliberately.
-#
-# awrecover and awseal are already in the base (it needs all seven); the rest are here.
-# `git` is installed in the base, so a git+https target resolves without another layer.
+# Remaining aw* bricks, pinned against the shared component-lock constraints file
+# (/usr/share/awnix/components.constraints.txt) so they never drift or overwrite
+# Containerfile.awnix's base pins (awbrowse, awdit, awfind, awkno).
+# awnet and awtunnel keep the exact 40-hex commit pins used by Containerfile.awnix
+# in a separate layer (pip rejects constraints on VCS URLs).
 RUN python3.11 -m pip install --no-cache-dir \
-        "git+https://github.com/Aitherium/awbac.git@main" \
-        "git+https://github.com/Aitherium/awbrowse.git@main" \
-        "git+https://github.com/Aitherium/awdit.git@main" \
-        "git+https://github.com/Aitherium/awfind.git@main" \
-        "git+https://github.com/Aitherium/awiam.git@main" \
-        "git+https://github.com/Aitherium/awkno.git@main" \
-        "git+https://github.com/Aitherium/awmail.git@main" \
-        "git+https://github.com/Aitherium/awnboard.git@main" \
-        "git+https://github.com/Aitherium/awnest.git@main" \
-        "git+https://github.com/Aitherium/awnet.git@main" \
-        "git+https://github.com/Aitherium/awpredict.git@main" \
-        "git+https://github.com/Aitherium/awresearch.git@main" \
-        "git+https://github.com/Aitherium/awrun.git@main" \
-        "git+https://github.com/Aitherium/awtunnel.git@main"
+        -c /usr/share/awnix/components.constraints.txt \
+        awbac awbrowse awdit awfind awiam awkno awmail \
+        awnboard awnest awresearch awrun
+RUN python3.11 -m pip install --no-cache-dir \
+        "git+https://github.com/Aitherium/awnet.git@c34fbcbf74f2718fbe124227c073ef224e268f99" \
+        "git+https://github.com/Aitherium/awtunnel.git@be66e2576a58b4c9fda42e612a3c3fc6785521d9"
 
 # Assert the whole set IMPORTS, not merely that pip exited 0. A package can install and
 # fail to import -- a missing runtime dep, a namespace collision -- and the difference
@@ -171,6 +165,20 @@ RUN python3.11 -c "import importlib.util, sys; mods='awgit awgraph awrelay awm a
 # a fresh sweep of the full install set keeps the box's own truth, not the parent's).
 RUN /usr/libexec/awnix/awnix-baked-inventory --variant awnix-full \
         --out /usr/share/awnix/components.d/baked.yaml
+
+# World Models v2 ("AWWM" v2 + awpredict==0.3.0) declarative runtime defaults & tmpfiles.
+# Inherited automatically by Containerfile.awnix-ai-full (FROM localhost/awnix-full:latest).
+COPY world-model-v2.env /etc/awnix/world-model-v2.env
+COPY awnix-world-model.tmpfiles.conf /usr/lib/tmpfiles.d/awnix-world-model.conf
+COPY world-model-v2.conf /etc/systemd/system/awdk-daemon.service.d/10-world-model-v2.conf
+# /srv is a symlink -> var/srv in bootc images; /srv/aither-models/worldmodel is
+# created at boot by /usr/lib/tmpfiles.d/awnix-world-model.conf above.
+RUN mkdir -p /etc/awnix
+ENV AITHER_WM_FAST_URL=http://127.0.0.1:8126 \
+    AITHER_WM_FAST_FALLBACK_URL=http://127.0.0.1:8098 \
+    AITHER_AGENT_WM_ENABLED=observe \
+    AITHER_WM_PRETOOL_MODE=warn \
+    AITHER_WM_CARTRIDGE_REFRESH_ENABLED=1
 
 LABEL com.aitheros.layer="awnix-full" \
       com.aitheros.base="awnix" \

@@ -14,8 +14,8 @@
 #
 # awbrowse reaches it with no fleet at all:
 #   awbrowse get --engine obscura https://example.com
-# awbrowse's default Obscura origin is http://127.0.0.1:3000 — the host/port
-# below — so nothing needs configuring for the common case.
+# awbrowse's Obscura MCP origin on awnix hosts is http://127.0.0.1:3001 — chosen
+# to avoid colliding with aither-ui on :3000.
 
 [Unit]
 Description=Obscura MCP-over-HTTP browser (local, loopback only)
@@ -33,7 +33,10 @@ Type=simple
 # that can reach this port can navigate, click, fill and screenshot. So it binds
 # 127.0.0.1 and MUST NOT be published through the firewall (the base opens no
 # ports; keep it that way for this one).
-ExecStart=/usr/local/bin/obscura mcp --http --host 127.0.0.1 --port 3000
+# Ensure private storage dir exists before startup so session cookies persist across restarts.
+UMask=0077
+ExecStartPre=/usr/bin/mkdir -p %h/.local/state/obscura
+ExecStart=/usr/local/bin/obscura --stealth --platform linux --storage-dir %h/.local/state/obscura mcp --http --host 127.0.0.1 --port 3001
 
 # OBSCURA_MCP_ALLOWED_ORIGINS is deliberately LEFT UNSET. It is Obscura's
 # browser-Origin allowlist and it constrains ONLY callers that send an `Origin`
@@ -41,7 +44,7 @@ ExecStart=/usr/local/bin/obscura mcp --http --host 127.0.0.1 --port 3000
 # is unaffected; and because the port is loopback-only there is no hostile
 # browser origin to gate. Set it only if you deliberately expose this port to a
 # browser on the same host — which the loopback bind above is chosen to prevent.
-# Environment=OBSCURA_MCP_ALLOWED_ORIGINS=http://localhost:3000
+# Environment=OBSCURA_MCP_ALLOWED_ORIGINS=http://localhost:3001
 
 Environment=TZ=UTC
 

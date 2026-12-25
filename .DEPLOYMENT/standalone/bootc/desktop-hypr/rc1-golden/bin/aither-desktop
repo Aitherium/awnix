@@ -3,35 +3,23 @@
 
 Consolidates AitherDesktop shell surfaces under ONE user systemd service (`aither-desktop.service`)
 driven by a single customizable config (`~/.config/awnix/desktop.json`) and a live DarkGlass
-Theme IPC endpoint (`http://127.0.0.1:47936`) built to coordinate directly with `desk`'s
-`darkglass-themes.css` + Electron IPC live color picker:
+Theme IPC endpoint (`http://127.0.0.1:47936`) built to coordinate with `desk` & `awnix-theme-studio`:
 
   - Supervises & adopts (zero flicker) all enabled desktop modules:
       canvas, mmo_hotbar, left_rail, right_rail, bottom_dock, gestures, port9001, fairy_pin
-  - Waits cleanly for Wayland socket before launching LayerShell surfaces (fixes boot races)
-  - Live DarkGlass Theme Sync:
-      * HTTP/IPC API on 127.0.0.1:47936:
-          GET  /health
-          GET  /status
-          GET  /config           | POST /config  (toggle modules / update theme live)
-          GET  /theme            | POST /theme   (live color picker sync from desk / web UI)
-          GET  /darkglass-themes.css
-      * File watcher on:
-          ~/.config/awnix/desktop.json
-          ~/.config/awnix/theme/darkglass-live.json
-          ~/.config/Desk/theme.json
-      * Renders & hot-reloads:
-          ~/.config/awnix/theme/darkglass-themes.css
-          ~/.config/awnix/theme/awkit.css
-          ~/.config/awnix/theme/waybar.css (preserving Obsidian Glass tray menu styling)
-          Hyprland active border color (`hyprctl keyword general:col.active_border`)
-          Waybar live CSS reload (`SIGUSR2`)
-          Desktop fairy pin enforcement (`Aither pinned fairy`)
+  - Supports Zen vs Command (`layout_mode`: "command"|"zen", legacy "desktop"|"minimal" aliases)
+    with dynamic Hyprland `addreserved` (0,0,0,0 in Zen vs 0,56,0,0 in Command) and active theme preservation
+  - Supports Unified Single Top Bar (`top_bar_mode`: "single" 32px vs "dual" 60px)
+  - Non-destructive config read-modify-write preserving brand, tenant, left_rail_*, and string themes (e.g. "gargbot")
 
 CLI usage:
   aither-desktop daemon
   aither-desktop status
-  aither-desktop set-theme [--preset NAME] [--accent #HEX] [--accent-alt #HEX] [--opacity 0.92] [--radius 10]
+  aither-desktop set-layout <command|desktop|zen|minimal>
+  aither-desktop toggle-layout
+  aither-desktop set-topbar <single|dual>
+  aither-desktop toggle-topbar
+  aither-desktop set-theme [--preset NAME] [--accent #HEX] [--accent-alt #HEX] [--opacity 0.94] [--radius 10]
   aither-desktop enable <module>
   aither-desktop disable <module>
   aither-desktop reload
@@ -39,83 +27,229 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import copy
+import fcntl
 import json
 import os
 import re
+import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
+import zlib
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 HOME = Path.home()
 RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+SCRIPT_DIR = Path(__file__).resolve().parent
 CFG_DIR = HOME / ".config/awnix"
 THEME_DIR = CFG_DIR / "theme"
+WAYBAR_DIR = HOME / ".config/waybar"
 DESKTOP_CFG = CFG_DIR / "desktop.json"
+UNIFIED_SHELL_FLAG = CFG_DIR / "unified-shell"
+HYPR_CONFD_DIR = HOME / ".config/hypr/conf.d"
+UNIFIED_HYPR_CONF = HYPR_CONFD_DIR / "70-awkit-unified-shell.conf"
 DARKGLASS_LIVE_JSON = THEME_DIR / "darkglass-live.json"
 DESK_THEME_JSON = HOME / ".config/Desk/theme.json"
 DARKGLASS_CSS = THEME_DIR / "darkglass-themes.css"
 AWKIT_CSS = THEME_DIR / "awkit.css"
 WAYBAR_CSS = THEME_DIR / "waybar.css"
+WAYBAR_UNIFIED_CSS = THEME_DIR / "waybar-unified.css"
 IPC_PORT = 47936
 HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
-PRESETS: Dict[str, Dict[str, Any]] = {
+LEGACY_PRESETS: Dict[str, Dict[str, Any]] = {
+    "aitherium-obsidian": {
+        "bg_deep": "#07080b", "bg_base": "#090b10", "bg_surface": "#0c0e13", "bg_elevated": "#141824",
+        "fg": "#f1f5f9", "fg_dim": "#cbd5e1", "muted": "#64748b",
+        "accent": "#00e5ff", "accent_alt": "#8b5cf6",
+        "good": "#34d399", "warn": "#f59e0b", "urgent": "#f87171", "border": "#1e2433", "opacity": 0.94, "radius": 10, "is_light": False,
+    },
     "aither-dark": {
         "bg_deep": "#070b16", "bg_base": "#0b1020", "bg_surface": "#1c2540", "bg_elevated": "#2a3558",
         "fg": "#e6f0ff", "fg_dim": "#c8d3ea", "muted": "#8a94b0",
         "accent": "#00c8d7", "accent_alt": "#7c5cff",
-        "good": "#3ddc97", "warn": "#ffc857", "urgent": "#ff5c7a", "opacity": 0.92, "radius": 10,
+        "good": "#3ddc97", "warn": "#ffc857", "urgent": "#ff5c7a", "border": "#1c2540", "opacity": 0.92, "radius": 10, "is_light": False,
+    },
+    "aitherium-dark-glass": {
+        "bg_deep": "#07080b", "bg_base": "#090b10", "bg_surface": "#0c0e13", "bg_elevated": "#141824",
+        "fg": "#f1f5f9", "fg_dim": "#cbd5e1", "muted": "#64748b",
+        "accent": "#00e5ff", "accent_alt": "#8b5cf6",
+        "good": "#34d399", "warn": "#f59e0b", "urgent": "#f87171", "border": "#1e2433", "opacity": 0.94, "radius": 10, "is_light": False,
     },
     "obsidian-cyan": {
         "bg_deep": "#05070c", "bg_base": "#0a0e18", "bg_surface": "#141c2f", "bg_elevated": "#1f2b45",
         "fg": "#eef6ff", "fg_dim": "#cbd8ee", "muted": "#7d8aa8",
         "accent": "#00e5ff", "accent_alt": "#38bdf8",
-        "good": "#4ade80", "warn": "#facc15", "urgent": "#fb7185", "opacity": 0.94, "radius": 10,
+        "good": "#4ade80", "warn": "#facc15", "urgent": "#fb7185", "border": "#1f2b45", "opacity": 0.94, "radius": 10, "is_light": False,
     },
     "midnight-violet": {
         "bg_deep": "#090612", "bg_base": "#110b21", "bg_surface": "#22183d", "bg_elevated": "#322456",
         "fg": "#f3eeff", "fg_dim": "#d5c8f0", "muted": "#9384b8",
         "accent": "#a855f7", "accent_alt": "#ec4899",
-        "good": "#34d399", "warn": "#fbbf24", "urgent": "#f43f5e", "opacity": 0.92, "radius": 12,
+        "good": "#34d399", "warn": "#fbbf24", "urgent": "#f43f5e", "border": "#322456", "opacity": 0.92, "radius": 12, "is_light": False,
     },
     "emerald-noir": {
         "bg_deep": "#040d0a", "bg_base": "#081713", "bg_surface": "#122b24", "bg_elevated": "#1c4036",
         "fg": "#e8fff7", "fg_dim": "#bce6d7", "muted": "#78a698",
         "accent": "#10b981", "accent_alt": "#06b6d4",
-        "good": "#4ade80", "warn": "#f59e0b", "urgent": "#ef4444", "opacity": 0.93, "radius": 10,
+        "good": "#4ade80", "warn": "#f59e0b", "urgent": "#ef4444", "border": "#1c4036", "opacity": 0.93, "radius": 10, "is_light": False,
     },
     "ember-glass": {
         "bg_deep": "#100807", "bg_base": "#1a0e0c", "bg_surface": "#301b18", "bg_elevated": "#452723",
         "fg": "#fff1ed", "fg_dim": "#ebd0c8", "muted": "#ad8b82",
         "accent": "#f97316", "accent_alt": "#fb7185",
-        "good": "#4ade80", "warn": "#facc15", "urgent": "#ef4444", "opacity": 0.92, "radius": 10,
+        "good": "#4ade80", "warn": "#facc15", "urgent": "#ef4444", "border": "#452723", "opacity": 0.92, "radius": 10, "is_light": False,
+    },
+    "gargbot": {
+        "bg_deep": "#0d1117", "bg_base": "#161b22", "bg_surface": "#1c2230", "bg_elevated": "#262d3d",
+        "fg": "#f0f4fa", "fg_dim": "#b6c0d0", "muted": "#7d8a9d",
+        "accent": "#f4b740", "accent_alt": "#3b82f6",
+        "good": "#34d399", "warn": "#fb923c", "urgent": "#f87171", "border": "#262d3d", "opacity": 0.94, "radius": 10, "is_light": False,
+    },
+    "uprizeos": {
+        "bg_deep": "#080a0c", "bg_base": "#0e1115", "bg_surface": "#141920", "bg_elevated": "#1d2530",
+        "fg": "#f3f6f9", "fg_dim": "#cbd5e1", "muted": "#7b8794",
+        "accent": "#10b981", "accent_alt": "#f97316",
+        "good": "#34d399", "warn": "#f59e0b", "urgent": "#fb7185", "border": "#1f2937", "opacity": 0.94, "radius": 10, "is_light": False,
     },
 }
 
+# 3-Ring OS Product Ladder: Ring 0 (dev) = AitherOS -> Ring 1 (upstream/staging) = UprizeOS -> Ring 2 (prod) = GargBot
+RING_PROFILES: Dict[str, Dict[str, str]] = {
+    "dev": {
+        "ring": "dev",
+        "brand": "AitherOS",
+        "slug": "aitherium",
+        "tenant_id": "tnt_aitherium",
+        "theme": "aitherium-obsidian",
+        "default_ui_mode": "power",
+        "branch": "develop",
+    },
+    "staging": {
+        "ring": "staging",
+        "brand": "UprizeOS",
+        "slug": "uprize",
+        "tenant_id": "tnt_uprize",
+        "theme": "uprizeos",
+        "default_ui_mode": "activity",
+        "branch": "main",
+    },
+    "prod": {
+        "ring": "prod",
+        "brand": "GargBot",
+        "slug": "garg",
+        "tenant_id": "tnt_garg",
+        "theme": "gargbot",
+        "default_ui_mode": "zen",
+        "branch": "release",
+    },
+}
+
+
+def _load_presets() -> Dict[str, Dict[str, Any]]:
+    presets = copy.deepcopy(LEGACY_PRESETS)
+    for cand in (
+        SCRIPT_DIR / "tokens" / "themes_12.json",
+        HOME / ".config/awnix/tokens/themes_12.json",
+        Path("/usr/share/awnix/desktop/tokens/themes_12.json"),
+    ):
+        if cand.is_file():
+            try:
+                raw = json.loads(cand.read_text(encoding="utf-8"))
+                for t in raw.get("themes") or []:
+                    tid = str(t.get("id") or "")
+                    if tid:
+                        presets[tid] = {
+                            "bg_deep": t["bg_deep"], "bg_base": t["bg_base"], "bg_surface": t["bg_surface"],
+                            "bg_elevated": t["bg_elevated"], "fg": t["fg"], "fg_dim": t["fg_dim"],
+                            "muted": t["muted"], "accent": t["accent"], "accent_alt": t["accent_alt"],
+                            "good": t["good"], "warn": t["warn"], "urgent": t["urgent"],
+                            "border": t.get("border", t["bg_elevated"]),
+                            "opacity": float(t.get("opacity", 0.94)),
+                            "radius": int(t.get("radius", 10)),
+                            "is_light": bool(t.get("is_light", False)),
+                        }
+                break
+            except Exception:
+                pass
+    return presets
+
+
+PRESETS: Dict[str, Dict[str, Any]] = _load_presets()
+
+KNOWN_MODULES = ("canvas", "mmo_hotbar", "left_rail", "right_rail", "bottom_dock", "gestures", "port9001", "fairy_pin")
+
 DEFAULT_CONFIG: Dict[str, Any] = {
     "schema": 1,
+    "layout_mode": "command",
+    "top_bar_mode": "single",
+    "activity_verbs_in_aitheros": False,
     "modules": {
         "canvas": True,
         "mmo_hotbar": True,
         "left_rail": True,
         "right_rail": True,
-        "bottom_dock": True,
+        "bottom_dock": False,
         "gestures": True,
         "port9001": True,
         "fairy_pin": True,
     },
-    "theme": {"preset": "aither-dark", **PRESETS["aither-dark"]},
+    "theme": {"preset": "aitherium-obsidian", **PRESETS["aitherium-obsidian"]},
 }
 
 
-def _hex_to_rgb(h: str, fallback: Tuple[int, int, int] = (0, 200, 215)) -> Tuple[int, int, int]:
+_DESKTOP_CFG_LOCKS_GUARD = threading.Lock()
+_DESKTOP_CFG_THREAD_LOCKS: Dict[str, threading.RLock] = {}
+
+
+@contextlib.contextmanager
+def _desktop_cfg_lock(cfg_path: Optional[Path] = None):
+    """Serialize desktop.json read-modify-write across threads (RLock) and processes (fcntl.flock)."""
+    p = (cfg_path or DESKTOP_CFG).resolve()
+    key = str(p)
+    with _DESKTOP_CFG_LOCKS_GUARD:
+        tlock = _DESKTOP_CFG_THREAD_LOCKS.get(key)
+        if tlock is None:
+            tlock = threading.RLock()
+            _DESKTOP_CFG_THREAD_LOCKS[key] = tlock
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = p.parent / f".{p.name}.lock"
+    with tlock:
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _hex_to_rgb(h: str, fallback: Tuple[int, int, int] = (0, 229, 255)) -> Tuple[int, int, int]:
     if not isinstance(h, str) or not HEX_RE.match(h.strip()):
         return fallback
     s = h.strip()[1:]
@@ -128,52 +262,110 @@ def _rgba(h: str, alpha: float) -> str:
 
 
 def _hypr_rgb(h: str, alpha_hex: str = "ee") -> str:
-    s = h.strip().lstrip("#") if isinstance(h, str) and HEX_RE.match(h.strip()) else "00c8d7"
-    return f"rgba({s}{alpha_hex})"
+    s = h.strip().lstrip("#") if isinstance(h, str) and HEX_RE.match(h.strip()) else "00e5ff"
+    return f"rgba({s.lower()}{alpha_hex})"
 
 
-def load_config() -> Dict[str, Any]:
-    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
-    if DESKTOP_CFG.is_file():
+def is_zen_mode(cfg: Dict[str, Any]) -> bool:
+    lm = str(cfg.get("layout_mode") or "").strip().lower()
+    if lm in ("zen", "minimal"):
+        return True
+    if lm in ("command", "desktop"):
+        return False
+    mods = cfg.get("modules") or {}
+    return isinstance(mods, dict) and not mods.get("left_rail", True) and not mods.get("mmo_hotbar", True)
+
+
+def get_top_bar_mode(cfg: Dict[str, Any]) -> str:
+    mode = str(cfg.get("top_bar_mode") or "single").strip().lower()
+    return "dual" if mode == "dual" else "single"
+
+
+def effective_top_bar_mode(cfg: Dict[str, Any]) -> str:
+    """Return active Waybar top-bar mode ('single' or 'dual').
+
+    Zen Mode stops Row 2 (`awnix-taskbar-top.service`), so Zen Mode must always render
+    the unified 32px single bar (`waybar-unified.jsonc` with inline `custom/win-0..5`
+    open-windows taskbar) even when `desktop.json` preserves `top_bar_mode='dual'` for
+    Command Mode — otherwise Zen Mode has zero taskbar anywhere on screen.
+    """
+    if is_zen_mode(cfg):
+        return "single"
+    return get_top_bar_mode(cfg)
+
+
+def resolve_theme_dict(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a full theme dict for rendering CSS without mutating string cfg['theme']."""
+    raw_th = cfg.get("theme")
+    if isinstance(raw_th, str):
+        preset = raw_th.strip().lower()
+        base = copy.deepcopy(PRESETS.get(preset, PRESETS["aitherium-obsidian"]))
+        base["preset"] = raw_th
+        return base
+    if isinstance(raw_th, dict):
+        preset = str(raw_th.get("preset") or "aitherium-obsidian").strip().lower()
+        base = copy.deepcopy(PRESETS.get(preset, PRESETS["aitherium-obsidian"]))
+        base["preset"] = str(raw_th.get("preset") or preset)
+        for k, v in raw_th.items():
+            if k == "preset":
+                base["preset"] = str(v)
+            elif k == "is_light":
+                base["is_light"] = bool(v)
+            elif k == "opacity":
+                try:
+                    base["opacity"] = max(0.5, min(1.0, float(v)))
+                except Exception:
+                    pass
+            elif k == "radius":
+                try:
+                    base["radius"] = max(0, min(24, int(v)))
+                except Exception:
+                    pass
+            elif isinstance(v, str) and HEX_RE.match(v.strip()):
+                base[k] = v.strip().lower()
+        return base
+    return {"preset": "aitherium-obsidian", **copy.deepcopy(PRESETS["aitherium-obsidian"])}
+
+
+def load_config(cfg_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Non-destructive config load: preserves unknown keys (brand, tenant, left_rail_*, string theme)."""
+    p = cfg_path or DESKTOP_CFG
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    if p.is_file():
         try:
-            raw = json.loads(DESKTOP_CFG.read_text(encoding="utf-8"))
+            raw = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
+                # Preserve all unknown top-level keys first
+                for k, v in raw.items():
+                    if k not in ("modules", "theme"):
+                        cfg[k] = copy.deepcopy(v)
                 if isinstance(raw.get("modules"), dict):
-                    cfg["modules"].update({k: bool(v) for k, v in raw["modules"].items() if k in cfg["modules"]})
-                if isinstance(raw.get("theme"), dict):
-                    preset = raw["theme"].get("preset")
-                    if preset in PRESETS:
-                        cfg["theme"].update(PRESETS[preset])
-                        cfg["theme"]["preset"] = preset
-                    for k, v in raw["theme"].items():
-                        if k == "preset":
-                            cfg["theme"]["preset"] = str(v)
-                        elif k in ("opacity",):
-                            try:
-                                cfg["theme"][k] = max(0.5, min(1.0, float(v)))
-                            except Exception:
-                                pass
-                        elif k in ("radius",):
-                            try:
-                                cfg["theme"][k] = max(0, min(24, int(v)))
-                            except Exception:
-                                pass
-                        elif isinstance(v, str) and HEX_RE.match(v.strip()):
-                            cfg["theme"][k] = v.strip().lower()
+                    merged_mods = dict(cfg["modules"])
+                    for mk, mv in raw["modules"].items():
+                        merged_mods[mk] = bool(mv)
+                    cfg["modules"] = merged_mods
+                # Never force the redundant /embed/taskbar bottom_dock unless the user explicitly opted in:
+                # Top unified Waybar owns windows/launcher/Wi-Fi/clock in Zen Mode (Clean Fullscreen),
+                # and awnix-mmo-hotbar owns the bottom strip in Command Cockpit Mode.
+                if cfg["modules"].get("bottom_dock", False) and not cfg.get("bottom_dock_user_enabled"):
+                    cfg["modules"]["bottom_dock"] = False
+                if isinstance(raw.get("theme"), str):
+                    # Preserve legacy string theme (e.g. "gargbot") verbatim!
+                    cfg["theme"] = raw["theme"]
+                elif isinstance(raw.get("theme"), dict):
+                    cfg["theme"] = resolve_theme_dict({"theme": raw["theme"]})
         except Exception:
             pass
     return cfg
 
 
-def save_config(cfg: Dict[str, Any]) -> None:
-    CFG_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = DESKTOP_CFG.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(DESKTOP_CFG)
+def save_config(cfg: Dict[str, Any], cfg_path: Optional[Path] = None) -> None:
+    p = cfg_path or DESKTOP_CFG
+    _atomic_write(p, json.dumps(cfg, indent=2) + "\n")
 
 
 def render_darkglass_css(theme: Dict[str, Any]) -> str:
-    op = float(theme.get("opacity", 0.92))
+    op = float(theme.get("opacity", 0.94))
     rad = int(theme.get("radius", 10))
     accent = theme["accent"]
     accent_alt = theme["accent_alt"]
@@ -204,10 +396,9 @@ def render_darkglass_css(theme: Dict[str, Any]) -> str:
             f'}}'
         )
 
-    return f"""/* GENERATED by aither-desktop — shared DarkGlass tokens for Desk, awkit, Waybar & Shell.
-   Live IPC sync: POST http://127.0.0.1:{IPC_PORT}/theme  or write ~/.config/awnix/theme/darkglass-live.json */
+    return f"""/* GENERATED by aither-desktop — shared DarkGlass tokens for Desk, awkit, Waybar & Shell. */
 :root {{
-  --dg-preset: "{theme.get("preset", "aither-dark")}";
+  --dg-preset: "{theme.get("preset", "aitherium-obsidian")}";
   --dg-bg-deep: {bg_deep};
   --dg-bg-base: {bg_base};
   --dg-bg-surface: {bg_surface};
@@ -229,7 +420,6 @@ def render_darkglass_css(theme: Dict[str, Any]) -> str:
   --dg-glow: {_rgba(accent, 0.32)};
   --dg-hover: {_rgba(accent, 0.16)};
 
-  /* awkit / AitherDesk compatibility aliases */
   --bg-deep: {bg_deep};
   --bg-base: {bg_base};
   --bg-surface: {bg_surface};
@@ -257,11 +447,457 @@ def render_darkglass_css(theme: Dict[str, Any]) -> str:
 """
 
 
+DEFAULT_PLATFORM_WORKSPACE: Dict[str, Any] = {
+    "schema_version": 1,
+    "id": "aitherium",
+    "name": "Aitherium",
+    "brand": "Aitherium",
+    "brand_subtitle": "AitherOS",
+    "slug": "aitherium",
+    "tenant_id": "tnt_aitherium",
+    "portal_url": "https://app.aitherium.com",
+    "api_base_url": "https://api.aitherium.com",
+    "oidc_issuer": "https://idp.aitherium.com",
+    "accent": "#00e5ff",
+    "theme": "aitherium-obsidian",
+    "tier": "prime",
+}
+
+
+def _slugify_ws(val: str) -> str:
+    s = re.sub(r"^tnt_", "", str(val or "").strip().lower())
+    return re.sub(r"[^a-z0-9]+", "-", s).strip("-") or "aitherium"
+
+
+def _read_json_dict(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def load_workspace_record(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    home: Optional[Path] = None,
+    cfg_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Load canonical workspace record: workspace.json > active-workspace.json > desk-tenant.json > desktop.json > defaults."""
+    h = home or HOME
+    ws_doc = _read_json_dict(h / ".aither" / "workspace.json")
+    aw_doc = _read_json_dict(h / ".aither" / "active-workspace.json")
+    dt_doc = _read_json_dict(h / ".aither" / "desk-tenant.json")
+    d_cfg = cfg if isinstance(cfg, dict) else _read_json_dict(cfg_path or (h / ".config" / "awnix" / "desktop.json"))
+
+    def _pick(*vals: Any) -> str:
+        for v in vals:
+            s = str(v or "").strip()
+            if s:
+                return s
+        return ""
+
+    dt_host = str(dt_doc.get("host") or "").strip()
+    dt_portal = f"https://{dt_host}" if dt_host and "://" not in dt_host else dt_host
+
+    brand = _pick(ws_doc.get("brand"), ws_doc.get("name"), aw_doc.get("brand"), aw_doc.get("name"), dt_doc.get("name"), d_cfg.get("brand"))
+    name = _pick(ws_doc.get("name"), ws_doc.get("brand"), aw_doc.get("name"), dt_doc.get("name"), d_cfg.get("brand"))
+    tenant_id = _pick(ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), dt_doc.get("tenant_id"), d_cfg.get("tenant"))
+    slug = _pick(ws_doc.get("slug"), aw_doc.get("slug"))
+    if not slug:
+        slug = _slugify_ws(tenant_id or name or brand or "aitherium")
+
+    is_garg = slug == "garg" or "garg" in tenant_id.lower() or brand.lower() in ("garg", "gargbot")
+    is_uprize = (
+        not is_garg
+        and (
+            slug in ("uprize", "uprizeos", "rizeros")
+            or "uprize" in tenant_id.lower()
+            or brand.lower() in ("uprize", "uprizeos", "rizeros")
+        )
+    )
+    is_platform = (
+        not is_garg
+        and not is_uprize
+        and slug in ("aitherium", "aither", "aitheros", "platform", "local")
+        and (not tenant_id or tenant_id.lower() in ("tnt_aitherium", "platform", "local"))
+        and (not brand or brand.lower() in ("aitherium", "aither", "aitheros"))
+    )
+    if is_platform:
+        brand = "Aitherium"
+        name = "Aitherium"
+        slug = "aitherium"
+        tenant_id = _pick(ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), "tnt_aitherium")
+    elif is_garg:
+        slug = "garg"
+        if not tenant_id:
+            tenant_id = "tnt_garg"
+        if not brand or brand.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
+            brand = "GargBot"
+        if not name or name.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
+            name = brand
+    elif is_uprize:
+        slug = "uprize"
+        if not tenant_id:
+            tenant_id = "tnt_uprize"
+        if not brand or brand.lower() in ("uprize", "uprizeos", "rizeros", "aitherium", "aither", "aitheros"):
+            brand = "UprizeOS"
+        if not name or name.lower() in ("uprize", "uprizeos", "rizeros", "aitherium", "aither", "aitheros"):
+            name = brand
+    else:
+        if not name:
+            name = brand or slug.replace("-", " ").title() or "Aitherium"
+        if not brand:
+            brand = name
+
+    _tenant_portal_env = os.environ.get("AITHER_TENANT_URL", "").strip()
+    _tenant_api_env = os.environ.get("AITHER_TENANT_API_URL", "").strip()
+    _tenant_sub_env = os.environ.get("AITHER_TENANT_SUBTITLE", "").strip()
+    portal_default = (
+        (_tenant_portal_env or DEFAULT_PLATFORM_WORKSPACE["portal_url"])
+        if is_garg
+        else ("https://app.aitherium.com/uprize" if is_uprize else DEFAULT_PLATFORM_WORKSPACE["portal_url"])
+    )
+    api_default = (_tenant_api_env or DEFAULT_PLATFORM_WORKSPACE["api_base_url"]) if is_garg else DEFAULT_PLATFORM_WORKSPACE["api_base_url"]
+    oidc_default = DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]
+    accent_default = "#f4b740" if is_garg else ("#10b981" if is_uprize else DEFAULT_PLATFORM_WORKSPACE["accent"])
+    theme_default = "gargbot" if is_garg else ("uprizeos" if is_uprize else DEFAULT_PLATFORM_WORKSPACE["theme"])
+    subtitle_default = (
+        (_tenant_sub_env or "Workspace")
+        if is_garg
+        else ("Human-First Sovereign OS" if is_uprize else ("AitherOS" if is_platform else "Workspace"))
+    )
+
+    portal_url = _pick(ws_doc.get("portal_url"), aw_doc.get("portal_url"), dt_portal, d_cfg.get("portal_url"), portal_default)
+    api_base_url = _pick(ws_doc.get("api_base_url"), aw_doc.get("api_base_url"), dt_doc.get("api_base_url"), d_cfg.get("api_base_url"), api_default)
+    oidc_issuer = _pick(ws_doc.get("oidc_issuer"), aw_doc.get("oidc_issuer"), dt_doc.get("oidc_issuer"), d_cfg.get("oidc_issuer"), oidc_default)
+    brand_subtitle = _pick(ws_doc.get("brand_subtitle"), aw_doc.get("brand_subtitle"), dt_doc.get("brand_subtitle"), d_cfg.get("brand_subtitle"), subtitle_default)
+
+    accent = ""
+    for cand_acc in (ws_doc.get("accent"), aw_doc.get("accent"), dt_doc.get("accent"), d_cfg.get("accent")):
+        if isinstance(cand_acc, str) and HEX_RE.match(cand_acc.strip()):
+            accent = cand_acc.strip().lower()
+            break
+    if not accent:
+        accent = accent_default
+
+    raw_th = ws_doc.get("theme") or aw_doc.get("theme") or dt_doc.get("theme") or d_cfg.get("theme")
+    if isinstance(raw_th, dict):
+        theme_name = str(raw_th.get("preset") or theme_default)
+    else:
+        theme_name = str(raw_th or theme_default)
+
+    rec: Dict[str, Any] = {
+        "schema_version": 1,
+        "id": _pick(ws_doc.get("id"), aw_doc.get("id"), slug),
+        "name": name,
+        "brand": brand,
+        "brand_subtitle": brand_subtitle,
+        "slug": slug,
+        "tenant_id": tenant_id or f"tnt_{slug.replace('-', '_')}",
+        "portal_url": portal_url,
+        "api_base_url": api_base_url,
+        "oidc_issuer": oidc_issuer,
+        "accent": accent,
+        "theme": theme_name,
+        "tier": _pick(ws_doc.get("tier"), aw_doc.get("tier"), "prime" if is_platform else "workspace"),
+        "updated_at": _pick(ws_doc.get("updated_at"), aw_doc.get("updatedAt"), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+    }
+    return rec
+
+
+def save_workspace_record(
+    target: Any,
+    *,
+    home: Optional[Path] = None,
+    cfg_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Persist canonical ~/.aither/workspace.json and mirror active-workspace.json, desk-tenant.json & desktop.json.
+
+    Never writes layout_mode into workspace.json and never overwrites layout_mode or top_bar_mode in desktop.json.
+    """
+    h = home or HOME
+    cpath = cfg_path or (h / ".config" / "awnix" / "desktop.json")
+    tdict: Dict[str, Any] = dict(target) if isinstance(target, dict) else {"name": str(target or "Aitherium").strip()}
+    tdict.pop("layout_mode", None)
+    tdict.pop("top_bar_mode", None)
+
+    raw_name = str(tdict.get("name") or tdict.get("brand") or "").strip()
+    raw_slug = str(tdict.get("slug") or "").strip().lower()
+    raw_tid = str(tdict.get("tenant_id") or "").strip()
+    slug = raw_slug or _slugify_ws(raw_tid or raw_name or "aitherium")
+    is_garg = slug == "garg" or "garg" in raw_tid.lower() or raw_name.lower() in ("garg", "gargbot") or "garg" in raw_name.lower()
+    is_uprize = (
+        not is_garg
+        and (
+            slug in ("uprize", "uprizeos", "rizeros")
+            or "uprize" in raw_tid.lower()
+            or raw_name.lower() in ("uprize", "uprizeos", "rizeros")
+            or "uprize" in raw_name.lower()
+        )
+    )
+    is_platform = (not is_garg) and (not is_uprize) and slug in ("aitherium", "aither", "aitheros", "platform") and raw_name.lower() in ("aitherium", "aither", "aitheros", "")
+
+    def _valid_hex(val: Any, fallback: str) -> str:
+        s = str(val or "").strip()
+        return s.lower() if HEX_RE.match(s) else fallback.lower()
+
+    if is_platform:
+        slug = "aitherium"
+        name = "Aitherium"
+        brand = "Aitherium"
+        tenant_id = str(tdict.get("tenant_id") or "tnt_aitherium")
+        subtitle = str(tdict.get("brand_subtitle") or "AitherOS")
+        portal_url = str(tdict.get("portal_url") or "https://app.aitherium.com")
+        api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
+        accent = _valid_hex(tdict.get("accent"), "#00e5ff")
+        theme_name = str(tdict.get("theme") or "aitherium-obsidian")
+        tier = str(tdict.get("tier") or "prime")
+    elif is_garg:
+        slug = "garg"
+        name = raw_name if (raw_name and raw_name.lower() not in ("garg", "aitherium", "aither", "aitheros")) else "GargBot"
+        brand = str(tdict.get("brand") or name or "GargBot")
+        if brand.lower() in ("garg", "aitherium", "aither", "aitheros"):
+            brand = "GargBot"
+        tenant_id = raw_tid or "tnt_garg"
+        subtitle = str(tdict.get("brand_subtitle") or os.environ.get("AITHER_TENANT_SUBTITLE", "").strip() or "Workspace")
+        portal_url = str(tdict.get("portal_url") or os.environ.get("AITHER_TENANT_URL", "").strip() or DEFAULT_PLATFORM_WORKSPACE["portal_url"])
+        api_base_url = str(tdict.get("api_base_url") or os.environ.get("AITHER_TENANT_API_URL", "").strip() or DEFAULT_PLATFORM_WORKSPACE["api_base_url"])
+        accent = _valid_hex(tdict.get("accent"), "#f4b740")
+        theme_name = str(tdict.get("theme") or "gargbot")
+        tier = str(tdict.get("tier") or "tenant")
+    elif is_uprize:
+        slug = "uprize"
+        name = "UprizeOS"
+        brand = "UprizeOS"
+        tenant_id = raw_tid or "tnt_uprize"
+        subtitle = str(tdict.get("brand_subtitle") or "Human-First Sovereign OS")
+        portal_url = str(tdict.get("portal_url") or "https://app.aitherium.com/uprize")
+        api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
+        accent = _valid_hex(tdict.get("accent"), "#10b981")
+        theme_name = str(tdict.get("theme") or "uprizeos")
+        tier = str(tdict.get("tier") or "upstream")
+    else:
+        name = raw_name or slug.replace("-", " ").title() or "Aitherium"
+        brand = str(tdict.get("brand") or name)
+        tenant_id = raw_tid or f"tnt_{slug.replace('-', '_')}"
+        subtitle = str(tdict.get("brand_subtitle") or "Workspace")
+        portal_url = str(tdict.get("portal_url") or (f"https://{slug}.aitherium.com" if slug else "https://app.aitherium.com"))
+        api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
+        accent = _valid_hex(tdict.get("accent"), "#00e5ff")
+        theme_name = str(tdict.get("theme") or "aitherium-obsidian")
+        tier = str(tdict.get("tier") or "workspace")
+
+    oidc_issuer = str(tdict.get("oidc_issuer") or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]).strip() or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    ws_record: Dict[str, Any] = {
+        "schema_version": 1,
+        "id": str(tdict.get("id") or slug),
+        "name": name,
+        "brand": brand,
+        "brand_subtitle": subtitle,
+        "slug": slug,
+        "tenant_id": tenant_id,
+        "portal_url": portal_url,
+        "api_base_url": api_base_url,
+        "oidc_issuer": oidc_issuer,
+        "accent": accent,
+        "theme": theme_name,
+        "tier": tier,
+        "updated_at": now_iso,
+    }
+    _atomic_write(h / ".aither" / "workspace.json", json.dumps(ws_record, indent=2) + "\n")
+
+    active_record = {
+        "id": ws_record["id"],
+        "name": ws_record["name"],
+        "slug": ws_record["slug"],
+        "tenant_id": ws_record["tenant_id"],
+        "portal_url": ws_record["portal_url"],
+        "api_base_url": ws_record["api_base_url"],
+        "oidc_issuer": ws_record["oidc_issuer"],
+        "updatedAt": now_iso,
+    }
+    _atomic_write(h / ".aither" / "active-workspace.json", json.dumps(active_record, indent=2) + "\n")
+
+    dt_path = h / ".aither" / "desk-tenant.json"
+    if is_platform:
+        try:
+            if dt_path.exists():
+                dt_path.unlink()
+        except OSError:
+            pass
+    else:
+        host = portal_url.replace("https://", "").replace("http://", "").split("/")[0]
+        dt_obj = {
+            "host": host,
+            "name": brand,
+            "accent": accent,
+            "tenant_id": tenant_id,
+            "oidc_issuer": oidc_issuer,
+        }
+        _atomic_write(dt_path, json.dumps(dt_obj, indent=2) + "\n")
+
+    # Sync brand/accent/theme into desktop.json WITHOUT overwriting layout_mode or top_bar_mode
+    with _desktop_cfg_lock(cpath):
+        existing_raw = _read_json_dict(cpath)
+        if is_platform:
+            existing_raw["brand"] = "Aitherium"
+            existing_raw["brand_subtitle"] = "AitherOS"
+            existing_raw["tenant"] = tenant_id
+            existing_raw["portal_url"] = portal_url
+            existing_raw["oidc_issuer"] = oidc_issuer
+        else:
+            existing_raw["brand"] = brand
+            existing_raw["brand_subtitle"] = subtitle
+            existing_raw["tenant"] = tenant_id
+            existing_raw["portal_url"] = portal_url
+            existing_raw["oidc_issuer"] = oidc_issuer
+        existing_raw["accent"] = accent
+        if isinstance(existing_raw.get("theme"), dict):
+            preset_vals = copy.deepcopy(PRESETS.get(theme_name, PRESETS["aitherium-obsidian"]))
+            existing_raw["theme"] = {"preset": theme_name, **preset_vals, "accent": accent}
+        else:
+            existing_raw["theme"] = theme_name
+        _atomic_write(cpath, json.dumps(existing_raw, indent=2) + "\n")
+    return ws_record
+
+
+def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Resolve optional tenant brand metadata from workspace.json > active-workspace.json > desk-tenant.json > desktop.json."""
+    h = home or HOME
+    c = cfg if isinstance(cfg, dict) else {}
+    ws_doc = _read_json_dict(h / ".aither" / "workspace.json")
+    aw_doc = _read_json_dict(h / ".aither" / "active-workspace.json")
+    dt_doc = _read_json_dict(h / ".aither" / "desk-tenant.json")
+
+    def _first(*vals: Any) -> str:
+        for v in vals:
+            s = str(v or "").strip()
+            if s:
+                return s
+        return ""
+
+    dt_host = str(dt_doc.get("host") or "").strip()
+    dt_portal = f"https://{dt_host}" if dt_host and "://" not in dt_host else dt_host
+
+    brand = _first(ws_doc.get("brand"), ws_doc.get("name"), aw_doc.get("brand"), aw_doc.get("name"), dt_doc.get("name"), c.get("brand"))
+    tenant = _first(ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), dt_doc.get("tenant_id"), c.get("tenant"))
+    portal_url = _first(ws_doc.get("portal_url"), aw_doc.get("portal_url"), dt_portal, c.get("portal_url"))
+    api_base_url = _first(ws_doc.get("api_base_url"), aw_doc.get("api_base_url"), dt_doc.get("api_base_url"), c.get("api_base_url"))
+    oidc_issuer = _first(ws_doc.get("oidc_issuer"), aw_doc.get("oidc_issuer"), dt_doc.get("oidc_issuer"), c.get("oidc_issuer"), DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"])
+    subtitle = _first(ws_doc.get("brand_subtitle"), aw_doc.get("brand_subtitle"), dt_doc.get("brand_subtitle"), c.get("brand_subtitle"))
+    accent = ""
+    for cand_acc in (ws_doc.get("accent"), aw_doc.get("accent"), dt_doc.get("accent"), c.get("accent")):
+        if isinstance(cand_acc, str) and HEX_RE.match(cand_acc.strip()):
+            accent = cand_acc.strip().lower()
+            break
+
+    slug = _first(ws_doc.get("slug"), aw_doc.get("slug"))
+    if not slug:
+        slug = re.sub(r"^tnt_", "", tenant.lower()).strip() if tenant else re.sub(r"[^a-z0-9]+", "-", brand.lower()).strip("-")
+    if not slug and brand:
+        slug = re.sub(r"[^a-z0-9]+", "-", brand.lower()).strip("-")
+    if not brand and (slug == "garg" or "garg" in tenant.lower()):
+        brand = "GargBot"
+        if not tenant:
+            tenant = "tnt_garg"
+    elif not brand and (slug in ("uprize", "uprizeos") or "uprize" in tenant.lower()):
+        brand = "UprizeOS"
+        slug = "uprize"
+        if not tenant:
+            tenant = "tnt_uprize"
+    elif brand.lower() in ("uprize", "uprizeos", "rizeros"):
+        brand = "UprizeOS"
+        slug = "uprize"
+        if not tenant:
+            tenant = "tnt_uprize"
+
+    # Active UprizeOS desktop UI shell switches the whole OS brand/chrome unless locked to GargBot/customer tenant
+    ui_shell_cfg = str(c.get("ui_shell") or "").strip().lower()
+    is_garg_locked = slug == "garg" or "garg" in tenant.lower() or "garg" in brand.lower()
+    if ui_shell_cfg in ("uprizeos", "uprize", "activity") and not is_garg_locked:
+        brand = "UprizeOS"
+        slug = "uprize"
+        if not tenant or tenant.lower() in ("tnt_aitherium", "aitherium", "platform"):
+            tenant = "tnt_uprize"
+        accent = "#10b981"
+        subtitle = "Human-First Sovereign OS"
+        if not portal_url or "app.aitherium.com" in portal_url:
+            portal_url = "https://app.aitherium.com/uprize"
+
+    is_branded = bool(brand and brand.lower() not in ("aither", "aitheros", "aitherium"))
+
+    if is_branded and slug == "garg":
+        if not subtitle:
+            subtitle = os.environ.get("AITHER_TENANT_SUBTITLE", "").strip() or "Workspace"
+        if not portal_url:
+            portal_url = os.environ.get("AITHER_TENANT_URL", "").strip() or DEFAULT_PLATFORM_WORKSPACE["portal_url"]
+        if not api_base_url:
+            api_base_url = os.environ.get("AITHER_TENANT_API_URL", "").strip() or DEFAULT_PLATFORM_WORKSPACE["api_base_url"]
+        if not accent:
+            accent = "#f4b740"
+    elif is_branded and slug == "uprize":
+        if not subtitle:
+            subtitle = "Human-First Sovereign OS"
+        if not portal_url:
+            portal_url = "https://app.aitherium.com/uprize"
+        if not api_base_url:
+            api_base_url = DEFAULT_PLATFORM_WORKSPACE["api_base_url"]
+        if not accent:
+            accent = "#10b981"
+    elif not is_branded:
+        if not portal_url:
+            portal_url = DEFAULT_PLATFORM_WORKSPACE["portal_url"]
+        if not api_base_url:
+            api_base_url = DEFAULT_PLATFORM_WORKSPACE["api_base_url"]
+
+    wp_path: Optional[Path] = None
+    logo_path: Optional[Path] = None
+    if is_branded:
+        wp_cands = [
+            Path(str(c["brand_wallpaper"])).expanduser() if c.get("brand_wallpaper") else None,
+            h / ".local/share/awnix/brand" / slug / "wallpaper.png" if slug else None,
+            h / ".local/share/awnix/brand" / brand.lower() / "wallpaper.png",
+            Path("/usr/share/awnix") / brand.lower() / "wallpaper.png",
+            Path("/usr/share/awnix") / slug / "wallpaper.png" if slug else None,
+        ]
+        wp_path = next((p for p in wp_cands if p is not None and p.is_file()), None)
+        logo_cands = [
+            Path(str(c["brand_logo"])).expanduser() if c.get("brand_logo") else None,
+            h / ".local/share/awnix/brand" / slug / "garg-logo.svg" if slug else None,
+            h / ".local/share/awnix/brand" / slug / "logo.svg" if slug else None,
+            Path("/usr/share/awnix") / brand.lower() / "garg-logo.svg",
+            Path("/usr/share/awnix") / brand.lower() / "logo.svg",
+        ]
+        logo_path = next((p for p in logo_cands if p is not None and p.is_file()), None)
+
+    return {
+        "is_branded": is_branded,
+        "brand": brand if is_branded else "",
+        "tenant": tenant,
+        "slug": slug,
+        "subtitle": subtitle,
+        "portal_url": portal_url,
+        "api_base_url": api_base_url,
+        "oidc_issuer": oidc_issuer,
+        "accent": accent,
+        "wallpaper_path": str(wp_path) if wp_path else "",
+        "logo_path": str(logo_path) if logo_path else "",
+    }
+
+
 def render_waybar_css(theme: Dict[str, Any]) -> str:
+    """Render both dual and 32px unified single-bar Waybar CSS (written to waybar.css & waybar-unified.css)."""
     accent = theme["accent"]
     accent_alt = theme["accent_alt"]
+    bg_deep = theme["bg_deep"]
     bg_base = theme["bg_base"]
     bg_surface = theme["bg_surface"]
+    bg_elevated = theme["bg_elevated"]
     fg = theme["fg"]
     fg_dim = theme["fg_dim"]
     muted = theme["muted"]
@@ -269,36 +905,60 @@ def render_waybar_css(theme: Dict[str, Any]) -> str:
     warn = theme["warn"]
     urgent = theme["urgent"]
     rad = int(theme.get("radius", 10))
-    op = float(theme.get("opacity", 0.92))
-    return f"""/* GENERATED by aither-desktop (DarkGlass preset: {theme.get("preset", "aither-dark")}) */
+    op = float(theme.get("opacity", 0.94))
+    is_light = bool(theme.get("is_light", False))
+    border_hairline = _rgba(muted, 0.24 if is_light else 0.18)
+    pill_bg = _rgba(bg_elevated, 0.55 if is_light else 0.45)
+    hover_bg = _rgba(accent, 0.14)
+    preset_low = str(theme.get("preset") or "").strip().lower()
+    menu_color = accent if preset_low in ("gargbot", "uprizeos") else accent
+    bar_bottom_border = _rgba(accent, 0.34) if preset_low in ("gargbot", "uprizeos") else border_hairline
+    return f"""/* GENERATED by aither-desktop (preset: {theme.get("preset", "aitherium-obsidian")}) */
 * {{
-    font-family: "JetBrains Mono", "Symbols Nerd Font Mono", "Font Awesome 6 Free", monospace;
-    font-size: 11pt;
+    font-family: "Inter", "JetBrains Mono", "Symbols Nerd Font Mono", "Font Awesome 6 Free", sans-serif;
+    font-size: 10pt;
     border: none;
     border-radius: 0;
     min-height: 0;
 }}
 window#waybar {{
-    background: {_rgba(bg_base, max(0.78, op - 0.04))};
+    background: {_rgba(bg_deep, max(0.88, op - 0.01))};
     color: {fg};
-    border-bottom: 1px solid {bg_surface};
+    border-bottom: 1px solid {bar_bottom_border};
+}}
+window#waybar.unified {{
+    min-height: 32px;
 }}
 tooltip {{
     background: {bg_surface};
-    border: 1px solid {accent};
-    border-radius: {rad}px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 6px;
     color: {fg};
+    padding: 0;
+    margin: 0;
+}}
+tooltip label {{
+    color: {fg};
+    font-family: "Inter", "JetBrains Mono", sans-serif;
+    font-size: 8.5pt;
+    padding: 3px 8px;
 }}
 #workspaces button {{
     color: {muted};
-    padding: 0 8px;
+    padding: 0 6px;
     background: transparent;
+}}
+#workspaces button.persistent.empty:not(:first-child) {{
+    color: {warn};
+    box-shadow: inset 0 -1px {_rgba(warn, 0.55)};
 }}
 #workspaces button.active {{
     color: {accent};
     box-shadow: inset 0 -2px {accent};
+    font-weight: 600;
 }}
 #workspaces button.urgent {{ color: {urgent}; }}
+
 #taskbar {{ margin: 0 6px; }}
 #taskbar button {{
     color: {fg_dim};
@@ -310,25 +970,129 @@ tooltip {{
 #taskbar button:hover {{ background: {bg_surface}; color: {fg}; }}
 #taskbar button.active {{ background: {bg_surface}; color: {accent}; box-shadow: inset 0 -2px {accent}; }}
 #taskbar button.minimized {{ color: {muted}; font-style: italic; }}
+
 #custom-awsh, #custom-menu, #custom-files, #custom-terminal, #custom-vision,
-#custom-voice, #custom-posture, #clock, #pulseaudio, #network, #bluetooth,
-#battery, #cpu, #memory, #tray, #custom-theme, #custom-agent, #custom-layout {{
-    padding: 0 10px;
+#custom-voice, #custom-fairy, #custom-posture, #clock, #pulseaudio, #network, #bluetooth,
+#battery, #cpu, #memory, #tray, #custom-theme, #custom-agent, #custom-layout,
+#custom-inbox, #custom-user, #custom-recording, #custom-ws-add, #custom-workspace,
+#custom-hw, #custom-pulse, #custom-mode, #custom-minimized,
+#custom-calm, #custom-trio, #custom-sysops, #custom-device, #custom-awdive {{
+    padding: 0 6px;
     color: {fg_dim};
 }}
-#custom-layout.desktop {{ color: {fg_dim}; }}
-#custom-layout.minimal {{
+#custom-calm, #custom-trio, #custom-sysops, #custom-device, #custom-awdive {{
+    padding: 0 7px;
+    margin: 2px 2px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: {fg_dim};
+    font-family: "JetBrains Mono", "Inter", monospace;
+    font-size: 8.6pt;
+    font-weight: 500;
+}}
+#custom-calm:hover, #custom-trio:hover, #custom-sysops:hover, #custom-device:hover, #custom-awdive:hover {{
+    background: rgba(255, 255, 255, 0.08);
+    border-color: {_rgba(accent, 0.45)};
+    color: {fg};
+}}
+#custom-awdive.ready {{
+    color: {fg};
+    border-color: {_rgba(accent, 0.28)};
+}}
+#custom-awdive.driving {{
+    color: {accent};
+    background: {_rgba(accent, 0.16)};
+    border-color: {_rgba(accent, 0.65)};
+    font-weight: 700;
+}}
+#custom-awdive.guiding {{
+    color: {good};
+    background: rgba(52, 211, 153, 0.14);
+    border-color: rgba(52, 211, 153, 0.55);
+    font-weight: 700;
+}}
+#custom-awdive.paused {{
+    color: {warn};
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.55);
+    font-weight: 700;
+}}
+#custom-awdive.offline {{
+    color: {muted};
+}}
+#custom-calm.calm {{
+    color: {good};
+    border-color: rgba(52, 211, 153, 0.28);
+}}
+#custom-calm.pressure {{
+    color: {warn};
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.55);
+}}
+#custom-calm.paused {{
+    color: {muted};
+    border-color: rgba(100, 116, 139, 0.25);
+}}
+#custom-device.ok, #custom-device.charging, #custom-sysops.ok, #custom-trio.ready, #custom-trio.full, #custom-trio.quiet {{
+    color: {fg};
+    border-color: rgba(255, 255, 255, 0.09);
+}}
+#custom-device.warn, #custom-sysops.warn, #custom-trio.dnd {{
+    color: {warn};
+    border-color: rgba(255, 255, 255, 0.09);
+}}
+#custom-device.crit, #custom-sysops.crit, #custom-trio.muted {{
+    color: {urgent};
+    border-color: rgba(251, 113, 133, 0.28);
+}}
+#custom-ws-add {{
+    color: {muted};
+    font-weight: 700;
+    padding: 0 5px;
+}}
+#custom-ws-add:hover {{ color: {fg}; }}
+#custom-workspace {{
+    color: {fg};
+    font-weight: 600;
+    padding: 0 7px;
+    margin: 3px 3px;
+    border-radius: 6px;
+    background: {pill_bg};
+    border: 1px solid {border_hairline};
+}}
+#custom-workspace:hover {{
+    border-color: {_rgba(accent, 0.55)};
+    color: {fg};
+}}
+#custom-menu {{
+    color: {menu_color};
+    background: {_rgba(menu_color, 0.13)};
+    border: 1px solid {_rgba(menu_color, 0.42)};
+    border-radius: 6px;
+    font-weight: 700;
+    font-size: 9.8pt;
+    padding: 0 9px;
+    margin: 3px 3px 3px 6px;
+}}
+#custom-menu:hover {{
+    background: {_rgba(menu_color, 0.24)};
+    border-color: {menu_color};
+    color: #FFFFFF;
+}}
+#custom-awsh {{ color: {accent}; font-weight: bold; }}
+#custom-files, #custom-terminal {{ color: {fg}; }}
+#custom-layout.desktop, #custom-layout.command {{ color: {fg_dim}; }}
+#custom-layout.minimal, #custom-layout.zen {{
     color: {accent};
     background: {_rgba(accent, 0.16)};
     border: 1px solid {_rgba(accent, 0.55)};
     border-radius: 6px;
-    padding: 0 10px;
-    margin: 3px 4px;
-    font-weight: bold;
+    padding: 0 7px;
+    margin: 2px 3px;
+    font-size: 8.8pt;
+    font-weight: 600;
 }}
-#custom-awsh {{ color: {accent}; font-weight: bold; }}
-#custom-menu {{ color: {accent_alt}; font-weight: bold; }}
-#custom-files, #custom-terminal {{ color: {fg}; }}
 #custom-vision.ready {{ color: {fg_dim}; }}
 #custom-vision.watching {{ color: {good}; font-weight: bold; }}
 #custom-vision.busy {{ color: {warn}; }}
@@ -336,15 +1100,96 @@ tooltip {{
 #custom-voice.listening {{ color: {good}; font-weight: bold; }}
 #custom-voice.thinking {{ color: {warn}; }}
 #custom-voice.speaking {{ color: {accent}; font-weight: bold; }}
+#custom-voice.muted {{ color: {urgent}; }}
 #custom-posture {{ color: {accent_alt}; }}
-#custom-agent.up {{ color: {good}; }}
+#custom-agent.up, #custom-agent.online {{ color: {good}; }}
 #custom-agent.offline {{ color: {fg_dim}; }}
 #custom-agent.down {{ color: {urgent}; font-weight: bold; }}
-#clock {{ color: {fg}; }}
+#custom-recording.rec {{ color: {urgent}; font-weight: 700; }}
+#custom-recording.idle {{ padding: 0; margin: 0; }}
+#clock {{ color: {fg}; font-family: "JetBrains Mono", monospace; font-weight: 600; }}
 #battery.warning, #network.disconnected {{ color: {warn}; }}
 #battery.critical, #pulseaudio.muted {{ color: {urgent}; }}
+#custom-fairy.on {{ color: {accent}; }}
+#custom-inbox.waiting, #custom-inbox.call-dnd, #custom-fairy.call-dnd {{ color: {warn}; font-weight: 700; }}
+#custom-inbox.dnd, #custom-fairy.dnd {{ color: {urgent}; font-weight: 700; }}
 
-/* DarkGlass Tray Context Menu */
+/* Unified 32px inline window strip (#custom-win-0..3 & #custom-nav-*) */
+#custom-nav-left, #custom-nav-right {{
+    background: {_rgba(accent, 0.10)};
+    color: {accent};
+    border: 1px solid {_rgba(accent, 0.30)};
+    border-radius: 6px;
+    padding: 0 5px;
+    margin: 3px 1px;
+    font-weight: 600;
+    font-size: 8.5pt;
+}}
+#custom-nav-left.empty, #custom-nav-right.empty {{
+    background: transparent;
+    border: none;
+    padding: 0;
+    margin: 0;
+    min-width: 0;
+}}
+#custom-win-0, #custom-win-1, #custom-win-2,
+#custom-win-3, #custom-win-4, #custom-win-5 {{
+    background: {pill_bg};
+    color: {fg_dim};
+    border: 1px solid {border_hairline};
+    border-radius: 6px;
+    padding: 0 6px;
+    margin: 3px 1px;
+    min-height: 22px;
+    font-size: 8.5pt;
+}}
+#custom-win-0:hover, #custom-win-1:hover, #custom-win-2:hover,
+#custom-win-3:hover, #custom-win-4:hover, #custom-win-5:hover {{
+    background: {hover_bg};
+    border-color: {_rgba(accent, 0.45)};
+    color: {fg};
+}}
+#custom-win-0.active, #custom-win-1.active, #custom-win-2.active,
+#custom-win-3.active, #custom-win-4.active, #custom-win-5.active {{
+    background: {_rgba(accent, 0.14)};
+    color: {fg};
+    border-color: {_rgba(accent, 0.52)};
+    box-shadow: inset 0 -2px {accent};
+    font-weight: 600;
+}}
+#custom-win-0.shelved, #custom-win-1.shelved, #custom-win-2.shelved,
+#custom-win-3.shelved, #custom-win-4.shelved, #custom-win-5.shelved {{
+    background: {_rgba(warn, 0.12)};
+    border-color: {_rgba(warn, 0.40)};
+    color: {warn};
+}}
+#custom-win-0.empty, #custom-win-1.empty, #custom-win-2.empty,
+#custom-win-3.empty, #custom-win-4.empty, #custom-win-5.empty {{
+    background: transparent;
+    border: none;
+    padding: 0;
+    margin: 0;
+    min-width: 0;
+}}
+#custom-minimized.has-minimized {{
+    background: {_rgba(warn, 0.14)};
+    border: 1px solid {_rgba(warn, 0.45)};
+    color: {warn};
+    border-radius: 6px;
+    padding: 0 8px;
+    margin: 3px 2px;
+    font-weight: 600;
+    font-size: 9pt;
+}}
+#custom-minimized.empty {{
+    background: transparent;
+    border: none;
+    padding: 0;
+    margin: 0;
+    min-width: 0;
+}}
+
+/* Tray Context Menu */
 menu {{
     background: {_rgba(bg_base, min(0.97, op + 0.04))};
     border: 1px solid {_rgba(accent, 0.38)};
@@ -363,7 +1208,7 @@ menu menuitem {{
 }}
 menu menuitem:hover {{
     background: {_rgba(accent, 0.18)};
-    color: #ffffff;
+    color: {fg};
 }}
 menu menuitem:disabled,
 menu menuitem:disabled label {{
@@ -391,39 +1236,941 @@ def _hypr_env() -> Dict[str, str]:
     return env
 
 
+def focused_monitor_name(env: Optional[Dict[str, str]] = None) -> str:
+    if not shutil.which("hyprctl"):
+        return "eDP-1"
+    try:
+        out = subprocess.check_output(
+            ["hyprctl", "monitors", "-j"],
+            env=env or _hypr_env(),
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+        )
+        mons = json.loads(out or "[]")
+        if isinstance(mons, list):
+            for m in mons:
+                if isinstance(m, dict) and m.get("focused"):
+                    return str(m.get("name") or "eDP-1")
+            if mons and isinstance(mons[0], dict):
+                return str(mons[0].get("name") or "eDP-1")
+    except Exception:
+        pass
+    return "eDP-1"
+
+
+def build_addreserved_cmd(zen: bool, monitor_name: str = "eDP-1") -> List[str]:
+    val = f"{monitor_name},addreserved,0,0,0,0" if zen else f"{monitor_name},addreserved,0,56,0,0"
+    return ["hyprctl", "keyword", "monitor", val]
+
+
+def apply_monitor_reserved(
+    zen: bool,
+    monitor_name: Optional[str] = None,
+    *,
+    hotbar_reserves_native: bool = True,
+    bottom_dock_active: bool = False,
+) -> None:
+    if not shutil.which("hyprctl"):
+        return
+    env = _hypr_env()
+    mon = monitor_name or focused_monitor_name(env)
+    # awnix-mmo-hotbar reserves its own 56px bottom LayerShell exclusive_zone when running,
+    # so keep monitor addreserved at 0,0,0,0 to prevent double-reserving 112px (56 + 56).
+    # In Zen Mode (mmo_hotbar stopped, bottom_dock AitherOS Taskbar active), reserve 56px
+    # at the bottom via addreserved so tiled/maximized windows never slide behind the taskbar.
+    reserve_bottom = (not hotbar_reserves_native) and (bottom_dock_active or not zen)
+    subprocess.run(
+        build_addreserved_cmd(not reserve_bottom, mon),
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def apply_monitor_reserved_for_cfg(cfg: Dict[str, Any], monitor_name: Optional[str] = None) -> None:
+    """Apply monitor bottom reserve matching active bottom bar (hotbar native vs opt-in bottom_dock)."""
+    zen = is_zen_mode(cfg)
+    mods = cfg.get("modules") or {}
+    has_hotbar_bin = (HOME / ".local/bin/awnix-mmo-hotbar").exists()
+    hotbar_on = bool(mods.get("mmo_hotbar", not zen)) and has_hotbar_bin
+    dock_on = bool(mods.get("bottom_dock", False))
+    apply_monitor_reserved(
+        zen,
+        monitor_name=monitor_name,
+        hotbar_reserves_native=hotbar_on,
+        bottom_dock_active=dock_on,
+    )
+
+
+def _close_embed_taskbar_windows(env: Optional[Dict[str, str]] = None) -> None:
+    """Close pinned floating local (:9446) or tenant embed/taskbar Chromium windows when bottom_dock is disabled."""
+    if shutil.which("hyprctl"):
+        h_env = env or _hypr_env()
+        for pat in (
+            r"class:^(chrome-127\.0\.0\.1__embed_taskbar.*-Default)$",
+            r"class:^(chrome-[a-z0-9.-]+\.aitherium\.com__embed_taskbar.*-Default)$",
+        ):
+            subprocess.run(
+                ["hyprctl", "dispatch", "closewindow", pat],
+                env=h_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+    for proc_pat in (r"awnix-shell-mode --bottom-dock", r"/embed/taskbar"):
+        pid = _proc_running(proc_pat)
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except Exception:
+                pass
+
+
+def render_hyprland_conf(theme: Dict[str, Any]) -> str:
+    acc = theme["accent"].lstrip("#").lower()
+    acc2 = theme["accent_alt"].lstrip("#").lower()
+    inact = theme["bg_surface"].lstrip("#").lower()
+    bg = theme["bg_deep"].lstrip("#").lower()
+    preset_low = str(theme.get("preset") or "").strip().lower()
+    is_uprize = preset_low == "uprizeos"
+    border_sz = 2 if is_uprize else 1
+    rad = 12 if is_uprize else int(theme.get("radius", 10))
+    return f"""# GENERATED by aither-desktop (preset: {theme.get("preset", "aitherium-obsidian")})
+general {{
+    gaps_in = 5
+    gaps_out = 10
+    border_size = {border_sz}
+    col.active_border = rgb({acc}) rgb({acc2}) 45deg
+    col.inactive_border = rgb({inact})
+    layout = dwindle
+    resize_on_border = true
+}}
+
+decoration {{
+    rounding = {rad}
+    active_opacity = 1.0
+    inactive_opacity = 0.94
+    blur {{
+        enabled = true
+        size = 6
+        passes = 2
+    }}
+}}
+
+misc {{
+    background_color = rgb({bg})
+    disable_hyprland_logo = true
+    disable_splash_rendering = true
+}}
+"""
+
+
+def render_hyprland_theme_override_conf(theme: Dict[str, Any], *, is_uprize: bool = False) -> str:
+    """Minimal late-sourced drop-in (~/.config/hypr/conf.d/99-awnix-theme.conf) overriding awnix-user.conf defaults."""
+    acc = theme["accent"].lstrip("#").lower()
+    acc2 = theme["accent_alt"].lstrip("#").lower()
+    inact = theme["bg_surface"].lstrip("#").lower()
+    bg = theme["bg_deep"].lstrip("#").lower()
+    border_sz = 2 if is_uprize else 1
+    rad = 12 if is_uprize else int(theme.get("radius", 10))
+    gaps_block = "    gaps_in = 6\n    gaps_out = 10\n" if is_uprize else ""
+    return f"""# GENERATED by aither-desktop (preset: {theme.get("preset", "aitherium-obsidian")})
+# Sourced last via ~/.config/hypr/conf.d/*.conf so active OS theme survives hyprctl reload & reboots.
+general {{
+    border_size = {border_sz}
+{gaps_block}    col.active_border = rgba({acc}ee) rgba({acc2}ee) 45deg
+    col.inactive_border = rgba({inact}aa)
+}}
+
+decoration {{
+    rounding = {rad}
+}}
+
+misc {{
+    background_color = rgba({bg}ff)
+}}
+
+# Native Dynamic AI Windows (awnix-a2ui-host :9454) + global spawner hotkey
+bind = SUPER SHIFT, G, exec, $HOME/.local/bin/awnix-a2ui-host prompt
+"""
+
+
+def render_swaylock_conf(theme: Dict[str, Any], wallpaper_path: Path) -> str:
+    bg = theme["bg_deep"].lstrip("#").lower()
+    acc = theme["accent"].lstrip("#").lower()
+    acc2 = theme["accent_alt"].lstrip("#").lower()
+    good = theme["good"].lstrip("#").lower()
+    warn = theme["warn"].lstrip("#").lower()
+    urgent = theme["urgent"].lstrip("#").lower()
+    fg = theme["fg"].lstrip("#").lower()
+    return f"""# GENERATED by aither-desktop (preset: {theme.get("preset", "aitherium-obsidian")})
+image={wallpaper_path}
+scaling=fill
+color={bg}
+font=JetBrains Mono
+indicator-radius=88
+indicator-thickness=8
+indicator-idle-visible
+indicator-caps-lock
+show-failed-attempts
+ignore-empty-password
+inside-color={bg}cc
+inside-clear-color={bg}cc
+inside-ver-color={bg}cc
+inside-wrong-color={bg}cc
+ring-color={acc}
+ring-clear-color={acc2}
+ring-ver-color={good}
+ring-wrong-color={urgent}
+key-hl-color={acc2}
+bs-hl-color={warn}
+text-color={fg}
+text-clear-color={fg}
+text-ver-color={fg}
+text-wrong-color={urgent}
+line-color=00000000
+line-clear-color=00000000
+line-ver-color=00000000
+line-wrong-color=00000000
+separator-color=00000000
+"""
+
+
+def render_foot_ini(theme: Dict[str, Any]) -> str:
+    is_light = bool(theme.get("is_light"))
+    raw_bg = theme["bg_deep"].lstrip("#").lower()
+    # Soften pure pitch-black (#07080b) slightly to editorial obsidian (#0b0e14) to reduce white-on-black glare
+    bg = "0b0e14" if (not is_light and raw_bg in ("07080b", "05070a", "030508", "000000")) else raw_bg
+    fg = theme["fg"].lstrip("#").lower()
+    fg_dim = theme["fg_dim"].lstrip("#").lower()
+    acc = theme["accent"].lstrip("#").lower()
+    acc_alt = theme["accent_alt"].lstrip("#").lower()
+    good = theme["good"].lstrip("#").lower()
+    warn = theme["warn"].lstrip("#").lower()
+    urg = theme["urgent"].lstrip("#").lower()
+    elev = theme.get("bg_elevated", "#141824").lstrip("#").lower()
+    bright0 = "7b8ca3" if not is_light else theme["muted"].lstrip("#").lower()
+    blue_reg = "60a5fa" if not is_light else "2563eb"
+    blue_br = "93c5fd" if not is_light else "1d4ed8"
+    yellow_br = "fde047" if not is_light else warn
+    op = f"{max(0.95, float(theme.get('opacity', 0.96))):.2f}"
+    return f"""# GENERATED by aither-desktop (preset: {theme.get("preset", "aitherium-obsidian")})
+[main]
+font=JetBrains Mono:size=10.5
+font-bold=JetBrains Mono:size=10.5:weight=bold
+font-italic=JetBrains Mono:size=10.5:slant=italic
+font-bold-italic=JetBrains Mono:size=10.5:weight=bold:slant=italic
+dpi-aware=no
+pad=14x12 center
+box-drawings-uses-font-glyphs=yes
+selection-target=both
+
+[scrollback]
+lines=15000
+multiplier=3.0
+
+[cursor]
+style=beam
+blink=yes
+beam-thickness=2
+
+[key-bindings]
+clipboard-copy=Control+Shift+c XF86Copy Control+Insert
+clipboard-paste=Control+Shift+v XF86Paste Shift+Insert
+primary-paste=none
+
+[mouse-bindings]
+primary-paste=none
+
+[colors]
+alpha={op}
+background={bg}
+foreground={fg}
+regular0={theme["bg_base"].lstrip("#").lower()}
+regular1={urg}
+regular2={good}
+regular3={warn}
+regular4={blue_reg}
+regular5={acc_alt}
+regular6={acc}
+regular7={fg_dim}
+bright0={bright0}
+bright1=fca5a5
+bright2=4ade80
+bright3={yellow_br}
+bright4={blue_br}
+bright5=d8b4fe
+bright6={acc}
+bright7={fg}
+selection-background={elev}
+selection-foreground={fg}
+"""
+
+
+def render_mako_conf(theme: Dict[str, Any]) -> str:
+    return f"""# GENERATED by aither-desktop (preset: {theme.get("preset", "aitherium-obsidian")})
+background-color={theme["bg_surface"]}f0
+text-color={theme["fg"]}
+border-color={theme["accent"]}
+border-size=1
+border-radius={int(theme.get("radius", 10))}
+default-timeout=5000
+on-button-left=invoke-default-action
+on-button-right=dismiss
+on-button-middle=dismiss-all
+
+[mode=fairy-active]
+invisible=1
+"""
+
+
+def render_gtk_css(theme: Dict[str, Any]) -> str:
+    """GTK4/libadwaita @define-color tokens ONLY.
+
+    CRITICAL: NEVER emit bare `window.background { background-color: ... }` into gtk-4.0/gtk.css!
+    Fullscreen GTK4 LayerShell overlays (awnix-window-fx, awdive-overlay, awnix-desktop-canvas)
+    rely on transparent Gtk.Window backgrounds — opaque window.background rules black out the screen.
+    """
+    bg_deep = theme["bg_deep"]
+    bg_base = theme["bg_base"]
+    bg_surface = theme["bg_surface"]
+    fg = theme["fg"]
+    accent = theme["accent"]
+    border = theme["border"]
+    urgent = theme["urgent"]
+    good = theme["good"]
+    warn = theme["warn"]
+    return f"""/* GENERATED by aither-desktop (preset: {theme.get("preset", "aitherium-obsidian")}) — GTK4 Tokens */
+@define-color accent_color {accent};
+@define-color accent_bg_color {accent};
+@define-color accent_fg_color {bg_deep};
+@define-color window_bg_color {bg_deep};
+@define-color window_fg_color {fg};
+@define-color view_bg_color {bg_base};
+@define-color view_fg_color {fg};
+@define-color headerbar_bg_color {bg_base};
+@define-color headerbar_fg_color {fg};
+@define-color popover_bg_color {bg_surface};
+@define-color popover_fg_color {fg};
+@define-color card_bg_color {bg_surface};
+@define-color card_fg_color {fg};
+@define-color destructive_color {urgent};
+@define-color success_color {good};
+@define-color warning_color {warn};
+@define-color theme_bg_color {bg_base};
+@define-color theme_fg_color {fg};
+@define-color theme_base_color {bg_deep};
+@define-color theme_text_color {fg};
+@define-color theme_selected_bg_color {bg_surface};
+@define-color theme_selected_fg_color {accent};
+@define-color borders {border};
+"""
+
+
+def render_gtk3_portal_css(theme: Dict[str, Any]) -> str:
+    """GTK3-only Aitherium Dark Glass CSS for xdg-desktop-portal-gtk FileChooser/Save dialogs."""
+    bg_deep = theme["bg_deep"]
+    bg_base = theme["bg_base"]
+    bg_surface = theme["bg_surface"]
+    bg_elevated = theme.get("bg_elevated", bg_surface)
+    fg = theme["fg"]
+    fg_dim = theme.get("fg_dim", fg)
+    muted = theme.get("muted", "#7b8794")
+    accent = theme["accent"]
+    border = theme["border"]
+    urgent = theme["urgent"]
+    return render_gtk_css(theme) + f"""
+/* GTK3-only scoped Dark Glass rules for xdg-desktop-portal-gtk FileChooser & Dialogs */
+dialog.background,
+messagedialog.background,
+filechooser,
+filechooserwidget,
+filechooser box,
+filechooser paned {{
+    background-color: {bg_deep};
+    color: {fg};
+}}
+
+dialog headerbar,
+dialog .titlebar,
+filechooser headerbar {{
+    background-image: none;
+    background-color: {bg_base};
+    color: {fg};
+    border-bottom: 1px solid {border};
+    box-shadow: none;
+}}
+
+placessidebar,
+placessidebar list,
+placessidebar viewport {{
+    background-color: {bg_base};
+    color: {fg_dim};
+    border-right: 1px solid {border};
+}}
+
+placessidebar row {{
+    background-color: transparent;
+    color: {fg_dim};
+}}
+
+placessidebar row:hover {{
+    background-color: {bg_surface};
+    color: {fg};
+}}
+
+placessidebar row:selected,
+filechooser treeview.view:selected,
+filechooser treeview.view:selected:focus {{
+    background-color: {_rgba(accent, 0.22)};
+    color: {fg};
+}}
+
+filechooser treeview.view,
+filechooser scrolledwindow,
+filechooser scrolledwindow viewport,
+filechooser iconview.view {{
+    background-color: {bg_deep};
+    color: {fg};
+}}
+
+filechooser treeview.view header button {{
+    background-image: none;
+    background-color: {bg_base};
+    color: {muted};
+    border-color: {border};
+    box-shadow: none;
+}}
+
+dialog entry,
+filechooser entry {{
+    background-image: none;
+    background-color: {bg_surface};
+    color: {fg};
+    border: 1px solid {border};
+    caret-color: {accent};
+    box-shadow: none;
+}}
+
+dialog entry:focus,
+filechooser entry:focus {{
+    border-color: {accent};
+}}
+
+dialog entry selection,
+filechooser entry selection {{
+    background-color: {_rgba(accent, 0.35)};
+    color: {fg};
+}}
+
+dialog button,
+filechooser button,
+filechooser .path-bar button {{
+    background-image: none;
+    background-color: {bg_surface};
+    color: {fg};
+    border: 1px solid {border};
+    box-shadow: none;
+    text-shadow: none;
+}}
+
+dialog button:hover,
+filechooser button:hover,
+filechooser .path-bar button:hover {{
+    background-color: {bg_elevated};
+    border-color: {_rgba(accent, 0.55)};
+    color: {fg};
+}}
+
+dialog button.suggested-action,
+filechooser button.suggested-action {{
+    background-image: none;
+    background-color: {accent};
+    color: {bg_deep};
+    border-color: {accent};
+    font-weight: 700;
+}}
+
+dialog button.destructive-action {{
+    background-image: none;
+    background-color: {urgent};
+    color: {bg_deep};
+    border-color: {urgent};
+}}
+
+filechooser actionbar,
+.dialog-action-box,
+filechooser popover.background {{
+    background-color: {bg_base};
+    color: {fg};
+    border-color: {border};
+}}
+
+filechooser paned > separator {{
+    background-color: {border};
+}}
+"""
+
+
+def _hex_rgb_ints(hex_color: str, fallback: Tuple[int, int, int] = (7, 8, 11)) -> Tuple[int, int, int]:
+    h = str(hex_color or "").strip().lstrip("#")
+    if len(h) == 6:
+        try:
+            return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        except ValueError:
+            pass
+    return fallback
+
+
+def render_theme_wallpaper_png(theme: Dict[str, Any], width: int = 640, height: int = 400) -> bytes:
+    """Pure-stdlib PNG generator for Dark Glass OS wallpapers (UprizeOS emerald/orange, AitherOS cyan/violet, etc.)."""
+    bg_r, bg_g, bg_b = _hex_rgb_ints(theme.get("bg_deep", "#07080b"), (7, 8, 11))
+    sf_r, sf_g, sf_b = _hex_rgb_ints(theme.get("bg_surface", "#0c0e13"), (12, 14, 19))
+    a1_r, a1_g, a1_b = _hex_rgb_ints(theme.get("accent", "#00e5ff"), (0, 229, 255))
+    a2_r, a2_g, a2_b = _hex_rgb_ints(theme.get("accent_alt", "#8b5cf6"), (139, 92, 246))
+    preset = str(theme.get("preset") or "").strip().lower()
+    is_uprize = preset == "uprizeos"
+
+    # Radial glow centers: UprizeOS uses a bold emerald crown + warm solar-orange lower-left horizon;
+    # AitherOS uses deep obsidian + crisp upper-left cyan & lower-right violet glow.
+    c1x, c1y, s1 = (0.76, 0.24, 0.34) if is_uprize else (0.26, 0.22, 0.30)
+    c2x, c2y, s2 = (0.20, 0.82, 0.30) if is_uprize else (0.78, 0.78, 0.28)
+    g1_str = 0.32 if is_uprize else 0.20
+    g2_str = 0.20 if is_uprize else 0.16
+
+    rows = bytearray()
+    inv_w = 1.0 / max(1, width - 1)
+    inv_h = 1.0 / max(1, height - 1)
+    for y in range(height):
+        rows.append(0)  # PNG filter type 0 (None)
+        ny = y * inv_h
+        dy1 = (ny - c1y) / s1
+        dy2 = (ny - c2y) / s2
+        dy1_sq = dy1 * dy1
+        dy2_sq = dy2 * dy2
+        grid_y = (y % 40 == 0)
+        for x in range(width):
+            nx = x * inv_w
+            # Base vertical depth gradient
+            t = 0.35 + 0.65 * ny
+            r = bg_r * t + sf_r * (1.0 - t)
+            g = bg_g * t + sf_g * (1.0 - t)
+            b = bg_b * t + sf_b * (1.0 - t)
+
+            dx1 = (nx - c1x) / (s1 * 1.4)
+            d1 = dx1 * dx1 + dy1_sq
+            if d1 < 3.6:
+                w1 = g1_str * max(0.0, 1.0 - d1 / 3.6) ** 2
+                r += (a1_r - r) * w1
+                g += (a1_g - g) * w1
+                b += (a1_b - b) * w1
+
+            dx2 = (nx - c2x) / (s2 * 1.4)
+            d2 = dx2 * dx2 + dy2_sq
+            if d2 < 3.6:
+                w2 = g2_str * max(0.0, 1.0 - d2 / 3.6) ** 2
+                r += (a2_r - r) * w2
+                g += (a2_g - g) * w2
+                b += (a2_b - b) * w2
+
+            if grid_y or (x % 40 == 0):
+                r += (a1_r - r) * 0.045
+                g += (a1_g - g) * 0.045
+                b += (a1_b - b) * 0.045
+
+            rows.append(max(0, min(255, int(r))))
+            rows.append(max(0, min(255, int(g))))
+            rows.append(max(0, min(255, int(b))))
+
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(rows), level=6)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+def ensure_shell_wallpaper_png(theme: Dict[str, Any], *, home: Optional[Path] = None) -> Path:
+    h = home or HOME
+    preset = re.sub(r"[^a-z0-9_-]+", "-", str(theme.get("preset") or "aitherium-obsidian").strip().lower()).strip("-") or "aitherium-obsidian"
+    acc = str(theme.get("accent") or "").strip().lstrip("#").lower()[:6]
+    acc2 = str(theme.get("accent_alt") or "").strip().lstrip("#").lower()[:6]
+    cache_dir = h / ".cache/awnix/wallpapers"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    out = cache_dir / f"{preset}-{acc}-{acc2}.png"
+    if not out.is_file() or out.stat().st_size < 1024:
+        _atomic_write_bytes(out, render_theme_wallpaper_png(theme))
+    return out
+
+
+def _sync_system_gtk_css(
+    home: Path,
+    gtk_css_text: str,
+    *,
+    gtk3_css_text: Optional[str] = None,
+    is_light: bool = False,
+    live: bool = False,
+) -> bool:
+    """Update gtk-3.0 (scoped portal dark CSS) & gtk-4.0 (@define-color tokens ONLY, preserving transparent overlays)."""
+    changed = False
+    # Use built-in 'Adwaita' + gtk-application-prefer-dark-theme=1 (NEVER 'Adwaita-dark', which does
+    # not exist on Fedora 42 and causes GTK3 & Chromium "Device" mode to fall back to light rgb(246,245,244)).
+    settings_txt = (
+        "[Settings]\n"
+        f"gtk-application-prefer-dark-theme={'0' if is_light else '1'}\n"
+        "gtk-theme-name=Adwaita\n"
+    )
+    css_by_sub = {
+        "gtk-3.0": gtk3_css_text if gtk3_css_text is not None else gtk_css_text,
+        "gtk-4.0": gtk_css_text,
+    }
+    for sub, css_payload in css_by_sub.items():
+        dst = home / ".config" / sub / "gtk.css"
+        try:
+            write_css = True
+            if dst.is_file():
+                cur = dst.read_text(encoding="utf-8", errors="ignore")
+                head = cur[:240]
+                if (
+                    "GENERATED by " not in head
+                    and "Aitherium Obsidian Dark" not in head
+                    and "aither-desktop" not in head
+                ):
+                    write_css = False
+                elif cur == css_payload:
+                    write_css = False
+            if write_css:
+                _atomic_write(dst, css_payload)
+                changed = True
+        except Exception:
+            pass
+        ini_dst = home / ".config" / sub / "settings.ini"
+        try:
+            cur_ini = ini_dst.read_text(encoding="utf-8", errors="ignore") if ini_dst.is_file() else ""
+            if cur_ini != settings_txt:
+                _atomic_write(ini_dst, settings_txt)
+                changed = True
+        except Exception:
+            pass
+
+    if live and home.resolve() == Path.home().resolve():
+        gtk_theme_env = "Adwaita" if is_light else "Adwaita:dark"
+        color_scheme = "default" if is_light else "prefer-dark"
+        if shutil.which("gsettings"):
+            subprocess.run(
+                ["gsettings", "set", "org.gnome.desktop.interface", "color-scheme", color_scheme],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            subprocess.run(
+                ["gsettings", "set", "org.gnome.desktop.interface", "gtk-theme", "Adwaita"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+        if shutil.which("systemctl"):
+            subprocess.run(
+                ["systemctl", "--user", "set-environment", f"GTK_THEME={gtk_theme_env}"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            if changed:
+                subprocess.run(
+                    ["systemctl", "--user", "restart", "xdg-desktop-portal-gtk.service"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+        if shutil.which("dbus-update-activation-environment"):
+            subprocess.run(
+                ["dbus-update-activation-environment", "--systemd", f"GTK_THEME={gtk_theme_env}"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+    return changed
+
+
+def _brand_waybar_config_text(raw_text: str, brand_info: Optional[Dict[str, Any]]) -> str:
+    """Apply tenant brand badge & launcher tooltips to Waybar JSONC when branded."""
+    if not brand_info or not brand_info.get("is_branded"):
+        return raw_text
+    brand_name = str(brand_info.get("brand") or "").strip()
+    if not brand_name:
+        return raw_text
+    try:
+        parsed = json.loads(raw_text)
+        if not isinstance(parsed, dict):
+            return raw_text
+        menu = parsed.get("custom/menu")
+        if isinstance(menu, dict):
+            is_uprize_brand = str(brand_info.get("slug") or "").lower() == "uprize" or brand_name.lower() == "uprizeos"
+            glyph = "▲" if is_uprize_brand else "◈"
+            menu["format"] = f"{glyph} {brand_name}"
+            menu["tooltip-format"] = (
+                f"{brand_name} Activity Launcher (Super+Space) · Right-click: Telescoping Radial"
+                if is_uprize_brand
+                else f"{brand_name} Launcher (Super+Space) · Right-click: Radial"
+            )
+        files = parsed.get("custom/files")
+        if isinstance(files, dict):
+            files["tooltip-format"] = "Files (Super+E)"
+        awsh = parsed.get("custom/awsh")
+        if isinstance(awsh, dict):
+            awsh["tooltip-format"] = f"Ask {brand_name} (Super+A)"
+        return json.dumps(parsed, indent=4, ensure_ascii=False) + "\n"
+    except Exception:
+        return raw_text
+
+
+def _sync_waybar_config_with_change(
+    top_bar_mode: str,
+    *,
+    waybar_dir: Optional[Path] = None,
+    src_dir: Optional[Path] = None,
+    brand_info: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[Path], bool]:
+    """Atomically sync ~/.config/waybar/config.jsonc and report whether contents changed."""
+    wb_dir = waybar_dir or WAYBAR_DIR
+    wb_dir.mkdir(parents=True, exist_ok=True)
+    fname = "waybar-unified.jsonc" if top_bar_mode == "single" else "waybar.jsonc"
+    candidates = [
+        (src_dir / fname) if src_dir else None,
+        SCRIPT_DIR / fname,
+        wb_dir / fname,
+        HOME / ".local/bin" / fname,
+        Path("/usr/share/awnix/desktop") / fname,
+    ]
+    src = next((c for c in candidates if c is not None and c.is_file()), None)
+    if src is None:
+        return None, False
+    dst = wb_dir / "config.jsonc"
+    text = _brand_waybar_config_text(src.read_text(encoding="utf-8"), brand_info)
+    try:
+        if dst.is_file() and dst.read_text(encoding="utf-8") == text:
+            return dst, False
+    except OSError:
+        pass
+    _atomic_write(dst, text)
+    return dst, True
+
+
+def sync_waybar_config(
+    top_bar_mode: str,
+    *,
+    waybar_dir: Optional[Path] = None,
+    src_dir: Optional[Path] = None,
+    brand_info: Optional[Dict[str, Any]] = None,
+) -> Optional[Path]:
+    """Atomically sync ~/.config/waybar/config.jsonc from waybar-unified.jsonc (single) or waybar.jsonc (dual)."""
+    dst, _ = _sync_waybar_config_with_change(
+        top_bar_mode,
+        waybar_dir=waybar_dir,
+        src_dir=src_dir,
+        brand_info=brand_info,
+    )
+    return dst
+
+
+def apply_topbar_mode(
+    cfg: Dict[str, Any],
+    *,
+    reload_services: bool = True,
+    waybar_dir: Optional[Path] = None,
+    theme_dir: Optional[Path] = None,
+    src_dir: Optional[Path] = None,
+) -> str:
+    mode = get_top_bar_mode(cfg)
+    eff_mode = effective_top_bar_mode(cfg)
+    brand_info = resolve_brand_info(cfg)
+    sync_waybar_config(eff_mode, waybar_dir=waybar_dir, src_dir=src_dir, brand_info=brand_info)
+    wb_css = render_waybar_css(resolve_theme_dict(cfg))
+    tdir = theme_dir or THEME_DIR
+    _atomic_write(tdir / "waybar.css", wb_css)
+    _atomic_write(tdir / "waybar-unified.css", wb_css)
+    if reload_services and shutil.which("systemctl"):
+        if eff_mode == "single":
+            subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
+        else:
+            subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
+        subprocess.run(["systemctl", "--user", "restart", "awnix-waybar-top.service"], stderr=subprocess.DEVNULL, check=False)
+    return mode
+
+
 _LAST_WAYBAR_RELOAD_TS = 0.0
 
 
-def apply_theme(theme: Dict[str, Any], sync_live_file: bool = True, reload_waybar: bool = True) -> None:
-    global _LAST_WAYBAR_RELOAD_TS
-    THEME_DIR.mkdir(parents=True, exist_ok=True)
-    dg_css = render_darkglass_css(theme)
-    DARKGLASS_CSS.write_text(dg_css, encoding="utf-8")
-    AWKIT_CSS.write_text(dg_css, encoding="utf-8")
-    WAYBAR_CSS.write_text(render_waybar_css(theme), encoding="utf-8")
-    if sync_live_file:
-        payload = {"updated_at": time.time(), "source": "aither-desktop", **theme}
-        tmp = DARKGLASS_LIVE_JSON.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(DARKGLASS_LIVE_JSON)
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
-    # Live-reload Waybar CSS (debounced >= 1.2s so back-to-back SIGUSR2 never hits GLib-GIO abort)
+
+def apply_theme(
+    theme: Dict[str, Any],
+    sync_live_file: bool = True,
+    reload_waybar: bool = True,
+    *,
+    theme_dir: Optional[Path] = None,
+    brand_info: Optional[Dict[str, Any]] = None,
+    home: Optional[Path] = None,
+    force_reload: bool = False,
+) -> None:
+    global _LAST_WAYBAR_RELOAD_TS
+    h = home or HOME
+    tdir = theme_dir or THEME_DIR
+    tdir.mkdir(parents=True, exist_ok=True)
+    preset = str(theme.get("preset") or "aitherium-obsidian")
+    preset_low = preset.strip().lower()
+    is_uprize = preset_low == "uprizeos" or (brand_info and str(brand_info.get("slug") or "").lower() == "uprize")
+    is_garg = preset_low == "gargbot" or (brand_info and str(brand_info.get("slug") or "").lower() == "garg")
+    is_custom_brand = bool((brand_info and brand_info.get("is_branded")) or preset_low in ("gargbot", "uprizeos"))
+    kicker_brand = "GARGBOT" if is_garg else ("UPRIZEOS" if is_uprize else (str(brand_info.get("brand") or "AITHERIUM").upper() if (brand_info and brand_info.get("is_branded")) else "AITHERIUM"))
+    kicker_glyph = "◆" if is_garg else ("▲" if is_uprize else "◈")
+
+    dg_css = render_darkglass_css(theme)
+    wb_css = render_waybar_css(theme)
+    _atomic_write(tdir / "darkglass-themes.css", dg_css)
+    _atomic_write(tdir / "awkit.css", dg_css)
+    _atomic_write(tdir / "waybar.css", wb_css)
+    _atomic_write(tdir / "waybar-unified.css", wb_css)
+    if theme_dir is None:
+        _atomic_write(WAYBAR_DIR / "waybar.css", wb_css)
+        _atomic_write(WAYBAR_DIR / "waybar-unified.css", wb_css)
+
+    # Full system theme sync for tenant/custom themes (e.g. gargbot, uprizeos) or explicit theme apply
+    if sync_live_file or is_custom_brand:
+        _atomic_write(tdir / "current", f"{preset}\n")
+        _atomic_write(tdir / "hyprland.conf", render_hyprland_conf(theme))
+        if theme_dir is None or home is not None:
+            _atomic_write(
+                h / ".config/hypr/conf.d/99-awnix-theme.conf",
+                render_hyprland_theme_override_conf(theme, is_uprize=is_uprize),
+            )
+        _atomic_write(tdir / "foot.ini", render_foot_ini(theme))
+        # Ensure GNU Readline (bash) handles bracketed paste (\e[200~..\e[201~) cleanly AND
+        # disable readline's silent Ctrl+V (quoted-insert) trap so accidental Ctrl+V followed by
+        # Ctrl+Shift+V never injects literal ^[[200~ ... ~ into pasted terminal commands.
+        try:
+            inputrc = h / ".inputrc"
+            cur_rc = inputrc.read_text(encoding="utf-8", errors="replace") if inputrc.is_file() else ""
+            lines_rc = cur_rc.splitlines() if cur_rc.strip() else ["$include /etc/inputrc"]
+            changed_rc = not cur_rc.strip()
+            for req_line, marker in (
+                ("set enable-bracketed-paste on", "enable-bracketed-paste"),
+                ('"\\C-v": ""', '"\\C-v":'),
+                ('"\\e[201~": ""', '"\\e[201~":'),
+            ):
+                if marker not in "\n".join(lines_rc):
+                    lines_rc.append(req_line)
+                    changed_rc = True
+            if changed_rc:
+                _atomic_write(inputrc, "\n".join(lines_rc).rstrip("\n") + "\n")
+        except Exception:
+            pass
+        _atomic_write(tdir / "mako.conf", render_mako_conf(theme))
+        gtk_css_txt = render_gtk_css(theme)
+        gtk3_css_txt = render_gtk3_portal_css(theme)
+        _atomic_write(tdir / "gtk.css", gtk_css_txt)
+        if theme_dir is None or home is not None:
+            _sync_system_gtk_css(
+                h,
+                gtk_css_txt,
+                gtk3_css_text=gtk3_css_txt,
+                is_light=bool(theme.get("is_light")),
+                live=(theme_dir is None and (reload_waybar or force_reload)),
+            )
+        _atomic_write(
+            tdir / "gtk-settings.ini",
+            f"[Settings]\ngtk-application-prefer-dark-theme={'0' if theme.get('is_light') else '1'}\ngtk-theme-name={'Adwaita' if theme.get('is_light') else 'Adwaita-dark'}\n",
+        )
+        live_wp = tdir / "wallpaper.png"
+        wp_src = Path(brand_info["wallpaper_path"]) if (brand_info and brand_info.get("wallpaper_path")) else None
+        if wp_src is None or not wp_src.is_file():
+            try:
+                wp_src = ensure_shell_wallpaper_png(theme, home=h)
+            except Exception:
+                wp_src = None
+        wp_changed = False
+        if wp_src is not None and wp_src.is_file():
+            raw_wp = wp_src.read_bytes()
+            if (not live_wp.is_file()) or live_wp.read_bytes() != raw_wp:
+                _atomic_write_bytes(live_wp, raw_wp)
+                wp_changed = True
+        swaylock_txt = render_swaylock_conf(theme, live_wp)
+        _atomic_write(tdir / "swaylock.conf", swaylock_txt)
+        if theme_dir is None or home is not None:
+            _atomic_write(h / ".config/swaylock/config", swaylock_txt)
+        if (wp_changed or force_reload) and live_wp.is_file() and shutil.which("swaybg") and theme_dir is None:
+            env = _hypr_env()
+            old_pids: List[int] = []
+            try:
+                out_sb = subprocess.check_output(["pgrep", "-x", "swaybg"], text=True, stderr=subprocess.DEVNULL)
+                old_pids = [int(x) for x in out_sb.split() if x.isdigit()]
+            except Exception:
+                old_pids = []
+            subprocess.Popen(
+                ["swaybg", "-m", "fill", "-i", str(live_wp)],
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+            if old_pids:
+                def _reap_old_swaybg(pids: List[int]) -> None:
+                    time.sleep(0.35)
+                    for pid in pids:
+                        try:
+                            os.kill(pid, signal.SIGTERM)
+                        except OSError:
+                            pass
+                threading.Thread(target=_reap_old_swaybg, args=(old_pids,), daemon=True).start()
+        if theme_dir is None and shutil.which("makoctl"):
+            subprocess.run(["makoctl", "reload"], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    if sync_live_file or is_custom_brand:
+        payload = {
+            "updated_at": time.time(),
+            "source": "aither-desktop",
+            "preset": preset,
+            "id": preset,
+            "name": (brand_info.get("brand") if brand_info and brand_info.get("is_branded") else preset),
+            "ui_shell": "uprizeos" if is_uprize else "aitheros",
+            "kicker_brand": kicker_brand,
+            "kicker_glyph": kicker_glyph,
+            "accent_primary": theme["accent"],
+            "accent_secondary": theme["accent_alt"],
+            **theme,
+        }
+        payload_txt = json.dumps(payload, indent=2) + "\n"
+        if sync_live_file or not (tdir / "darkglass-live.json").is_file() or is_custom_brand:
+            _atomic_write(tdir / "darkglass-live.json", payload_txt)
+        if theme_dir is None or home is not None:
+            _atomic_write(h / ".aither/darkglass-theme.json", payload_txt)
+            _atomic_write(h / ".config/Desk/theme.json", payload_txt)
+
     now = time.monotonic()
-    if reload_waybar and (now - _LAST_WAYBAR_RELOAD_TS) >= 1.2:
+    if reload_waybar and (force_reload or (now - _LAST_WAYBAR_RELOAD_TS) >= 1.2):
         _LAST_WAYBAR_RELOAD_TS = now
         subprocess.run(["pkill", "-SIGUSR2", "waybar"], stderr=subprocess.DEVNULL, check=False)
 
-    # Live-update Hyprland active/inactive border colors to match DarkGlass accent
-    env = _hypr_env()
-    border_val = f"{_hypr_rgb(theme['accent'], 'ee')} {_hypr_rgb(theme['accent_alt'], 'ee')} 45deg"
-    subprocess.run(
-        ["hyprctl", "keyword", "general:col.active_border", border_val],
-        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-    )
-    subprocess.run(
-        ["hyprctl", "keyword", "general:col.inactive_border", _hypr_rgb(theme["bg_surface"], "aa")],
-        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-    )
+    if theme_dir is None and shutil.which("hyprctl"):
+        env = _hypr_env()
+        border_val = f"{_hypr_rgb(theme['accent'], 'ee')} {_hypr_rgb(theme['accent_alt'], 'ee')} 45deg"
+        border_sz = 2 if is_uprize else 1
+        rad_val = 12 if is_uprize else int(theme.get("radius", 10))
+        subprocess.run(
+            [
+                "hyprctl", "--batch",
+                f"keyword general:col.active_border {border_val}; "
+                f"keyword general:col.inactive_border {_hypr_rgb(theme['bg_surface'], 'aa')}; "
+                f"keyword general:border_size {border_sz}; "
+                f"keyword decoration:rounding {rad_val}; "
+                f"keyword misc:background_color {_hypr_rgb(theme['bg_deep'], 'ff')}",
+            ],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
 
 
 def _proc_running(pattern: str) -> Optional[int]:
@@ -449,29 +2196,561 @@ def _ensure_spawn(cmd: List[str], log_path: str) -> None:
         )
 
 
+_LAST_AWDESK_CONVERGED_PID: Optional[int] = None
+
+
+def _desk_display_prefs(home: Optional[Path] = None) -> tuple[bool, bool]:
+    """Return (want_avatar, want_fairy) from ~/.config/Desk/avatar-dock.json (default both)."""
+    h = home or HOME
+    dock_path = h / ".config" / "Desk" / "avatar-dock.json"
+    mode = "both"
+    if dock_path.is_file():
+        try:
+            raw = json.loads(dock_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict):
+                m = str(raw.get("displayMode") or "both").strip().lower()
+                if m in ("both", "avatar", "fairy", "orb", "off", "none", "hidden"):
+                    mode = m
+        except Exception:
+            pass
+    want_avatar = mode in ("both", "avatar")
+    want_fairy = mode in ("both", "fairy", "orb")
+    return want_avatar, want_fairy
+
+
+def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool]:
+    """Keep legacy Electron Desk in clean headless bridge mode on native awnix Linux.
+
+    Suppresses the duplicate golden orb / 6-dot swarm / amber whisper windows,
+    sets `cast.json` `overlay.doNotDisturb = true` (which silences Electron OS
+    card/P0 toasts even on ostree `/opt/awdesk/resources/app.asar` builds that
+    predate `AWDESK_DISABLE_CARD_TOASTS`), and disables the redundant Electron
+    Windows-style inner taskbar so awnix never gets double-taskbar inception.
+    """
+    h = home or HOME
+    desk_dir = h / ".config" / "Desk"
+    changed = {"orb_json": False, "browser_layout_json": False, "cast_json": False, "companion_json": False}
+    comp_path = h / ".aither" / "desk-companion.json"
+    if comp_path.is_file():
+        try:
+            raw = json.loads(comp_path.read_text(encoding="utf-8", errors="ignore"))
+            want_avatar, want_fairy = _desk_display_prefs(h)
+            if _hypr_mutes_desk_avatar(h):
+                want_avatar = False
+            target_hidden = not want_avatar
+            target_comp = "both" if (want_avatar and want_fairy) else ("avatar" if want_avatar else "fairy")
+            if isinstance(raw, dict) and (raw.get("avatarHidden") is not target_hidden or raw.get("companion") != target_comp):
+                raw["avatarHidden"] = target_hidden
+                raw["companion"] = target_comp
+                _atomic_write(comp_path, json.dumps(raw, separators=(",", ":")))
+                changed["companion_json"] = True
+        except Exception:
+            pass
+    if not desk_dir.is_dir():
+        return changed
+
+    orb_path = desk_dir / "orb.json"
+    if orb_path.is_file():
+        try:
+            raw = json.loads(orb_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict):
+                dirty = False
+                _wa, _wf = _desk_display_prefs(h)
+                for k, v in (
+                    ("visible", _wf),
+                    ("swarm", False),
+                    ("cluster", False),
+                    ("desktopRing", False),
+                    ("autoSpeak", False),
+                    ("muteUntil", 4102444800000),
+                ):
+                    if raw.get(k) != v:
+                        raw[k] = v
+                        dirty = True
+                card = raw.get("card")
+                if not isinstance(card, dict):
+                    raw["card"] = {"mode": "off"}
+                    dirty = True
+                elif card.get("mode") != "off":
+                    card["mode"] = "off"
+                    dirty = True
+                if dirty:
+                    _atomic_write(orb_path, json.dumps(raw, separators=(",", ":")))
+                    changed["orb_json"] = True
+        except Exception:
+            pass
+
+    cast_path = desk_dir / "cast.json"
+    if cast_path.is_file():
+        try:
+            raw = json.loads(cast_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict):
+                ov = raw.get("overlay")
+                if not isinstance(ov, dict):
+                    ov = {}
+                    raw["overlay"] = ov
+                dirty = False
+                for k, v in (("doNotDisturb", True), ("autoOpenOnStart", False), ("edgeReveal", False)):
+                    if ov.get(k) is not v:
+                        ov[k] = v
+                        dirty = True
+                if dirty:
+                    _atomic_write(cast_path, json.dumps(raw, indent=2) + "\n")
+                    changed["cast_json"] = True
+        except Exception:
+            pass
+
+    layout_path = desk_dir / "browser-layout.json"
+    if layout_path.is_file():
+        try:
+            raw = json.loads(layout_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict) and raw.get("taskbar") is not False:
+                raw["taskbar"] = False
+                _atomic_write(layout_path, json.dumps(raw, indent=2) + "\n")
+                changed["browser_layout_json"] = True
+        except Exception:
+            pass
+
+    return changed
+
+
+def _resolve_awdesk_bin(home: Optional[Path] = None) -> Optional[Path]:
+    """Resolve the active awdesk binary, preferring user-writable overlay over RO OSTree /opt/awdesk."""
+    h = home or HOME
+    candidates = [
+        h / ".local" / "share" / "awdesk" / "current" / "aitheros",
+        h / ".local" / "share" / "awdesk" / "current" / "desk",
+        Path("/opt/awdesk/desk"),
+        Path("/opt/awdesk/AppRun"),
+    ]
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _is_awdesk_main_exe(exe: str, home: Optional[Path] = None) -> bool:
+    h = home or HOME
+    known = {
+        str(h / ".local" / "share" / "awdesk" / "current" / "aitheros"),
+        str(h / ".local" / "share" / "awdesk" / "current" / "desk"),
+        "/opt/awdesk/desk",
+    }
+    return exe in known
+
+
+def _find_awdesk_main_pid() -> Optional[int]:
+    """Return the PID of the main Electron awdesk process, if running."""
+    try:
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                cmd = (entry / "cmdline").read_bytes().split(b"\x00")
+            except OSError:
+                continue
+            if not cmd or not cmd[0]:
+                continue
+            exe = cmd[0].decode("utf-8", "ignore")
+            args = [a.decode("utf-8", "ignore") for a in cmd[1:] if a]
+            if any(a.startswith("--type=") for a in args):
+                continue
+            if _is_awdesk_main_exe(exe):
+                return int(entry.name)
+    except Exception:
+        return None
+    return None
+
+
+def _ensure_headless_awdesk_bridge() -> bool:
+    """Keep awdesk running in clean headless `:47931` bridge mode on native awnix.
+
+    Prefers the user-writable `~/.local/share/awdesk/current/` build (with modern
+    0.1.50+ fixes) over read-only OSTree `/opt/awdesk/desk`, converges `orb.json`,
+    `cast.json` (`overlay.doNotDisturb=true`), and `browser-layout.json`
+    (`taskbar=false`), and cleanly reaps child zygotes on restart.
+    """
+    global _LAST_AWDESK_CONVERGED_PID
+    changed = converge_desk_headless_config()
+    desk_bin = _resolve_awdesk_bin()
+    if desk_bin is None:
+        return False
+
+    desk_pid = _find_awdesk_main_pid()
+    # If a stale /opt/awdesk/desk is running while a newer user overlay exists,
+    # or an atomic swap replaced the running binary on disk ("(deleted)"), upgrade it.
+    stale_exe = False
+    if desk_pid is not None:
+        try:
+            running_exe = (Path(f"/proc/{desk_pid}/cmdline").read_bytes().split(b"\x00")[0]).decode("utf-8", "ignore")
+            real_exe = ""
+            try:
+                real_exe = os.readlink(f"/proc/{desk_pid}/exe")
+            except OSError:
+                pass
+            stale_exe = bool(
+                (running_exe and running_exe != str(desk_bin))
+                or real_exe.endswith(" (deleted)")
+            )
+        except OSError:
+            pass
+
+    need_restart = bool(stale_exe or changed.get("orb_json") or changed.get("cast_json") or changed.get("companion_json"))
+    if desk_pid is not None and not need_restart:
+        return False
+    if desk_pid is not None and not stale_exe and desk_pid == _LAST_AWDESK_CONVERGED_PID:
+        return False
+
+    if desk_pid is not None:
+        _LAST_AWDESK_CONVERGED_PID = desk_pid
+        # Collect ALL main awdesk PIDs so a slow-exiting Electron never leaks as a duplicate orphan.
+        victim_pids: List[int] = [desk_pid]
+        try:
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                p_int = int(entry.name)
+                if p_int in victim_pids:
+                    continue
+                try:
+                    raw_cmd = (entry / "cmdline").read_bytes().split(b"\x00")
+                except OSError:
+                    continue
+                if not raw_cmd or not raw_cmd[0]:
+                    continue
+                exe_p = raw_cmd[0].decode("utf-8", "ignore")
+                args_p = [a.decode("utf-8", "ignore") for a in raw_cmd[1:] if a]
+                if not any(a.startswith("--type=") for a in args_p) and _is_awdesk_main_exe(exe_p):
+                    victim_pids.append(p_int)
+        except Exception:
+            pass
+        for vpid in victim_pids:
+            try:
+                pgid = os.getpgid(vpid)
+                if pgid == vpid:
+                    os.killpg(pgid, signal.SIGTERM)
+                else:
+                    os.kill(vpid, signal.SIGTERM)
+            except OSError:
+                try:
+                    os.kill(vpid, signal.SIGTERM)
+                except OSError:
+                    pass
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            alive = [p for p in victim_pids if Path(f"/proc/{p}").exists()]
+            if not alive:
+                break
+            time.sleep(0.1)
+        for vpid in victim_pids:
+            if Path(f"/proc/{vpid}").exists():
+                try:
+                    os.kill(vpid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+    env = _hypr_env()
+    env.setdefault("DISPLAY", ":0")
+    env["AWDESK_NO_UPDATE"] = "1"
+    env.setdefault("AWDESK_OBSCURA_URL", "http://127.0.0.1:3000")
+    _wa_e, _wf_e = _desk_display_prefs()
+    env["AWDESK_DISABLE_ORB"] = "0" if _wf_e else "1"
+    env["AWDESK_DISABLE_CARD_TOASTS"] = "1"
+    env["AWKIT_UNIFIED_SHELL"] = "0"
+    launch_cmd = [str(desk_bin), f"--ozone-platform={env.get('AWDESK_OZONE_PLATFORM', 'x11')}", "--background"]
+    if shutil.which("systemd-run"):
+        # Place awdesk in its own transient user scope so restarting aither-desktop.service
+        # never logs leftover cgroup processes or kills an active :47931 bridge.
+        scope_cmd = [
+            "systemd-run", "--user", "--scope", "--quiet",
+            f"--unit=awdesk-headless-{int(time.time())}",
+            "--description=AitherOS awdesk headless bridge (:47931)",
+            "--",
+            *launch_cmd,
+        ]
+    else:
+        scope_cmd = launch_cmd
+    try:
+        with open("/tmp/awdesk-headless.log", "ab") as lf:
+            proc = subprocess.Popen(
+                scope_cmd,
+                env=env, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True,
+            )
+            _LAST_AWDESK_CONVERGED_PID = proc.pid
+        return True
+    except Exception:
+        return False
+
+
+def _hypr_mutes_desk_avatar(home: Optional[Path] = None) -> bool:
+    """Return True when Hyprland conf.d explicitly mutes Desk avatar ('Aither'/'AitherOS') to prevent click-eating."""
+    h = home or HOME
+    conf = h / ".config" / "hypr" / "conf.d" / "72-desk-avatar-clickthrough.conf"
+    if not conf.is_file():
+        return False
+    try:
+        txt = conf.read_text(encoding="utf-8", errors="ignore")
+        return "special:desk-nudge-muted" in txt and "AitherOS" in txt
+    except OSError:
+        return False
+
+
 def _enforce_fairy_pins() -> int:
     env = _hypr_env()
     pinned = 0
+    want_avatar, want_fairy = _desk_display_prefs()
+    if _hypr_mutes_desk_avatar():
+        want_avatar = False
+    muted_titles = {"Aither swarm", "Aither nudge"}
+    visible_desk_titles = set()
+    if want_avatar:
+        visible_desk_titles.update({"Aither", "AitherOS"})
+    elif not is_unified_shell_enabled():
+        muted_titles.update({"Aither", "AitherOS"})
+    if want_fairy:
+        visible_desk_titles.add("Aither spirit")
+    elif not is_unified_shell_enabled():
+        muted_titles.add("Aither spirit")
     try:
         out = subprocess.check_output(["hyprctl", "clients", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.5)
         for c in json.loads(out or "[]"):
-            if c.get("title") == "Aither pinned fairy" and not c.get("pinned"):
-                addr = c.get("address")
-                if addr:
+            title = str(c.get("title") or "")
+            cls = str(c.get("class") or "").lower()
+            addr = c.get("address")
+            if title == "Aither pinned fairy" and not c.get("pinned") and addr:
+                subprocess.run(["hyprctl", "dispatch", "pin", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                subprocess.run(["hyprctl", "dispatch", "alterzorder", f"top,address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                pinned += 1
+            elif cls == "desk" and title in visible_desk_titles and addr:
+                ws_name = str((c.get("workspace") or {}).get("name") or "")
+                if ws_name == "special:desk-nudge-muted":
+                    try:
+                        aw = json.loads(subprocess.check_output(["hyprctl", "activeworkspace", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "{}")
+                        target_ws = str(aw.get("id") or "1")
+                    except Exception:
+                        target_ws = "1"
+                    subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"{target_ws},address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                if not c.get("floating"):
+                    subprocess.run(["hyprctl", "dispatch", "setfloating", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                if not c.get("pinned"):
                     subprocess.run(["hyprctl", "dispatch", "pin", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                    subprocess.run(["hyprctl", "dispatch", "alterzorder", f"top,address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                     pinned += 1
+            elif cls == "desk" and title in muted_titles and addr:
+                ws_name = str((c.get("workspace") or {}).get("name") or "")
+                is_pinned = bool(c.get("pinned"))
+                if ws_name != "special:desk-nudge-muted" or is_pinned:
+                    if is_pinned:
+                        subprocess.run(["hyprctl", "dispatch", "pin", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                    if ws_name != "special:desk-nudge-muted":
+                        subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"special:desk-nudge-muted,address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     except Exception:
         pass
     return pinned
 
 
-def reconcile_modules(cfg: Dict[str, Any]) -> Dict[str, Any]:
+def is_unified_shell_enabled(cfg_dir: Optional[Path] = None) -> bool:
+    """True when @aitherium/awkit-shell (Electron awdesk) owns the desktop shell bars."""
+    if os.environ.get("AWKIT_UNIFIED_SHELL") == "1":
+        return True
+    flag = (cfg_dir / "unified-shell") if cfg_dir is not None else UNIFIED_SHELL_FLAG
+    return flag.is_file()
+
+
+UNIFIED_HYPR_RULES_FALLBACK = """# @aitherium/awkit-shell — Scoped Hyprland window rules for unified Electron shell surfaces.
+windowrulev2 = float, class:^(desk|Desk)$, title:^(AitherOS Top Bar|AitherOS Window Strip|AitherOS 2D MMO Hotbar|AitherOS Shell Rail|AitherOS awcopilot|Aither Fairy Action Card|AitherOS Voice Dictation|AitherOS Touch Keyboard|AitherOS Calendar)$
+windowrulev2 = pin, class:^(desk|Desk)$, title:^(AitherOS Top Bar|AitherOS Window Strip|AitherOS 2D MMO Hotbar|AitherOS Shell Rail|AitherOS awcopilot|Aither Fairy Action Card|AitherOS Voice Dictation|AitherOS Touch Keyboard|AitherOS Calendar)$
+windowrulev2 = noborder, class:^(desk|Desk)$, title:^(AitherOS Top Bar|AitherOS Window Strip|AitherOS 2D MMO Hotbar|AitherOS Shell Rail|AitherOS awcopilot|Aither Fairy Action Card|AitherOS Voice Dictation|AitherOS Touch Keyboard|AitherOS Calendar)$
+windowrulev2 = noshadow, class:^(desk|Desk)$, title:^(AitherOS Top Bar|AitherOS Window Strip|AitherOS 2D MMO Hotbar|AitherOS Shell Rail|AitherOS awcopilot|Aither Fairy Action Card|AitherOS Voice Dictation|AitherOS Touch Keyboard|AitherOS Calendar)$
+windowrulev2 = noblur, class:^(desk|Desk)$, title:^(AitherOS Top Bar|AitherOS Window Strip|AitherOS 2D MMO Hotbar|AitherOS Shell Rail|AitherOS awcopilot|Aither Fairy Action Card|AitherOS Voice Dictation|AitherOS Touch Keyboard|AitherOS Calendar)$
+windowrulev2 = nodim, class:^(desk|Desk)$, title:^(AitherOS Top Bar|AitherOS Window Strip|AitherOS 2D MMO Hotbar|AitherOS Shell Rail|AitherOS awcopilot|Aither Fairy Action Card|AitherOS Voice Dictation|AitherOS Touch Keyboard|AitherOS Calendar)$
+windowrulev2 = noanim, class:^(desk|Desk)$, title:^(AitherOS Top Bar|AitherOS Window Strip|AitherOS 2D MMO Hotbar|AitherOS Shell Rail|AitherOS awcopilot|Aither Fairy Action Card|AitherOS Voice Dictation|AitherOS Touch Keyboard|AitherOS Calendar)$
+windowrulev2 = rounding 0, class:^(desk|Desk)$, title:^(AitherOS Top Bar|AitherOS Window Strip|AitherOS 2D MMO Hotbar|AitherOS Shell Rail|AitherOS awcopilot|Aither Fairy Action Card|AitherOS Voice Dictation|AitherOS Touch Keyboard|AitherOS Calendar)$
+windowrulev2 = noinitialfocus, class:^(desk|Desk)$, title:^(AitherOS Top Bar|AitherOS Window Strip|AitherOS 2D MMO Hotbar|AitherOS Shell Rail|AitherOS awcopilot|Aither Fairy Action Card|AitherOS Voice Dictation|AitherOS Touch Keyboard|AitherOS Calendar)$
+windowrulev2 = float, class:^(desk|Desk)$, title:^(Aither Radial Constellation|AitherOS Stratagem Caller|Aither Launcher)$
+windowrulev2 = pin, class:^(desk|Desk)$, title:^(Aither Radial Constellation|AitherOS Stratagem Caller|Aither Launcher)$
+windowrulev2 = noborder, class:^(desk|Desk)$, title:^(Aither Radial Constellation|AitherOS Stratagem Caller|Aither Launcher)$
+windowrulev2 = noshadow, class:^(desk|Desk)$, title:^(Aither Radial Constellation|AitherOS Stratagem Caller|Aither Launcher)$
+windowrulev2 = noblur, class:^(desk|Desk)$, title:^(Aither Radial Constellation|AitherOS Stratagem Caller|Aither Launcher)$
+windowrulev2 = noanim, class:^(desk|Desk)$, title:^(Aither Radial Constellation|AitherOS Stratagem Caller|Aither Launcher)$
+windowrulev2 = rounding 0, class:^(desk|Desk)$, title:^(Aither Radial Constellation|AitherOS Stratagem Caller|Aither Launcher)$
+windowrulev2 = float, class:^(desk|Desk)$, title:^(AitherOS Window FX)$
+windowrulev2 = pin, class:^(desk|Desk)$, title:^(AitherOS Window FX)$
+windowrulev2 = noborder, class:^(desk|Desk)$, title:^(AitherOS Window FX)$
+windowrulev2 = noshadow, class:^(desk|Desk)$, title:^(AitherOS Window FX)$
+windowrulev2 = noblur, class:^(desk|Desk)$, title:^(AitherOS Window FX)$
+windowrulev2 = noanim, class:^(desk|Desk)$, title:^(AitherOS Window FX)$
+windowrulev2 = rounding 0, class:^(desk|Desk)$, title:^(AitherOS Window FX)$
+windowrulev2 = noinitialfocus, class:^(desk|Desk)$, title:^(AitherOS Window FX)$
+windowrulev2 = nofocus, class:^(desk|Desk)$, title:^(AitherOS Window FX)$
+"""
+
+
+def render_unified_hypr_conf() -> str:
+    candidates = [
+        SCRIPT_DIR.parent.parent / "packages" / "awkit-shell" / "linux" / "70-awkit-unified-shell.conf",
+        HOME / ".local" / "share" / "awnix" / "awkit-shell" / "70-awkit-unified-shell.conf",
+    ]
+    for c in candidates:
+        try:
+            if c.is_file():
+                return c.read_text(encoding="utf-8")
+        except OSError:
+            pass
+    return UNIFIED_HYPR_RULES_FALLBACK
+
+
+def _hotbar_ipc_healthy(sock_path: Optional[Path] = None, timeout: float = 1.8) -> bool:
+    """Return False if awnix-mmo-hotbar.sock exists but the GTK main loop is wedged/unresponsive."""
+    sp = sock_path or (Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-mmo-hotbar.sock")
+    if not sp.exists():
+        return True
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(str(sp))
+            s.sendall(b'{"action":"status"}\n')
+            raw = s.recv(4096).decode("utf-8", errors="replace").strip()
+        if not raw:
+            return False
+        data = json.loads(raw)
+        return isinstance(data, dict) and bool(data.get("ok")) and not data.get("hung") and ("layer" in data)
+    except Exception:
+        return False
+
+
+def _ensure_hotbar_running_healthy(hb_pid: Optional[int]) -> Optional[int]:
+    if hb_pid and not _hotbar_ipc_healthy():
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.kill(hb_pid, sig)
+            except OSError:
+                break
+            time.sleep(0.15)
+        try:
+            (Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-mmo-hotbar.sock").unlink(missing_ok=True)
+        except OSError:
+            pass
+        hb_pid = None
+    if not hb_pid:
+        _ensure_spawn([str(HOME / ".local/bin/awnix-mmo-hotbar")], "/tmp/awnix-mmo-hotbar.log")
+        hb_pid = _proc_running(r"awnix-mmo-hotbar$")
+    return hb_pid
+
+
+def _stop_legacy_shell_duplicates() -> List[str]:
+    """Stop duplicate legacy Waybar/GTK4 bars when @aitherium/awkit-shell owns the shell."""
+    stopped: List[str] = []
+    if shutil.which("systemctl"):
+        for unit in (
+            "awnix-waybar-top.service",
+            "awnix-taskbar-top.service",
+            "awnix-waybar-bottom.service",
+            "awnix-mmo-hotbar.service",
+            "awnix-shell-ui.service",
+            "awnix-right-handle.service",
+            "awnix-radial.service",
+        ):
+            if _unit_active(unit):
+                subprocess.run(["systemctl", "--user", "stop", unit], stderr=subprocess.DEVNULL, check=False)
+                stopped.append(unit)
+    for pat, label in (
+        (r"awnix-mmo-hotbar$", "awnix-mmo-hotbar"),
+        (r"awnix-shell-mode --left-rail", "awnix-shell-mode:--left-rail"),
+        (r"awnix-shell-mode --bottom-dock", "awnix-shell-mode:--bottom-dock"),
+        (r"awnix-shell-mode --right-handle", "awnix-shell-mode:--right-handle"),
+        (r"awnix-radial --daemon", "awnix-radial"),
+        (r"app\.aitherium\.com/embed/taskbar", "embed-taskbar"),
+    ):
+        pid = _proc_running(pat)
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                stopped.append(label)
+            except Exception:
+                pass
+    return stopped
+
+
+def set_unified_shell_mode(
+    enabled: bool,
+    *,
+    cfg_dir: Optional[Path] = None,
+    hypr_confd: Optional[Path] = None,
+    live: bool = True,
+) -> Dict[str, Any]:
+    cdir = cfg_dir or CFG_DIR
+    hdir = hypr_confd or HYPR_CONFD_DIR
+    flag = cdir / "unified-shell"
+    hconf = hdir / "70-awkit-unified-shell.conf"
+    cdir.mkdir(parents=True, exist_ok=True)
+    hdir.mkdir(parents=True, exist_ok=True)
+    stopped: List[str] = []
+    if enabled:
+        _atomic_write(flag, "enabled=1\nsurface=@aitherium/awkit-shell\n")
+        _atomic_write(hconf, render_unified_hypr_conf())
+        if live:
+            if shutil.which("hyprctl"):
+                subprocess.run(["hyprctl", "reload"], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            stopped = _stop_legacy_shell_duplicates()
+    else:
+        for p in (flag, hconf):
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
+        if live and shutil.which("hyprctl"):
+            subprocess.run(["hyprctl", "reload"], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    return {
+        "ok": True,
+        "unified_shell": bool(enabled),
+        "flag_path": str(flag),
+        "flag_exists": flag.is_file(),
+        "hypr_conf_path": str(hconf),
+        "hypr_conf_exists": hconf.is_file(),
+        "stopped_legacy": stopped,
+    }
+
+
+def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) -> Dict[str, Any]:
     mods = cfg["modules"]
     st: Dict[str, Any] = {}
+    zen = is_zen_mode(cfg)
+    eff_top_bar_mode = effective_top_bar_mode(cfg)
+    unified = is_unified_shell_enabled(cfg_dir)
+    st["unified_shell"] = unified
 
-    # 1. Desktop canvas (systemd user unit)
-    if mods.get("canvas", True):
+    if unified:
+        # @aitherium/awkit-shell (Electron awdesk) owns top bar, winstrip, hotbar, rails, and radial.
+        # Stop any duplicate legacy Waybar / GTK4 bar daemons instead of respawning them.
+        _stop_legacy_shell_duplicates()
+        st["mmo_hotbar"] = False
+        st["left_rail"] = False
+        st["bottom_dock"] = False
+        st["right_rail"] = False
+    else:
+        # Top bar & Row 2 taskbar enforcement (Zen always renders unified 32px inline taskbar)
+        _, wb_changed = _sync_waybar_config_with_change(eff_top_bar_mode, brand_info=resolve_brand_info(cfg))
+        if not _unit_active("awnix-waybar-top.service"):
+            subprocess.run(["systemctl", "--user", "start", "awnix-waybar-top.service"], stderr=subprocess.DEVNULL, check=False)
+        elif wb_changed:
+            subprocess.run(["systemctl", "--user", "restart", "awnix-waybar-top.service"], stderr=subprocess.DEVNULL, check=False)
+        if eff_top_bar_mode == "single":
+            if _unit_active("awnix-taskbar-top.service"):
+                subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
+        else:
+            if not _unit_active("awnix-taskbar-top.service"):
+                subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
+        apply_monitor_reserved_for_cfg(cfg)
+
+    # 1. Desktop background surface (systemd user unit)
+    #   - UprizeOS: real GPU WebKitGTK LayerShell.BOTTOM Spatial Desktop (awnix-uprize-desktop.service)
+    #   - Classic AitherOS / GargBot: interactive Living Desktop Canvas (awnix-desktop-canvas.service)
+    cur_shell_svc = str(cfg.get("ui_shell") or "aitheros").strip().lower()
+    is_uprize_shell = cur_shell_svc in ("uprizeos", "uprize", "activity")
+    want_canvas = bool(mods.get("canvas", True)) and not is_uprize_shell
+    want_uprize_bg = bool(mods.get("canvas", True)) and is_uprize_shell
+    if want_canvas:
         if not _unit_active("awnix-desktop-canvas.service"):
             subprocess.run(["systemctl", "--user", "start", "awnix-desktop-canvas.service"], stderr=subprocess.DEVNULL, check=False)
         st["canvas"] = _unit_active("awnix-desktop-canvas.service")
@@ -479,8 +2758,16 @@ def reconcile_modules(cfg: Dict[str, Any]) -> Dict[str, Any]:
         if _unit_active("awnix-desktop-canvas.service"):
             subprocess.run(["systemctl", "--user", "stop", "awnix-desktop-canvas.service"], stderr=subprocess.DEVNULL, check=False)
         st["canvas"] = False
+    if want_uprize_bg and (HOME / ".local/bin/awnix-uprize-desktop").exists():
+        if not _unit_active("awnix-uprize-desktop.service"):
+            subprocess.run(["systemctl", "--user", "start", "awnix-uprize-desktop.service"], stderr=subprocess.DEVNULL, check=False)
+        st["uprize_desktop"] = _unit_active("awnix-uprize-desktop.service")
+    else:
+        if _unit_active("awnix-uprize-desktop.service"):
+            subprocess.run(["systemctl", "--user", "stop", "awnix-uprize-desktop.service"], stderr=subprocess.DEVNULL, check=False)
+        st["uprize_desktop"] = False
 
-    # 2. Port 9001 local-node bridge (systemd user unit)
+    # 2. Port 9001 local-node bridge
     if mods.get("port9001", True):
         if not _unit_active("awnix-agent-port9001.service"):
             subprocess.run(["systemctl", "--user", "start", "awnix-agent-port9001.service"], stderr=subprocess.DEVNULL, check=False)
@@ -490,7 +2777,7 @@ def reconcile_modules(cfg: Dict[str, Any]) -> Dict[str, Any]:
             subprocess.run(["systemctl", "--user", "stop", "awnix-agent-port9001.service"], stderr=subprocess.DEVNULL, check=False)
         st["port9001"] = False
 
-    # 3. Touchpad gestures (systemd user unit)
+    # 3. Touchpad gestures
     if mods.get("gestures", True):
         if not _unit_active("awnix-gestures.service"):
             subprocess.run(["systemctl", "--user", "start", "awnix-gestures.service"], stderr=subprocess.DEVNULL, check=False)
@@ -500,50 +2787,72 @@ def reconcile_modules(cfg: Dict[str, Any]) -> Dict[str, Any]:
             subprocess.run(["systemctl", "--user", "stop", "awnix-gestures.service"], stderr=subprocess.DEVNULL, check=False)
         st["gestures"] = False
 
-    # 4. MMO Hotbar + Taskbar bridges
-    hb_pid = _proc_running(r"awnix-mmo-hotbar$")
-    if mods.get("mmo_hotbar", True):
-        if not hb_pid:
-            _ensure_spawn([str(HOME / ".local/bin/awnix-mmo-hotbar")], "/tmp/awnix-mmo-hotbar.log")
-            hb_pid = _proc_running(r"awnix-mmo-hotbar$")
-        st["mmo_hotbar"] = bool(hb_pid)
-    else:
-        if hb_pid:
-            try:
-                os.kill(hb_pid, signal.SIGTERM)
-            except Exception:
-                pass
-        st["mmo_hotbar"] = False
-
-    # 5. Encasing shell rails + bottom dock
-    # NOTE: right_rail controls ONLY the 5px right-edge hover trigger inside
-    # awnix-shell-mode --right-handle; NEVER SIGTERM --right-handle when
-    # right_rail=false because --right-handle (supervised by awnix-right-handle.service)
-    # also enforces 24/7 awcopilot auto-minimize!
-    for key, flag, logf in [
-        ("left_rail", "--left-rail", "/tmp/awnix-shell-left.log"),
-        ("bottom_dock", "--bottom-dock", "/tmp/awnix-shell-dock.log"),
-    ]:
-        pid = _proc_running(f"awnix-shell-mode {flag}")
-        if mods.get(key, True):
-            if not pid:
-                _ensure_spawn([str(HOME / ".local/bin/awnix-shell-mode"), flag], logf)
-                pid = _proc_running(f"awnix-shell-mode {flag}")
-            st[key] = bool(pid)
+    if not unified:
+        # 4. MMO Hotbar
+        hb_pid = _proc_running(r"awnix-mmo-hotbar$")
+        if mods.get("mmo_hotbar", True):
+            hb_pid = _ensure_hotbar_running_healthy(hb_pid)
+            st["mmo_hotbar"] = bool(hb_pid)
         else:
-            if pid:
+            if _unit_active("awnix-mmo-hotbar.service"):
+                subprocess.run(["systemctl", "--user", "stop", "awnix-mmo-hotbar.service"], stderr=subprocess.DEVNULL, check=False)
+            if hb_pid:
                 try:
-                    os.kill(pid, signal.SIGTERM)
+                    os.kill(hb_pid, signal.SIGTERM)
                 except Exception:
                     pass
-            st[key] = False
-    rh_pid = _proc_running("awnix-shell-mode --right-handle")
-    if not rh_pid:
-        _ensure_spawn([str(HOME / ".local/bin/awnix-shell-mode"), "--right-handle"], "/tmp/awnix-shell-right.log")
-        rh_pid = _proc_running("awnix-shell-mode --right-handle")
-    st["right_rail"] = bool(mods.get("right_rail", True)) and bool(rh_pid)
+            st["mmo_hotbar"] = False
 
-    # 6. Keep Desk fairies pinned on top
+        # 5. Encasing shell rails + bottom dock
+        for key, flag, logf in [
+            ("left_rail", "--left-rail", "/tmp/awnix-shell-left.log"),
+            ("bottom_dock", "--bottom-dock", "/tmp/awnix-shell-dock.log"),
+        ]:
+            pid = _proc_running(f"awnix-shell-mode {flag}")
+            default_on = False if key == "bottom_dock" else True
+            if mods.get(key, default_on):
+                if not pid:
+                    _ensure_spawn([str(HOME / ".local/bin/awnix-shell-mode"), flag], logf)
+                    pid = _proc_running(f"awnix-shell-mode {flag}")
+                st[key] = bool(pid)
+            else:
+                if pid:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except Exception:
+                        pass
+                if key == "bottom_dock":
+                    _close_embed_taskbar_windows()
+                st[key] = False
+
+        shell_ui_active = _unit_active("awnix-shell-ui.service")
+        rh_pid = _proc_running("awnix-shell-mode --right-handle")
+        if mods.get("right_rail", True) or not zen:
+            if not shell_ui_active and not rh_pid:
+                sm_bin = shutil.which("awnix-shell-mode") or "/usr/bin/awnix-shell-mode"
+                _ensure_spawn([sm_bin, "--right-handle"], "/tmp/awnix-shell-right.log")
+                rh_pid = _proc_running("awnix-shell-mode --right-handle")
+        else:
+            if shell_ui_active:
+                shell_ui_bin = shutil.which("awnix-shell-ui") or "/usr/bin/awnix-shell-ui"
+                subprocess.run(
+                    [shell_ui_bin, "--cmd", "right-handle", "hide"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            if _unit_active("awnix-right-handle.service"):
+                subprocess.run(["systemctl", "--user", "stop", "awnix-right-handle.service"], stderr=subprocess.DEVNULL, check=False)
+            if rh_pid:
+                try:
+                    os.kill(rh_pid, signal.SIGTERM)
+                except Exception:
+                    pass
+        st["right_rail"] = bool(mods.get("right_rail", True)) and bool(shell_ui_active or rh_pid)
+
+    # 6. Keep Desk fairies pinned on top + enforce headless awdesk bridge on native awnix
+    if not unified and cfg_dir is None:
+        _ensure_headless_awdesk_bridge()
     if mods.get("fairy_pin", True):
         _enforce_fairy_pins()
         st["fairy_pin"] = True
@@ -554,26 +2863,29 @@ def reconcile_modules(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _merge_theme_patch(cfg: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(cfg.get("theme"), dict):
+        cfg["theme"] = resolve_theme_dict(cfg)
     th = cfg["theme"]
-    preset = patch.get("preset") or patch.get("theme") or patch.get("name")
+    preset = patch.get("preset") or patch.get("theme") or patch.get("name") or patch.get("id")
     if isinstance(preset, str) and preset in PRESETS:
-        th.update(PRESETS[preset])
+        th.update(copy.deepcopy(PRESETS[preset]))
         th["preset"] = preset
-    # Accept both awnix names and CSS/color-picker aliases (primary, secondary, background, surface, borderOpacity)
     aliases = {
         "accent": "accent", "primary": "accent", "accentColor": "accent", "accent_primary": "accent",
-        "accent_alt": "accent_alt", "secondary": "accent_alt", "accentAlt": "accent_alt",
+        "accent_alt": "accent_alt", "secondary": "accent_alt", "accentAlt": "accent_alt", "accent_secondary": "accent_alt",
         "bg_base": "bg_base", "bg": "bg_base", "background": "bg_base",
         "bg_deep": "bg_deep", "bgDeep": "bg_deep",
         "bg_surface": "bg_surface", "surface": "bg_surface",
         "bg_elevated": "bg_elevated", "elevated": "bg_elevated",
         "fg": "fg", "text": "fg", "fg_dim": "fg_dim", "muted": "muted",
-        "good": "good", "warn": "warn", "urgent": "urgent",
+        "good": "good", "warn": "warn", "urgent": "urgent", "border": "border",
     }
     for src_k, dst_k in aliases.items():
         val = patch.get(src_k)
         if isinstance(val, str) and HEX_RE.match(val.strip()):
             th[dst_k] = val.strip().lower()
+    if "is_light" in patch:
+        th["is_light"] = bool(patch["is_light"])
     if "opacity" in patch:
         try:
             th["opacity"] = max(0.5, min(1.0, float(patch["opacity"])))
@@ -588,7 +2900,6 @@ def _merge_theme_patch(cfg: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, 
 
 
 def run_daemon() -> int:
-    # Wait up to 15s for Wayland socket on cold boot
     wdisp = os.environ.get("WAYLAND_DISPLAY") or "wayland-1"
     for _ in range(30):
         if (RT_DIR / wdisp).exists():
@@ -602,7 +2913,8 @@ def run_daemon() -> int:
         "last_theme_sync": 0.0,
     }
     save_config(state["config"])
-    apply_theme(state["config"]["theme"], sync_live_file=True)
+    apply_theme(resolve_theme_dict(state["config"]), sync_live_file=False, brand_info=resolve_brand_info(state["config"]))
+    apply_monitor_reserved_for_cfg(state["config"])
     state["modules"] = reconcile_modules(state["config"])
     state["last_theme_sync"] = time.time()
 
@@ -685,7 +2997,8 @@ def run_daemon() -> int:
                 with lock:
                     body = {
                         "ok": True,
-                        "layout_mode": state["config"].get("layout_mode", "desktop"),
+                        "layout_mode": state["config"].get("layout_mode", "command"),
+                        "top_bar_mode": get_top_bar_mode(state["config"]),
                         "modules": state["modules"],
                         "theme": state["config"]["theme"],
                         "presets": sorted(PRESETS.keys()),
@@ -700,14 +3013,13 @@ def run_daemon() -> int:
                     body = {"theme": state["config"]["theme"], "presets": PRESETS}
                 self._send(200, json.dumps(body).encode())
             elif path == "/darkglass-themes.css":
-                css = DARKGLASS_CSS.read_text(encoding="utf-8") if DARKGLASS_CSS.is_file() else render_darkglass_css(state["config"]["theme"])
+                css = DARKGLASS_CSS.read_text(encoding="utf-8") if DARKGLASS_CSS.is_file() else render_darkglass_css(resolve_theme_dict(state["config"]))
                 self._send(200, css.encode("utf-8"), "text/css; charset=utf-8")
             else:
                 self._send(404, b'{"error":"not found"}')
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
-            # Local Media Hub GPU Lease door for rootless Podman addons (e.g. aitheros-addon-voice-cloner)
             if path in ("/gpu/lease/acquire", "/gpu/lease/heartbeat", "/gpu/lease/release"):
                 if not (self._is_loopback() or self._valid_internal_key()):
                     self._send(403, b'{"error":"invalid internal key"}')
@@ -731,11 +3043,7 @@ def run_daemon() -> int:
                             "ts": time.time(),
                         }
                         self._send(200, json.dumps({
-                            "ok": True,
-                            "granted": True,
-                            "token": tok,
-                            "granted_mb": vram_mb,
-                            "host": os.uname().nodename,
+                            "ok": True, "granted": True, "token": tok, "granted_mb": vram_mb, "host": os.uname().nodename,
                         }).encode())
                     elif path == "/gpu/lease/heartbeat":
                         tok = str(data.get("token") or "")
@@ -766,26 +3074,74 @@ def run_daemon() -> int:
 
             with lock:
                 if path == "/theme":
-                    _merge_theme_patch(state["config"], data)
-                    save_config(state["config"])
-                    apply_theme(state["config"]["theme"], sync_live_file=True)
-                    watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
-                    watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
-                    state["last_theme_sync"] = time.time()
-                    self._send(200, json.dumps({"ok": True, "theme": state["config"]["theme"]}).encode())
+                    is_preview = bool(data.get("preview"))
+                    if is_preview:
+                        tmp_cfg = copy.deepcopy(state["config"])
+                        _merge_theme_patch(tmp_cfg, data)
+                        apply_theme(resolve_theme_dict(tmp_cfg), sync_live_file=False, reload_waybar=True)
+                        self._send(200, json.dumps({"ok": True, "preview": True, "theme": tmp_cfg["theme"]}).encode())
+                    else:
+                        _merge_theme_patch(state["config"], data)
+                        save_config(state["config"])
+                        from_studio = data.get("source") == "awnix-theme-studio"
+                        apply_theme(
+                            resolve_theme_dict(state["config"]),
+                            sync_live_file=(not from_studio),
+                            reload_waybar=(not from_studio),
+                            brand_info=resolve_brand_info(state["config"]),
+                        )
+                        watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
+                        if DARKGLASS_LIVE_JSON.is_file():
+                            watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
+                        state["last_theme_sync"] = time.time()
+                        self._send(200, json.dumps({"ok": True, "theme": state["config"]["theme"]}).encode())
                 elif path == "/config":
-                    if isinstance(data.get("layout_mode"), str) and data["layout_mode"] in ("desktop", "minimal"):
-                        state["config"]["layout_mode"] = data["layout_mode"]
+                    topbar_changed = False
+                    layout_changed = False
+                    ui_shell_changed = False
+                    if isinstance(data.get("ui_shell"), str):
+                        norm_u = data["ui_shell"].strip().lower()
+                        if norm_u in ("aitheros", "uprizeos", "uprize", "classic", "new", "activity"):
+                            new_shell = "uprizeos" if norm_u in ("uprizeos", "uprize", "new", "activity") else "aitheros"
+                            if state["config"].get("ui_shell") != new_shell:
+                                ui_shell_changed = True
+                            state["config"]["ui_shell"] = new_shell
+                    if isinstance(data.get("ui_mode"), str) and data["ui_mode"].strip().lower() in ("power", "activity"):
+                        state["config"]["ui_mode"] = data["ui_mode"].strip().lower()
+                    if "activity_verbs_in_aitheros" in data:
+                        state["config"]["activity_verbs_in_aitheros"] = bool(data["activity_verbs_in_aitheros"])
+                    if isinstance(data.get("layout_mode"), str) and data["layout_mode"].lower() in ("desktop", "minimal", "command", "zen"):
+                        state["config"]["layout_mode"] = data["layout_mode"].lower()
+                        layout_changed = True
+                    if isinstance(data.get("top_bar_mode"), str) and data["top_bar_mode"].lower() in ("single", "dual"):
+                        if state["config"].get("top_bar_mode") != data["top_bar_mode"].lower():
+                            topbar_changed = True
+                        state["config"]["top_bar_mode"] = data["top_bar_mode"].lower()
                     if isinstance(data.get("modules"), dict):
                         for k, v in data["modules"].items():
-                            if k in state["config"]["modules"]:
-                                state["config"]["modules"][k] = bool(v)
+                            state["config"]["modules"][k] = bool(v)
+                            if k == "bottom_dock":
+                                if bool(v) and "layout_mode" not in data:
+                                    state["config"]["bottom_dock_user_enabled"] = True
+                                    state["config"].pop("bottom_dock_user_disabled", None)
+                                elif not bool(v):
+                                    state["config"].pop("bottom_dock_user_enabled", None)
+                                    if "layout_mode" not in data:
+                                        state["config"]["bottom_dock_user_disabled"] = True
                     theme_changed = isinstance(data.get("theme"), dict)
                     if theme_changed:
                         _merge_theme_patch(state["config"], data["theme"])
                     save_config(state["config"])
-                    if theme_changed:
-                        apply_theme(state["config"]["theme"], sync_live_file=True)
+                    if theme_changed or ui_shell_changed:
+                        apply_theme(
+                            resolve_theme_dict(state["config"]),
+                            sync_live_file=True,
+                            brand_info=resolve_brand_info(state["config"]),
+                        )
+                    if topbar_changed:
+                        apply_topbar_mode(state["config"], reload_services=True)
+                    if layout_changed or isinstance(data.get("modules"), dict):
+                        apply_monitor_reserved_for_cfg(state["config"])
                     state["modules"] = reconcile_modules(state["config"])
                     watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
                     if DARKGLASS_LIVE_JSON.is_file():
@@ -793,7 +3149,9 @@ def run_daemon() -> int:
                     self._send(200, json.dumps({"ok": True, "config": state["config"], "modules": state["modules"]}).encode())
                 elif path == "/reload":
                     state["config"] = load_config()
-                    apply_theme(state["config"]["theme"], sync_live_file=True)
+                    apply_theme(resolve_theme_dict(state["config"]), sync_live_file=False, brand_info=resolve_brand_info(state["config"]))
+                    apply_topbar_mode(state["config"], reload_services=True)
+                    apply_monitor_reserved_for_cfg(state["config"])
                     state["modules"] = reconcile_modules(state["config"])
                     self._send(200, json.dumps({"ok": True, "modules": state["modules"]}).encode())
                 else:
@@ -808,7 +3166,6 @@ def run_daemon() -> int:
             tick += 1
             try:
                 with lock:
-                    # Watch external theme sync files (e.g., from Desk Electron IPC color picker)
                     for tp in (DARKGLASS_LIVE_JSON, DESK_THEME_JSON):
                         if tp.is_file():
                             mt = tp.stat().st_mtime
@@ -816,26 +3173,35 @@ def run_daemon() -> int:
                                 watch_mtimes[tp] = mt
                                 try:
                                     patch = json.loads(tp.read_text(encoding="utf-8"))
-                                    if isinstance(patch, dict) and patch.get("source") != "aither-desktop":
+                                    if isinstance(patch, dict) and patch.get("source") not in ("aither-desktop", "awnix-theme-studio"):
                                         _merge_theme_patch(state["config"], patch)
                                         save_config(state["config"])
-                                        apply_theme(state["config"]["theme"], sync_live_file=(tp != DARKGLASS_LIVE_JSON))
+                                        apply_theme(
+                                            resolve_theme_dict(state["config"]),
+                                            sync_live_file=(tp != DARKGLASS_LIVE_JSON),
+                                            brand_info=resolve_brand_info(state["config"]),
+                                        )
                                         watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
                                         if DARKGLASS_LIVE_JSON.is_file():
                                             watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
                                 except Exception:
                                     pass
-                    # Watch desktop.json direct edits
                     if DESKTOP_CFG.is_file():
                         mt = DESKTOP_CFG.stat().st_mtime
                         if mt > watch_mtimes.get(DESKTOP_CFG, 0.0) + 1e-6:
                             watch_mtimes[DESKTOP_CFG] = mt
                             state["config"] = load_config()
-                            apply_theme(state["config"]["theme"], sync_live_file=True)
+                            apply_theme(
+                                resolve_theme_dict(state["config"]),
+                                sync_live_file=False,
+                                brand_info=resolve_brand_info(state["config"]),
+                            )
+                            apply_monitor_reserved_for_cfg(state["config"])
                             state["modules"] = reconcile_modules(state["config"])
                             if DARKGLASS_LIVE_JSON.is_file():
                                 watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
-                    # Reconcile supervised modules every 10s
+                    if tick % 4 == 0 and not is_unified_shell_enabled():
+                        _enforce_fairy_pins()
                     if tick % 20 == 0:
                         state["modules"] = reconcile_modules(state["config"])
             except Exception:
@@ -873,15 +3239,689 @@ def _api(method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Op
         return None
 
 
+def apply_layout_command(
+    target_layout: str,
+    *,
+    cfg_path: Optional[Path] = None,
+    waybar_dir: Optional[Path] = None,
+    theme_dir: Optional[Path] = None,
+    src_dir: Optional[Path] = None,
+    live: bool = True,
+) -> Dict[str, Any]:
+    """Switch between Zen (minimal) and Command (desktop) preserving active theme."""
+    norm = target_layout.strip().lower()
+    if norm in ("zen", "minimal"):
+        target = "zen" if norm == "zen" else "minimal"
+        zen = True
+    else:
+        target = "command" if norm == "command" else "desktop"
+        zen = False
+
+    with _desktop_cfg_lock(cfg_path or DESKTOP_CFG):
+        cfg = load_config(cfg_path)
+        cfg["layout_mode"] = target
+        if zen:
+            cfg["modules"]["left_rail"] = False
+            cfg["modules"]["right_rail"] = False
+            cfg["modules"]["mmo_hotbar"] = False
+            cfg["modules"]["bottom_dock"] = False
+            cfg["modules"]["canvas"] = False
+        else:
+            cfg["modules"]["left_rail"] = True
+            cfg["modules"]["right_rail"] = False
+            cfg["modules"]["mmo_hotbar"] = True
+            cfg["modules"]["bottom_dock"] = False
+            cfg["modules"]["canvas"] = True
+
+        save_config(cfg, cfg_path)
+    top_bar_mode = get_top_bar_mode(cfg)
+    eff_mode = effective_top_bar_mode(cfg)
+    _, wb_changed = _sync_waybar_config_with_change(
+        eff_mode, waybar_dir=waybar_dir, src_dir=src_dir, brand_info=resolve_brand_info(cfg)
+    )
+    wb_css = render_waybar_css(resolve_theme_dict(cfg))
+    tdir = theme_dir or THEME_DIR
+    _atomic_write(tdir / "waybar.css", wb_css)
+    _atomic_write(tdir / "waybar-unified.css", wb_css)
+
+    if live:
+        if shutil.which("systemctl"):
+            wb_action = "restart" if wb_changed else "start"
+            subprocess.run(["systemctl", "--user", wb_action, "awnix-waybar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if zen:
+            # Cleanly turn off Stage Manager FIRST so parked special:stage-* windows return home
+            # and Stage-floated windows (Strata, Terminal, etc.) retile across ALL workspaces.
+            stage_bin = HOME / ".local/bin/awnix-stage"
+            if stage_bin.exists():
+                subprocess.run(
+                    [str(stage_bin), "off"],
+                    env=_hypr_env(), check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4,
+                )
+            if shutil.which("systemctl"):
+                subprocess.run(
+                    [
+                        "systemctl", "--user", "stop",
+                        "awnix-taskbar-top.service",
+                        "awnix-desktop-canvas.service",
+                        "awnix-mmo-hotbar.service",
+                        "awnix-right-handle.service",
+                        "awnix-stage.service",
+                    ],
+                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            try:
+                out_ps = subprocess.check_output(["ps", "-eo", "pid,args"], text=True, stderr=subprocess.DEVNULL)
+                for ln in out_ps.splitlines():
+                    if (
+                        any(k in ln for k in ("awnix-shell-mode --left-rail", "awnix-shell-mode --right-handle", "awnix-shell-mode --bottom-dock", "awnix-mmo-hotbar"))
+                        and "awk" not in ln
+                    ):
+                        try:
+                            os.kill(int(ln.strip().split()[0]), signal.SIGTERM)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            _close_embed_taskbar_windows()
+            # Zen Mode is truly Clean Fullscreen — unified 32px top bar owns windows, launcher, Wi-Fi & clock.
+            apply_monitor_reserved(True, hotbar_reserves_native=False, bottom_dock_active=False)
+            if shutil.which("notify-send"):
+                subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2000", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Zen Mode Active", "Clean fullscreen + unified top bar · Super+Shift+A to return to Command"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            cur_shell = str(cfg.get("ui_shell") or "aitheros").strip().lower()
+            if shutil.which("systemctl"):
+                if top_bar_mode == "single":
+                    subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if cur_shell in ("uprizeos", "uprize", "activity"):
+                    subprocess.run(["systemctl", "--user", "stop", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.run(["systemctl", "--user", "start", "awnix-uprize-desktop.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    subprocess.run(["systemctl", "--user", "stop", "awnix-uprize-desktop.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.run(["systemctl", "--user", "start", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["systemctl", "--user", "start", "awnix-stage.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            lbin = HOME / ".local/bin"
+            _close_embed_taskbar_windows()
+            want_act = (cur_shell in ("uprizeos", "uprize", "activity")) or bool(cfg.get("activity_verbs_in_aitheros", False))
+            _sync_activity_hotbar_state(want_act, home=HOME, lbin=lbin)
+            has_hotbar = (lbin / "awnix-mmo-hotbar").exists()
+            apply_monitor_reserved(False, hotbar_reserves_native=has_hotbar, bottom_dock_active=False)
+            if has_hotbar:
+                _ensure_spawn([str(lbin / "awnix-mmo-hotbar")], "/tmp/awnix-mmo-hotbar.log")
+            if (lbin / "awnix-shell-mode").exists() and not _proc_running("awnix-shell-mode --left-rail"):
+                _ensure_spawn([str(lbin / "awnix-shell-mode"), "--left-rail"], "/tmp/awnix-shell-left.log")
+            if shutil.which("notify-send"):
+                subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "1800", "-h", "string:x-canonical-private-synchronous:layout-theme", "◫ Command Cockpit", "Left sidebar + MMO hotbar restored"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        res = _api("POST", "/config", {"layout_mode": target, "modules": cfg["modules"]})
+        if res is None:
+            apply_theme(resolve_theme_dict(cfg), sync_live_file=False)
+        _sync_awdive_theme()
+        subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["pkill", "-RTMIN+12", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    return {"ok": True, "layout": target, "layout_mode": target, "zen": zen, "top_bar_mode": top_bar_mode, "effective_top_bar_mode": eff_mode, "theme": cfg.get("theme")}
+
+
+_CUSTOMER_INTERNAL_GAME_IDS = frozenset({
+    "darkmatters",
+    "ctrl-darkmatters",
+    "saga-studio",
+    "ctrl-saga",
+    "world-studio-web",
+    "saga",
+})
+
+
+def _is_customer_hidden_game_entry(entry: Dict[str, Any]) -> bool:
+    rid = str(entry.get("id") or "").strip().lower()
+    target = str(entry.get("target") or "").strip().lower()
+    label = str(entry.get("label") or entry.get("title") or "").strip().lower()
+    cmd = str(entry.get("cmd") or "").strip().lower()
+    if rid in _CUSTOMER_INTERNAL_GAME_IDS or target in _CUSTOMER_INTERNAL_GAME_IDS:
+        return True
+    if "darkmatter" in label or "dark matters" in label or "darkmatters" in cmd or "dark-matters" in cmd:
+        return True
+    if "saga.aitherium.com" in cmd or label == "saga" or label.startswith("saga +"):
+        return True
+    return False
+
+
+def apply_customer_tenant_hygiene(binfo: Dict[str, Any], *, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Strip internal Aitherium game/RPG launchers (Dark Matters, Saga, World Studio) for customer tenants."""
+    result = {"removed_desktops": [], "hotbar_updated": False, "rolodex_updated": False}
+    if not (isinstance(binfo, dict) and binfo.get("is_branded")):
+        return result
+    h = home or Path.home()
+    apps_dir = h / ".local/share/applications"
+    for fname in ("dark-matters.desktop", "saga-studio.desktop"):
+        p = apps_dir / fname
+        if p.exists():
+            try:
+                p.unlink()
+                result["removed_desktops"].append(fname)
+            except OSError:
+                pass
+
+    brand_name = str(binfo.get("brand") or "Workspace").strip() or "Workspace"
+    accent = str(binfo.get("accent") or "#F4B740").strip() or "#F4B740"
+    portal_url = str(binfo.get("portal_url") or "").strip()
+
+    hb_path = h / ".config/awnix/mmo-hotbar-v2.json"
+    if hb_path.is_file():
+        try:
+            hb = json.loads(hb_path.read_text(encoding="utf-8", errors="replace"))
+            changed = False
+            if isinstance(hb, dict):
+                for _k, items in list(hb.items()):
+                    if isinstance(items, list):
+                        for it in items:
+                            if isinstance(it, dict) and _is_customer_hidden_game_entry(it):
+                                lbl = str(it.get("label") or "").lower()
+                                cmd = str(it.get("cmd") or "").lower()
+                                if ("saga" in lbl or "saga.aitherium.com" in cmd) and portal_url:
+                                    it["label"] = brand_name
+                                    it["cmd"] = f"~/.local/bin/awnix-open-app {portal_url}"
+                                    it["color"] = accent
+                                    it["match"] = portal_url.replace("https://", "").replace("http://", "").split("/")[0]
+                                else:
+                                    it["label"] = f"{brand_name} Desk"
+                                    it["cmd"] = "~/.local/bin/awdesk"
+                                    it["color"] = accent
+                                    it["match"] = "Desk"
+                                changed = True
+            if changed:
+                hb_path.write_text(json.dumps(hb, indent=2) + "\n", encoding="utf-8")
+                result["hotbar_updated"] = True
+        except Exception:
+            pass
+
+    rol_path = h / ".config/awnix/rolodex.json"
+    if rol_path.is_file():
+        try:
+            raw = json.loads(rol_path.read_text(encoding="utf-8", errors="replace"))
+            items = raw.get("items") if isinstance(raw, dict) else (raw if isinstance(raw, list) else None)
+            if isinstance(items, list):
+                filtered = [it for it in items if not (isinstance(it, dict) and _is_customer_hidden_game_entry(it))]
+                ver = int(raw.get("version") or 1) if isinstance(raw, dict) else 1
+                if len(filtered) != len(items) or ver < 8:
+                    for idx, it in enumerate(filtered):
+                        if isinstance(it, dict):
+                            it["order"] = idx
+                    rol_path.write_text(
+                        json.dumps({"version": max(ver, 8), "items": filtered}, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                    result["rolodex_updated"] = True
+        except Exception:
+            pass
+    return result
+
+
+def _resolve_native_bin(name: str, lbin: Path, script_dir: Optional[Path] = None) -> Path:
+    """Prefer ~/.local/bin/<name> when installed, falling back to sibling desktop/linux/<name>."""
+    cand = lbin / name
+    if cand.exists():
+        return cand
+    sdir = script_dir or SCRIPT_DIR
+    sib = sdir / name
+    if sib.exists():
+        return sib
+    return cand
+
+
+def build_native_shell_stack_commands(
+    lbin: Path,
+    *,
+    profile: str = "aitheros",
+    script_dir: Optional[Path] = None,
+) -> List[Tuple[str, List[str], str]]:
+    """Shared AitherOS native shell helper stack parameterized by skin/profile (aitheros|uprizeos|gargbot).
+
+    Never auto-spawns the 2D Cairo sticky-note whiteboard (`awnix-desktop-canvas`) over the real desktop.
+    """
+    prof = str(profile or "aitheros").strip().lower()
+    if prof not in ("aitheros", "uprizeos", "gargbot"):
+        prof = "aitheros"
+    hotbar_bin = _resolve_native_bin("awnix-mmo-hotbar", lbin, script_dir)
+    radial_bin = _resolve_native_bin("awnix-radial", lbin, script_dir)
+    a2ui_bin = _resolve_native_bin("awnix-a2ui-host", lbin, script_dir)
+    return [
+        ("awnix-mmo-hotbar", [str(hotbar_bin), "--adaptive"], "/tmp/awnix-mmo-hotbar.log"),
+        ("awnix-radial", [str(radial_bin), "--rings"], "/tmp/awnix-radial.log"),
+        ("awnix-a2ui-host", [str(a2ui_bin)], "/tmp/awnix-a2ui-host.log"),
+    ]
+
+
+def build_uprize_native_stack_commands(
+    lbin: Path,
+    *,
+    script_dir: Optional[Path] = None,
+) -> List[Tuple[str, List[str], str]]:
+    """Build the native local shell stack commands for the UprizeOS skin preset (shared AitherOS core)."""
+    return build_native_shell_stack_commands(lbin, profile="uprizeos", script_dir=script_dir)
+
+
+def launch_uprize_native_stack(
+    lbin: Path,
+    *,
+    script_dir: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+    spawner: Optional[Any] = None,
+) -> List[str]:
+    """Launch the real native local UprizeOS desktop shell stack instead of a remote browser tab."""
+    launched: List[str] = []
+    spawn_env = env if env is not None else _hypr_env()
+    for name, argv, log_p in build_uprize_native_stack_commands(lbin, script_dir=script_dir):
+        exe = Path(argv[0])
+        if not exe.exists() and spawner is None:
+            continue
+        if spawner is not None:
+            spawner(argv, log_p, spawn_env)
+            launched.append(name)
+            continue
+        # Ensure canvas & hotbar switch cleanly into UprizeOS native modes without duplicate instances
+        if name == "awnix-desktop-canvas":
+            old_pid = _proc_running(name)
+            if old_pid:
+                try:
+                    os.kill(old_pid, signal.SIGTERM)
+                    time.sleep(0.10)
+                except OSError:
+                    pass
+        elif name == "awnix-mmo-hotbar" and _proc_running("awnix-mmo-hotbar"):
+            # Flip the already-running hotbar cleanly into adaptive F1-F10 deck via IPC without killing/racing it
+            subprocess.run(
+                [str(exe), "--adaptive"],
+                env=spawn_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            launched.append(name)
+            continue
+        elif name == "awnix-radial" and _proc_running("awnix-radial --daemon"):
+            # Switch the running radial daemon silently into 3-ring concentric UprizeOS mode (never pop open uninvited)
+            subprocess.run(
+                [str(exe), "--set-mode", "rings"],
+                env=spawn_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            launched.append(name)
+            continue
+        elif name == "awnix-a2ui-host":
+            # Avoid double-spawning if systemd user service or running process already owns :9454
+            svc_up = shutil.which("systemctl") and subprocess.run(
+                ["systemctl", "--user", "is-active", "--quiet", "awnix-a2ui-host.service"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            ).returncode == 0
+            if svc_up or _proc_running("awnix-a2ui-host"):
+                launched.append(name)
+                continue
+        try:
+            with open(log_p, "ab") as lf:
+                subprocess.Popen(
+                    argv,
+                    env=spawn_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=lf,
+                    stderr=lf,
+                    start_new_session=True,
+                )
+            launched.append(name)
+        except Exception:
+            pass
+    return launched
+
+
+def _restart_live_theme_surfaces(lbin: Path, *, ui_shell: str = "aitheros") -> List[str]:
+    """Restart all persistent GTK4/Waybar/FX shell daemons so a full-OS theme switch takes effect immediately."""
+    restarted: List[str] = []
+    if shutil.which("systemctl"):
+        shell_ui_present = Path("/usr/bin/awnix-shell-ui").is_file()
+        units = (
+            "awnix-waybar-top.service",
+            "awnix-shell-ui.service",
+            "awnix-control-center.service",
+            "awnix-palette.service",
+            "awnix-radial.service",
+            "awnix-right-handle.service",
+            "awnix-stage.service",
+            "awnix-desktop-canvas.service",
+            "awnix-window-fx.service",
+        )
+        for unit in units:
+            if shell_ui_present and unit in ("awnix-radial.service", "awnix-right-handle.service", "awnix-window-fx.service"):
+                continue
+            if ui_shell == "uprizeos" and unit == "awnix-desktop-canvas.service":
+                subprocess.run(
+                    ["systemctl", "--user", "stop", unit],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+                continue
+            chk = subprocess.run(
+                ["systemctl", "--user", "is-active", "--quiet", unit],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            always_restart = ("awnix-waybar-top.service", "awnix-shell-ui.service") if shell_ui_present else ("awnix-waybar-top.service", "awnix-radial.service")
+            if chk.returncode == 0 or unit in always_restart:
+                subprocess.run(
+                    ["systemctl", "--user", "restart", unit],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+                restarted.append(unit)
+    # Respawn detached GTK4 bars/rails that cache CSS at startup
+    hotbar_argv = (
+        [str(lbin / "awnix-mmo-hotbar"), "--adaptive"]
+        if ui_shell == "uprizeos"
+        else [str(lbin / "awnix-mmo-hotbar")]
+    )
+    for pat, argv, log_p in (
+        ("awnix-mmo-hotbar", hotbar_argv, "/tmp/awnix-mmo-hotbar.log"),
+        ("awnix-shell-mode --left-rail", [str(lbin / "awnix-shell-mode"), "--left-rail"], "/tmp/awnix-shell-left.log"),
+        ("awnix-shell-mode --right-handle", [str(lbin / "awnix-shell-mode"), "--right-handle"], "/tmp/awnix-shell-right-handle.log"),
+    ):
+        if pat == "awnix-shell-mode --right-handle" and (
+            "awnix-right-handle.service" in restarted
+            or "awnix-shell-ui.service" in restarted
+            or shell_ui_present
+        ):
+            continue
+        pid = _proc_running(pat)
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                time.sleep(0.12)
+            except OSError:
+                pass
+            if Path(argv[0]).is_file():
+                _ensure_spawn(argv, log_p)
+                restarted.append(pat)
+    return restarted
+
+
+def _sync_awdive_theme() -> None:
+    """Push instant 0ms OS theme/shell/Zen sync to pre-warmed awdive daemon (:9452) across all 3 UIs."""
+    try:
+        req = urllib.request.Request(
+            "http://127.0.0.1:9452/sync-theme",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=0.35):
+            pass
+    except Exception:
+        pass
+
+
+def _sync_activity_hotbar_state(active: bool, *, home: Path, lbin: Path) -> None:
+    """Sync $XDG_RUNTIME_DIR/awnix-activity.state.json and notify live hotbar cleanly."""
+    act_state_p = RT_DIR / "awnix-activity.state.json"
+    if not active:
+        try:
+            _atomic_write(act_state_p, json.dumps({"active": False}) + "\n")
+            act_state_p.unlink(missing_ok=True)
+        except Exception:
+            pass
+        hb_sock = RT_DIR / "awnix-mmo-hotbar.sock"
+        if hb_sock.exists():
+            try:
+                import socket as _sock
+                with _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM) as s:
+                    s.settimeout(0.35)
+                    s.connect(str(hb_sock))
+                    s.sendall(b'{"action":"activity_exit"}\n')
+            except OSError:
+                pass
+        return
+    try:
+        import importlib.util as _ilu
+        arm_p = lbin / "awnix_activity_rings.py"
+        if not arm_p.is_file():
+            arm_p = SCRIPT_DIR / "awnix_activity_rings.py"
+        if arm_p.is_file():
+            _sp = _ilu.spec_from_file_location("_awnix_activity_rings_sync", str(arm_p))
+            if _sp and _sp.loader:
+                _arm = _ilu.module_from_spec(_sp)
+                sys.modules["_awnix_activity_rings_sync"] = _arm
+                _sp.loader.exec_module(_arm)
+                _nav = _arm.ActivityRingNavigator(home=home)
+                _nav.focus_verb("watch")
+                exported = _nav.export_state(active=True)
+                _arm.write_activity_state(exported)
+                if hasattr(_arm, "notify_hotbar_activity"):
+                    _arm.notify_hotbar_activity(exported)
+    except Exception:
+        pass
+
+
+def apply_activity_verbs_option(
+    enabled: bool,
+    *,
+    cfg_path: Optional[Path] = None,
+    home: Optional[Path] = None,
+    live: bool = True,
+) -> Dict[str, Any]:
+    """Toggle opt-in UprizeOS Activity Verbs on the Classic AitherOS bottom hotbar (OFF by default)."""
+    h = home or HOME
+    with _desktop_cfg_lock(cfg_path or DESKTOP_CFG):
+        cfg = load_config(cfg_path)
+        cfg["activity_verbs_in_aitheros"] = bool(enabled)
+        save_config(cfg, cfg_path)
+    cur_shell = str(cfg.get("ui_shell") or "aitheros").strip().lower()
+    is_uprize = cur_shell in ("uprizeos", "uprize", "activity")
+    if live:
+        _api("POST", "/config", {"activity_verbs_in_aitheros": bool(enabled)})
+        lbin = h / ".local" / "bin"
+        _sync_activity_hotbar_state(bool(enabled) or is_uprize, home=h, lbin=lbin)
+        if shutil.which("notify-send"):
+            subprocess.Popen(
+                [
+                    "notify-send", "-a", "AitherLayout", "-t", "2000",
+                    "-h", "string:x-canonical-private-synchronous:layout-theme",
+                    "✦ Hotbar Activity Verbs",
+                    "Enabled on AitherOS hotbar" if enabled else "Disabled — Classic AitherOS hotbar restored",
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+    return {
+        "ok": True,
+        "ui_shell": cur_shell,
+        "activity_verbs_in_aitheros": bool(enabled),
+    }
+
+
+def apply_ui_shell(
+    shell: str,
+    *,
+    open_surface: bool = True,
+    cfg_path: Optional[Path] = None,
+    waybar_dir: Optional[Path] = None,
+    theme_dir: Optional[Path] = None,
+    src_dir: Optional[Path] = None,
+    home: Optional[Path] = None,
+    live: bool = True,
+) -> Dict[str, Any]:
+    """Switch the ENTIRE OS desktop theme & UI shell between Classic AitherOS ('aitheros') and UprizeOS ('uprizeos')."""
+    h = home or HOME
+    norm = (shell or "").strip().lower()
+    if norm in ("uprize", "uprizeos", "new", "activity"):
+        target = "uprizeos"
+        ui_mode = "activity"
+        preset = "uprizeos"
+        layout = "command"
+    else:
+        target = "aitheros"
+        ui_mode = "power"
+        preset = "aitherium-obsidian"
+        layout = "command"
+
+    with _desktop_cfg_lock(cfg_path or DESKTOP_CFG):
+        cfg = load_config(cfg_path)
+        cfg["ui_shell"] = target
+        cfg["ui_mode"] = ui_mode
+        cfg["layout_mode"] = layout
+        if preset in PRESETS:
+            cfg["theme"] = {"preset": preset, **copy.deepcopy(PRESETS[preset])}
+        save_config(cfg, cfg_path)
+
+    binfo = resolve_brand_info(cfg, home=h)
+    theme_dict = resolve_theme_dict(cfg)
+    apply_theme(
+        theme_dict,
+        sync_live_file=True,
+        reload_waybar=live,
+        theme_dir=theme_dir,
+        brand_info=binfo,
+        home=h,
+        force_reload=live,
+    )
+    eff_mode = effective_top_bar_mode(cfg)
+    _sync_waybar_config_with_change(
+        eff_mode, waybar_dir=waybar_dir, src_dir=src_dir, brand_info=binfo
+    )
+
+    restarted_services: List[str] = []
+    native_stack: List[str] = []
+    lbin = h / ".local" / "bin"
+    native_stack_plan = [
+        argv for _name, argv, _log in build_uprize_native_stack_commands(lbin, script_dir=src_dir)
+    ] if (open_surface and target == "uprizeos") else []
+    if live:
+        _api("POST", "/config", {"ui_shell": target, "ui_mode": ui_mode, "layout_mode": layout})
+        if preset in PRESETS:
+            _api("POST", "/theme", {"preset": preset, **copy.deepcopy(PRESETS[preset])})
+        apply_layout_command(
+            layout,
+            cfg_path=cfg_path,
+            waybar_dir=waybar_dir,
+            theme_dir=theme_dir,
+            src_dir=src_dir,
+            live=True,
+        )
+        # Re-apply theme CSS after layout sync so waybar/gtk/wallpaper/hyprland are guaranteed 100% locked to target shell
+        apply_theme(
+            theme_dict,
+            sync_live_file=True,
+            reload_waybar=True,
+            theme_dir=theme_dir,
+            brand_info=binfo,
+            home=h,
+            force_reload=True,
+        )
+        # Sync Activity Mode hotbar state cleanly with the target OS shell BEFORE restarting hotbar:
+        #   - Classic AitherOS: clear awnix-activity.state.json unless user explicitly opted in (activity_verbs_in_aitheros=True)
+        #   - UprizeOS: initialize clean populated Activity deck (Watch / RING 1/3)
+        want_activity_bar = (target == "uprizeos") or bool(cfg.get("activity_verbs_in_aitheros", False))
+        _sync_activity_hotbar_state(want_activity_bar, home=h, lbin=lbin)
+        _sync_awdive_theme()
+        restarted_services = _restart_live_theme_surfaces(lbin, ui_shell=target)
+        if target == "aitheros":
+            if shutil.which("systemctl"):
+                subprocess.run(
+                    ["systemctl", "--user", "stop", "awnix-uprize-desktop.service"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+            if (lbin / "awnix-radial").exists():
+                subprocess.run(
+                    [str(lbin / "awnix-radial"), "--set-mode", "power"],
+                    env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+            if shutil.which("hyprctl"):
+                for cls_re in (r"class:^chrome-uprize\.aitherium\.com", r"title:^UprizeOS"):
+                    subprocess.run(
+                        ["hyprctl", "dispatch", "closewindow", cls_re],
+                        env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                    )
+        elif open_surface and target == "uprizeos":
+            # Stop the 2D Cairo whiteboard so the real UprizeOS Spatial Desktop (local 127.0.0.1 bundle, GitHub Pages, or native GTK4) OWNS LayerShell.BOTTOM
+            if shutil.which("systemctl"):
+                subprocess.run(
+                    ["systemctl", "--user", "stop", "awnix-desktop-canvas.service"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+            for cpat in ("awnix-desktop-canvas --mode uprizeos", "awnix-desktop-canvas"):
+                stale_canvas = _proc_running(cpat)
+                if stale_canvas:
+                    try:
+                        os.kill(stale_canvas, signal.SIGTERM)
+                    except OSError:
+                        pass
+            # Close any stale tiled Chromium UprizeOS window so it never splits 50/50 next to normal apps
+            if shutil.which("hyprctl"):
+                for cls_re in (r"class:^chrome-uprize\.aitherium\.com",):
+                    subprocess.run(
+                        ["hyprctl", "dispatch", "closewindow", cls_re],
+                        env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                    )
+            # Ensure native adaptive hotbar / rings radial / a2ui (:9454) helper stack are ready
+            if shutil.which("systemctl"):
+                subprocess.run(
+                    ["systemctl", "--user", "daemon-reload"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+                subprocess.run(
+                    ["systemctl", "--user", "restart", "awnix-a2ui-host.service"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+            native_stack = launch_uprize_native_stack(lbin, script_dir=src_dir)
+            # Launch the real LayerShell.BOTTOM UprizeOS Spatial Desktop behind ALL windows (WebKit 6.0 or built-in native GTK4 fallback; never a plain browser window)
+            uprize_bg_bin = lbin / "awnix-uprize-desktop"
+            if uprize_bg_bin.exists():
+                if shutil.which("systemctl"):
+                    subprocess.run(
+                        ["systemctl", "--user", "restart", "awnix-uprize-desktop.service"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                    )
+                else:
+                    subprocess.Popen(
+                        [str(uprize_bg_bin)],
+                        env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                    )
+        if shutil.which("notify-send"):
+            title = "▲ UprizeOS Desktop Theme Active" if target == "uprizeos" else "◈ AitherOS Classic Theme Restored"
+            body = (
+                "Full OS switched: emerald Obsidian Dark Glass, wallpaper, Waybar, GTK, terminal, hotbar, Activity radial & UprizeOS Spatial Desktop"
+                if target == "uprizeos"
+                else "Full OS restored: Aitherium cyan Obsidian Dark Glass, wallpaper, Waybar, GTK, hotbar & Power radial"
+            )
+            subprocess.Popen(
+                ["notify-send", "-a", "AitherLayout", "-t", "2600", "-h", "string:x-canonical-private-synchronous:layout-theme", title, body],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+    return {
+        "ok": True,
+        "ui_shell": target,
+        "ui_mode": ui_mode,
+        "theme_preset": preset,
+        "brand": binfo.get("brand") or "AitherOS",
+        "accent": theme_dict.get("accent"),
+        "layout_mode": layout,
+        "restarted_services": restarted_services,
+        "native_stack": native_stack,
+        "native_stack_plan": native_stack_plan,
+    }
+
+
 def main(argv: List[str]) -> int:
     ap = argparse.ArgumentParser(prog="aither-desktop", description="Consolidated AitherDesktop Supervisor & DarkGlass Theme Sync")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("daemon")
     sub.add_parser("status")
     sub.add_parser("reload")
+    sub.add_parser("apply-brand")
     p_lo = sub.add_parser("set-layout")
-    p_lo.add_argument("layout", choices=["desktop", "minimal"])
+    p_lo.add_argument("layout", choices=["command", "desktop", "zen", "minimal"])
     sub.add_parser("toggle-layout")
+    p_ui = sub.add_parser("set-ui")
+    p_ui.add_argument("shell", choices=["aitheros", "uprizeos", "uprize", "classic", "new", "activity"])
+    p_ui.add_argument("--open", action="store_true", help="Open the UprizeOS Spatial Desktop UI (default when switching to uprizeos)")
+    p_ui.add_argument("--no-open", action="store_true", help="Switch the OS theme/shell without opening the UprizeOS Spatial Desktop window")
+    p_tui = sub.add_parser("toggle-ui")
+    p_tui.add_argument("--no-open", action="store_true", help="Toggle without opening the UprizeOS Spatial Desktop window")
+    p_av = sub.add_parser("set-activity-verbs")
+    p_av.add_argument("state", choices=["on", "off", "toggle", "status"])
+    p_tb = sub.add_parser("set-topbar")
+    p_tb.add_argument("mode", choices=["single", "dual"])
+    sub.add_parser("toggle-topbar")
     sub.add_parser("cycle-theme")
     p_th = sub.add_parser("set-theme")
     p_th.add_argument("--preset", choices=sorted(PRESETS.keys()))
@@ -894,6 +3934,10 @@ def main(argv: List[str]) -> int:
     p_en.add_argument("module")
     p_di = sub.add_parser("disable")
     p_di.add_argument("module")
+    p_us = sub.add_parser("unified-shell")
+    p_us.add_argument("action", choices=["on", "off", "status"])
+    p_ws = sub.add_parser("set-workspace")
+    p_ws.add_argument("target")
     args = ap.parse_args(argv)
 
     if args.cmd == "daemon":
@@ -901,68 +3945,71 @@ def main(argv: List[str]) -> int:
     if args.cmd == "status":
         res = _api("GET", "/status")
         if res is None:
-            print(json.dumps({"ok": False, "error": "aither-desktop daemon not running"}))
+            cfg = load_config()
+            print(json.dumps({"ok": False, "offline": True, "layout_mode": cfg.get("layout_mode", "command"), "top_bar_mode": get_top_bar_mode(cfg)}))
             return 1
         print(json.dumps(res, indent=2))
         return 0
     if args.cmd in ("set-layout", "toggle-layout"):
         cfg = load_config()
-        cur = str(cfg.get("layout_mode") or (
-            "minimal" if not cfg["modules"].get("left_rail", True) and not cfg["modules"].get("mmo_hotbar", True) else "desktop"
-        ))
-        target = args.layout if args.cmd == "set-layout" else ("minimal" if cur == "desktop" else "desktop")
-        cfg["layout_mode"] = target
-        if target == "minimal":
-            cfg["modules"]["left_rail"] = False
-            cfg["modules"]["right_rail"] = False
-            cfg["modules"]["mmo_hotbar"] = False
-            cfg["modules"]["bottom_dock"] = False
-            cfg["modules"]["canvas"] = False
-            _merge_theme_patch(cfg, PRESETS["obsidian-cyan"])
-        else:
-            cfg["modules"]["left_rail"] = True
-            cfg["modules"]["right_rail"] = False
-            cfg["modules"]["mmo_hotbar"] = True
-            cfg["modules"]["bottom_dock"] = True
-            cfg["modules"]["canvas"] = True
-            _merge_theme_patch(cfg, PRESETS["aither-dark"])
+        target = args.layout if args.cmd == "set-layout" else ("command" if is_zen_mode(cfg) else "zen")
+        out = apply_layout_command(target, live=True)
+        print(json.dumps(out, indent=2))
+        return 0
+    if args.cmd in ("set-ui", "toggle-ui"):
+        cfg = load_config()
+        cur_ui = str(cfg.get("ui_shell") or "aitheros").strip().lower()
+        target_ui = args.shell if args.cmd == "set-ui" else ("aitheros" if cur_ui == "uprizeos" else "uprizeos")
+        open_surf = not bool(getattr(args, "no_open", False))
+        out = apply_ui_shell(target_ui, open_surface=open_surf, live=True)
+        print(json.dumps(out, indent=2))
+        return 0
+    if args.cmd == "set-activity-verbs":
+        cfg = load_config()
+        cur_av = bool(cfg.get("activity_verbs_in_aitheros", False))
+        if args.state == "status":
+            print(json.dumps({"ok": True, "activity_verbs_in_aitheros": cur_av, "ui_shell": cfg.get("ui_shell", "aitheros")}, indent=2))
+            return 0
+        nxt_av = (not cur_av) if args.state == "toggle" else (args.state == "on")
+        out = apply_activity_verbs_option(nxt_av, live=True)
+        print(json.dumps(out, indent=2))
+        return 0
+    if args.cmd in ("set-topbar", "toggle-topbar"):
+        cfg = load_config()
+        cur_tb = get_top_bar_mode(cfg)
+        target_tb = args.mode if args.cmd == "set-topbar" else ("dual" if cur_tb == "single" else "single")
+        cfg["top_bar_mode"] = target_tb
         save_config(cfg)
-        # Keep top system status bar (Row 1) alive in both Desktop and Minimal modes
-        subprocess.run(["systemctl", "--user", "start", "awnix-waybar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        # Apply live top taskbar & daemon module state (single IPC call — avoids double SIGUSR2 crashing Waybar)
-        if target == "minimal":
-            subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            out_ps = subprocess.check_output(["ps", "-eo", "pid,args"], text=True, stderr=subprocess.DEVNULL)
-            for ln in out_ps.splitlines():
-                if any(k in ln for k in ("awnix-shell-mode", "awnix-mmo-hotbar")) and "awk" not in ln:
-                    try:
-                        os.kill(int(ln.strip().split()[0]), signal.SIGTERM)
-                    except Exception:
-                        pass
-            subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2200", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Minimal AitherOS Online", "Click '✦ Exit Minimal' in the top bar to return to Full Desktop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.Popen(["systemd-run", "--user", "--no-block", str(HOME / ".local/bin/awnix-mmo-hotbar")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "1800", "-h", "string:x-canonical-private-synchronous:layout-theme", "◫ AitherOS Desktop Mode", "Full sidebar + top window strip + 6-level MMO hotbar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        res = _api("POST", "/config", {"layout_mode": target, "modules": cfg["modules"], "theme": cfg["theme"]})
-        if res is None:
-            apply_theme(cfg["theme"], sync_live_file=True)
-        subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        print(json.dumps({"ok": True, "layout": target, "theme": cfg["theme"]["preset"]}, indent=2))
+        apply_topbar_mode(cfg, reload_services=True)
+        _api("POST", "/config", {"top_bar_mode": target_tb})
+        print(json.dumps({"ok": True, "top_bar_mode": target_tb}, indent=2))
         return 0
     if args.cmd == "cycle-theme":
         names = sorted(PRESETS.keys())
         cfg = load_config()
-        cur = str((cfg.get("theme") or {}).get("preset") or "aither-dark")
+        cur = str(resolve_theme_dict(cfg).get("preset") or "aitherium-obsidian")
         nxt = names[(names.index(cur) + 1) % len(names)] if cur in names else names[0]
-        res = _api("POST", "/theme", PRESETS[nxt]) or {"ok": True, "theme": PRESETS[nxt]}
-        subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "1600", "-h", "string:x-canonical-private-synchronous:layout-theme", f"🎨 Theme: {nxt}", "Live synced across AitherOS Desktop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        res = _api("POST", "/theme", {"preset": nxt, **PRESETS[nxt]})
+        if res is None:
+            _merge_theme_patch(cfg, {"preset": nxt, **PRESETS[nxt]})
+            save_config(cfg)
+            apply_theme(resolve_theme_dict(cfg), sync_live_file=True)
+            res = {"ok": True, "theme": cfg["theme"]}
         print(json.dumps({"ok": True, "preset": nxt, "res": res}, indent=2))
         return 0
-    if args.cmd == "reload":
+    if args.cmd in ("reload", "apply-brand"):
+        cfg = load_config()
+        binfo = resolve_brand_info(cfg)
+        apply_theme(resolve_theme_dict(cfg), sync_live_file=(args.cmd == "apply-brand"), brand_info=binfo)
+        if args.cmd == "apply-brand" and binfo.get("is_branded"):
+            apply_customer_tenant_hygiene(binfo)
+        apply_topbar_mode(cfg, reload_services=True)
+        apply_monitor_reserved_for_cfg(cfg)
         res = _api("POST", "/reload", {})
-        print(json.dumps(res or {"ok": False}, indent=2))
-        return 0 if res else 1
+        if res is None:
+            res = {"ok": True, "offline_reloaded": True, "top_bar_mode": get_top_bar_mode(cfg), "brand": binfo.get("brand")}
+        print(json.dumps(res, indent=2))
+        return 0
     if args.cmd == "set-theme":
         patch: Dict[str, Any] = {}
         if args.preset:
@@ -982,9 +4029,37 @@ def main(argv: List[str]) -> int:
             cfg = load_config()
             _merge_theme_patch(cfg, patch)
             save_config(cfg)
-            apply_theme(cfg["theme"], sync_live_file=True)
+            apply_theme(resolve_theme_dict(cfg), sync_live_file=True)
             res = {"ok": True, "offline_applied": True, "theme": cfg["theme"]}
         print(json.dumps(res, indent=2))
+        return 0
+    if args.cmd == "unified-shell":
+        if args.action == "status":
+            out = {
+                "ok": True,
+                "unified_shell": is_unified_shell_enabled(),
+                "flag_path": str(UNIFIED_SHELL_FLAG),
+                "flag_exists": UNIFIED_SHELL_FLAG.is_file(),
+                "hypr_conf_path": str(UNIFIED_HYPR_CONF),
+                "hypr_conf_exists": UNIFIED_HYPR_CONF.is_file(),
+            }
+            print(json.dumps(out, indent=2))
+            return 0
+        out = set_unified_shell_mode(args.action == "on", live=True)
+        _api("POST", "/reload", {})
+        print(json.dumps(out, indent=2))
+        return 0
+    if args.cmd == "set-workspace":
+        ws_rec = save_workspace_record(args.target)
+        cfg = load_config()
+        binfo = resolve_brand_info(cfg)
+        apply_theme(resolve_theme_dict(cfg), sync_live_file=True, brand_info=binfo)
+        if binfo.get("is_branded"):
+            apply_customer_tenant_hygiene(binfo)
+        apply_topbar_mode(cfg, reload_services=True)
+        _api("POST", "/reload", {})
+        subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(json.dumps({"ok": True, "workspace": ws_rec}, indent=2))
         return 0
     if args.cmd in ("enable", "disable"):
         val = args.cmd == "enable"

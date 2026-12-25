@@ -1,13 +1,17 @@
 [Unit]
 Description=AitherOS OS Context Sensor, Event Bus & Attention Governor (:9447)
+ConditionUser=!root
+ConditionPathExists=!%t/aither/user.sock
 After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/awnix-contextd
+ExecStart=/usr/bin/awnix-contextd
 Restart=always
 RestartSec=2
 Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=yes
+PrivateTmp=yes
 
 [Install]
 WantedBy=default.target

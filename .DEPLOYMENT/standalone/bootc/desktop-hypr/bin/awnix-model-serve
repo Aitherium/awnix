@@ -1,35 +1,91 @@
 #!/bin/sh
-# awnix-model-serve -- serve the local model on 127.0.0.1 only.
+# awnix-model-serve -- unified local model cartridge dispatcher (127.0.0.1 only).
 #
-# Prefers Aither Zeal (awzeal-serve + libawzeal_cuda.so) when an NVIDIA GPU is active
-# and awzeal is installed (unless AWNIX_MODEL_ENGINE=llama-server), falling back cleanly
-# to PrismML llama-server (CUDA -> Vulkan) for non-NVIDIA / iGPU hardware.
-# Automatically forwards --mmproj when a multimodal projector GGUF is present.
+# Reads ${XDG_STATE_HOME:-$HOME/.local/state}/awnix/active-model.json when present
+# (falling back cleanly to legacy ~/.local/share/awnix/models/current.gguf) and
+# dispatches the declared runtime:
+#   - awzeal-qwen4-v2 : native awzeal-d or awzeal_qwen4_v2_serve.py (+ PLE / MTP / mmproj)
+#   - awzeal-bonsai   : awzeal-serve / awzeal_serve.py + libawzeal_bonsai.so (+ CUDA)
+#   - llama-server    : PrismML / mainline llama-server (CUDA -> Vulkan -> CPU)
 #
-# Exit: 2 when there is nothing to serve or the image carries no server.
+# Exit: 2 when there is nothing to serve or the image carries no matching server.
 set -u
-gguf="$HOME/.local/share/awnix/models/current.gguf"
+
+models_dir="$HOME/.local/share/awnix/models"
+state_root="${XDG_STATE_HOME:-$HOME/.local/state}/awnix"
+active_json="${AWNIX_ACTIVE_MODEL_JSON:-$state_root/active-model.json}"
 port="${AWNIX_MODEL_PORT:-8199}"
+
+gguf="$HOME/.local/share/awnix/models/current.gguf"
+model_id=""
+runtime=""
+mode=""
+ple_file=""
+drafter_file=""
+mmproj="${AWNIX_MMPROJ:-}"
+ctx="${AWNIX_CTX:-}"
+extra_aliases=""
+
+# Read active-model.json if present (stdlib Python only, zero external deps).
+if [ -s "$active_json" ] && command -v python3 >/dev/null 2>&1; then
+    eval "$(python3 - "$active_json" "$models_dir" <<'PY'
+import json, shlex, sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+mdir = Path(sys.argv[2])
+try:
+    d = json.loads(p.read_text(encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+if not isinstance(d, dict):
+    sys.exit(0)
+
+def _res(val):
+    if not val:
+        return ""
+    vp = Path(str(val))
+    return str(vp if vp.is_absolute() else (mdir / vp))
+
+emit = {
+    "model_id": str(d.get("id") or ""),
+    "runtime": str(d.get("runtime") or ""),
+    "mode": str(d.get("mode") or ""),
+    "gguf": _res(d.get("file")) or str(mdir / "current.gguf"),
+    "ple_file": _res(d.get("ple_file")),
+    "drafter_file": _res(d.get("drafter_file")),
+    "mmproj": _res(d.get("mmproj")),
+    "ctx": str(d.get("ctx") or ""),
+    "extra_aliases": ",".join(str(x) for x in (d.get("aliases") or []) if x),
+}
+for k, v in emit.items():
+    if v:
+        print(f"{k}={shlex.quote(v)}")
+PY
+)"
+fi
+
 if [ ! -s "$gguf" ]; then
     echo "awnix-model-serve: no model chosen yet ($gguf); run awnix-desktop-firstrun --force" >&2
     exit 2
 fi
 
-models_dir="$(dirname "$gguf")"
-mmproj=""
-for mc in \
-    "${AWNIX_MMPROJ:-}" \
-    "$models_dir/current-mmproj.gguf" \
-    "$models_dir/current.mmproj.gguf" \
-    "$models_dir/Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf"
-do
-    if [ -n "$mc" ] && [ -s "$mc" ]; then
-        mmproj="$mc"
-        break
-    fi
-done
+if [ -z "$mmproj" ]; then
+    for mc in \
+        "$models_dir/current-mmproj.gguf" \
+        "$models_dir/current.mmproj.gguf" \
+        "$models_dir/Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf"
+    do
+        if [ -n "$mc" ] && [ -s "$mc" ]; then
+            mmproj="$mc"
+            break
+        fi
+    done
+fi
 
 has_nvidia=0
+is_unified=0
+vram_mb=""
 _nv_smi() {
     if command -v timeout >/dev/null 2>&1; then
         timeout -k 1 2 nvidia-smi "$@"
@@ -42,50 +98,165 @@ if [ -e /dev/nvidiactl ] || [ -e /dev/nvidia0 ]; then
 elif command -v nvidia-smi >/dev/null 2>&1 && _nv_smi -L >/dev/null 2>&1; then
     has_nvidia=1
 fi
+if [ "$has_nvidia" -eq 1 ] && command -v nvidia-smi >/dev/null 2>&1; then
+    gname=$(_nv_smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1)
+    vram_mb=$(_nv_smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -dc '0-9')
+    case "$gname" in
+        *GB10*|*Grace*|*Orin*) is_unified=1 ;;
+    esac
+fi
 
-awzeal_bin="${AWNIX_AWZEAL_BIN:-/usr/bin/awzeal-serve}"
-cuda_lib="${AWNIX_AWZEAL_CUDA_LIB:-/opt/awzeal/out-bonsai/libawzeal_cuda.so}"
+if [ -z "$runtime" ]; then
+    case "$(basename "$gguf")" in
+        *AitherZeal-35B*|*Qwen4-35B*) runtime="awzeal-qwen4-v2" ;;
+        *loyal-6gb*|*AitherBits*|*Bonsai-2*) runtime="awzeal-bonsai" ;;
+        *) runtime="awzeal-bonsai" ;;
+    esac
+fi
+[ "${AWNIX_MODEL_ENGINE:-}" = "llama-server" ] && runtime="llama-server"
 
-if [ "${AWNIX_MODEL_ENGINE:-}" != "llama-server" ] && [ "$has_nvidia" -eq 1 ] && [ -x "$awzeal_bin" ]; then
-    if [ -n "${AWNIX_AWZEAL_BIN:-}" ] || [ -f "$cuda_lib" ]; then
-        state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/awnix/awzeal"
-        mkdir -p "$state_dir/edits" "$state_dir/worldmodel"
-        export AWZEAL_MMPROJ_Q8_RESIDENT="${AWZEAL_MMPROJ_Q8_RESIDENT:-1}"
-        export AWZEAL_MAX_SLOTS="${AWZEAL_MAX_SLOTS:-1}"
+alias_primary="${model_id:-bonsai-selfhost}"
+[ -z "$extra_aliases" ] && extra_aliases="bonsai-selfhost,default"
 
-        ctx="${AWNIX_CTX:-}"
-        if [ -z "$ctx" ]; then
-            vram_mb=""
-            if command -v nvidia-smi >/dev/null 2>&1; then
-                vram_mb=$(_nv_smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -dc '0-9')
-            fi
-            if [ -n "$vram_mb" ] && [ "$vram_mb" -le 9000 ] 2>/dev/null; then
-                ctx=8192
-            else
-                ctx=16384
-            fi
-        fi
+# ── Runtime 1: awzeal-qwen4-v2 (AitherZeal-35B v2 / 128E / Engineer-Mixed) ──
+if [ "$runtime" = "awzeal-qwen4-v2" ] && [ "$has_nvidia" -eq 1 ]; then
+    q4_lib=""
+    for cand in \
+        "${AWNIX_AWZEAL_QWEN4_LIB:-}" \
+        "$HOME/awzeal-dyn/out-bonsai/libawzeal_qwen4_v2.so" \
+        "/opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so"
+    do
+        if [ -n "$cand" ] && [ -f "$cand" ]; then q4_lib="$cand"; break; fi
+    done
+    q4_d=""
+    for cand in \
+        "${AWNIX_AWZEAL_D_BIN:-}" \
+        "$HOME/awzeal-dyn/bin/awzeal-d" \
+        "/opt/awzeal/bin/awzeal-d" \
+        "/usr/bin/awzeal-d"
+    do
+        if [ -n "$cand" ] && [ -x "$cand" ]; then q4_d="$cand"; break; fi
+    done
+    q4_py=""
+    for cand in \
+        "$HOME/awzeal-dyn/awzeal_qwen4_v2_serve.py" \
+        "/opt/awzeal/awzeal_qwen4_v2_serve.py"
+    do
+        if [ -n "$cand" ] && [ -f "$cand" ]; then q4_py="$cand"; break; fi
+    done
 
+    [ -z "$ctx" ] && ctx=16384
+    ple_mode="ssd-lru"
+    ple_cache_mb=256
+    [ "$is_unified" -eq 1 ] && ple_mode="mmap"
+    if [ -n "$vram_mb" ] && [ "$vram_mb" -ge 24000 ] 2>/dev/null; then
+        ple_cache_mb=4096
+    fi
+    export LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib:$HOME/awzeal-dyn/out-bonsai:/opt/awzeal/out-bonsai:${LD_LIBRARY_PATH:-}"
+    export AWZEAL_MMPROJ_Q8_RESIDENT="${AWZEAL_MMPROJ_Q8_RESIDENT:-1}"
+
+    if [ -n "$q4_lib" ] && [ -n "$q4_d" ]; then
         set -- \
-            --model "$gguf" \
-            --alias bonsai-selfhost \
-            --extra-aliases "bonsai2.5-27b,bonsai2-27b,bonsai2-27b-5090" \
-            --host 127.0.0.1 \
-            --port "$port" \
-            --ctx "$ctx" \
-            --slots "${AWZEAL_MAX_SLOTS:-1}" \
-            --edits-dir "$state_dir/edits" \
-            --world-model-dir "$state_dir/worldmodel"
-        if [ -f "$cuda_lib" ]; then
-            set -- "$@" --cuda-lib "$cuda_lib"
-        fi
-        if [ -n "$mmproj" ]; then
-            set -- "$@" --mmproj "$mmproj"
-        fi
-        exec "$awzeal_bin" "$@"
+            --host 127.0.0.1 --port "$port" \
+            --max-ctx "$ctx" --n-slots "${AWZEAL_MAX_SLOTS:-2}" \
+            --kv-quant tq2 \
+            --model-id "$alias_primary" \
+            --extra-aliases "$extra_aliases" \
+            --gguf "$gguf" \
+            --lib "$q4_lib" \
+            --ple-mode "$ple_mode" --ple-cache-mb "$ple_cache_mb"
+        [ -n "$ple_file" ] && [ -s "$ple_file" ] && set -- "$@" --ple-file "$ple_file"
+        [ -n "$mmproj" ] && [ -s "$mmproj" ] && set -- "$@" --mmproj "$mmproj"
+        exec "$q4_d" "$@"
+    elif [ -n "$q4_lib" ] && [ -n "$q4_py" ]; then
+        [ -n "$drafter_file" ] && [ -s "$drafter_file" ] && export AWZEAL_SPEC_DRAFTER="${AWZEAL_SPEC_DRAFTER:-mtp}"
+        set -- -u "$q4_py" \
+            --gguf "$gguf" --lib "$q4_lib" \
+            --model-id "$alias_primary" --extra-aliases "$extra_aliases" \
+            --host 127.0.0.1 --port "$port" \
+            --max-ctx "$ctx" --n-slots "${AWZEAL_MAX_SLOTS:-2}" \
+            --kv-quant tq2 --ple-mode "$ple_mode" --ple-cache-mb "$ple_cache_mb"
+        [ -n "$ple_file" ] && [ -s "$ple_file" ] && set -- "$@" --ple-file "$ple_file"
+        [ -n "$drafter_file" ] && [ -s "$drafter_file" ] && set -- "$@" --mtp-gguf "$drafter_file"
+        [ -n "$mmproj" ] && [ -s "$mmproj" ] && set -- "$@" --mmproj "$mmproj"
+        exec /usr/bin/python3 "$@"
     fi
 fi
 
+# ── Runtime 2: awzeal-bonsai (Loyal 6GB / AitherBits-4B / Bonsai 2 & 2.5) ───
+bonsai_lib=""
+for cand in \
+    "${AWNIX_AWZEAL_BONSAI_LIB:-}" \
+    "$HOME/awzeal-dyn/out-bonsai/libawzeal_bonsai.so" \
+    "/opt/awzeal/out-bonsai/libawzeal_bonsai.so"
+do
+    if [ -n "$cand" ] && [ -f "$cand" ]; then bonsai_lib="$cand"; break; fi
+done
+cuda_lib=""
+for cand in \
+    "${AWNIX_AWZEAL_CUDA_LIB:-}" \
+    "$HOME/awzeal-dyn/out-bonsai/libawzeal_cuda.so" \
+    "/opt/awzeal/out-bonsai/libawzeal_cuda.so"
+do
+    if [ -n "$cand" ] && [ -f "$cand" ]; then cuda_lib="$cand"; break; fi
+done
+awzeal_bin="${AWNIX_AWZEAL_BIN:-/usr/bin/awzeal-serve}"
+awzeal_py=""
+for cand in "$HOME/awzeal-dyn/awzeal_serve.py" "/opt/awzeal/awzeal_serve.py"; do
+    if [ -f "$cand" ]; then awzeal_py="$cand"; break; fi
+done
+
+if [ "$runtime" = "awzeal-bonsai" ] && { [ -x "$awzeal_bin" ] || [ -n "$awzeal_py" ]; }; then
+    state_dir="$state_root/awzeal"
+    mkdir -p "$state_dir/edits" "$state_dir/worldmodel"
+    export AWZEAL_MMPROJ_Q8_RESIDENT="${AWZEAL_MMPROJ_Q8_RESIDENT:-1}"
+    export AWZEAL_MAX_SLOTS="${AWZEAL_MAX_SLOTS:-1}"
+    export AWZEAL_KV_FP16="${AWZEAL_KV_FP16:-0}"
+    if [ "$is_unified" -eq 1 ]; then
+        export AWZEAL_TQ1_REPACK="${AWZEAL_TQ1_REPACK:-0}"
+    else
+        export AWZEAL_TQ1_REPACK="${AWZEAL_TQ1_REPACK:-1}"
+    fi
+    export LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib:$HOME/awzeal-dyn/out-bonsai:/opt/awzeal/out-bonsai:${LD_LIBRARY_PATH:-}"
+
+    if [ -z "$ctx" ]; then
+        if [ -n "$vram_mb" ] && [ "$vram_mb" -le 9000 ] 2>/dev/null; then
+            ctx=8192
+        else
+            ctx=16384
+        fi
+    fi
+
+    use_gpu=0
+    if [ "$mode" != "cpu" ] && [ "$has_nvidia" -eq 1 ] && [ -f "$cuda_lib" ]; then
+        use_gpu=1
+    fi
+    arena_mb=256
+    [ "$use_gpu" -eq 0 ] && arena_mb=640
+
+    set -- \
+        --model "$gguf" \
+        --alias "$alias_primary" \
+        --extra-aliases "${extra_aliases},bonsai2.5-27b,bonsai2-27b,bonsai2-27b-5090" \
+        --host 127.0.0.1 \
+        --port "$port" \
+        --ctx "$ctx" \
+        --arena-mb "$arena_mb" \
+        --slots "${AWZEAL_MAX_SLOTS:-1}" \
+        --edits-dir "$state_dir/edits" \
+        --world-model-dir "$state_dir/worldmodel"
+    [ -n "$bonsai_lib" ] && set -- "$@" --lib "$bonsai_lib"
+    [ "$use_gpu" -eq 1 ] && set -- "$@" --cuda-lib "$cuda_lib"
+    [ -n "$mmproj" ] && [ -s "$mmproj" ] && set -- "$@" --mmproj "$mmproj"
+
+    if [ -x "$awzeal_bin" ]; then
+        exec "$awzeal_bin" "$@"
+    else
+        exec /usr/bin/python3 -u "$awzeal_py" "$@"
+    fi
+fi
+
+# ── Runtime 3: llama-server fallback (Vulkan / AMD / Intel / general GGUF) ─
 bin=""
 for cand in "${AWNIX_LLAMA_SERVER:-}" /opt/bonsai/cuda/llama-server /usr/local/bin/llama-server-cuda; do
     if [ -n "$cand" ] && [ -x "$cand" ]; then
@@ -100,7 +271,7 @@ if [ -z "$bin" ]; then
     fi
 fi
 if [ -z "$bin" ] || [ ! -x "$bin" ]; then
-    echo "awnix-model-serve: llama-server is missing under /opt/bonsai/bin" >&2
+    echo "awnix-model-serve: no compatible runtime (awzeal or llama-server) found" >&2
     exit 2
 fi
 
@@ -108,10 +279,10 @@ set -- \
     --model "$gguf" \
     --host 127.0.0.1 \
     --port "$port" \
-    --ctx-size "${AWNIX_CTX:-16384}" \
+    --ctx-size "${ctx:-16384}" \
     --reasoning-budget 2048 \
-    --alias bonsai-selfhost
-if [ -n "$mmproj" ]; then
+    --alias "$alias_primary"
+if [ -n "$mmproj" ] && [ -s "$mmproj" ]; then
     set -- "$@" --mmproj "$mmproj"
 fi
 exec "$bin" "$@"

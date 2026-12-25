@@ -1,0 +1,17 @@
+[Unit]
+Description=AitherOS Local Voice STT/TTS Daemon (Unix Socket stt.sock)
+ConditionUser=!root
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/awnix-voice stt-serve --socket %t/aither/stt.sock
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+Environment=AWNIX_STT_SOCK=%t/aither/stt.sock
+UMask=0177
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

@@ -20,8 +20,50 @@
     "awrecover",
     "awseal",
     "awshare",
-    "awbrain"
+    "awbrain",
+    "awpredict",
+    "awrepl",
+    "awrecurse",
+    "awrise"
   ],
+  "cognitive_stack": {
+    "bricks": [
+      "awpredict",
+      "awm",
+      "awgraph",
+      "awrepl",
+      "awrecurse",
+      "awgit",
+      "awrise",
+      "microsec"
+    ],
+    "umbrellas": [
+      "awneuron",
+      "awmodel",
+      "awharness",
+      "awengine"
+    ]
+  },
+  "world_model_v2": {
+    "package": "awpredict==0.3.0",
+    "awwm_version": 2,
+    "cartridge_dirs": [
+      "/opt/awzeal/out-bonsai/",
+      "/srv/aither-models/worldmodel/"
+    ],
+    "endpoints": {
+      "rollout": "/v1/worldmodel/rollout",
+      "reload": "/v1/worldmodel/reload",
+      "status": "/v1/worldmodel/status"
+    },
+    "env_defaults": {
+      "AITHER_WM_FAST_URL": "http://127.0.0.1:8126",
+      "AITHER_WM_FAST_FALLBACK_URL": "http://127.0.0.1:8098",
+      "AITHER_AGENT_WM_ENABLED": "observe",
+      "AITHER_WM_PRETOOL_MODE": "warn",
+      "AITHER_WM_CARTRIDGE_REFRESH_ENABLED": "1"
+    }
+  },
   "metrics": {
     "files": {
       "value": 7,

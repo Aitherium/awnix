@@ -33,6 +33,41 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CATALOG = Path(os.environ.get("AWNIX_MODELS_YAML", HERE / "awnix-models.yaml"))
+POSTURES_YAML = Path(
+    os.environ.get("AWNIX_OS_TIER_POSTURES_YAML", HERE / "os-tier-postures.yaml")
+)
+
+_OS_TIER_ALIASES = {
+    "homeos": "homeos",
+    "home": "homeos",
+    "home-os": "homeos",
+    "hearth": "homeos",
+    "edge": "homeos",
+    "tier1": "homeos",
+    "aitheros": "aitheros",
+    "aither": "aitheros",
+    "aither-os": "aitheros",
+    "workstation": "aitheros",
+    "dev": "aitheros",
+    "pro": "aitheros",
+    "awdesk": "aitheros",
+    "tier2": "aitheros",
+    "upriseos": "upriseos",
+    "uprizeos": "upriseos",
+    "uprise": "upriseos",
+    "uprize": "upriseos",
+    "enterprise": "upriseos",
+    "corporate": "upriseos",
+    "tier3": "upriseos",
+    "fairies": "fairies",
+    "fairies-os": "fairies",
+    "fairies.space": "fairies",
+    "hpc": "fairies",
+    "awnix-hpc": "fairies",
+    "cluster": "fairies",
+    "autonomous-compute": "fairies",
+    "tier4": "fairies",
+}
 
 #: Weights must fit within this FRACTION of the budget. llama.cpp needs room for the KV
 #: cache and the context window on top of the weights; sizing to the weights alone yields
@@ -79,9 +114,19 @@ def _scalar(v: str):
     else:
         v = re.sub(r"\s+#.*$", "", v).strip()
     if v.startswith("[") and v.endswith("]"):
-        return [x.strip() for x in v[1:-1].split(",") if x.strip()]
+        items = []
+        for item in v[1:-1].split(","):
+            s = item.strip()
+            if not s:
+                continue
+            if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
+                s = s[1:-1]
+            items.append(s)
+        return items
     if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
         return v[1:-1]
+    if v in ("null", "~"):
+        return None
     if v in ("true", "false"):
         return v == "true"
     if re.fullmatch(r"-?\d+", v):
@@ -127,26 +172,68 @@ def _mini_yaml(text: str) -> dict:
     return root
 
 
-def detect_budget_mb() -> int:
-    """VRAM if there is a GPU, else RAM. 0 when neither can be read."""
+def detect_hardware(models_dir: Path | None = None) -> dict:
+    """Probe local GPU VRAM, unified-memory status, host RAM, and free NVMe disk."""
+    import shutil
     import subprocess
+
+    gpu_name = ""
+    vram_mb = 0
+    has_cuda = False
+    unified = False
     try:
         r = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
             capture_output=True, timeout=15, encoding="utf-8", errors="replace")
-        if r.returncode == 0:
-            first = (r.stdout or "").strip().splitlines()
-            if first and first[0].strip().isdigit():
-                return int(first[0].strip())
+        if r.returncode == 0 and (r.stdout or "").strip():
+            first = r.stdout.strip().splitlines()[0]
+            parts = [x.strip() for x in first.split(",")]
+            if parts:
+                gpu_name = parts[0]
+                has_cuda = True
+                if len(parts) > 1 and parts[1].isdigit():
+                    vram_mb = int(parts[1])
+                elif "GB10" in gpu_name.upper() or "GRACE" in gpu_name.upper() or "ORIN" in gpu_name.upper():
+                    unified = True
     except Exception:
         pass
+
+    ram_mb = 0
     try:
         for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
             if line.startswith("MemTotal:"):
-                return int(line.split()[1]) // 1024
+                ram_mb = int(line.split()[1]) // 1024
+                break
     except Exception:
         pass
-    return 0
+
+    if unified and vram_mb == 0 and ram_mb > 0:
+        vram_mb = ram_mb
+
+    target = models_dir or (Path.home() / ".local" / "share" / "awnix" / "models")
+    probe_dir = target
+    while not probe_dir.exists() and probe_dir.parent != probe_dir:
+        probe_dir = probe_dir.parent
+    free_disk_mb = 0
+    try:
+        free_disk_mb = int(shutil.disk_usage(probe_dir).free // (1024 * 1024))
+    except Exception:
+        pass
+
+    return {
+        "gpu_name": gpu_name or ("CPU only" if not has_cuda else "NVIDIA GPU"),
+        "has_cuda": has_cuda,
+        "unified": unified,
+        "vram_mb": vram_mb,
+        "ram_mb": ram_mb,
+        "free_disk_mb": free_disk_mb,
+        "budget_mb": vram_mb if vram_mb > 0 else ram_mb,
+    }
+
+
+def detect_budget_mb() -> int:
+    """VRAM if there is a GPU, else RAM. 0 when neither can be read."""
+    return int(detect_hardware()["budget_mb"])
 
 
 def select(cfg: dict, budget_mb: int) -> str | None:
@@ -219,11 +306,199 @@ def plan(cfg: dict, model_id: str) -> dict:
         "id": model_id,
         "file": m["file"],
         "size_mb": int(m["size_mb"]),
+        "size_bytes": int(m["size_bytes"]) if m.get("size_bytes") is not None else None,
+        "sha256": str(m.get("sha256") or ""),
+        "quant": str(m.get("quant") or ""),
+        "runtime": str(m.get("runtime") or m.get("requires") or "llama-server"),
         "parts": parts,
         "join": parts > 1,
         "urls": urls,
         "fallback_urls": fallback_urls,
         "opt_in": bool(m.get("opt_in", False)),
+    }
+
+
+def attachment_plan(cfg: dict, att_id: str) -> dict:
+    """Download plan for a cartridge attachment (vision mmproj, MTP drafter, PLE sidecar)."""
+    atts = cfg.get("attachments") or {}
+    a = atts.get(att_id)
+    if not isinstance(a, dict):
+        raise Dead(f"no such attachment '{att_id}'")
+    srcs = cfg.get("sources") or {}
+    src = srcs.get(a.get("source"))
+    if not src or not src.get("base"):
+        raise Dead(f"attachment '{att_id}' names unknown source '{a.get('source')}'")
+    base = str(src["base"])
+    parts = int(a.get("parts", 0) or 0)
+    part_pad = int(a.get("part_pad", 0) or 0)
+    if a.get("source") == "aitherkvcache" or src.get("kind") == "github-release":
+        stem = f"{base}{a['release']}/{a['file']}"
+        if parts:
+            urls = [f"{stem}.part{i:0{part_pad}d}" if part_pad > 1 else f"{stem}.part{i}" for i in range(parts)]
+        else:
+            urls = [stem]
+    else:
+        urls = [f"{base}{a['path']}"]
+    fb_urls: list[str] = []
+    fb_key = a.get("fallback_source")
+    if fb_key and srcs.get(fb_key, {}).get("base"):
+        rel = a.get("release") or ""
+        fb_urls = [f"{str(srcs[fb_key]['base'])}{rel}/{a['file']}"] if rel else []
+    return {
+        "id": att_id,
+        "kind": str(a.get("kind") or "attachment"),
+        "file": str(a["file"]),
+        "size_mb": int(a.get("size_mb", 0)),
+        "size_bytes": int(a["size_bytes"]) if a.get("size_bytes") is not None else None,
+        "sha256": str(a.get("sha256") or ""),
+        "quant": str(a.get("quant") or ""),
+        "parts": parts,
+        "join": parts > 1,
+        "urls": urls,
+        "fallback_urls": fb_urls,
+    }
+
+
+def cartridge_plan(
+    cfg: dict,
+    model_id: str,
+    *,
+    with_vision: bool = True,
+    with_drafter: bool = True,
+    with_ple: bool = True,
+) -> dict:
+    """Full atomic cartridge install + runtime manifest (body + attachments)."""
+    base = plan(cfg, model_id)
+    m = (cfg.get("models") or {})[model_id]
+    attachments: dict[str, dict] = {}
+    total_mb = int(base["size_mb"])
+    for key, flag in (("ple_attachment", with_ple), ("vision_attachment", with_vision), ("drafter_attachment", with_drafter)):
+        att_id = m.get(key)
+        if flag and att_id and (cfg.get("attachments") or {}).get(att_id):
+            ap = attachment_plan(cfg, str(att_id))
+            attachments[ap["kind"]] = ap
+            total_mb += int(ap["size_mb"])
+    return {
+        **base,
+        "min_vram_mb": int(m.get("min_vram_mb") or (int(m["size_mb"]) * HEADROOM_DIVISOR)),
+        "min_ram_mb": int(m.get("min_ram_mb") or (int(m["size_mb"]) + 1024)),
+        "min_disk_mb": int(m.get("min_disk_mb") or total_mb),
+        "roles": list(m.get("roles") or ["chat"]),
+        "supports_tools": bool(m.get("supports_tools", True)),
+        "supports_vision": bool(m.get("supports_vision", False)),
+        "supports_thinking": bool(m.get("supports_thinking", True)),
+        "note": str(m.get("note") or ""),
+        "attachments": attachments,
+        "total_mb": total_mb,
+    }
+
+
+def classify_model(cfg: dict, model_id: str, hw: dict) -> dict:
+    """Classify one model against detected GPU VRAM, host RAM, unified memory, and disk."""
+    m = (cfg.get("models") or {}).get(model_id)
+    if not m:
+        raise Dead(f"no such model '{model_id}'")
+    divisor = int((cfg.get("defaults") or {}).get("headroom_divisor", HEADROOM_DIVISOR) or HEADROOM_DIVISOR)
+    size_mb = int(m["size_mb"])
+    min_vram_mb = int(m.get("min_vram_mb") or (size_mb * divisor))
+    min_ram_mb = int(m.get("min_ram_mb") or (size_mb + 1024))
+    min_disk_mb = int(m.get("min_disk_mb") or (size_mb + 256))
+    runtime = str(m.get("runtime") or m.get("requires") or "llama-server")
+
+    vram_mb = int(hw.get("vram_mb") or 0)
+    ram_mb = int(hw.get("ram_mb") or 0)
+    free_disk_mb = int(hw.get("free_disk_mb") or 0)
+    unified = bool(hw.get("unified", False))
+    disk_ok = (free_disk_mb == 0) or (free_disk_mb >= min_disk_mb)
+
+    gpu_ok = vram_mb >= min_vram_mb and (unified or ram_mb == 0 or ram_mb >= min(min_ram_mb, 8192))
+    cpu_ok = (ram_mb >= min_ram_mb) and (runtime != "awzeal-qwen4-v2")
+
+    if not disk_ok:
+        verdict = "too_large"
+        mode = "none"
+        reason = f"needs {min_disk_mb / 1024:.1f} GB disk, only {free_disk_mb / 1024:.1f} GB free"
+    elif gpu_ok:
+        verdict = "fits_gpu"
+        mode = "unified" if unified else "cuda"
+        margin_gb = (vram_mb - min_vram_mb) / 1024.0
+        reason = f"fits {hw.get('gpu_name') or 'GPU'} ({min_vram_mb / 1024:.1f} GB needed, +{margin_gb:.1f} GB free)"
+    elif cpu_ok:
+        verdict = "fits_cpu"
+        mode = "cpu"
+        reason = f"GPU VRAM ({vram_mb / 1024:.1f} GB) < {min_vram_mb / 1024:.1f} GB; runs on CPU RAM ({ram_mb / 1024:.1f} GB)"
+    else:
+        verdict = "too_large"
+        mode = "none"
+        reason = f"needs {min_vram_mb / 1024:.1f} GB VRAM (have {vram_mb / 1024:.1f} GB)"
+
+    return {
+        "id": model_id,
+        "file": str(m["file"]),
+        "quant": str(m.get("quant") or ""),
+        "runtime": runtime,
+        "size_mb": size_mb,
+        "min_vram_mb": min_vram_mb,
+        "min_ram_mb": min_ram_mb,
+        "min_disk_mb": min_disk_mb,
+        "verdict": verdict,
+        "mode": mode,
+        "reason": reason,
+        "roles": list(m.get("roles") or ["chat"]),
+        "supports_tools": bool(m.get("supports_tools", True)),
+        "supports_vision": bool(m.get("supports_vision", False)),
+        "supports_thinking": bool(m.get("supports_thinking", True)),
+        "opt_in": bool(m.get("opt_in", False)),
+        "note": str(m.get("note") or ""),
+    }
+
+
+def select_preset(cfg: dict, hw: dict, preset: str = "flagship") -> str | None:
+    """Pick the highest-ranked model in a setup preset that fits this hardware on GPU (else CPU)."""
+    presets = cfg.get("presets") or {}
+    p = presets.get(preset)
+    if not isinstance(p, dict):
+        raise Dead(f"unknown preset '{preset}' (have: {', '.join(sorted(presets))})")
+    cands = [str(x) for x in (p.get("candidates") or []) if str(x) in (cfg.get("models") or {})]
+    for mid in cands:
+        c = classify_model(cfg, mid, hw)
+        if c["verdict"] == "fits_gpu":
+            return mid
+    for mid in cands:
+        c = classify_model(cfg, mid, hw)
+        if c["verdict"] == "fits_cpu" and c["size_mb"] <= 2600:
+            return mid
+    return None
+
+
+def fit_matrix(cfg: dict, hw: dict, preset: str = "flagship") -> dict:
+    """Full hardware-aware fit matrix across every setup preset and catalogued cartridge."""
+    presets_out: dict[str, dict] = {}
+    for pname, pcfg in (cfg.get("presets") or {}).items():
+        if not isinstance(pcfg, dict):
+            continue
+        pick = select_preset(cfg, hw, pname)
+        presets_out[pname] = {
+            "id": pname,
+            "label": str(pcfg.get("label") or pname),
+            "blurb": str(pcfg.get("blurb") or ""),
+            "recommended": pick,
+            "candidates": list(pcfg.get("candidates") or []),
+        }
+    active_pick = (presets_out.get(preset) or {}).get("recommended")
+    rows = []
+    for mid in (cfg.get("models") or {}):
+        row = classify_model(cfg, mid, hw)
+        row["recommended"] = (mid == active_pick)
+        rows.append(row)
+    order = {"fits_gpu": 0, "fits_cpu": 1, "too_large": 2}
+    rows.sort(key=lambda r: (0 if r["recommended"] else 1, order.get(r["verdict"], 9), -r["min_vram_mb"]))
+    return {
+        "hardware": hw,
+        "preset": preset,
+        "recommended": active_pick,
+        "presets": presets_out,
+        "models": rows,
     }
 
 
@@ -311,6 +586,76 @@ def vision_plan(cfg: dict) -> dict:
 
 
 
+def normalize_os_tier(raw: str) -> str:
+    """Resolve a 4-tier OS identifier or alias (e.g. UpRizeOS -> upriseos)."""
+    key = str(raw or "").strip().lower()
+    canon = _OS_TIER_ALIASES.get(key)
+    if canon is None:
+        raise Dead(
+            f"unknown OS tier {raw!r}; expected one of: homeos, aitheros, upriseos, fairies"
+        )
+    return canon
+
+
+def _find_postures_path(postures_path: Path | None = None) -> Path:
+    candidates: list[Path] = []
+    if postures_path is not None:
+        candidates.append(Path(postures_path))
+    else:
+        candidates.extend(
+            [
+                POSTURES_YAML,
+                HERE / "os-tier-postures.yaml",
+                Path("/usr/local/sbin/os-tier-postures.yaml"),
+                Path.home() / ".config" / "awnix" / "os-tier-postures.yaml",
+            ]
+        )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    raise Dead(f"os-tier-postures.yaml not found (searched: {candidates[0]})")
+
+
+def load_os_tier_postures(postures_path: Path | None = None) -> tuple[dict, Path]:
+    """Load os-tier-postures.yaml using PyYAML when present, else stdlib _mini_yaml."""
+    p = _find_postures_path(postures_path)
+    doc = _load(p)
+    if not isinstance(doc, dict) or not isinstance(doc.get("tiers"), dict):
+        raise Dead(f"invalid os-tier-postures.yaml at {p}")
+    return doc, p
+
+
+def os_tier_posture(tier: str, *, postures_path: Path | None = None) -> dict:
+    """Resolve the declarative bootc posture for a canonical OS tier or alias."""
+    canon = normalize_os_tier(tier)
+    doc, source_path = load_os_tier_postures(postures_path)
+    raw_tiers = doc.get("tiers") or {}
+    entry = raw_tiers.get(canon)
+    if not isinstance(entry, dict):
+        raise Dead(f"tier {canon!r} missing from {source_path}")
+    awseal_cfg = dict(entry.get("awseal") or {})
+    awseal_cfg.setdefault("require_verified", True)
+    awseal_cfg.setdefault("expected_pubkey", str(doc.get("awseal_pubkey") or ""))
+    return {
+        "schema_version": str(doc.get("schema_version") or "awnix.os_tier_postures.v1"),
+        "source_path": str(source_path),
+        "awsettings_key": str(doc.get("awsettings_key") or "os.tier"),
+        "ladder": list(doc.get("ladder") or ["homeos", "aitheros", "upriseos", "fairies"]),
+        "id": canon,
+        "rank": entry.get("rank"),
+        "display_name": entry.get("display_name") or canon,
+        "deployment_class": entry.get("deployment_class") or "",
+        "hardware": dict(entry.get("hardware") or {}),
+        "omni_bundle": dict(entry.get("omni_bundle") or {}),
+        "default_lora_cartridges": list(entry.get("default_lora_cartridges") or []),
+        "sealed_cartridges": dict(entry.get("sealed_cartridges") or {}),
+        "awseal": awseal_cfg,
+        "awzeal_d": dict(entry.get("awzeal_d") or {}),
+        "aithermesh": dict(entry.get("aithermesh") or {}),
+        "services": list(entry.get("services") or []),
+    }
+
+
 def _engine_build(tag):
     """prism-b12128-d7b2896 -> 12128; None for a missing or unreadable tag."""
     m = re.match(r"prism-b(\d+)", str(tag or ""))
@@ -359,8 +704,22 @@ def self_test() -> int:
     chk(all((cfg["models"][m].get("opt_in") is not True) for m in ladder),
         "nothing opt-in is reachable from the default ladder")
     optin = [k for k, v in cfg["models"].items() if v.get("opt_in")]
-    chk(sorted(optin) == ["aitherbits-4b-v2", "aitherzeal-35b-v2", "aitherzeal-35b-v2-128e", "deepseek-v4-flash", "gemma4-12b", "orchestrator", "qwen38-27b"],
-        "the seven fleet/sovereign models are present and marked opt-in")
+    expected_optin = [
+        "aitherbits-4b-abliterated",
+        "aitherbits-4b-v2",
+        "aitherzeal-35b-engineer-mixed",
+        "aitherzeal-35b-v2",
+        "aitherzeal-35b-v2-128e",
+        "aitherzeal-35b-v2-body",
+        "deepseek-v4-flash",
+        "gemma4-12b",
+        "inkling-2-mini",
+        "loyal-6gb",
+        "orchestrator",
+        "qwen38-27b",
+    ]
+    chk(sorted(optin) == expected_optin,
+        f"all 12 fleet/sovereign/cartridge models are present and marked opt-in (got {sorted(optin)})")
 
     # Plans.
     az = plan(cfg, "aitherzeal-35b-v2")
@@ -433,6 +792,30 @@ def self_test() -> int:
     chk(vis_p == vis_mini and vis_p["file"] == "Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf",
         "vision_plan resolves Bonsai 2.5 mmproj identically under PyYAML and _mini_yaml")
 
+    # Cartridge plans, hardware-aware presets, and mini-YAML parity.
+    loyal_cp = cartridge_plan(cfg, "loyal-6gb")
+    loyal_mini = cartridge_plan(_mini, "loyal-6gb")
+    chk(loyal_cp == loyal_mini and loyal_cp["size_bytes"] == 6163839520
+        and loyal_cp["runtime"] == "awzeal-bonsai" and loyal_cp["min_vram_mb"] == 6000,
+        "loyal-6gb cartridge_plan matches under PyYAML and _mini_yaml")
+    az_body = cartridge_plan(cfg, "aitherzeal-35b-v2-body")
+    chk(az_body["runtime"] == "awzeal-qwen4-v2"
+        and set(az_body["attachments"]) == {"ple", "vision", "drafter"}
+        and az_body["attachments"]["ple"]["parts"] == 12,
+        "aitherzeal-35b-v2-body resolves PLE + vision + MTP drafter attachments")
+    for label, hw, preset, want in (
+        ("8GB laptop flagship", {"gpu_name": "RTX 4060", "vram_mb": 8192, "ram_mb": 16384, "free_disk_mb": 50000, "unified": False}, "flagship", "aitherzeal-35b-v2-128e"),
+        ("8GB laptop assistant", {"gpu_name": "RTX 4060", "vram_mb": 8192, "ram_mb": 16384, "free_disk_mb": 50000, "unified": False}, "assistant", "loyal-6gb"),
+        ("12GB Onyx Zero flagship", {"gpu_name": "RTX 5070", "vram_mb": 12231, "ram_mb": 30720, "free_disk_mb": 100000, "unified": False}, "flagship", "aitherzeal-35b-v2"),
+        ("32GB RTX 5090 engineer", {"gpu_name": "RTX 5090", "vram_mb": 32607, "ram_mb": 65536, "free_disk_mb": 200000, "unified": False}, "engineer", "aitherzeal-35b-engineer-mixed"),
+        ("CPU-only 16GB flagship", {"gpu_name": "CPU only", "vram_mb": 0, "ram_mb": 16384, "free_disk_mb": 50000, "unified": False}, "flagship", "aitherbits-4b-v2"),
+    ):
+        got = select_preset(cfg, hw, preset)
+        chk(got == want, f"preset {label} -> {want} (got {got})")
+    chk(fit_matrix(cfg, {"gpu_name": "RTX 5070", "vram_mb": 12231, "ram_mb": 30720, "free_disk_mb": 100000, "unified": False}) ==
+        fit_matrix(_mini, {"gpu_name": "RTX 5070", "vram_mb": 12231, "ram_mb": 30720, "free_disk_mb": 100000, "unified": False}),
+        "fit_matrix matches identically under PyYAML and _mini_yaml")
+
     try:
         plan(cfg, "nope")
         chk(False, "an unknown model is refused")
@@ -446,6 +829,28 @@ def self_test() -> int:
     except Dead:
         chk(True, "a missing catalogue is DEAD")
 
+    # Declarative 4-tier OS posture matrix (os-tier-postures.yaml) parity check.
+    postures_file = HERE / "os-tier-postures.yaml"
+    if postures_file.is_file():
+        p_doc, _ = load_os_tier_postures(postures_file)
+        p_mini = _mini_yaml(postures_file.read_text(encoding="utf-8"))
+        chk(
+            p_doc == p_mini,
+            "os-tier-postures.yaml parses identically under PyYAML and _mini_yaml",
+        )
+        up = os_tier_posture("UpRizeOS", postures_path=postures_file)
+        chk(up["id"] == "upriseos", "UpRizeOS alias normalizes to upriseos")
+        fp = os_tier_posture("fairies", postures_path=postures_file)
+        chk(
+            fp["omni_bundle"].get("base_model_id") == "AitherGale-422B",
+            "fairies posture resolves AitherGale-422B",
+        )
+        try:
+            os_tier_posture("not-a-tier", postures_path=postures_file)
+            chk(False, "an unknown OS tier is refused")
+        except Dead:
+            chk(True, "an unknown OS tier is refused")
+
     print("SELF-TEST PASS" if not fails else "SELF-TEST FAILED")
     return 0 if not fails else 1
 
@@ -456,19 +861,76 @@ def main() -> int:
     ap.add_argument("--budget-mb", type=int, default=None)
     ap.add_argument("--model", default=None)
     ap.add_argument("--plan", action="store_true")
+    ap.add_argument("--cartridge-plan", action="store_true",
+                    help="emit full cartridge manifest (body + PLE + vision + drafter attachments)")
+    ap.add_argument("--fit", action="store_true",
+                    help="probe hardware and rank all cartridges + setup presets for this machine")
+    ap.add_argument("--preset", default="flagship",
+                    help="setup preset for --fit (flagship | assistant | engineer | private)")
+    ap.add_argument("--hardware", action="store_true",
+                    help="emit detected hardware probe as JSON")
+    ap.add_argument("--json", action="store_true",
+                    help="machine-readable JSON output for --fit / --list")
     ap.add_argument("--voice-plan", action="store_true",
                     help="emit download plan for default local STT + TTS voice companions")
     ap.add_argument("--companions-plan", action="store_true",
                     help="emit download plan for all default companions (voice STT/TTS + Sana image)")
     ap.add_argument("--vision-plan", action="store_true",
                     help="emit download plan for the multimodal vision projector (--mmproj)")
+    ap.add_argument(
+        "--os-tier",
+        default=None,
+        help="resolve declarative bootc posture for an OS tier (homeos|aitheros|upriseos|fairies)",
+    )
+    ap.add_argument(
+        "--postures-file",
+        default=None,
+        help="override path to os-tier-postures.yaml when using --os-tier",
+    )
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args()
     if a.self_test:
         return self_test()
     try:
+        if a.os_tier:
+            p_override = Path(a.postures_file) if a.postures_file else None
+            posture = os_tier_posture(a.os_tier, postures_path=p_override)
+            if a.json:
+                print(json.dumps(posture, indent=2))
+            else:
+                bundle = posture.get("omni_bundle") or {}
+                mesh = posture.get("aithermesh") or {}
+                awd = posture.get("awzeal_d") or {}
+                print(
+                    f"{posture['id']} ({posture['display_name']}) | "
+                    f"base={bundle.get('base_model_id', '?')} | "
+                    f"loras={','.join(posture.get('default_lora_cartridges') or [])} | "
+                    f"port={awd.get('port', '?')} | "
+                    f"escalate->{mesh.get('escalation_target') or 'apex'}"
+                )
+            return 0
         cfg = _load()
+        if a.hardware:
+            print(json.dumps(detect_hardware(), indent=2))
+            return 0
+        if a.fit:
+            hw = detect_hardware()
+            if a.budget_mb is not None:
+                hw["vram_mb"] = int(a.budget_mb)
+                hw["budget_mb"] = int(a.budget_mb)
+            fm = fit_matrix(cfg, hw, preset=a.preset)
+            if a.json:
+                print(json.dumps(fm, indent=2))
+                return 0
+            print(f"Hardware: {hw['gpu_name']} | VRAM={hw['vram_mb']} MiB | RAM={hw['ram_mb']} MiB | Free Disk={hw['free_disk_mb'] // 1024} GiB")
+            print(f"Preset '{a.preset}' recommended: {fm['recommended'] or 'none'}")
+            print("")
+            print(f"{'MODEL':<30} {'FIT':<10} {'MODE':<8} {'VRAM':>7} {'DISK':>7} {'RUNTIME':<16} NOTE")
+            for row in fm["models"]:
+                star = "*" if row["recommended"] else " "
+                print(f"{star}{row['id']:<29} {row['verdict']:<10} {row['mode']:<8} {row['min_vram_mb']/1024:>5.1f}G {row['size_mb']/1024:>5.1f}G {row['runtime']:<16} {row['reason']}")
+            return 0
         if a.voice_plan:
             print(json.dumps(voice_plan(cfg), indent=2))
             return 0
@@ -479,21 +941,31 @@ def main() -> int:
             print(json.dumps(vision_plan(cfg), indent=2))
             return 0
         if a.list:
+            if a.json:
+                print(json.dumps({"models": cfg.get("models") or {}, "presets": cfg.get("presets") or {}, "attachments": cfg.get("attachments") or {}}, indent=2))
+                return 0
             for mid, m in (cfg.get("models") or {}).items():
                 tag = " [opt-in]" if m.get("opt_in") else ""
-                print(f"{mid:<20} {m['size_mb']:>6} MB  {m.get('quant', '?'):<10}"
-                      f"{m['source']}{tag}")
+                rt = m.get("runtime") or m.get("requires") or "llama-server"
+                print(f"{mid:<30} {m['size_mb']:>6} MB  {m.get('quant', '?'):<12}{rt:<16}{m['source']}{tag}")
             return 0
         mid = a.model
         if not mid:
-            budget = a.budget_mb if a.budget_mb is not None else detect_budget_mb()
-            mid = select(cfg, budget)
+            if a.cartridge_plan:
+                hw = detect_hardware()
+                mid = select_preset(cfg, hw, preset=a.preset)
+            else:
+                budget = a.budget_mb if a.budget_mb is not None else detect_budget_mb()
+                mid = select(cfg, budget)
             if not mid:
-                print(f"no model fits {budget}MB", file=sys.stderr)
+                print(f"no model fits this machine", file=sys.stderr)
                 return 1
-            if not a.plan:
+            if not a.plan and not a.cartridge_plan:
                 print(mid)
                 return 0
+        if a.cartridge_plan:
+            print(json.dumps(cartridge_plan(cfg, mid), indent=2))
+            return 0
         print(json.dumps(plan(cfg, mid), indent=2) if a.plan else mid)
         return 0
     except Dead as e:

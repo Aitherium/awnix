@@ -1,0 +1,311 @@
+# ==============================================================================
+# Core-8 Enterprise Company Brain & Ontology Pack Template
+# ==============================================================================
+# Swap this single YAML file to instantiate a sovereign Core-8 Enterprise
+# workstation or server bundle for any organization, then render with:
+#
+#   python3 .DEPLOYMENT/standalone/bootc/core8_enterprise_blueprint.py render \
+#     --tenant <slug> --domain <domain> --name "<Organization Name>" \
+#     --mode air-gap --brain-pack <your-company-brain.yaml> --out <dir>
+#
+# Zero secrets rule: NEVER place API keys, tokens, passwords, private keys, or
+# userinfo URLs in this file. All credentials resolve from the awseal
+# sealed-file root vault by vault:// reference only.
+
+schema: aither-company-brain/v1
+extends: aither-spec-product-core8-enterprise.yaml
+
+org:
+  slug: acme
+  name: "Acme Corporation"
+  domain: acme.local
+  industry: enterprise-operations
+  timezone: UTC
+  appliance_hostname: acme-core8-01
+  hardware_profile:
+    platform: workstation-or-server
+    ram_gb: 64
+    unified_memory: false
+    posture_profile: local-default
+    model_lanes:
+      - awzeal-local-primary
+      - bonsai2-4b-orchestrator
+
+deployment:
+  mode: air-gap
+  cloud_link: optional
+  locked_posture: true
+  inference:
+    provider: awzeal
+    local_model: local-default
+    fallback_model: bonsai2-4b
+    vector_store: aither-nexus
+    hybrid_byok:
+      enabled: false
+      vault_provider: sealed-file
+      credential_refs: []
+      spend_cap_usd_daily: 0
+      spend_cap_usd_monthly: 0
+  companion_services: {}
+
+ontology:
+  version: "1.0"
+  engines:
+    - aither-nexus
+    - awbrain
+    - awgraph
+  entities:
+    - type: Person
+      description: Employee, contractor, executive, or external stakeholder.
+      attributes:
+        - id
+        - display_name
+        - role
+        - department
+        - skills
+        - clearance_level
+    - type: Project
+      description: Active or archived initiative, engagement, or product delivery stream.
+      attributes:
+        - id
+        - title
+        - status
+        - owner_id
+        - customer_id
+        - start_date
+        - target_date
+    - type: Document
+      description: SOP, policy, proposal, design spec, contract, or meeting record.
+      attributes:
+        - id
+        - title
+        - doc_type
+        - source_path
+        - classification
+        - owner_id
+        - checksum_sha256
+    - type: Decision
+      description: Recorded architectural, operational, commercial, or governance decision.
+      attributes:
+        - id
+        - summary
+        - status
+        - decided_by
+        - decided_at
+        - rationale
+        - supersedes_id
+    - type: Customer
+      description: Client account, partner organization, or public-sector owner.
+      attributes:
+        - id
+        - account_name
+        - sector
+        - tier
+        - primary_contact_id
+        - nda_scope
+    - type: Asset
+      description: Hardware node, software license, facility, dataset, or equipment item.
+      attributes:
+        - id
+        - name
+        - asset_type
+        - location
+        - custodian_id
+        - lifecycle_state
+  relations:
+    - name: OWNS
+      from: Person
+      to: Project
+      cardinality: one-to-many
+      description: Primary accountable owner of a project.
+    - name: AUTHORED
+      from: Person
+      to: Document
+      cardinality: many-to-many
+      description: Author or maintainer of a company document.
+    - name: APPROVED
+      from: Person
+      to: Decision
+      cardinality: many-to-many
+      description: Sign-off authority for a recorded decision.
+    - name: AFFECTS
+      from: Decision
+      to: Project
+      cardinality: many-to-many
+      description: Project impacted by a recorded decision.
+    - name: BELONGS_TO
+      from: Document
+      to: Project
+      cardinality: many-to-one
+      description: Document scoped to a specific project.
+    - name: SERVES
+      from: Project
+      to: Customer
+      cardinality: many-to-one
+      description: Customer served by a project engagement.
+    - name: USES
+      from: Project
+      to: Asset
+      cardinality: many-to-many
+      description: Asset utilized during project execution.
+    - name: ASSIGNED_TO
+      from: Asset
+      to: Person
+      cardinality: many-to-one
+      description: Custodian responsible for an asset.
+    - name: REFERENCES
+      from: Document
+      to: Document
+      cardinality: many-to-many
+      description: Citation or dependency link between documents.
+  seed_paths:
+    - sops/onboarding
+    - sops/security-and-compliance
+    - sops/operations
+    - templates/proposals
+    - templates/decisions
+
+seed_notebooks:
+  - id: company-handbook
+    title: "Company Handbook & SOPs"
+    pillar: docs
+    seed_path: sops/onboarding
+    default_acl_role: member
+  - id: executive-decisions
+    title: "Decision Ledger & Architecture Records"
+    pillar: docs
+    seed_path: templates/decisions
+    default_acl_role: editor
+  - id: project-playbook
+    title: "Project Delivery Playbook"
+    pillar: docs
+    seed_path: sops/operations
+    default_acl_role: member
+  - id: customer-briefs
+    title: "Customer Accounts & Proposal Templates"
+    pillar: docs
+    seed_path: templates/proposals
+    default_acl_role: editor
+
+shared_drives:
+  - id: company-kb
+    label: "Company Knowledge Base"
+    mount_subpath: drives/company-kb
+    sync_mode: awnest+awshare
+    encryption: awseal
+    read_roles: [admin, editor, member, viewer]
+    write_roles: [admin, editor]
+  - id: projects
+    label: "Active Projects"
+    mount_subpath: drives/projects
+    sync_mode: awnest+awshare
+    encryption: awseal
+    read_roles: [admin, editor, member]
+    write_roles: [admin, editor]
+  - id: templates
+    label: "Approved Templates & SOPs"
+    mount_subpath: drives/templates
+    sync_mode: awnest+awshare
+    encryption: awseal
+    read_roles: [admin, editor, member, viewer]
+    write_roles: [admin]
+  - id: inbox-ingest
+    label: "Document Ingest Dropzone"
+    mount_subpath: drives/inbox-ingest
+    sync_mode: awnest+awshare
+    encryption: awseal
+    read_roles: [admin, editor]
+    write_roles: [admin, editor, member]
+
+rooms:
+  - id: general
+    name: "#general"
+    topic: "Company-wide announcements and daily sync"
+    visibility: internal
+    allowed_roles: [admin, editor, member, viewer]
+    agents: [company-brain]
+  - id: ops-desk
+    name: "#ops-desk"
+    topic: "Operations, scheduling, and infrastructure triage"
+    visibility: internal
+    allowed_roles: [admin, editor, member]
+    agents: [ops-copilot, exec-assistant]
+  - id: decisions
+    name: "#decisions"
+    topic: "Tracked decisions with awdit sign-off trail"
+    visibility: restricted
+    allowed_roles: [admin, editor]
+    agents: [company-brain]
+  - id: ai-briefings
+    name: "#ai-briefings"
+    topic: "Local-first Company Brain summaries and digests"
+    visibility: internal
+    allowed_roles: [admin, editor, member]
+    agents: [company-brain, exec-assistant]
+
+agents:
+  - id: company-brain
+    name: "Company Brain Librarian"
+    role: knowledge-retrieval-and-ontology
+    tools: [aither-nexus, awbrain, awgraph, aither-one, aither-strata]
+    awbac_scope: brain-reader
+    outbound_approval_required: true
+  - id: exec-assistant
+    name: "Executive Workspace Assistant"
+    role: calendar-mail-and-docs-triage
+    tools: [aither-calendar, aither-mail, aither-one, aither-room]
+    awbac_scope: workspace-assistant
+    outbound_approval_required: true
+  - id: ops-copilot
+    name: "Enterprise Ops Copilot"
+    role: sop-automation-and-harness
+    tools: [awdk, awsh, awcopilot, aither-strata, awdit]
+    awbac_scope: ops-operator
+    outbound_approval_required: true
+
+policies:
+  access_control:
+    engine: awbac
+    default_role: viewer
+    roles:
+      admin:
+        description: "Full appliance administration, awbac policy updates, awseal rotation, awdit export."
+        permissions: [query, upload, edit, generate, approve_outbound, export, manage_roles, manage_appliance]
+      editor:
+        description: "Create and update docs, ingest knowledge files, draft communications."
+        permissions: [query, upload, edit, generate, draft_outbound]
+      member:
+        description: "Query Company Brain, collaborate in rooms, view and comment on shared docs."
+        permissions: [query, comment, upload_ingest]
+      viewer:
+        description: "Read-only Company Brain and knowledge base queries."
+        permissions: [query]
+  audit:
+    engine: awdit
+    hash_chained: true
+    log_dir: /var/log/aither/awdit
+    retention_days: 365
+    log_events:
+      - auth_decision
+      - brain_query
+      - doc_export
+      - outbound_mail_approval
+      - sync_bundle_apply
+      - role_change
+  sync_fabric:
+    engines: [awnest, awshare, awseal]
+    conflict_policy: fail-safe-branch
+    seal_required: true
+    peer_discovery: lan-and-tailnet
+  inference:
+    default_mode: air-gap
+    air_gap_cost_usd: 0
+    hybrid_spend_cap_usd_daily: 0
+    hybrid_spend_cap_usd_monthly: 0
+    allow_cloud_egress: false
+    outbound_mail_requires_approval: true
+  data_governance:
+    zero_plaintext_secrets: true
+    master_key_source: sealed-file
+    pii_redaction_on_export: true
+    tenant_isolation: strict

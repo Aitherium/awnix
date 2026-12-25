@@ -14,6 +14,7 @@ Replaces bright-white Thunar with a fast, local + AitherMesh-connected file mana
 from __future__ import annotations
 
 import datetime
+import gzip
 import html
 import http.server
 import json
@@ -23,13 +24,19 @@ import pathlib
 import shutil
 import socket
 import socketserver
+import ssl
 import stat
 import subprocess
+import tarfile
+import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
+import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("AWNIX_STRATA_PORT", "9445"))
@@ -39,6 +46,8 @@ INBOX_DIR = HOME / "Downloads" / "StrataInbox"
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".avif"}
 VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"}
 AUDIO_EXTS = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".opus"}
+ARCHIVE_EXTS = {".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".zst", ".7z", ".rar"}
+ARCHIVE_COMPOUND_SUFFIXES = (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4")
 TEXT_EXTS = {
     ".txt", ".md", ".py", ".js", ".ts", ".tsx", ".jsx", ".json", ".jsonc",
     ".yaml", ".yml", ".toml", ".ini", ".conf", ".cfg", ".sh", ".bash", ".zsh",
@@ -59,9 +68,226 @@ def _human_size(n: int) -> str:
     return f"{n} B"
 
 
+def _is_archive_path(p: Path) -> bool:
+    low = p.name.lower()
+    if any(low.endswith(s) for s in ARCHIVE_COMPOUND_SUFFIXES):
+        return True
+    return p.suffix.lower() in ARCHIVE_EXTS
+
+
+def _archive_stem(p: Path) -> str:
+    low = p.name.lower()
+    for suf in ARCHIVE_COMPOUND_SUFFIXES:
+        if low.endswith(suf):
+            return p.name[: -len(suf)] or p.stem
+    return p.stem or p.name
+
+
+def _unique_path(parent: Path, name: str, suffix: str = "") -> Path:
+    cand = parent / f"{name}{suffix}"
+    if not cand.exists():
+        return cand
+    idx = 2
+    while True:
+        cand = parent / f"{name}_{idx}{suffix}"
+        if not cand.exists():
+            return cand
+        idx += 1
+
+
+def _safe_extract_target(dest_root: Path, member_name: str) -> Path:
+    """Resolve an archive member path inside dest_root, blocking zip-slip / tar-slip escapes."""
+    clean = str(member_name or "").replace("\\", "/").lstrip("/")
+    parts = [seg for seg in clean.split("/") if seg and seg != "."]
+    if any(seg == ".." for seg in parts):
+        raise ValueError(f"Blocked path traversal in archive entry: {member_name}")
+    root_res = dest_root.resolve()
+    target = (root_res.joinpath(*parts)).resolve() if parts else root_res
+    if target != root_res and not target.is_relative_to(root_res):
+        raise ValueError(f"Archive entry escapes destination: {member_name}")
+    return target
+
+
+def _list_archive_preview(p: Path, limit: int = 80) -> str:
+    low = p.name.lower()
+    lines: List[str] = []
+    try:
+        if low.endswith(".zip") or zipfile.is_zipfile(p):
+            with zipfile.ZipFile(p, "r") as zf:
+                infos = zf.infolist()
+                lines.append(f"ZIP archive · {len(infos)} entries")
+                lines.append("─" * 38)
+                for info in infos[:limit]:
+                    sz = "DIR" if info.is_dir() else _human_size(info.file_size)
+                    lines.append(f"{sz:>9}  {info.filename}")
+                if len(infos) > limit:
+                    lines.append(f"… (+{len(infos) - limit} more entries)")
+            return "\n".join(lines)
+        if any(low.endswith(s) for s in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")):
+            with tarfile.open(p, "r:*") as tf:
+                members = tf.getmembers()
+                lines.append(f"TAR archive · {len(members)} entries")
+                lines.append("─" * 38)
+                for m in members[:limit]:
+                    sz = "DIR" if m.isdir() else _human_size(m.size)
+                    lines.append(f"{sz:>9}  {m.name}")
+                if len(members) > limit:
+                    lines.append(f"… (+{len(members) - limit} more entries)")
+            return "\n".join(lines)
+        return f"Archive: {p.name} ({_human_size(p.stat().st_size)})\nClick Extract to unpack."
+    except Exception as exc:
+        return f"Archive preview unavailable: {exc}"
+
+
+def _extract_archive(src: Path, mode: str = "folder") -> Dict[str, Any]:
+    """Safely extract zip/tar/tgz/gz/7z/rar archives into <stem>/ (mode='folder') or parent dir (mode='here')."""
+    if not src.is_file():
+        return {"ok": False, "error": f"Archive not found: {src.name}"}
+    low = src.name.lower()
+    mode_norm = "here" if str(mode or "").strip().lower() == "here" else "folder"
+    stem = _archive_stem(src)
+
+    def _choose_dest(top_roots: List[str]) -> Tuple[Path, bool]:
+        """Return (extract_base, strip_none); avoid double-nesting <stem>/<stem>/ when archive already has a single top folder."""
+        if mode_norm == "here":
+            return src.parent, False
+        uniq_roots = {r.strip("/") for r in top_roots if r.strip("/")}
+        if len(uniq_roots) == 1:
+            only = next(iter(uniq_roots))
+            if not (src.parent / only).exists():
+                return src.parent, True
+        dest = _unique_path(src.parent, stem)
+        dest.mkdir(parents=True, exist_ok=True)
+        return dest, False
+
+    if low.endswith(".zip") or zipfile.is_zipfile(src):
+        with zipfile.ZipFile(src, "r") as zf:
+            infos = zf.infolist()
+            top_roots = [i.filename.split("/", 1)[0] for i in infos if i.filename and not i.filename.startswith("__MACOSX")]
+            dest_root, single_root_in_parent = _choose_dest(top_roots)
+            count = 0
+            for info in infos:
+                if not info.filename or info.filename.startswith("__MACOSX/"):
+                    continue
+                out_path = _safe_extract_target(dest_root, info.filename)
+                if info.is_dir():
+                    out_path.mkdir(parents=True, exist_ok=True)
+                else:
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info, "r") as rfh, out_path.open("wb") as wfh:
+                        shutil.copyfileobj(rfh, wfh)
+                    unix_mode = (info.external_attr >> 16) & 0o777
+                    if unix_mode:
+                        try:
+                            os.chmod(out_path, unix_mode)
+                        except OSError:
+                            pass
+                    count += 1
+            reveal = (dest_root / next(iter({r for r in top_roots if r}))) if (single_root_in_parent and top_roots) else dest_root
+            return {
+                "ok": True,
+                "dest": str(reveal),
+                "extracted_count": count,
+                "msg": f"Extracted {count} file{'s' if count != 1 else ''} → {reveal.name}/",
+            }
+
+    if any(low.endswith(s) for s in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")):
+        with tarfile.open(src, "r:*") as tf:
+            members = tf.getmembers()
+            top_roots = [m.name.lstrip("./").split("/", 1)[0] for m in members if m.name and m.name not in (".", "./")]
+            dest_root, single_root_in_parent = _choose_dest(top_roots)
+            count = 0
+            for m in members:
+                if not m.name or m.name in (".", "./"):
+                    continue
+                if m.issym() or m.islnk() or m.isdev():
+                    continue
+                out_path = _safe_extract_target(dest_root, m.name)
+                if m.isdir():
+                    out_path.mkdir(parents=True, exist_ok=True)
+                elif m.isfile():
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    src_fh = tf.extractfile(m)
+                    if src_fh is not None:
+                        with src_fh, out_path.open("wb") as wfh:
+                            shutil.copyfileobj(src_fh, wfh)
+                        if m.mode:
+                            try:
+                                os.chmod(out_path, m.mode & 0o777)
+                            except OSError:
+                                pass
+                        count += 1
+            reveal = (dest_root / next(iter({r for r in top_roots if r}))) if (single_root_in_parent and top_roots) else dest_root
+            return {
+                "ok": True,
+                "dest": str(reveal),
+                "extracted_count": count,
+                "msg": f"Extracted {count} file{'s' if count != 1 else ''} → {reveal.name}/",
+            }
+
+    if low.endswith(".tar.zst"):
+        dest_root = src.parent if mode_norm == "here" else _unique_path(src.parent, stem)
+        dest_root.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(["tar", "--zstd", "-xf", str(src), "-C", str(dest_root)], capture_output=True, text=True, timeout=120)
+        if res.returncode != 0:
+            return {"ok": False, "error": (res.stderr or res.stdout or "tar --zstd failed").strip()[:180]}
+        return {"ok": True, "dest": str(dest_root), "msg": f"Extracted {src.name} → {dest_root.name}/"}
+
+    if low.endswith(".gz"):
+        out_file = _unique_path(src.parent, stem)
+        with gzip.open(src, "rb") as rfh, out_file.open("wb") as wfh:
+            shutil.copyfileobj(rfh, wfh)
+        return {"ok": True, "dest": str(out_file), "extracted_count": 1, "msg": f"Decompressed → {out_file.name}"}
+
+    if low.endswith((".7z", ".rar")):
+        dest_root = src.parent if mode_norm == "here" else _unique_path(src.parent, stem)
+        dest_root.mkdir(parents=True, exist_ok=True)
+        tool = shutil.which("7z") or shutil.which("7za") or shutil.which("bsdtar") or shutil.which("unrar")
+        if not tool:
+            return {"ok": False, "error": f"No extractor found for {src.suffix} (install p7zip or bsdtar)"}
+        cmd = [tool, "x", "-y", f"-o{dest_root}", str(src)] if os.path.basename(tool).startswith("7z") else (
+            [tool, "-xf", str(src), "-C", str(dest_root)] if os.path.basename(tool) == "bsdtar" else [tool, "x", "-o+", str(src), str(dest_root)]
+        )
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if res.returncode != 0:
+            return {"ok": False, "error": (res.stderr or res.stdout or "Archive extraction failed").strip()[:180]}
+        return {"ok": True, "dest": str(dest_root), "msg": f"Extracted {src.name} → {dest_root.name}/"}
+
+    return {"ok": False, "error": f"Unsupported archive format: {src.name}"}
+
+
+def _compress_to_zip(src: Path) -> Dict[str, Any]:
+    """Compress a file or folder into a sibling .zip archive."""
+    if not src.exists():
+        return {"ok": False, "error": f"Path not found: {src.name}"}
+    base_name = src.name if src.is_dir() else src.stem
+    out_zip = _unique_path(src.parent, base_name, ".zip")
+    count = 0
+    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        if src.is_file():
+            zf.write(src, arcname=src.name)
+            count = 1
+        else:
+            root_parent = src.parent
+            for dirpath, _dirnames, filenames in os.walk(src):
+                dp = Path(dirpath)
+                if not filenames:
+                    rel_dir = str(dp.relative_to(root_parent)).replace("\\", "/") + "/"
+                    zf.writestr(rel_dir, b"")
+                for fn in filenames:
+                    fp = dp / fn
+                    if fp.is_symlink():
+                        continue
+                    zf.write(fp, arcname=str(fp.relative_to(root_parent)).replace("\\", "/"))
+                    count += 1
+    return {"ok": True, "path": str(out_zip), "count": count, "msg": f"Compressed {count} item{'s' if count != 1 else ''} → {out_zip.name}"}
+
+
 def _file_kind(p: Path, is_dir: bool) -> str:
     if is_dir:
         return "dir"
+    if _is_archive_path(p):
+        return "archive"
     ext = p.suffix.lower()
     if ext in IMAGE_EXTS:
         return "image"
@@ -215,6 +441,7 @@ def list_directory(path_str: str, show_hidden: bool = False, query: str = "", so
                     "name": name,
                     "path": str(p),
                     "is_dir": is_dir,
+                    "is_archive": (not is_dir) and _is_archive_path(p),
                     "is_link": entry.is_symlink(),
                     "kind": kind,
                     "ext": p.suffix.lower().lstrip("."),
@@ -276,24 +503,491 @@ def list_directory(path_str: str, show_hidden: bool = False, query: str = "", so
     }
 
 
+def _strata_gui_env() -> Dict[str, str]:
+    """Build a subprocess env with live XDG_RUNTIME_DIR, WAYLAND_DISPLAY, and HYPRLAND_INSTANCE_SIGNATURE.
+
+    `awnix-strata-files.service` can start before Hyprland exports `WAYLAND_DISPLAY`
+    into systemd's user environment (or survive a compositor restart), so discover
+    the newest live `wayland-*` socket in `$XDG_RUNTIME_DIR` when unset or stale.
+    """
+    env = dict(os.environ)
+    uid = getattr(os, "getuid", lambda: 0)()
+    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+    env["XDG_RUNTIME_DIR"] = rt
+    rt_path = Path(rt)
+
+    cur_wd = (env.get("WAYLAND_DISPLAY") or "").strip()
+    cur_sock = rt_path / cur_wd if cur_wd else None
+    cur_ok = False
+    if cur_sock is not None:
+        try:
+            cur_ok = stat.S_ISSOCK(cur_sock.lstat().st_mode)
+        except OSError:
+            cur_ok = False
+    if not cur_ok and rt_path.is_dir():
+        socks: List[Path] = []
+        for cand in rt_path.glob("wayland-*"):
+            if cand.name.endswith(".lock"):
+                continue
+            try:
+                if stat.S_ISSOCK(cand.lstat().st_mode):
+                    socks.append(cand)
+            except OSError:
+                continue
+        if socks:
+            socks.sort(key=lambda p: p.lstat().st_mtime, reverse=True)
+            env["WAYLAND_DISPLAY"] = socks[0].name
+
+    hd = rt_path / "hypr"
+    if hd.is_dir():
+        try:
+            cands = sorted(hd.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+            if cands:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
+        except OSError:
+            pass
+    return env
+
+
 def _launch_detached(cmd: List[str], cwd: Optional[str] = None) -> None:
-    subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
+    kwargs: Dict[str, Any] = {
+        "cwd": cwd,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "env": _strata_gui_env(),
+    }
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, **kwargs)
+
+
+TOKENGATE_MAX_BYTES = 32 * 1024
+_TIERS_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+_TIERS_LOCK = threading.Lock()
+_STOP_WORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "what", "when",
+    "where", "which", "who", "how", "why", "are", "was", "were", "have",
+    "has", "had", "does", "did", "can", "could", "should", "would", "about",
+    "into", "file", "line", "lines", "show", "tell", "give", "find",
+}
+
+
+def _strata_probe_urls() -> List[str]:
+    urls: List[str] = []
+    env_url = os.environ.get("AITHER_STRATA_URL", "").strip().rstrip("/")
+    if env_url:
+        urls.append(env_url)
+    for default_url in (
+        "https://127.0.0.1:8136",
+        "https://100.64.0.2:8136",
+        "https://127.0.0.1:8114",
+        "https://100.64.0.2:8114",
+    ):
+        if default_url not in urls:
+            urls.append(default_url)
+    return urls
+
+
+def _http_get_json(url: str, timeout: float = 0.65) -> Optional[Dict[str, Any]]:
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "awnix-strata-server/1.0"})
+    ctx = None
+    if url.startswith("https://"):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            if resp.status < 200 or resp.status >= 300:
+                return None
+            raw = resp.read(262144).decode("utf-8", errors="replace")
+            if not raw.strip():
+                return {}
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {"data": data}
+    except Exception:
+        return None
+
+
+def _http_post_json(url: str, payload: Dict[str, Any], timeout: float = 4.0) -> Optional[Dict[str, Any]]:
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "awnix-strata-server/1.0",
+        },
+    )
+    ctx = None
+    if url.startswith("https://"):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            if resp.status < 200 or resp.status >= 300:
+                return None
+            raw = resp.read(262144).decode("utf-8", errors="replace")
+            data = json.loads(raw) if raw.strip() else {}
+            return data if isinstance(data, dict) else {"data": data}
+    except Exception:
+        return None
+
+
+def _count_local_objects(root: Path, limit: int = 5000) -> int:
+    count = 0
+    try:
+        with os.scandir(root) as it:
+            for _ in it:
+                count += 1
+                if count >= limit:
+                    break
+    except Exception:
+        return 0
+    return count
+
+
+def _probe_strata_service(timeout: float = 4.5) -> Tuple[bool, str, Dict[str, Any], List[str]]:
+    probed = _strata_probe_urls()
+    for base in probed:
+        for suffix in ("/health", "/api/tiers"):
+            res = _http_get_json(f"{base}{suffix}", timeout=timeout)
+            if res is not None:
+                # If /health succeeded, opportunistically fetch /api/tiers for live tier stats
+                if suffix == "/health":
+                    tiers_res = _http_get_json(f"{base}/api/tiers", timeout=timeout)
+                    if tiers_res is not None:
+                        res = tiers_res
+                return True, base, res, probed
+    return False, "", {}, probed
+
+
+def get_strata_tiers(force: bool = False) -> Dict[str, Any]:
+    now = time.time()
+    with _TIERS_LOCK:
+        if not force and _TIERS_CACHE["data"] is not None and (now - _TIERS_CACHE["ts"]) < 10.0:
+            return _TIERS_CACHE["data"]
+
+    timeout = float(os.environ.get("AWNIX_STRATA_PROBE_TIMEOUT", "4.5"))
+    strata_online, strata_url, remote_data, probed = _probe_strata_service(timeout=timeout)
+
+    try:
+        du = shutil.disk_usage(str(HOME))
+        hot_used, hot_total = int(du.used), int(du.total)
+    except Exception:
+        hot_used, hot_total = 0, 0
+    hot_objs = _count_local_objects(HOME)
+
+    # Index any remote tier info by tier key if provided
+    remote_by_tier: Dict[str, Dict[str, Any]] = {}
+    if isinstance(remote_data.get("tiers"), list):
+        for entry in remote_data["tiers"]:
+            if isinstance(entry, dict) and entry.get("tier"):
+                remote_by_tier[str(entry["tier"]).lower()] = entry
+    else:
+        for key in ("hot", "warm", "cold", "archive"):
+            if isinstance(remote_data.get(key), dict):
+                remote_by_tier[key] = remote_data[key]
+
+    def _build_card(
+        tier: str,
+        label: str,
+        default_status: str,
+        used_bytes: int,
+        total_bytes: int,
+        object_count: int,
+        source: str,
+    ) -> Dict[str, Any]:
+        pct = round((used_bytes / total_bytes) * 100.0, 1) if total_bytes > 0 else 0.0
+        return {
+            "tier": tier,
+            "label": label,
+            "status": default_status,
+            "used_bytes": used_bytes,
+            "total_bytes": total_bytes,
+            "used_h": _human_size(used_bytes) if used_bytes >= 0 else "—",
+            "total_h": _human_size(total_bytes) if total_bytes > 0 else "—",
+            "pct": pct,
+            "object_count": object_count,
+            "source": source,
+        }
+
+    hot_status = "online" if strata_online else "local-only"
+    hot_card = _build_card("hot", "Hot NVMe", hot_status, hot_used, hot_total, hot_objs, "local-nvme")
+
+    def _remote_tier_card(tier_key: str, label: str) -> Dict[str, Any]:
+        if not strata_online:
+            return _build_card(tier_key, label, "offline", 0, 0, 0, "strata:8136 (offline)")
+        rt = remote_by_tier.get(tier_key, {})
+        st = str(rt.get("status") or "online")
+        used_b = int(rt.get("used_bytes") or 0)
+        tot_b = int(rt.get("total_bytes") or 0)
+        objs = int(rt.get("object_count") or 0)
+        src = str(rt.get("source") or strata_url)
+        return _build_card(tier_key, label, st, used_b, tot_b, objs, src)
+
+    tiers = [
+        hot_card,
+        _remote_tier_card("warm", "Warm Mesh"),
+        _remote_tier_card("cold", "Cold MinIO"),
+        _remote_tier_card("archive", "Archive"),
+    ]
+
+    result = {
+        "ok": True,
+        "strata_online": strata_online,
+        "strata_url": strata_url,
+        "status": "online" if strata_online else "local-only",
+        "probed": probed,
+        "tiers": tiers,
+        "ts": now,
+    }
+    with _TIERS_LOCK:
+        _TIERS_CACHE["ts"] = now
+        _TIERS_CACHE["data"] = result
+    return result
+
+
+def _allowed_tokengate_roots() -> List[Path]:
+    roots = [HOME.resolve(strict=False), Path(tempfile.gettempdir()).resolve(strict=False)]
+    extra = os.environ.get("AWNIX_STRATA_ROOT", "").strip()
+    if extra:
+        roots.append(Path(extra).expanduser().resolve(strict=False))
+    return roots
+
+
+def _resolve_tokengate_path(raw_path: str) -> Tuple[Optional[Path], Optional[str]]:
+    raw = (raw_path or "").strip()
+    if not raw or "\x00" in raw:
+        return None, "Invalid or empty file path"
+    norm_segs = raw.replace("\\", "/").split("/")
+    if any(seg == ".." for seg in norm_segs):
+        return None, "Path traversal ('..') is not allowed"
+    try:
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            p = HOME / p
+        resolved = p.resolve(strict=False)
+    except Exception as exc:
+        return None, f"Invalid path: {exc}"
+    allowed = _allowed_tokengate_roots()
+    if not any(resolved == root or resolved.is_relative_to(root) for root in allowed):
+        return None, "Path escapes allowed home/root directories"
+    return resolved, None
+
+
+def _offline_tokengate_answer(target: Path, text: str, question: str, total_size: int, bytes_read: int, truncated: bool) -> Tuple[str, List[str]]:
+    lines = text.splitlines()
+    raw_words = [
+        "".join(ch for ch in w.lower() if ch.isalnum() or ch in ("_", "-"))
+        for w in (question or "").split()
+    ]
+    keywords = [w for w in raw_words if len(w) >= 3 and w not in _STOP_WORDS]
+
+    matched: List[str] = []
+    if keywords:
+        for idx, ln in enumerate(lines, start=1):
+            low = ln.lower()
+            if any(kw in low for kw in keywords):
+                matched.append(f"L{idx}: {ln.strip()[:180]}")
+                if len(matched) >= 12:
+                    break
+
+    try:
+        mtime = datetime.datetime.fromtimestamp(target.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        mtime = "unknown"
+
+    trunc_note = " (truncated to 32 KB)" if truncated else ""
+    header = (
+        f"[Offline TokenGate — local AI (:10001 / :8150) unreachable]\n"
+        f"File: {target.name} ({_human_size(total_size)}, read {bytes_read} B{trunc_note}, {len(lines)} lines, modified {mtime})"
+    )
+    if matched:
+        body = "Matching lines:\n" + "\n".join(matched)
+    else:
+        preview = [f"L{i}: {ln.strip()[:180]}" for i, ln in enumerate(lines[:6], start=1) if ln.strip()]
+        if preview:
+            body = "No direct keyword match; top lines:\n" + "\n".join(preview)
+        else:
+            body = "File excerpt is empty or binary."
+    return f"{header}\n\n{body}", matched
+
+
+def tokengate_ask(raw_path: str, question: str) -> Tuple[int, Dict[str, Any]]:
+    q = (question or "").strip()
+    if not q:
+        return 400, {"ok": False, "path": raw_path, "answer": "", "source": "tokengate-guard", "error": "Missing question"}
+
+    target, err = _resolve_tokengate_path(raw_path)
+    if err or target is None:
+        return 403, {"ok": False, "path": raw_path, "answer": "", "source": "tokengate-guard", "error": err or "Path rejected"}
+
+    if not target.exists() or not target.is_file():
+        return 404, {"ok": False, "path": str(target), "answer": "", "source": "tokengate-guard", "error": "Target file not found"}
+
+    try:
+        total_size = target.stat().st_size
+        with target.open("rb") as fh:
+            raw_bytes = fh.read(TOKENGATE_MAX_BYTES)
+        truncated = total_size > TOKENGATE_MAX_BYTES
+        text = raw_bytes.decode("utf-8", errors="replace")
+    except Exception as exc:
+        return 500, {"ok": False, "path": str(target), "answer": "", "source": "tokengate-error", "error": str(exc)}
+
+    timeout = float(os.environ.get("AWNIX_TOKENGATE_TIMEOUT", "3.5"))
+    prompt = (
+        f"You are TokenGate inside AitherStrata Desktop. Answer concisely based ONLY on this file.\n"
+        f"File: {target.name}\nPath: {target}\nBytes read: {len(raw_bytes)} of {total_size}\n\n"
+        f"Question: {q}\n\n--- FILE CONTENT ---\n{text}\n--- END FILE ---"
     )
 
+    # 1. Try local persistent awsh-agent (:10001/chat)
+    agent_url = os.environ.get("AITHER_AGENT_URL", "http://127.0.0.1:10001/chat").strip()
+    if agent_url:
+        res = _http_post_json(
+            agent_url,
+            {"message": prompt, "prompt": prompt, "context": {"path": str(target), "tool": "tokengate"}},
+            timeout=timeout,
+        )
+        if res:
+            for key in ("reply", "answer", "response", "content", "text"):
+                val = res.get(key)
+                if isinstance(val, str) and val.strip():
+                    return 200, {
+                        "ok": True,
+                        "path": str(target),
+                        "answer": val.strip(),
+                        "source": "awsh-agent:10001",
+                        "bytes_read": len(raw_bytes),
+                        "truncated": truncated,
+                    }
 
-def _wl_copy_file(p: Path) -> str:
+    # 2. Try local Aither Fusion (:8150)
+    fusion_url = os.environ.get("AITHER_FUSION_URL", "http://127.0.0.1:8150/v1/chat/completions").strip()
+    if fusion_url:
+        res = _http_post_json(
+            fusion_url,
+            {
+                "model": os.environ.get("AITHER_FUSION_MODEL", "aither-fusion"),
+                "messages": [
+                    {"role": "system", "content": "You are TokenGate, a concise local file Q&A assistant."},
+                    {"role": "user", "content": prompt},
+                ],
+                "max_tokens": 512,
+                "temperature": 0.2,
+            },
+            timeout=timeout,
+        )
+        if res:
+            choices = res.get("choices")
+            if isinstance(choices, list) and choices:
+                msg = (choices[0] or {}).get("message") or {}
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip():
+                    return 200, {
+                        "ok": True,
+                        "path": str(target),
+                        "answer": content.strip(),
+                        "source": "fusion:8150",
+                        "bytes_read": len(raw_bytes),
+                        "truncated": truncated,
+                    }
+
+    # 3. Honest offline fallback: file metadata + matching lines
+    answer, matched = _offline_tokengate_answer(target, text, q, total_size, len(raw_bytes), truncated)
+    return 200, {
+        "ok": True,
+        "path": str(target),
+        "answer": answer,
+        "source": "offline-fallback",
+        "bytes_read": len(raw_bytes),
+        "truncated": truncated,
+        "matched_lines": matched,
+    }
+
+
+def _wl_copy_text(text: str) -> Tuple[bool, str]:
+    """Copy exact UTF-8 text to the Wayland (or X11 fallback) clipboard without blocking on wl-copy's fork."""
+    env = _strata_gui_env()
+    wl = shutil.which("wl-copy", path=env.get("PATH"))
+    if wl:
+        if not env.get("WAYLAND_DISPLAY"):
+            return False, "No active Wayland display socket found"
+        try:
+            with tempfile.TemporaryFile() as errf:
+                proc = subprocess.Popen(
+                    [wl, "--type", "text/plain;charset=utf-8"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=errf,
+                    env=env,
+                    start_new_session=True,
+                )
+                assert proc.stdin is not None
+                proc.stdin.write(text.encode("utf-8"))
+                proc.stdin.close()
+                rc = proc.wait(timeout=3.0)
+                errf.seek(0)
+                err_txt = errf.read().decode("utf-8", errors="replace").strip()
+            if rc == 0:
+                return True, ""
+            return False, err_txt or f"wl-copy exited with status {rc}"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, str(exc)
+
+    xclip = shutil.which("xclip", path=env.get("PATH"))
+    if xclip and env.get("DISPLAY"):
+        try:
+            res = subprocess.run(
+                [xclip, "-selection", "clipboard"],
+                input=text.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=3.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                return True, ""
+            return False, res.stderr.decode("utf-8", errors="replace").strip() or f"xclip exited {res.returncode}"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, str(exc)
+
+    return False, "wl-copy is not installed"
+
+
+def _wl_copy_file(p: Path) -> Tuple[bool, str]:
     if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp"} and p.is_file():
+        env = _strata_gui_env()
+        wl = shutil.which("wl-copy", path=env.get("PATH"))
+        if not wl or not env.get("WAYLAND_DISPLAY"):
+            return False, "No active Wayland clipboard available for image copy"
         mime = mimetypes.guess_type(str(p))[0] or "image/png"
-        with open(p, "rb") as fh:
-            subprocess.Popen(["wl-copy", "--type", mime], stdin=fh, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        return f"Copied image {p.name} to clipboard"
-    subprocess.run(["wl-copy", str(p)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return f"Copied path {p} to clipboard"
+        try:
+            with open(p, "rb") as fh, tempfile.TemporaryFile() as errf:
+                proc = subprocess.Popen(
+                    [wl, "--type", mime],
+                    stdin=fh,
+                    stdout=subprocess.DEVNULL,
+                    stderr=errf,
+                    env=env,
+                    start_new_session=True,
+                )
+                rc = proc.wait(timeout=5.0)
+                errf.seek(0)
+                err_txt = errf.read().decode("utf-8", errors="replace").strip()
+            if rc == 0:
+                return True, f"Copied image {p.name} to clipboard"
+            return False, err_txt or f"wl-copy exited with status {rc}"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, str(exc)
+    ok, err = _wl_copy_text(str(p))
+    if ok:
+        return True, f"Copied path {p} to clipboard"
+    return False, f"Clipboard copy failed: {err}"
 
 
 HTML_PAGE = r"""<!doctype html>
@@ -304,10 +998,10 @@ HTML_PAGE = r"""<!doctype html>
 <title>AitherStrata — Mesh File Manager</title>
 <style>
   :root {
-    --bg: #06080E;
-    --panel: #0A0E18;
-    --card: #0F1524;
-    --card-h: #151E33;
+    --bg: #07080B;
+    --panel: #0C0E13;
+    --card: #0C0E13;
+    --card-h: #131722;
     --line: rgba(148,163,184,0.14);
     --line-hi: rgba(0,229,255,0.42);
     --text: #E8F0F8;
@@ -428,8 +1122,72 @@ HTML_PAGE = r"""<!doctype html>
   }
   .subbar {
     display: flex; align-items: center; gap: 6px; padding: 6px 12px;
-    border-bottom: 1px solid var(--line); background: rgba(10,14,24,0.7);
+    border-bottom: 1px solid var(--line); background: #0C0E13;
     flex-wrap: wrap;
+  }
+  .tiers-bar {
+    display: flex; flex-direction: column; gap: 8px; padding: 8px 12px;
+    background: #07080B; border-bottom: 1px solid var(--line);
+  }
+  .tiers-grid {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
+  }
+  .tier-card {
+    background: #0C0E13; border: 1px solid var(--line); border-radius: 8px;
+    padding: 7px 9px; cursor: pointer; display: flex; flex-direction: column; gap: 4px;
+    transition: border-color .12s ease, background .12s ease;
+  }
+  .tier-card:hover { background: var(--card-h); border-color: var(--line-hi); }
+  .tier-card.active { border-color: var(--cyan); box-shadow: inset 0 0 0 1px rgba(0,229,255,0.22); }
+  .tier-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; font-weight: 600; }
+  .tier-badge {
+    font-size: 9.5px; padding: 1px 5px; border-radius: 4px; text-transform: uppercase;
+    letter-spacing: .06em; border: 1px solid var(--line);
+  }
+  .tier-badge.online { color: var(--green); border-color: rgba(52,211,153,0.4); background: rgba(52,211,153,0.08); }
+  .tier-badge.local-only { color: var(--cyan); border-color: rgba(0,229,255,0.38); background: rgba(0,229,255,0.08); }
+  .tier-badge.offline { color: var(--muted); border-color: rgba(148,163,184,0.22); background: rgba(148,163,184,0.06); }
+  .tier-track { height: 4px; background: #161B26; border-radius: 3px; overflow: hidden; }
+  .tier-fill { height: 100%; border-radius: 3px; transition: width .25s ease; }
+  .tier-fill.hot { background: linear-gradient(90deg, #00E5FF, #38BDF8); }
+  .tier-fill.warm { background: linear-gradient(90deg, #8B5CF6, #C084FC); }
+  .tier-fill.cold { background: linear-gradient(90deg, #3B82F6, #60A5FA); }
+  .tier-fill.archive { background: linear-gradient(90deg, #F59E0B, #FBBF24); }
+  .tier-meta { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); gap: 6px; }
+  .tier-pills { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .tier-pill {
+    font-size: 10.5px; padding: 2px 8px; border-radius: 999px; cursor: pointer;
+    background: #0C0E13; border: 1px solid var(--line); color: var(--muted);
+    transition: all .12s ease;
+  }
+  .tier-pill:hover { border-color: var(--line-hi); color: var(--text); }
+  .tier-pill.active { background: rgba(0,229,255,0.14); border-color: var(--cyan); color: var(--cyan); }
+  .tokengate-box {
+    background: #0C0E13; border: 1px solid var(--line); border-radius: 9px;
+    padding: 10px; display: flex; flex-direction: column; gap: 7px;
+  }
+  .tg-hdr { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .tg-title { font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--cyan); }
+  .tg-src { font-size: 9.5px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line); color: var(--muted); }
+  .tg-row { display: flex; gap: 6px; }
+  .tg-input {
+    flex: 1; min-width: 0; background: #07080B; border: 1px solid var(--line);
+    border-radius: 6px; color: var(--text); padding: 6px 8px; font-size: 11.5px; outline: none;
+  }
+  .tg-input:focus { border-color: var(--cyan); }
+  .tg-chips { display: flex; gap: 4px; flex-wrap: wrap; }
+  .tg-chip {
+    font-size: 10px; padding: 2px 7px; border-radius: 5px; cursor: pointer;
+    background: #07080B; border: 1px solid var(--line); color: var(--muted);
+  }
+  .tg-chip:hover { border-color: var(--cyan); color: var(--cyan); }
+  .tg-answer {
+    background: #07080B; border: 1px solid var(--line); border-radius: 6px;
+    padding: 8px; font-size: 11px; color: #CBD5E1; max-height: 180px; overflow-y: auto;
+    white-space: pre-wrap; word-break: break-word; line-height: 1.45;
+  }
+  @media (max-width: 960px) {
+    .tiers-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   .content { flex: 1; overflow-y: auto; padding: 12px; position: relative; }
   .content.drop-over { outline: 2px dashed var(--cyan); outline-offset: -8px; background: rgba(0,229,255,0.06); }
@@ -518,6 +1276,60 @@ HTML_PAGE = r"""<!doctype html>
     padding: 8px 14px; border-radius: 8px; font-size: 12px;
     box-shadow: 0 8px 30px rgba(0,0,0,0.6); display: none; z-index: 99;
   }
+
+  /* Native Obsidian Right-Click Context Menu */
+  .ctx-menu {
+    position: fixed; display: none; min-width: 232px; max-width: 290px;
+    background: rgba(12, 14, 19, 0.98);
+    border: 1px solid rgba(0, 229, 255, 0.30);
+    border-top: 2px solid var(--cyan);
+    border-radius: 8px;
+    padding: 5px;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(255,255,255,0.04);
+    backdrop-filter: blur(18px);
+    z-index: 250;
+    user-select: none;
+  }
+  .ctx-menu.open { display: flex; flex-direction: column; gap: 2px; }
+  .ctx-hdr {
+    padding: 5px 9px 6px;
+    font-size: 10.5px; font-weight: 600; color: var(--muted);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    border-bottom: 1px solid rgba(148,163,184,0.12);
+    margin-bottom: 3px;
+  }
+  .ctx-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    width: 100%; border: 1px solid transparent; border-radius: 6px;
+    background: transparent; color: var(--text);
+    padding: 6px 9px; font-size: 12px; text-align: left; cursor: pointer;
+    font-family: inherit;
+  }
+  .ctx-item:hover {
+    background: rgba(0, 229, 255, 0.12);
+    border-color: rgba(0, 229, 255, 0.28);
+    color: #FFFFFF;
+  }
+  .ctx-item.primary {
+    background: rgba(0, 229, 255, 0.14);
+    border-color: rgba(0, 229, 255, 0.38);
+    color: var(--cyan);
+    font-weight: 600;
+  }
+  .ctx-item.primary:hover {
+    background: rgba(0, 229, 255, 0.24);
+    color: #FFFFFF;
+  }
+  .ctx-item.danger { color: #FCA5A5; }
+  .ctx-item.danger:hover {
+    background: rgba(248, 113, 113, 0.16);
+    border-color: rgba(248, 113, 113, 0.36);
+    color: #FECACA;
+  }
+  .ctx-lbl { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .ctx-ic { width: 15px; text-align: center; opacity: 0.9; font-style: normal; }
+  .ctx-kbd { font-size: 10px; color: var(--muted); opacity: 0.85; }
+  .ctx-sep { height: 1px; background: rgba(148,163,184,0.12); margin: 3px 4px; }
 
   /* === AitherOS Obsidian Responsive & Dark Scrollbars === */
   * { scrollbar-width: thin; scrollbar-color: rgba(148,163,184,0.28) #06080E; }
@@ -608,8 +1420,24 @@ HTML_PAGE = r"""<!doctype html>
 
   <!-- MAIN PANE -->
   <main class="main">
+    <section class="tiers-bar" id="tiers-bar" aria-label="Tiered Storage Overview">
+      <div class="tiers-grid" id="tiers-grid"></div>
+      <div class="tier-pills" id="tier-pills">
+        <span style="font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.1em;margin-right:2px">Tier Filter</span>
+        <button class="tier-pill active" data-tier="all">All Tiers</button>
+        <button class="tier-pill" data-tier="hot">Hot NVMe</button>
+        <button class="tier-pill" data-tier="warm">Warm Mesh</button>
+        <button class="tier-pill" data-tier="cold">Cold MinIO</button>
+        <button class="tier-pill" data-tier="archive">Archive</button>
+        <span style="flex:1"></span>
+        <span class="mono" id="tiers-status-label" style="font-size:10px;color:var(--muted)">Probing tiers…</span>
+        <button class="tier-pill" id="btn-tiers-refresh" title="Re-probe AitherStrata tiers">↻ Tiers</button>
+      </div>
+    </section>
     <div class="subbar">
       <button class="btn primary" id="btn-mkdir">+ New Folder</button>
+      <button class="btn primary" id="btn-extract" style="display:none" title="1-click extract archive into folder">⇪ Extract</button>
+      <button class="btn" id="btn-compress" title="Compress selected file or folder to .zip">📦 Zip</button>
       <button class="btn" id="btn-rename">✎ Rename</button>
       <button class="btn" id="btn-dup">⧉ Duplicate</button>
       <button class="btn danger" id="btn-trash">⌫ Trash</button>
@@ -634,10 +1462,29 @@ HTML_PAGE = r"""<!doctype html>
       <div id="insp-name" style="font-weight:700;font-size:14px;word-break:break-word">No selection</div>
       <div class="kv" id="insp-kv"></div>
       <div class="act-grid">
+        <button class="btn primary" id="act-extract" style="display:none;grid-column:1 / -1;justify-content:center">⇪ Extract Archive (1-Click)</button>
         <button class="btn primary" id="act-open">↗ Open</button>
         <button class="btn" id="act-copy">⎘ Copy</button>
+        <button class="btn" id="act-compress">📦 Zip</button>
         <button class="btn violet" id="act-iris">✦ Edit w/ Iris</button>
-        <button class="btn" id="act-term">>_ Term</button>
+        <button class="btn" id="act-term" style="grid-column:1 / -1;justify-content:center">>_ Open Terminal</button>
+      </div>
+      <div class="tokengate-box" id="tokengate-panel">
+        <div class="tg-hdr">
+          <span class="tg-title">TokenGate · Ask-a-File</span>
+          <span class="tg-src mono" id="tg-source">ready</span>
+        </div>
+        <div class="mono" id="tg-file" style="font-size:10.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Select a file to query (up to 32 KB)</div>
+        <div class="tg-row">
+          <input class="tg-input" id="tg-question" placeholder="Ask a question about this file…" />
+          <button class="btn primary" id="tg-ask" style="padding:5px 10px">Ask</button>
+        </div>
+        <div class="tg-chips">
+          <button class="tg-chip" data-tg-q="Summarize this file">Summarize</button>
+          <button class="tg-chip" data-tg-q="List key functions, classes, or config keys">Key symbols</button>
+          <button class="tg-chip" data-tg-q="Find any errors, warnings, or TODOs">Errors/TODOs</button>
+        </div>
+        <div class="tg-answer mono" id="tg-answer">Select a file and ask a question to inspect via TokenGate.</div>
       </div>
       <div class="mesh-send">
         <div style="font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--cyan)">
@@ -656,6 +1503,7 @@ HTML_PAGE = r"""<!doctype html>
   </div>
 </div>
 <div class="toast" id="toast"></div>
+<div class="ctx-menu" id="ctx-menu" role="menu" aria-label="File Actions"></div>
 
 <script>
 const state = {
@@ -669,6 +1517,8 @@ const state = {
   desc: false,
   query: "",
   mesh: null,
+  tiers: null,
+  tierFilter: "all",
 };
 
 function toast(msg) {
@@ -874,6 +1724,104 @@ function renderPlaces(places) {
   });
 }
 
+function _itemMatchesTier(it) {
+  if (!state.tierFilter || state.tierFilter === "all" || state.tierFilter === "hot") return true;
+  const ext = (it.ext || "").toLowerCase();
+  const archiveExts = new Set(["tar", "gz", "tgz", "zip", "zst", "7z", "xz", "bz2", "bak", "iso"]);
+  const coldExts = new Set(["parquet", "db", "sqlite", "sqlite3", "mp4", "mkv", "mov", "wav", "flac", "bin", "gguf", "safetensors"]);
+  if (state.tierFilter === "archive") return !it.is_dir && archiveExts.has(ext);
+  if (state.tierFilter === "cold") return !it.is_dir && (coldExts.has(ext) || it.size >= 5 * 1024 * 1024);
+  if (state.tierFilter === "warm") {
+    const inInbox = (state.path || "").toLowerCase().includes("stratainbox");
+    return inInbox || it.kind === "image" || it.kind === "text";
+  }
+  return true;
+}
+
+function renderTiers(data) {
+  state.tiers = data;
+  const grid = document.getElementById("tiers-grid");
+  const stLbl = document.getElementById("tiers-status-label");
+  if (!grid) return;
+  grid.innerHTML = "";
+  const cards = (data && data.tiers) ? data.tiers : [];
+  if (stLbl) {
+    stLbl.textContent = data && data.strata_online
+      ? `Strata Live · ${data.strata_url}`
+      : `Local-Only · Strata :8114 offline`;
+  }
+  cards.forEach(t => {
+    const card = document.createElement("div");
+    card.className = "tier-card" + (state.tierFilter === t.tier ? " active" : "");
+    const stCls = t.status === "online" ? "online" : (t.status === "local-only" ? "local-only" : "offline");
+    const pct = Math.max(0, Math.min(100, Number(t.pct || 0)));
+    card.innerHTML = `
+      <div class="tier-top">
+        <span>${t.label}</span>
+        <span class="tier-badge mono ${stCls}">${t.status}</span>
+      </div>
+      <div class="tier-track"><div class="tier-fill ${t.tier}" style="width:${pct}%"></div></div>
+      <div class="tier-meta mono">
+        <span>${t.used_h} / ${t.total_h}</span>
+        <span>${t.object_count} obj</span>
+      </div>
+    `;
+    card.title = `${t.label} (${t.status}) · source: ${t.source}`;
+    card.onclick = () => setTierFilter(state.tierFilter === t.tier ? "all" : t.tier);
+    grid.appendChild(card);
+  });
+}
+
+function setTierFilter(tier) {
+  state.tierFilter = tier || "all";
+  document.querySelectorAll(".tier-pill[data-tier]").forEach(p => {
+    p.classList.toggle("active", p.dataset.tier === state.tierFilter);
+  });
+  if (state.tiers) renderTiers(state.tiers);
+  renderItems();
+}
+
+async function loadTiers(force = false) {
+  try {
+    const d = await api("/api/strata/tiers" + (force ? "?force=1" : ""));
+    if (d && d.ok) renderTiers(d);
+  } catch (e) {
+    const stLbl = document.getElementById("tiers-status-label");
+    if (stLbl) stLbl.textContent = "Tier probe error";
+  }
+}
+
+async function askTokenGate(customQ) {
+  const qEl = document.getElementById("tg-question");
+  const ansEl = document.getElementById("tg-answer");
+  const srcEl = document.getElementById("tg-source");
+  if (!state.selected || state.selected.is_dir) {
+    toast("Select a file first for TokenGate");
+    return;
+  }
+  const question = (customQ !== undefined ? customQ : (qEl ? qEl.value : "")).trim();
+  if (!question) {
+    toast("Enter a question for TokenGate");
+    if (qEl) qEl.focus();
+    return;
+  }
+  if (qEl && customQ !== undefined) qEl.value = question;
+  if (srcEl) srcEl.textContent = "querying…";
+  if (ansEl) ansEl.textContent = `Reading up to 32 KB of ${state.selected.name}…`;
+  try {
+    const r = await api("/api/strata/tokengate/ask", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({path: state.selected.path, question}),
+    });
+    if (srcEl) srcEl.textContent = r.source || (r.ok ? "ok" : "error");
+    if (ansEl) ansEl.textContent = r.ok ? (r.answer || "(no answer)") : (r.error || "TokenGate request failed");
+  } catch (e) {
+    if (srcEl) srcEl.textContent = "error";
+    if (ansEl) ansEl.textContent = `TokenGate error: ${e}`;
+  }
+}
+
 function renderItems() {
   const el = document.getElementById("content");
   el.innerHTML = "";
@@ -884,15 +1832,19 @@ function renderItems() {
     b.classList.toggle("active", b.dataset.sort === state.sort);
   });
 
-  if (!state.items.length) {
-    el.innerHTML = `<div style="padding:40px;text-align:center;color:var(--muted)">Empty directory — drag &amp; drop files or folders here</div>`;
+  const visibleItems = state.items.filter(_itemMatchesTier);
+  if (!visibleItems.length) {
+    const msg = state.tierFilter !== "all"
+      ? `No items matching tier filter "${state.tierFilter}" in this directory`
+      : "Empty directory — drag &amp; drop files or folders here";
+    el.innerHTML = `<div style="padding:40px;text-align:center;color:var(--muted)">${msg}</div>`;
     return;
   }
 
   if (state.view === "grid") {
     const g = document.createElement("div");
     g.className = "grid";
-    state.items.forEach(it => {
+    visibleItems.forEach(it => {
       const t = document.createElement("div");
       t.className = "tile" + (state.selected && state.selected.path === it.path ? " sel" : "");
       const thumbHtml = it.kind === "image"
@@ -906,6 +1858,12 @@ function renderItems() {
       `;
       t.onclick = () => selectItem(it);
       t.ondblclick = () => openItem(it);
+      t.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        selectItem(it);
+        showContextMenu(e.clientX, e.clientY, it);
+      });
       makeItemDraggable(t, it);
       g.appendChild(t);
     });
@@ -917,7 +1875,7 @@ function renderItems() {
     el.appendChild(hdr);
     const l = document.createElement("div");
     l.className = "list";
-    state.items.forEach(it => {
+    visibleItems.forEach(it => {
       const r = document.createElement("div");
       r.className = "row" + (state.selected && state.selected.path === it.path ? " sel" : "");
       r.innerHTML = `
@@ -929,6 +1887,12 @@ function renderItems() {
       `;
       r.onclick = () => selectItem(it);
       r.ondblclick = () => openItem(it);
+      r.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        selectItem(it);
+        showContextMenu(e.clientX, e.clientY, it);
+      });
       makeItemDraggable(r, it);
       l.appendChild(r);
     });
@@ -939,6 +1903,15 @@ function renderItems() {
 async function selectItem(it) {
   state.selected = it;
   renderItems();
+  const isArch = !!(it && (it.is_archive || it.kind === "archive"));
+  const btnExt = document.getElementById("btn-extract");
+  const actExt = document.getElementById("act-extract");
+  if (btnExt) btnExt.style.display = isArch ? "inline-flex" : "none";
+  if (actExt) actExt.style.display = isArch ? "inline-flex" : "none";
+  const tgFile = document.getElementById("tg-file");
+  if (tgFile) {
+    tgFile.textContent = it.is_dir ? `${it.name}/ (select a file to ask)` : `${it.name} · ${it.size_h}`;
+  }
   document.getElementById("insp-name").textContent = it.name;
   document.getElementById("insp-kind").textContent = it.is_dir ? "FOLDER" : (it.ext || it.kind).toUpperCase();
   document.getElementById("insp-kv").innerHTML = `
@@ -954,8 +1927,8 @@ async function selectItem(it) {
     pb.innerHTML = `<video controls preload="metadata" src="/api/raw?path=${encodeURIComponent(it.path)}"></video>`;
   } else if (it.kind === "audio") {
     pb.innerHTML = `<audio controls src="/api/raw?path=${encodeURIComponent(it.path)}" style="width:92%"></audio>`;
-  } else if (it.kind === "text") {
-    pb.innerHTML = `<pre>Loading preview…</pre>`;
+  } else if (it.kind === "text" || isArch) {
+    pb.innerHTML = `<pre>${isArch ? "Inspecting archive…" : "Loading preview…"}</pre>`;
     const d = await api(`/api/preview?path=${encodeURIComponent(it.path)}`);
     pb.innerHTML = `<pre></pre>`;
     pb.querySelector("pre").textContent = d.text || "(empty)";
@@ -964,9 +1937,148 @@ async function selectItem(it) {
   }
 }
 
+async function extractItem(it, mode = "folder") {
+  if (!it) return toast("Select an archive first");
+  toast(`Extracting ${it.name}…`);
+  const r = await api("/api/action", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({action: "extract", path: it.path, mode}),
+  });
+  toast(r.ok ? (r.msg || "Extracted") : (r.error || "Extract failed"));
+  if (r.ok) {
+    await loadDir(state.path);
+    if (r.dest) {
+      const found = state.items.find(x => x.path === r.dest);
+      if (found) selectItem(found);
+    }
+  }
+}
+
+async function compressItem(it) {
+  if (!it) return toast("Select a file or folder first");
+  toast(`Compressing ${it.name}…`);
+  const r = await api("/api/action", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({action: "compress", path: it.path}),
+  });
+  toast(r.ok ? (r.msg || "Compressed") : (r.error || "Compress failed"));
+  if (r.ok) {
+    await loadDir(state.path);
+    if (r.path) {
+      const found = state.items.find(x => x.path === r.path);
+      if (found) selectItem(found);
+    }
+  }
+}
+
+function hideContextMenu() {
+  const m = document.getElementById("ctx-menu");
+  if (m) m.classList.remove("open");
+}
+
+function showContextMenu(x, y, item) {
+  const m = document.getElementById("ctx-menu");
+  if (!m) return;
+  m.innerHTML = "";
+
+  const hdr = document.createElement("div");
+  hdr.className = "ctx-hdr mono";
+  hdr.textContent = item ? item.name : (state.path || "Current Folder");
+  m.appendChild(hdr);
+
+  const addBtn = (icon, label, kbd, cls, onClick) => {
+    const b = document.createElement("button");
+    b.className = "ctx-item" + (cls ? " " + cls : "");
+    b.innerHTML = `<span class="ctx-lbl"><i class="ctx-ic">${icon}</i><span>${label}</span></span>${kbd ? `<span class="ctx-kbd mono">${kbd}</span>` : ""}`;
+    b.onclick = (ev) => {
+      ev.stopPropagation();
+      hideContextMenu();
+      onClick();
+    };
+    m.appendChild(b);
+  };
+  const addSep = () => {
+    const d = document.createElement("div");
+    d.className = "ctx-sep";
+    m.appendChild(d);
+  };
+
+  if (item) {
+    const isArch = !!(item.is_archive || item.kind === "archive");
+    if (isArch) {
+      addBtn("⇪", "Extract to Folder", "1-Click", "primary", () => extractItem(item, "folder"));
+      addBtn("⇲", "Extract Here", "", "", () => extractItem(item, "here"));
+      addSep();
+    }
+    addBtn("↗", item.is_dir ? "Open Folder" : "Open", "Enter", isArch ? "" : "primary", () => openItem(item));
+    if (item.is_dir) {
+      addBtn(">_", "Open Terminal Here", "", "", () => api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"terminal", path: item.path})}));
+    } else if (["image", "video", "audio"].includes(item.kind)) {
+      addBtn("✦", "Edit with Iris Director", "", "", async () => {
+        const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"iris_edit", path: item.path})});
+        toast(r.msg || r.error);
+      });
+    }
+    if (!isArch) {
+      addBtn("📦", "Compress to .zip", "", "", () => compressItem(item));
+    }
+    addSep();
+    addBtn("⎘", "Copy", "", "", async () => {
+      const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"copy", path: item.path})});
+      toast(r.msg || r.error);
+    });
+    addBtn("📋", "Copy Full Path", "", "", async () => {
+      const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"copy_path", path: item.path})});
+      if (!r.ok && navigator.clipboard && navigator.clipboard.writeText) {
+        try { await navigator.clipboard.writeText(item.path); toast(`Copied path ${item.path}`); return; } catch (_) {}
+      }
+      toast(r.msg || r.error);
+    });
+    addBtn("✎", "Rename…", "F2", "", () => document.getElementById("btn-rename").click());
+    addBtn("⧉", "Duplicate", "", "", () => document.getElementById("btn-dup").click());
+    if (!item.is_dir) {
+      const peerSel = document.getElementById("peer-select");
+      const peerVal = peerSel ? peerSel.value : "";
+      if (peerVal) {
+        addBtn("⇄", `Send via AitherMesh (${peerVal})`, "", "", () => sendToPeer(peerVal));
+      }
+    }
+    addSep();
+    addBtn("⌫", "Move to Trash", "Del", "danger", () => document.getElementById("btn-trash").click());
+  } else {
+    addBtn("+", "New Folder…", "", "primary", () => document.getElementById("btn-mkdir").click());
+    addBtn(">_", "Open Terminal Here", "", "", () => api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"terminal", path: state.path})}));
+    addSep();
+    addBtn("↻", "Refresh", "", "", () => loadDir(state.path));
+    addBtn("·", state.hidden ? "Hide Dotfiles" : "Show Hidden Files", "", "", () => { state.hidden = !state.hidden; loadDir(state.path); });
+    addBtn("📋", "Copy Current Path", "", "", async () => {
+      const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"copy_path", path: state.path})});
+      if (!r.ok && navigator.clipboard && navigator.clipboard.writeText) {
+        try { await navigator.clipboard.writeText(state.path); toast(`Copied path ${state.path}`); return; } catch (_) {}
+      }
+      toast(r.msg || r.error);
+    });
+  }
+
+  m.classList.add("open");
+  const rect = m.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const left = Math.max(8, Math.min(x, vw - rect.width - 10));
+  const top = Math.max(8, Math.min(y, vh - rect.height - 10));
+  m.style.left = left + "px";
+  m.style.top = top + "px";
+}
+
 async function openItem(it) {
   if (it.is_dir) {
     navigate(it.path);
+    return;
+  }
+  if (it.is_archive || it.kind === "archive") {
+    await extractItem(it, "folder");
     return;
   }
   const r = await api("/api/action", {
@@ -1072,7 +2184,19 @@ document.getElementById("btn-up").onclick = () => {
   parts.pop();
   navigate("/" + parts.join("/"));
 };
-document.getElementById("btn-refresh").onclick = () => { loadDir(state.path); loadMesh(true); };
+document.getElementById("btn-refresh").onclick = () => { loadDir(state.path); loadMesh(true); loadTiers(true); };
+document.querySelectorAll(".tier-pill[data-tier]").forEach(p => {
+  p.onclick = () => setTierFilter(p.dataset.tier);
+});
+const btnTiersRefresh = document.getElementById("btn-tiers-refresh");
+if (btnTiersRefresh) btnTiersRefresh.onclick = () => { toast("Probing AitherStrata storage tiers…"); loadTiers(true); };
+const btnTgAsk = document.getElementById("tg-ask");
+if (btnTgAsk) btnTgAsk.onclick = () => askTokenGate();
+const inpTgQ = document.getElementById("tg-question");
+if (inpTgQ) inpTgQ.addEventListener("keydown", (e) => { if (e.key === "Enter") askTokenGate(); });
+document.querySelectorAll("[data-tg-q]").forEach(ch => {
+  ch.onclick = () => askTokenGate(ch.dataset.tgQ);
+});
 document.getElementById("btn-grid").onclick = () => { state.view = "grid"; localStorage.setItem("strata_view", "grid"); renderItems(); };
 document.getElementById("btn-list").onclick = () => { state.view = "list"; localStorage.setItem("strata_view", "list"); renderItems(); };
 document.getElementById("btn-hidden").onclick = () => { state.hidden = !state.hidden; loadDir(state.path); };
@@ -1131,6 +2255,10 @@ document.getElementById("search").oninput = (e) => {
   window._sq = setTimeout(() => loadDir(state.path), 140);
 };
 
+document.getElementById("btn-extract").onclick = () => extractItem(state.selected, "folder");
+document.getElementById("btn-compress").onclick = () => compressItem(state.selected);
+document.getElementById("act-extract").onclick = () => extractItem(state.selected, "folder");
+document.getElementById("act-compress").onclick = () => compressItem(state.selected);
 document.getElementById("act-open").onclick = () => state.selected && openItem(state.selected);
 document.getElementById("act-copy").onclick = async () => {
   if (!state.selected) return toast("Select an item first");
@@ -1147,15 +2275,38 @@ document.getElementById("act-term").onclick = () => {
 };
 document.getElementById("act-send-peer").onclick = () => sendToPeer(document.getElementById("peer-select").value);
 
+// Suppress Chromium's browser context menu everywhere outside text inputs; show native Strata menu on empty canvas
+document.addEventListener("contextmenu", (e) => {
+  if (e.target && e.target.closest && e.target.closest("input, textarea")) return;
+  e.preventDefault();
+  if (e.target && e.target.closest && e.target.closest("#content")) {
+    showContextMenu(e.clientX, e.clientY, null);
+  } else {
+    hideContextMenu();
+  }
+});
+document.addEventListener("click", () => hideContextMenu());
+window.addEventListener("blur", () => hideContextMenu());
+document.getElementById("content").addEventListener("scroll", () => hideContextMenu());
+
 // Keyboard shortcuts
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    hideContextMenu();
+    return;
+  }
+  const inInput = ["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName || "");
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
     e.preventDefault();
     document.getElementById("search").focus();
-  } else if (e.key === "Backspace" && document.activeElement.tagName !== "INPUT") {
+  } else if (e.key === "Backspace" && !inInput) {
     document.getElementById("btn-up").click();
-  } else if (e.key === "F2" && state.selected) {
+  } else if (e.key === "F2" && state.selected && !inInput) {
     document.getElementById("btn-rename").click();
+  } else if (e.key === "Delete" && state.selected && !inInput) {
+    document.getElementById("btn-trash").click();
+  } else if (e.key === "Enter" && state.selected && !inInput) {
+    openItem(state.selected);
   }
 });
 
@@ -1224,7 +2375,9 @@ document.addEventListener("keydown", (e) => {
 const initPath = new URLSearchParams(location.search).get("path") || "";
 loadDir(initPath);
 loadMesh(false);
+loadTiers(false);
 setInterval(() => loadMesh(false), 20000);
+setInterval(() => loadTiers(false), 30000);
 </script>
 </body>
 </html>
@@ -1235,15 +2388,7 @@ _WIN_DRAG: Dict[str, Any] = {"addr": "", "ox": 0, "oy": 0, "cx": 0, "cy": 0}
 
 
 def _strata_hypr_env() -> Dict[str, str]:
-    env = dict(os.environ)
-    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    env["XDG_RUNTIME_DIR"] = rt
-    hd = Path(rt) / "hypr"
-    if hd.is_dir():
-        cands = sorted(hd.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
-        if cands:
-            env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
-    return env
+    return _strata_gui_env()
 
 
 def _strata_cursorpos(env: Dict[str, str]) -> Tuple[int, int]:
@@ -1300,12 +2445,17 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
 
-        if parsed.path in ("/", "/index.html"):
+        if parsed.path in ("/", "/index.html", "/strata", "/strata/"):
             self._send_bytes(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
             return
 
         if parsed.path == "/health":
             self._send_json(200, {"ok": True, "service": "awnix-strata-server", "port": PORT})
+            return
+
+        if parsed.path == "/api/strata/tiers":
+            force = (qs.get("force") or ["0"])[0] == "1"
+            self._send_json(200, get_strata_tiers(force=force))
             return
 
         if parsed.path == "/api/ls":
@@ -1328,6 +2478,9 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(404, {"ok": False, "error": "Not a file"})
                 return
             try:
+                if _is_archive_path(p):
+                    self._send_json(200, {"ok": True, "text": _list_archive_preview(p)})
+                    return
                 raw = p.read_bytes()[:131072]
                 text = raw.decode("utf-8", errors="replace")
                 self._send_json(200, {"ok": True, "text": text})
@@ -1416,6 +2569,16 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
             return
+        if parsed.path == "/api/strata/tokengate/ask":
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+            except Exception:
+                self._send_json(400, {"ok": False, "path": "", "answer": "", "source": "tokengate-guard", "error": "Invalid JSON body"})
+                return
+            code, payload = tokengate_ask(str(data.get("path") or ""), str(data.get("question") or ""))
+            self._send_json(code, payload)
+            return
         if parsed.path != "/api/action":
             self._send_json(404, {"ok": False, "error": "Not found"})
             return
@@ -1462,8 +2625,29 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             if act == "copy":
-                msg = _wl_copy_file(p)
-                self._send_json(200, {"ok": True, "msg": msg})
+                ok, msg = _wl_copy_file(p)
+                if ok:
+                    self._send_json(200, {"ok": True, "msg": msg, "path": str(p)})
+                else:
+                    self._send_json(500, {"ok": False, "error": msg})
+                return
+
+            if act == "copy_path":
+                ok, err = _wl_copy_text(str(p))
+                if ok:
+                    self._send_json(200, {"ok": True, "msg": f"Copied path {p}", "path": str(p)})
+                else:
+                    self._send_json(500, {"ok": False, "error": f"Clipboard copy failed: {err}"})
+                return
+
+            if act == "extract":
+                res = _extract_archive(p, mode=str(data.get("mode") or "folder"))
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if act == "compress":
+                res = _compress_to_zip(p)
+                self._send_json(200 if res.get("ok") else 400, res)
                 return
 
             if act == "mkdir":
@@ -1547,7 +2731,7 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             if act == "iris_edit":
-                cmd = ["/home/wzns/.local/bin/awnix-media-director"]
+                cmd = [str(Path.home() / ".local/bin/awnix-media-director")]
                 if raw_path and p.is_file():
                     cmd.append(str(p))
                 _launch_detached(cmd)

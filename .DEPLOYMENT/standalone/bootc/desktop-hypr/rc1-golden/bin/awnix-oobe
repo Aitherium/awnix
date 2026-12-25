@@ -1,0 +1,1668 @@
+#!/usr/bin/env python3
+"""awnix-oobe — Adaptive First-Run OOBE & Guided Interactive Tour for Awnix + AitherZeal.
+
+Walks a user (e.g. Jason on GargBot OS or David on AitherOS) through:
+  1. Profile & Login Password setup (role + working style -> adapts the OS & agent)
+  2. Network (Wi-Fi) & Sovereign Account (RFC 8628 device flow `adk login` + multi-profile auth.json)
+  3. Local AI (`AitherZeal` :10000 / `awsh-agent` :10001 live check + Start Model), Voice Profile (live 6s
+     enrollment with countdown, mic-mute guard, playback & 3s verification test) & Vision Privacy
+  4. Workspace & Agent Adaptation (Proactive Co-Pilot / On-Demand / Quiet + Command / Zen layout)
+  5. Interactive Live OS Tour (launches the 3 Omni Pills, Launcher, Mission Control, Key Guide with live feedback)
+  6. Finish & Persist (`~/.config/awnix/oobe-state.json` + `~/.config/awnix/user-profile.json`)
+
+Usage:
+  awnix-oobe                # Launch full OOBE wizard
+  awnix-oobe --if-needed    # Launch only if OOBE has not yet been completed
+  awnix-oobe --tour         # Jump straight to the Interactive Tour (Step 5)
+  awnix-oobe --reset        # Clear oobe-state.json so OOBE runs again on next login
+  awnix-oobe --status       # Print JSON OOBE & profile status
+  awnix-oobe --self-test    # Headless verification (zero GUI required)
+"""
+from __future__ import annotations
+
+import json
+import os
+import pty
+import pwd
+import select
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+OOBE_VERSION = 1
+CFG_DIR = Path.home() / ".config" / "awnix"
+OOBE_STATE_PATH = CFG_DIR / "oobe-state.json"
+USER_PROFILE_PATH = CFG_DIR / "user-profile.json"
+DESKTOP_CFG_PATH = CFG_DIR / "desktop.json"
+VOICE_SENSE_PATH = CFG_DIR / "voice-sense.json"
+VISION_SENSE_PATH = CFG_DIR / "vision-sense.json"
+VOICE_PROFILE_PATH = CFG_DIR / "voice-profile.json"
+VOICE_SAMPLE_WAV = CFG_DIR / "voice-sample-last.wav"
+AUTH_JSON_PATH = Path.home() / ".aither" / "auth.json"
+
+
+def _lbin(name: str) -> str:
+    p = Path.home() / ".local" / "bin" / name
+    return str(p) if p.is_file() else name
+
+
+def _resolve_bin(name: str) -> Optional[str]:
+    p = Path.home() / ".local" / "bin" / name
+    if p.is_file():
+        return str(p)
+    return shutil.which(name)
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    rt = Path(env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    env["XDG_RUNTIME_DIR"] = str(rt)
+    local_bin = str(Path.home() / ".local" / "bin")
+    if local_bin not in (env.get("PATH") or "").split(":"):
+        env["PATH"] = f"{local_bin}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    if not env.get("WAYLAND_DISPLAY"):
+        socks = sorted(p.name for p in rt.glob("wayland-*") if not p.name.endswith(".lock") and p.is_socket())
+        if socks:
+            env["WAYLAND_DISPLAY"] = socks[0]
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hdir = rt / "hypr"
+        if hdir.is_dir():
+            sigs = sorted((p for p in hdir.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)
+            if sigs:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = sigs[0].name
+    return env
+
+
+def _atomic_write_json(path: Path, data: Dict[str, Any], mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def _read_json(path: Path) -> Dict[str, Any]:
+    try:
+        if path.is_file():
+            d = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {}
+
+
+def detect_tenant_brand(desktop_cfg_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Detect Aitherium Dark Glass vs customer tenant (e.g. tnt_garg GargBot Slate + Gold)."""
+    d = _read_json(desktop_cfg_path or DESKTOP_CFG_PATH)
+    tenant = str(d.get("tenant") or "").strip().lower()
+    brand = str(d.get("brand") or "").strip()
+    is_garg = tenant.startswith("tnt_garg") or brand.lower().startswith("garg")
+    if is_garg:
+        return {
+            "tenant": tenant or "tnt_garg",
+            "brand": brand or "GargBot OS",
+            "agent_name": "GargBot",
+            "tagline": "Sovereign AI Workstation · Powered by AitherZeal",
+            "accent": "#F4B740",
+            "accent_soft": "rgba(244, 183, 64, 0.16)",
+            "accent_border": "rgba(244, 183, 64, 0.58)",
+            "bg_window": "rgba(13, 17, 23, 0.97)",
+            "bg_surface": "#111827",
+            "is_garg": True,
+        }
+    return {
+        "tenant": tenant or "tnt_aitherium",
+        "brand": brand or "AitherOS",
+        "agent_name": "Aither",
+        "tagline": "Awnix + AitherZeal · Local-First AI Operating System",
+        "accent": "#00E5FF",
+        "accent_soft": "rgba(0, 229, 255, 0.14)",
+        "accent_border": "rgba(0, 229, 255, 0.55)",
+        "bg_window": "rgba(7, 8, 11, 0.97)",
+        "bg_surface": "#0C0E13",
+        "is_garg": False,
+    }
+
+
+def default_display_name() -> str:
+    try:
+        pw = pwd.getpwuid(os.getuid())
+        gecos = (pw.pw_gecos or "").split(",")[0].strip()
+        if gecos:
+            return gecos
+        return pw.pw_name
+    except Exception:
+        return os.environ.get("USER") or "User"
+
+
+def should_run_oobe(state_path: Optional[Path] = None) -> bool:
+    st = _read_json(state_path or OOBE_STATE_PATH)
+    return not (bool(st.get("completed")) and int(st.get("version") or 0) >= OOBE_VERSION)
+
+
+def read_sso_status(auth_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Read signed-in status from multi-profile ~/.aither/auth.json (RFC 8628 `adk login`) or legacy flat auth.json."""
+    p = auth_path or AUTH_JSON_PATH
+    auth = _read_json(p)
+    if not auth:
+        return {"signed_in": False, "email": "", "username": "", "profile": "", "tenant_id": ""}
+
+    # 1. Preferred multi-profile format written by `adk login`
+    profiles = auth.get("profiles")
+    if isinstance(profiles, dict) and profiles:
+        active = str(auth.get("active_profile") or "").strip()
+        order: List[str] = []
+        for cand in [active, "portal", "cloud", *profiles.keys()]:
+            if isinstance(cand, str) and cand and cand not in order:
+                order.append(cand)
+        for name in order:
+            if name == "local":
+                continue
+            prof = profiles.get(name)
+            if not isinstance(prof, dict):
+                continue
+            tok = str(prof.get("access_token") or prof.get("token") or "").strip()
+            if not tok:
+                continue
+            user = prof.get("user") if isinstance(prof.get("user"), dict) else {}
+            email = str(user.get("email") or prof.get("email") or user.get("username") or prof.get("sub") or "").strip()
+            username = str(user.get("username") or user.get("name") or "").strip()
+            tenant_id = str(prof.get("tenant_id") or user.get("tenant_id") or "").strip()
+            return {
+                "signed_in": True,
+                "email": email or username or name,
+                "username": username,
+                "profile": name,
+                "tenant_id": tenant_id,
+            }
+
+    # 2. Legacy flat token schema fallback
+    tok = str(auth.get("access_token") or auth.get("token") or "").strip()
+    if tok:
+        user = auth.get("user") if isinstance(auth.get("user"), dict) else {}
+        email = str(auth.get("email") or user.get("email") or auth.get("sub") or user.get("username") or "").strip()
+        return {
+            "signed_in": True,
+            "email": email or "Active session",
+            "username": str(user.get("username") or ""),
+            "profile": "default",
+            "tenant_id": str(auth.get("tenant_id") or user.get("tenant_id") or ""),
+        }
+    return {"signed_in": False, "email": "", "username": "", "profile": "", "tenant_id": ""}
+
+
+def probe_mic_status() -> Dict[str, Any]:
+    """Check default PipeWire microphone mute/volume state and whether a recorded sample WAV exists."""
+    muted = False
+    vol_pct: Optional[int] = None
+    if shutil.which("wpctl"):
+        try:
+            out = subprocess.check_output(
+                ["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"],
+                text=True, stderr=subprocess.DEVNULL, timeout=1.2,
+            ).strip()
+            muted = "[MUTED]" in out.upper()
+            for part in out.split():
+                try:
+                    val = float(part)
+                    vol_pct = int(round(val * 100))
+                    break
+                except ValueError:
+                    continue
+        except Exception:
+            pass
+    return {
+        "mic_muted": muted,
+        "mic_vol_pct": vol_pct,
+        "has_sample_wav": VOICE_SAMPLE_WAV.is_file() and VOICE_SAMPLE_WAV.stat().st_size > 100,
+    }
+
+
+def probe_local_stack(
+    *,
+    auth_path: Optional[Path] = None,
+    voice_profile_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Fast local probe of AitherZeal (:10000), awsh-agent (:10001), MCP Hub (:10003), SSO, mic & voice."""
+    def _up(port: int) -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                return True
+        except OSError:
+            return False
+
+    model_up = _up(10000)
+    agent_up = _up(10001)
+    mcp_up = _up(10003)
+    model_name = "AitherZeal-35B"
+    if model_up:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:10000/v1/models", timeout=1.0) as r:
+                d = json.loads(r.read().decode("utf-8", errors="replace"))
+                items = d.get("data") if isinstance(d, dict) else None
+                if isinstance(items, list) and items and isinstance(items[0], dict):
+                    model_name = str(items[0].get("id") or model_name)
+        except Exception:
+            pass
+
+    net_connected = False
+    net_name = "Offline"
+    try:
+        out = subprocess.check_output(
+            ["nmcli", "-t", "-f", "TYPE,STATE,CONNECTION", "dev"],
+            text=True, stderr=subprocess.DEVNULL, timeout=1.2,
+        )
+        for ln in out.splitlines():
+            p = ln.split(":", 2)
+            if len(p) == 3 and p[1] == "connected" and p[0] in ("wifi", "ethernet"):
+                net_connected = True
+                net_name = p[2] or p[0]
+                break
+    except Exception:
+        pass
+
+    mesh_ip = ""
+    if shutil.which("tailscale"):
+        try:
+            ts_out = subprocess.check_output(["tailscale", "ip", "-4"], text=True, stderr=subprocess.DEVNULL, timeout=1.0).strip()
+            if ts_out:
+                mesh_ip = ts_out.splitlines()[0].strip()
+        except Exception:
+            pass
+
+    sso = read_sso_status(auth_path)
+    vp = _read_json(voice_profile_path or VOICE_PROFILE_PATH)
+    voice_enrolled = bool(vp.get("centroid"))
+    voice_samples = int(vp.get("samples_count") or (1 if voice_enrolled else 0))
+    mic = probe_mic_status()
+
+    return {
+        "model_up": model_up,
+        "model_name": model_name,
+        "agent_up": agent_up,
+        "mcp_up": mcp_up,
+        "net_connected": net_connected,
+        "net_name": net_name,
+        "mesh_ip": mesh_ip,
+        "signed_in": sso["signed_in"],
+        "email": sso["email"],
+        "username": sso["username"],
+        "profile": sso["profile"],
+        "voice_enrolled": voice_enrolled,
+        "voice_samples": voice_samples,
+        "mic_muted": mic["mic_muted"],
+        "mic_vol_pct": mic["mic_vol_pct"],
+        "has_sample_wav": mic["has_sample_wav"],
+    }
+
+
+def detect_current_layout(desktop_cfg_path: Optional[Path] = None) -> str:
+    d = _read_json(desktop_cfg_path or DESKTOP_CFG_PATH)
+    lm = str(d.get("layout_mode") or "").strip().lower()
+    if lm in ("zen", "minimal"):
+        return "zen"
+    return "command"
+
+
+def apply_adaptation_profile(
+    *,
+    display_name: str,
+    role: str,
+    agent_mode: str,
+    vision_level: str,
+    layout_mode: str,
+    cfg_dir: Optional[Path] = None,
+    post_live: bool = True,
+    apply_layout: bool = True,
+) -> Dict[str, Any]:
+    """Persist user profile + adapt voice, vision, layout, and OOBE completion state."""
+    root = cfg_dir or CFG_DIR
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    # 1. User profile (consumed by awsh-agent / fairy-voice to personalize responses)
+    profile = {
+        "schema": 1,
+        "display_name": display_name.strip() or default_display_name(),
+        "role": role,
+        "agent_mode": agent_mode,
+        "vision_level": vision_level,
+        "layout_mode": layout_mode,
+        "updated_at": now_iso,
+    }
+    _atomic_write_json(root / "user-profile.json", profile)
+
+    # 2. Vision privacy preset
+    vis_presets = {
+        "off": {"enabled": False, "camera_watch_enabled": False, "camera_on_demand_enabled": False, "screen_watch_enabled": False, "screen_on_demand_enabled": False},
+        "ondemand": {"enabled": True, "camera_watch_enabled": False, "camera_on_demand_enabled": True, "screen_watch_enabled": False, "screen_on_demand_enabled": True},
+        "screen": {"enabled": True, "camera_watch_enabled": False, "camera_on_demand_enabled": False, "screen_watch_enabled": True, "screen_on_demand_enabled": True},
+        "full": {"enabled": True, "camera_watch_enabled": True, "camera_on_demand_enabled": True, "screen_watch_enabled": True, "screen_on_demand_enabled": True},
+    }
+    vis_upd = vis_presets.get(vision_level, vis_presets["ondemand"])
+    vis_cur = _read_json(root / "vision-sense.json")
+    vis_cur.update(vis_upd)
+    _atomic_write_json(root / "vision-sense.json", vis_cur)
+
+    # 3. Voice & Agent adaptation mode
+    vs_cur = _read_json(root / "voice-sense.json")
+    if agent_mode == "proactive":
+        vs_cur.update({"ambient_snr_db": 6.0, "smart_gate_enabled": True, "voice_profile_enforce": True})
+        fairy_enabled = True
+    elif agent_mode == "ondemand":
+        vs_cur.update({"ambient_snr_db": 8.0, "smart_gate_enabled": True, "voice_profile_enforce": True})
+        fairy_enabled = True
+    else:  # quiet
+        vs_cur.update({"ambient_snr_db": 10.0, "smart_gate_enabled": True, "voice_profile_enforce": True})
+        fairy_enabled = False
+    _atomic_write_json(root / "voice-sense.json", vs_cur)
+    _atomic_write_json(root / "fairy-alerts.json", {"enabled": fairy_enabled, "until": None, "updated_at": time.time()})
+
+    # 4. OOBE completion receipt
+    oobe_state = {
+        "completed": True,
+        "version": OOBE_VERSION,
+        "display_name": profile["display_name"],
+        "role": role,
+        "agent_mode": agent_mode,
+        "vision_level": vision_level,
+        "layout_mode": layout_mode,
+        "completed_at": now_iso,
+    }
+    _atomic_write_json(root / "oobe-state.json", oobe_state)
+
+    if post_live:
+        env = _hypr_env()
+        try:
+            _tok_p = Path(os.environ.get("AITHER_LOCAL_TOKEN_FILE", "").strip() or (Path.home() / ".aither" / "daemon-token"))
+            _hdrs = {"Content-Type": "application/json"}
+            try:
+                _tok = _tok_p.read_text(encoding="utf-8").strip()
+                if _tok:
+                    _hdrs["X-Aither-Local-Token"] = _tok
+            except OSError:
+                pass
+            req = urllib.request.Request(
+                "http://127.0.0.1:9447/vision/config",
+                data=json.dumps(vis_upd).encode("utf-8"),
+                headers=_hdrs,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=1.2):
+                pass
+        except Exception:
+            pass
+        for sig in ("-RTMIN+10", "-RTMIN+12", "-RTMIN+13"):
+            subprocess.Popen(["pkill", sig, "waybar"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if apply_layout and layout_mode in ("zen", "command"):
+            ad_bin = _resolve_bin("aither-desktop")
+            if ad_bin:
+                subprocess.Popen(
+                    [ad_bin, "set-layout", layout_mode],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+
+    return {"ok": True, "profile": profile, "oobe_state": oobe_state}
+
+
+def _change_linux_password(current_pw: str, new_pw: str) -> Tuple[bool, str]:
+    """Update the current user's Linux login password via PAM `passwd` over a real PTY (never logs passwords)."""
+    if len(new_pw) < 6:
+        return (False, "Password must be at least 6 characters.")
+    if not current_pw:
+        return (False, "Enter your current login password first.")
+    master_fd: Optional[int] = None
+    slave_fd: Optional[int] = None
+    proc: Optional[subprocess.Popen[bytes]] = None
+    try:
+        master_fd, slave_fd = pty.openpty()
+        proc = subprocess.Popen(
+            ["passwd"],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+            start_new_session=True,
+        )
+        os.close(slave_fd)
+        slave_fd = None
+
+        transcript = ""
+        sent_cur = False
+        sent_new1 = False
+        sent_new2 = False
+        deadline = time.monotonic() + 12.0
+        while time.monotonic() < deadline:
+            rlist, _, _ = select.select([master_fd], [], [], 0.25)
+            if rlist:
+                try:
+                    chunk = os.read(master_fd, 1024)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                transcript += chunk.decode("utf-8", errors="replace")
+                low = transcript.lower()
+                if not sent_cur and ("current" in low or "password:" in low):
+                    os.write(master_fd, (current_pw + "\n").encode("utf-8"))
+                    sent_cur = True
+                elif sent_cur and not sent_new1 and ("new password" in low):
+                    os.write(master_fd, (new_pw + "\n").encode("utf-8"))
+                    sent_new1 = True
+                elif sent_new1 and not sent_new2 and ("retype" in low or "confirm" in low or "again" in low):
+                    os.write(master_fd, (new_pw + "\n").encode("utf-8"))
+                    sent_new2 = True
+            if proc.poll() is not None:
+                break
+
+        try:
+            rc = proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            return (False, "Timed out waiting for passwd — try 'Change in Terminal…'.")
+        if rc == 0:
+            return (True, "Login password updated.")
+        lines = [ln.strip() for ln in transcript.splitlines() if ln.strip() and "password:" not in ln.lower()]
+        err = lines[-1] if lines else "Password update rejected by PAM (check complexity or current password)."
+        return (False, err[:160])
+    except Exception as exc:
+        return (False, f"Could not run passwd: {exc}")
+    finally:
+        if slave_fd is not None:
+            try:
+                os.close(slave_fd)
+            except OSError:
+                pass
+        if master_fd is not None:
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+
+
+def start_local_model_lane() -> Tuple[bool, str]:
+    """Start the local AitherZeal/Bonsai inference service cleanly and report status."""
+    env = _hypr_env()
+    posture_bin = _resolve_bin("awzeal-model-posture")
+    if posture_bin:
+        try:
+            proc = subprocess.run(
+                [posture_bin, "start"],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=20.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return (True, "Starting local AitherZeal model… ready in a few seconds.")
+        except Exception:
+            pass
+    if shutil.which("systemctl"):
+        for unit in ("awzeal-v2-5070.service", "awzeal-local.service", "awnix-llm.service"):
+            chk = subprocess.run(
+                ["systemctl", "--user", "cat", unit],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if chk.returncode == 0:
+                res = subprocess.run(
+                    ["systemctl", "--user", "start", unit],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    timeout=15.0,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    return (True, f"Started {unit} — warming weights into GPU…")
+                return (False, (res.stderr or f"Failed to start {unit}").strip()[:160])
+    return (False, "No local model unit found — start from Fleet & System in the top bar.")
+
+
+def ask_local_aitherzeal_live(
+    prompt: str,
+    display_name: str = "",
+    role: str = "",
+    model_name: str = "",
+) -> Tuple[bool, str]:
+    """Send a live greeting/test prompt to local awsh-agent (:10001) or AitherZeal (:10000)."""
+    t0 = time.monotonic()
+    user_p = prompt.strip() or "Introduce yourself in 2 concise sentences and tell me 2 things you can help me with."
+    ctx_prefix = f"[First-run OOBE greeting for {display_name or 'the user'} (focus: {role or 'general'}). Reply in 2 crisp, friendly sentences.]\n"
+    last_err = ""
+
+    # 1. Try persistent awsh-agent (:10001/chat)
+    try:
+        tok_p = Path.home() / ".aither" / "daemon-token"
+        tok = tok_p.read_text(encoding="utf-8").strip() if tok_p.is_file() else ""
+        if tok:
+            body = json.dumps({"message": ctx_prefix + user_p, "session_id": "awnix-oobe-welcome"}).encode("utf-8")
+            req = urllib.request.Request(
+                "http://127.0.0.1:10001/chat",
+                data=body,
+                headers={"Content-Type": "application/json", "X-Aither-Local-Token": tok},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=25.0) as r:
+                d = json.loads(r.read().decode("utf-8", errors="replace"))
+            rep = str(d.get("reply") or d.get("response") or d.get("text") or "").strip()
+            if rep:
+                dt = time.monotonic() - t0
+                return (True, f"{rep[:420]}\n({dt:.1f}s · on-device awsh-agent)")
+    except Exception as exc:
+        last_err = f"agent :10001: {exc}"
+
+    # 2. Fallback to local AitherZeal OpenAI endpoint (:10000) using probed model ID
+    active_model = model_name.strip()
+    if not active_model:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:10000/v1/models", timeout=1.5) as r:
+                d = json.loads(r.read().decode("utf-8", errors="replace"))
+                items = d.get("data") if isinstance(d, dict) else None
+                if isinstance(items, list) and items and isinstance(items[0], dict):
+                    active_model = str(items[0].get("id") or "")
+        except Exception:
+            pass
+    active_model = active_model or "aitherzeal-35b"
+    try:
+        body = json.dumps({
+            "model": active_model,
+            "messages": [
+                {"role": "system", "content": "You are a concise, sharp local desktop AI assistant. Reply in 2 crisp sentences."},
+                {"role": "user", "content": ctx_prefix + user_p},
+            ],
+            "max_tokens": 140,
+            "temperature": 0.4,
+            "stream": False,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "http://127.0.0.1:10000/v1/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=22.0) as r:
+            d = json.loads(r.read().decode("utf-8", errors="replace"))
+        rep = str(((d.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        if rep:
+            dt = time.monotonic() - t0
+            return (True, f"{rep[:420]}\n({dt:.1f}s · on-device {active_model})")
+    except Exception as exc:
+        last_err = f"model :10000: {exc}"
+
+    hint = "Click 'Start Local Model' above — AitherZeal (:10000) is in STANDBY."
+    if last_err:
+        return (False, f"{hint} ({last_err[:100]})")
+    return (False, hint)
+
+
+def _parse_last_json_line(text: str) -> Dict[str, Any]:
+    for ln in reversed((text or "").splitlines()):
+        s = ln.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                d = json.loads(s)
+                if isinstance(d, dict):
+                    return d
+            except Exception:
+                continue
+    return {}
+
+
+def run_voice_command(flag: str, duration_s: int, *, unmute: bool = True) -> Dict[str, Any]:
+    """Run `awnix-fairy-voice --enroll-voice/--test-voice` synchronously and return structured status."""
+    fv = _resolve_bin("awnix-fairy-voice")
+    if not fv:
+        return {"ok": False, "error": "missing_binary", "message": "awnix-fairy-voice is not installed in ~/.local/bin."}
+    cmd = [fv, flag, str(int(duration_s))]
+    if unmute:
+        cmd.append("--unmute")
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=_hypr_env(),
+            text=True,
+            capture_output=True,
+            timeout=float(duration_s) + 12.0,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "timeout", "message": "Voice capture timed out — check PipeWire audio input."}
+    except Exception as exc:
+        return {"ok": False, "error": "exec_error", "message": f"Voice capture failed: {exc}"}
+
+    parsed = _parse_last_json_line(proc.stdout)
+    if parsed:
+        if not parsed.get("message"):
+            if parsed.get("ok"):
+                parsed["message"] = "Voice profile updated."
+            else:
+                parsed["message"] = str(parsed.get("error") or "Voice operation failed.")
+        return parsed
+
+    err_txt = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()
+    tail = err_txt[-1][:160] if err_txt else f"exit {proc.returncode}"
+    return {"ok": False, "error": f"rc_{proc.returncode}", "message": f"Voice tool error: {tail}"}
+
+
+def play_last_voice_sample(wav_path: Optional[Path] = None) -> Tuple[bool, str]:
+    """Play back the last recorded voice sample WAV via pw-play / paplay / aplay."""
+    p = wav_path or VOICE_SAMPLE_WAV
+    if not p.is_file() or p.stat().st_size < 100:
+        return (False, "No recorded audio sample yet — click Record Voice Sample (6s) first.")
+    player: Optional[List[str]] = None
+    if shutil.which("pw-play"):
+        player = ["pw-play", str(p)]
+    elif shutil.which("paplay"):
+        player = ["paplay", str(p)]
+    elif shutil.which("aplay"):
+        player = ["aplay", "-q", str(p)]
+    if not player:
+        return (False, "No audio player found (pw-play / paplay / aplay).")
+    try:
+        proc = subprocess.run(player, env=_hypr_env(), text=True, capture_output=True, timeout=15.0, check=False)
+        if proc.returncode == 0:
+            return (True, "Playback complete — if it sounded clear, your mic is tuned.")
+        return (False, (proc.stderr or "Audio playback failed").strip()[:140])
+    except Exception as exc:
+        return (False, f"Playback error: {exc}")
+
+
+def _launch_checked(argv: List[str]) -> Tuple[bool, str]:
+    """Launch a desktop helper with full Hyprland/Wayland env and verify the binary exists."""
+    exe = _resolve_bin(argv[0]) if not os.path.isabs(argv[0]) else (argv[0] if Path(argv[0]).is_file() else None)
+    if not exe:
+        return (False, f"Not installed: {argv[0]}")
+    try:
+        subprocess.Popen(
+            [exe, *argv[1:]],
+            env=_hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return (True, "Opened ✓")
+    except Exception as exc:
+        return (False, f"Launch failed: {exc}")
+
+
+def _terminal_argv(title: str, shell_cmd: str) -> Optional[List[str]]:
+    for term in ("foot", "kitty", "alacritty", "ghostty"):
+        tbin = shutil.which(term)
+        if not tbin:
+            continue
+        if term == "foot":
+            return [tbin, f"--title={title}", "-e", "sh", "-c", shell_cmd]
+        if term == "kitty":
+            return [tbin, "--title", title, "sh", "-c", shell_cmd]
+        return [tbin, "-e", "sh", "-c", shell_cmd]
+    return None
+
+
+def _run_oobe_gui(start_step: int = 0) -> int:
+    import gi
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk  # type: ignore
+
+    brand = detect_tenant_brand()
+    stack_info = probe_local_stack()
+    existing_prof = _read_json(USER_PROFILE_PATH)
+    current_layout = detect_current_layout()
+
+    state: Dict[str, Any] = {
+        "display_name": str(existing_prof.get("display_name") or default_display_name()),
+        "role": str(existing_prof.get("role") or "operations"),
+        "agent_mode": str(existing_prof.get("agent_mode") or "proactive"),
+        "vision_level": str(existing_prof.get("vision_level") or "ondemand"),
+        "layout_mode": current_layout,
+        "layout_touched": False,
+        "step": max(0, min(5, int(start_step))),
+        "voice_busy": False,
+    }
+
+    css = f"""
+    window.oobe-win {{
+        background-color: {brand['bg_window']};
+        color: #E2E8F0;
+        font-family: "Inter", "SF Pro Display", sans-serif;
+    }}
+    .oobe-shell {{
+        background-color: {brand['bg_window']};
+        border: 1px solid rgba(255, 255, 255, 0.10);
+        border-radius: 12px;
+        padding: 18px 22px;
+    }}
+    .oobe-card {{
+        background-color: {brand['bg_surface']};
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 9px;
+        padding: 12px 14px;
+    }}
+    .oobe-mono {{
+        font-family: "JetBrains Mono", monospace;
+        font-size: 10px;
+        color: #64748B;
+        letter-spacing: 0.08em;
+    }}
+    entry.oobe-entry {{
+        background-color: #090B10;
+        background-image: none;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 6px;
+        padding: 6px 10px;
+        color: #F8FAFC;
+        font-size: 12px;
+        min-height: 30px;
+    }}
+    entry.oobe-entry:focus {{
+        border-color: {brand['accent_border']};
+    }}
+    button.oobe-btn {{
+        background-color: rgba(255, 255, 255, 0.035);
+        background-image: none;
+        box-shadow: none;
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 7px;
+        padding: 7px 12px;
+        min-height: 30px;
+        color: #CBD5E1;
+        font-size: 11.5px;
+        font-weight: 500;
+    }}
+    button.oobe-btn:hover {{
+        background-color: rgba(255, 255, 255, 0.09);
+        border-color: rgba(255, 255, 255, 0.22);
+        color: #FFFFFF;
+    }}
+    button.oobe-btn:disabled {{
+        opacity: 0.45;
+    }}
+    button.oobe-primary {{
+        background-color: {brand['accent_soft']};
+        background-image: none;
+        box-shadow: none;
+        border: 1px solid {brand['accent_border']};
+        border-radius: 7px;
+        padding: 7px 14px;
+        min-height: 30px;
+        color: #F8FAFC;
+        font-size: 11.5px;
+        font-weight: 600;
+    }}
+    button.oobe-primary:hover {{
+        background-color: rgba(255, 255, 255, 0.18);
+        color: #FFFFFF;
+    }}
+    button.oobe-primary:disabled {{
+        opacity: 0.45;
+    }}
+    progressbar.oobe-prog trough {{
+        min-height: 6px;
+        border-radius: 4px;
+        background-color: rgba(255, 255, 255, 0.08);
+    }}
+    progressbar.oobe-prog progress {{
+        min-height: 6px;
+        border-radius: 4px;
+        background-color: {brand['accent']};
+    }}
+    """
+
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css.encode("utf-8"))
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.oobe.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a):
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title(f"Welcome to {brand['brand']}")
+        win.set_default_size(680, 620)
+        win.add_css_class("oobe-win")
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.add_css_class("oobe-shell")
+
+        # Top Progress Header
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        brand_lbl = Gtk.Label()
+        brand_lbl.set_xalign(0.0)
+        brand_lbl.set_hexpand(True)
+        brand_lbl.set_markup(
+            f"<span foreground='{brand['accent']}'><b>◈ {GLib.markup_escape_text(brand['brand'])}</b></span>  "
+            f"<span foreground='#64748B' size='small'>{GLib.markup_escape_text(brand['tagline'])}</span>"
+        )
+        step_lbl = Gtk.Label()
+        step_lbl.add_css_class("oobe-mono")
+        hdr.append(brand_lbl)
+        hdr.append(step_lbl)
+        root.append(hdr)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+
+        stack = Gtk.Stack()
+        stack.set_vexpand(True)
+        stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        stack.set_transition_duration(180)
+        scroll.set_child(stack)
+
+        def _title(box, headline: str, sub: str):
+            h = Gtk.Label()
+            h.set_xalign(0.0)
+            h.set_markup(f"<span size='x-large'><b>{GLib.markup_escape_text(headline)}</b></span>")
+            s = Gtk.Label()
+            s.set_xalign(0.0)
+            s.set_wrap(True)
+            s.set_markup(f"<span foreground='#94A3B8' size='small'>{GLib.markup_escape_text(sub)}</span>")
+            box.append(h)
+            box.append(s)
+
+        def _sub(box, text: str):
+            l = Gtk.Label(label=text)
+            l.set_xalign(0.0)
+            l.add_css_class("oobe-mono")
+            box.append(l)
+
+        # === STEP 1: PROFILE & PASSWORD ===
+        p0 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        _title(p0, "Welcome — let's set up your workstation", "Personalize your profile, update your login password, and tell your AI how you work.")
+        _sub(p0, "YOUR NAME")
+        name_entry = Gtk.Entry()
+        name_entry.set_text(state["display_name"])
+        name_entry.add_css_class("oobe-entry")
+        name_entry.connect("changed", lambda e: state.__setitem__("display_name", e.get_text()))
+        p0.append(name_entry)
+
+        _sub(p0, "PRIMARY FOCUS (ADAPTS YOUR AGENT & WORKSPACE)")
+        rgrid = Gtk.Grid(column_spacing=6, row_spacing=6)
+        rgrid.set_column_homogeneous(True)
+        role_btns: Dict[str, Any] = {}
+        roles = [
+            ("operations", "Operations & Business"),
+            ("engineering", "Engineering & Code"),
+            ("executive", "Executive & Strategy"),
+            ("creative", "Creative & Media"),
+        ]
+
+        def _pick_role(rid: str):
+            state["role"] = rid
+            for k, b in role_btns.items():
+                b.add_css_class("oobe-primary" if k == rid else "oobe-btn")
+                b.remove_css_class("oobe-btn" if k == rid else "oobe-primary")
+
+        for idx, (rid, rlbl) in enumerate(roles):
+            rb = Gtk.Button(label=rlbl)
+            rb.add_css_class("oobe-primary" if rid == state["role"] else "oobe-btn")
+            rb.connect("clicked", lambda *_, _r=rid: _pick_role(_r))
+            role_btns[rid] = rb
+            rgrid.attach(rb, idx % 2, idx // 2, 1, 1)
+        p0.append(rgrid)
+
+        _sub(p0, "UPDATE LOGIN PASSWORD (OPTIONAL)")
+        pw_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        pw_card.add_css_class("oobe-card")
+        pw_cur = Gtk.Entry()
+        pw_cur.set_placeholder_text("Current password")
+        pw_cur.set_visibility(False)
+        pw_cur.add_css_class("oobe-entry")
+        pw_new = Gtk.Entry()
+        pw_new.set_placeholder_text("New password (min 6 chars)")
+        pw_new.set_visibility(False)
+        pw_new.add_css_class("oobe-entry")
+        pw_cfm = Gtk.Entry()
+        pw_cfm.set_placeholder_text("Confirm new password")
+        pw_cfm.set_visibility(False)
+        pw_cfm.add_css_class("oobe-entry")
+        pw_status = Gtk.Label()
+        pw_status.set_xalign(0.0)
+        pw_status.set_wrap(True)
+        pw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        pw_row.set_homogeneous(True)
+        pw_btn = Gtk.Button(label="Update Login Password")
+        pw_btn.add_css_class("oobe-btn")
+        pw_term = Gtk.Button(label="Change in Terminal…")
+        pw_term.add_css_class("oobe-btn")
+
+        def _on_pw_term(_b):
+            targv = _terminal_argv("Change Login Password", 'passwd; echo; read -p "Press Enter to close..." _')
+            if not targv:
+                pw_status.set_markup("<span foreground='#FB7185' size='small'>No terminal emulator found.</span>")
+                return
+            ok_t, msg_t = _launch_checked(targv)
+            col_t = "#94A3B8" if ok_t else "#FB7185"
+            pw_status.set_markup(f"<span foreground='{col_t}' size='small'>{GLib.markup_escape_text('Opened password terminal.' if ok_t else msg_t)}</span>")
+
+        pw_term.connect("clicked", _on_pw_term)
+
+        def _on_pw(_b):
+            cur_v = pw_cur.get_text()
+            new_v = pw_new.get_text()
+            cfm_v = pw_cfm.get_text()
+            if new_v != cfm_v:
+                pw_status.set_markup("<span foreground='#FB7185' size='small'>New passwords do not match.</span>")
+                return
+            pw_btn.set_sensitive(False)
+            pw_status.set_markup("<span foreground='#94A3B8' size='small'>Updating password via PAM…</span>")
+
+            def _pw_worker():
+                ok_p, msg_p = _change_linux_password(cur_v, new_v)
+
+                def _done():
+                    col = "#34D399" if ok_p else "#FB7185"
+                    pw_status.set_markup(f"<span foreground='{col}' size='small'>{GLib.markup_escape_text(msg_p)}</span>")
+                    pw_btn.set_sensitive(True)
+                    if ok_p:
+                        pw_cur.set_text("")
+                        pw_new.set_text("")
+                        pw_cfm.set_text("")
+                    return False
+
+                GLib.idle_add(_done)
+
+            threading.Thread(target=_pw_worker, daemon=True).start()
+
+        pw_btn.connect("clicked", _on_pw)
+        pw_row.append(pw_btn)
+        pw_row.append(pw_term)
+        for w in (pw_cur, pw_new, pw_cfm, pw_row, pw_status):
+            pw_card.append(w)
+        p0.append(pw_card)
+        stack.add_named(p0, "s0")
+
+        # === STEP 2: WI-FI & ACCOUNT ===
+        p1 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        _title(p1, "Connect Network & Account", "Verify Wi-Fi and sign in with sovereign device-flow SSO — zero password copy-paste.")
+        net_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        net_card.add_css_class("oobe-card")
+        _sub(net_card, "NETWORK")
+        net_lbl = Gtk.Label()
+        net_lbl.set_xalign(0.0)
+        net_msg = Gtk.Label()
+        net_msg.set_xalign(0.0)
+        net_btn = Gtk.Button(label="Open Wi-Fi Settings")
+        net_btn.add_css_class("oobe-btn")
+
+        def _on_wifi(_b):
+            ok_w, msg_w = _launch_checked(["awnix-control-center", "--tab", "wifi"])
+            net_msg.set_markup(f"<span foreground='{'#34D399' if ok_w else '#FB7185'}' size='x-small'>{GLib.markup_escape_text(msg_w)}</span>")
+
+        net_btn.connect("clicked", _on_wifi)
+        net_card.append(net_lbl)
+        net_card.append(net_btn)
+        net_card.append(net_msg)
+        p1.append(net_card)
+
+        sso_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        sso_card.add_css_class("oobe-card")
+        _sub(sso_card, f"{brand['brand'].upper()} ACCOUNT (DEVICE FLOW SSO)")
+        sso_lbl = Gtk.Label()
+        sso_lbl.set_xalign(0.0)
+        sso_lbl.set_wrap(True)
+        sso_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        sso_btn = Gtk.Button(label="Sign In / Refresh Session (adk login)")
+        sso_btn.set_hexpand(True)
+        sso_refresh_btn = Gtk.Button(label="Check Status")
+        sso_refresh_btn.add_css_class("oobe-btn")
+        sso_status_msg = Gtk.Label()
+        sso_status_msg.set_xalign(0.0)
+        sso_status_msg.set_wrap(True)
+
+        def _render_sso_ui(st: Dict[str, Any]):
+            if st["signed_in"]:
+                who = st.get("email") or st.get("username") or "Active session"
+                sso_lbl.set_markup(f"<span foreground='#34D399'><b>● Signed in</b></span> · {GLib.markup_escape_text(who)}")
+                sso_btn.set_label("Re-authenticate / Switch Account (adk login)")
+                sso_btn.add_css_class("oobe-btn")
+                sso_btn.remove_css_class("oobe-primary")
+            else:
+                sso_lbl.set_markup("<span foreground='#FBBF24'><b>○ Not signed in yet</b></span> — click below to sign in via browser.")
+                sso_btn.set_label("Sign In via Browser (adk login)")
+                sso_btn.add_css_class("oobe-primary")
+                sso_btn.remove_css_class("oobe-btn")
+
+        def _on_sso_login(_b):
+            targv = _terminal_argv("Sign In", 'adk login; echo; read -p "Press Enter to close..." _')
+            if not targv:
+                sso_status_msg.set_markup("<span foreground='#FB7185' size='x-small'>No terminal emulator found for adk login.</span>")
+                return
+            ok_s, msg_s = _launch_checked(targv)
+            sso_status_msg.set_markup(
+                f"<span foreground='{'#94A3B8' if ok_s else '#FB7185'}' size='x-small'>"
+                f"{GLib.markup_escape_text('Approve in browser — status updates automatically once linked.' if ok_s else msg_s)}</span>"
+            )
+
+        sso_btn.connect("clicked", _on_sso_login)
+        sso_row.append(sso_btn)
+        sso_row.append(sso_refresh_btn)
+        sso_card.append(sso_lbl)
+        sso_card.append(sso_row)
+        sso_card.append(sso_status_msg)
+        p1.append(sso_card)
+        stack.add_named(p1, "s1")
+
+        # === STEP 3: MEET AITHERZEAL, VOICE & VISION PRIVACY ===
+        p2 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        _title(p2, "Meet AitherZeal, Voice & Vision", f"Your local GPU runs {stack_info['model_name']} privately on-device. Tune voice learning & camera privacy.")
+
+        ai_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        ai_card.add_css_class("oobe-card")
+        ai_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        ai_sub_lbl = Gtk.Label(label="LOCAL AI ENGINE (AITHERZEAL)")
+        ai_sub_lbl.set_xalign(0.0)
+        ai_sub_lbl.set_hexpand(True)
+        ai_sub_lbl.add_css_class("oobe-mono")
+        ai_start_btn = Gtk.Button(label="Start Local Model")
+        ai_start_btn.add_css_class("oobe-primary")
+        ai_start_btn.set_visible(not stack_info["model_up"])
+        ai_hdr.append(ai_sub_lbl)
+        ai_hdr.append(ai_start_btn)
+        ai_card.append(ai_hdr)
+
+        ai_lbl = Gtk.Label()
+        ai_lbl.set_xalign(0.0)
+        ai_card.append(ai_lbl)
+
+        ai_qrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        ai_entry = Gtk.Entry()
+        ai_entry.set_hexpand(True)
+        ai_entry.set_text("Introduce yourself and tell me 2 ways you can help me.")
+        ai_entry.add_css_class("oobe-entry")
+        ai_ask_btn = Gtk.Button(label="Ask Live")
+        ai_ask_btn.add_css_class("oobe-primary")
+        ai_reply_lbl = Gtk.Label()
+        ai_reply_lbl.set_xalign(0.0)
+        ai_reply_lbl.set_wrap(True)
+        ai_reply_lbl.set_markup("<span foreground='#64748B' size='x-small'>Click 'Ask Live' to verify your local AitherZeal AI responds on-device.</span>")
+
+        def _on_start_model(_b):
+            ai_start_btn.set_sensitive(False)
+            ai_reply_lbl.set_markup("<span foreground='#FBBF24' size='small'>Starting local AitherZeal weights…</span>")
+
+            def _sw():
+                ok_m, msg_m = start_local_model_lane()
+
+                def _done():
+                    col_m = "#34D399" if ok_m else "#FB7185"
+                    ai_reply_lbl.set_markup(f"<span foreground='{col_m}' size='small'>{GLib.markup_escape_text(msg_m)}</span>")
+                    ai_start_btn.set_sensitive(True)
+                    return False
+
+                GLib.idle_add(_done)
+
+            threading.Thread(target=_sw, daemon=True).start()
+
+        ai_start_btn.connect("clicked", _on_start_model)
+
+        def _on_ask_live(_b):
+            q = ai_entry.get_text()
+            ai_ask_btn.set_sensitive(False)
+            ai_reply_lbl.set_markup("<span foreground='#94A3B8' size='small'>Thinking locally on AitherZeal…</span>")
+
+            def _worker():
+                ok_a, rep_a = ask_local_aitherzeal_live(
+                    q,
+                    display_name=state["display_name"],
+                    role=state["role"],
+                    model_name=stack_info.get("model_name", ""),
+                )
+                col_a = "#E2E8F0" if ok_a else "#FBBF24"
+
+                def _apply():
+                    ai_reply_lbl.set_markup(f"<span foreground='{col_a}' size='small'>{GLib.markup_escape_text(rep_a)}</span>")
+                    ai_ask_btn.set_sensitive(True)
+                    return False
+
+                GLib.idle_add(_apply)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        ai_ask_btn.connect("clicked", _on_ask_live)
+        ai_qrow.append(ai_entry)
+        ai_qrow.append(ai_ask_btn)
+        ai_card.append(ai_qrow)
+        ai_card.append(ai_reply_lbl)
+        p2.append(ai_card)
+
+        # Voice Profile Card (live countdown, progress bar, mic-mute guard, playback & reset)
+        vp_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        vp_card.add_css_class("oobe-card")
+        vp_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        vp_sub_lbl = Gtk.Label(label=f"VOICE PROFILE (TEACH {brand['agent_name'].upper()} YOUR VOICE)")
+        vp_sub_lbl.set_xalign(0.0)
+        vp_sub_lbl.set_hexpand(True)
+        vp_sub_lbl.add_css_class("oobe-mono")
+        mic_badge = Gtk.Label()
+        mic_badge.add_css_class("oobe-mono")
+        b_unmute = Gtk.Button(label="Unmute Mic")
+        b_unmute.add_css_class("oobe-btn")
+        b_unmute.set_visible(bool(stack_info.get("mic_muted")))
+        vp_hdr.append(vp_sub_lbl)
+        vp_hdr.append(mic_badge)
+        vp_hdr.append(b_unmute)
+        vp_card.append(vp_hdr)
+
+        vp_lbl = Gtk.Label()
+        vp_lbl.set_xalign(0.0)
+        vp_lbl.set_wrap(True)
+        vp_prog = Gtk.ProgressBar()
+        vp_prog.add_css_class("oobe-prog")
+        vp_prog.set_visible(False)
+        vp_feedback = Gtk.Label()
+        vp_feedback.set_xalign(0.0)
+        vp_feedback.set_wrap(True)
+        vp_feedback.set_markup(
+            f"<span foreground='#64748B' size='x-small'>Read aloud while recording: "
+            f"\"Hey {GLib.markup_escape_text(brand['agent_name'])}, check my system status and open Mission Control.\"</span>"
+        )
+
+        vrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        b_rec = Gtk.Button(label="Record Voice Sample (6s)")
+        b_rec.set_hexpand(True)
+        b_rec.add_css_class("oobe-primary")
+        b_tst = Gtk.Button(label="Test My Voice (3s)")
+        b_tst.set_hexpand(True)
+        b_tst.add_css_class("oobe-btn")
+        b_play = Gtk.Button(label="Play Sample")
+        b_play.add_css_class("oobe-btn")
+        b_reset_v = Gtk.Button(label="Reset")
+        b_reset_v.add_css_class("oobe-btn")
+
+        def _render_voice_ui(st: Dict[str, Any]):
+            if st.get("mic_muted"):
+                mic_badge.set_markup("<span foreground='#FB7185'><b>MIC MUTED</b></span>")
+                b_unmute.set_visible(True)
+            else:
+                vpct = st.get("mic_vol_pct")
+                vtxt = f"MIC LIVE · {vpct}%" if vpct is not None else "MIC LIVE"
+                mic_badge.set_markup(f"<span foreground='#34D399'>{vtxt}</span>")
+                b_unmute.set_visible(False)
+            if not state["voice_busy"]:
+                if st["voice_enrolled"]:
+                    n = st["voice_samples"]
+                    vp_lbl.set_markup(f"<span foreground='#34D399'><b>● Enrolled</b> ({n} sample{'s' if n != 1 else ''})</span> — {GLib.markup_escape_text(brand['agent_name'])} recognizes your voice.")
+                    b_rec.set_label("Add Voice Sample (6s)")
+                else:
+                    vp_lbl.set_markup(f"<span foreground='#94A3B8'>Record a 6-second sample so {GLib.markup_escape_text(brand['agent_name'])} recognizes your voice and ignores background chatter.</span>")
+                    b_rec.set_label("Record Voice Sample (6s)")
+                b_tst.set_sensitive(True)
+                b_play.set_sensitive(bool(st.get("has_sample_wav")))
+                b_reset_v.set_visible(bool(st["voice_enrolled"]))
+
+        def _set_voice_busy(busy: bool):
+            state["voice_busy"] = busy
+            b_rec.set_sensitive(not busy)
+            b_tst.set_sensitive(not busy)
+            b_play.set_sensitive((not busy) and bool(stack_info.get("has_sample_wav")))
+            b_reset_v.set_sensitive(not busy)
+            vp_prog.set_visible(busy)
+
+        def _on_unmute(_b):
+            if shutil.which("wpctl"):
+                subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                subprocess.Popen(["pkill", "-RTMIN+10", "waybar"], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            st = probe_local_stack()
+            stack_info.update(st)
+            _render_voice_ui(stack_info)
+            vp_feedback.set_markup("<span foreground='#34D399' size='x-small'>Microphone unmuted — ready to record.</span>")
+
+        b_unmute.connect("clicked", _on_unmute)
+
+        def _run_timed_voice_op(mode: str, dur_s: int):
+            if state["voice_busy"]:
+                return
+            _set_voice_busy(True)
+            t_start = time.monotonic()
+            done_evt = threading.Event()
+            if mode == "enroll":
+                vp_lbl.set_markup(
+                    f"<span foreground='{brand['accent']}'><b>● Recording ({dur_s}s)…</b></span> "
+                    f"Speak clearly now: \"Hey {GLib.markup_escape_text(brand['agent_name'])}, check my system status and open Mission Control.\""
+                )
+            else:
+                vp_lbl.set_markup(
+                    f"<span foreground='{brand['accent']}'><b>● Testing Voice ({dur_s}s)…</b></span> "
+                    f"Say a quick sentence aloud to verify voice match."
+                )
+            vp_feedback.set_markup("<span foreground='#94A3B8' size='x-small'>Listening on default microphone…</span>")
+            vp_prog.set_fraction(0.0)
+
+            def _tick():
+                if done_evt.is_set():
+                    return False
+                elapsed = time.monotonic() - t_start
+                frac = min(0.98, elapsed / max(1.0, float(dur_s)))
+                rem = max(0.0, float(dur_s) - elapsed)
+                vp_prog.set_fraction(frac)
+                verb = "Recording" if mode == "enroll" else "Testing"
+                vp_feedback.set_markup(f"<span foreground='#94A3B8' size='x-small'>{verb}… {rem:.1f}s remaining</span>")
+                return True
+
+            GLib.timeout_add(100, _tick)
+
+            def _worker():
+                flag = "--enroll-voice" if mode == "enroll" else "--test-voice"
+                res = run_voice_command(flag, dur_s, unmute=True)
+                fresh = probe_local_stack()
+                done_evt.set()
+
+                def _finish_ui():
+                    stack_info.update(fresh)
+                    _set_voice_busy(False)
+                    _render_voice_ui(stack_info)
+                    msg = str(res.get("message") or "")
+                    if mode == "enroll":
+                        ok_r = bool(res.get("ok"))
+                        col = "#34D399" if ok_r else "#FB7185"
+                        prefix = "✓ " if ok_r else "✕ "
+                    else:
+                        ok_r = bool(res.get("ok") and res.get("passed"))
+                        col = "#34D399" if ok_r else ("#FBBF24" if res.get("ok") else "#FB7185")
+                        prefix = "✓ " if ok_r else "✕ "
+                    vp_feedback.set_markup(f"<span foreground='{col}' size='small'>{prefix}{GLib.markup_escape_text(msg)}</span>")
+                    return False
+
+                GLib.idle_add(_finish_ui)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        b_rec.connect("clicked", lambda *_: _run_timed_voice_op("enroll", 6))
+        b_tst.connect("clicked", lambda *_: _run_timed_voice_op("test", 3))
+
+        def _on_play(_b):
+            if state["voice_busy"]:
+                return
+            b_play.set_sensitive(False)
+            vp_feedback.set_markup("<span foreground='#94A3B8' size='x-small'>Playing back your last recorded sample…</span>")
+
+            def _pw():
+                ok_p, msg_p = play_last_voice_sample()
+
+                def _done():
+                    b_play.set_sensitive(True)
+                    col = "#34D399" if ok_p else "#FB7185"
+                    vp_feedback.set_markup(f"<span foreground='{col}' size='x-small'>{GLib.markup_escape_text(msg_p)}</span>")
+                    return False
+
+                GLib.idle_add(_done)
+
+            threading.Thread(target=_pw, daemon=True).start()
+
+        b_play.connect("clicked", _on_play)
+
+        def _on_reset_voice(_b):
+            fv = _resolve_bin("awnix-fairy-voice")
+            if fv:
+                subprocess.run([fv, "--reset-voice-profile"], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            else:
+                VOICE_PROFILE_PATH.unlink(missing_ok=True)
+            VOICE_SAMPLE_WAV.unlink(missing_ok=True)
+            stack_info.update(probe_local_stack())
+            _render_voice_ui(stack_info)
+            vp_feedback.set_markup("<span foreground='#94A3B8' size='x-small'>Voice profile cleared — open mic mode active.</span>")
+
+        b_reset_v.connect("clicked", _on_reset_voice)
+
+        vrow.append(b_rec)
+        vrow.append(b_tst)
+        vrow.append(b_play)
+        vrow.append(b_reset_v)
+        vp_card.append(vp_lbl)
+        vp_card.append(vp_prog)
+        vp_card.append(vrow)
+        vp_card.append(vp_feedback)
+        p2.append(vp_card)
+
+        _sub(p2, "VISION PRIVACY LEVEL (CHANGE ANYTIME FROM TOP BAR)")
+        vgrid = Gtk.Grid(column_spacing=6, row_spacing=6)
+        vgrid.set_column_homogeneous(True)
+        vbtns: Dict[str, Any] = {}
+
+        def _pick_vis(vl: str):
+            state["vision_level"] = vl
+            for k, b in vbtns.items():
+                b.add_css_class("oobe-primary" if k == vl else "oobe-btn")
+                b.remove_css_class("oobe-btn" if k == vl else "oobe-primary")
+
+        for idx, (vl, vlbl) in enumerate([
+            ("off", "Off (Privacy)"),
+            ("ondemand", "On-Demand Only"),
+            ("screen", "Screen Only (Cam Off)"),
+            ("full", "Full (Cam + Screen)"),
+        ]):
+            vb = Gtk.Button(label=vlbl)
+            vb.add_css_class("oobe-primary" if vl == state["vision_level"] else "oobe-btn")
+            vb.connect("clicked", lambda *_, _v=vl: _pick_vis(_v))
+            vbtns[vl] = vb
+            vgrid.attach(vb, idx % 2, idx // 2, 1, 1)
+        p2.append(vgrid)
+        stack.add_named(p2, "s2")
+
+        # === STEP 4: ADAPT WORKSPACE & AGENT BEHAVIOR ===
+        p3 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        _title(p3, f"How Should {brand['agent_name']} Help You?", "The entire OS adapts to your preference — switch anytime from the top bar.")
+        _sub(p3, "AGENT ASSISTANCE STYLE")
+        am_btns: Dict[str, Any] = {}
+
+        def _pick_am(am: str):
+            state["agent_mode"] = am
+            for k, b in am_btns.items():
+                b.add_css_class("oobe-primary" if k == am else "oobe-btn")
+                b.remove_css_class("oobe-btn" if k == am else "oobe-primary")
+
+        for am, albl, adesc in (
+            ("proactive", "Proactive Co-Pilot", "Hands-free wake word, smart context filter, and spoken decision cards."),
+            ("ondemand", "On-Demand Assistant", "Quiet until you press Super+A, click the orb, or ask aloud."),
+            ("quiet", "Focus / Quiet Mode", "Voice alerts muted; use chat, launcher, and Mission Control on your terms."),
+        ):
+            ab = Gtk.Button()
+            ab.add_css_class("oobe-primary" if am == state["agent_mode"] else "oobe-btn")
+            acol = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            at = Gtk.Label()
+            at.set_xalign(0.0)
+            at.set_markup(f"<b>{GLib.markup_escape_text(albl)}</b>")
+            ad = Gtk.Label()
+            ad.set_xalign(0.0)
+            ad.set_wrap(True)
+            ad.set_markup(f"<span foreground='#94A3B8' size='x-small'>{GLib.markup_escape_text(adesc)}</span>")
+            acol.append(at)
+            acol.append(ad)
+            ab.set_child(acol)
+            ab.connect("clicked", lambda *_, _m=am: _pick_am(_m))
+            am_btns[am] = ab
+            p3.append(ab)
+
+        _sub(p3, "DESKTOP LAYOUT")
+        lrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        lrow.set_homogeneous(True)
+        lm_btns: Dict[str, Any] = {}
+
+        def _pick_lm(lm: str):
+            state["layout_mode"] = lm
+            state["layout_touched"] = True
+            for k, b in lm_btns.items():
+                b.add_css_class("oobe-primary" if k == lm else "oobe-btn")
+                b.remove_css_class("oobe-btn" if k == lm else "oobe-primary")
+
+        for lm, llbl in (
+            ("command", "Command Cockpit (Left Rail + MMO Hotbar)"),
+            ("zen", "Zen Mode (Clean Fullscreen · Top Bar Only)"),
+        ):
+            lb = Gtk.Button(label=llbl)
+            lb.add_css_class("oobe-primary" if lm == state["layout_mode"] else "oobe-btn")
+            lb.connect("clicked", lambda *_, _l=lm: _pick_lm(_l))
+            lm_btns[lm] = lb
+            lrow.append(lb)
+        p3.append(lrow)
+        stack.add_named(p3, "s3")
+
+        # === STEP 5: INTERACTIVE LIVE OS TOUR ===
+        p4 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        _title(p4, "Quick Interactive Tour", "Click any 'Try It Live' button to see how your desktop works with the agent.")
+        tour_items = [
+            (
+                "1. Top Bar — 3 Omni Menus",
+                "Senses & Audio (Volume, Mic, Vision), Fleet & System (AitherZeal, Posture, Mission Control), and Device & Power (Wi-Fi, BT, Battery, Theme).",
+                "Try Senses & Audio",
+                ["awnix-shell-mode", "trio"],
+            ),
+            (
+                "2. Universal Launcher (Super+Space)",
+                "Instant access to all apps, workspaces, files, and AI actions. Swipe 3 fingers left/right on the touchpad to switch workspaces.",
+                "Try Launcher",
+                ["awnix-palette"],
+            ),
+            (
+                "3. Ask Your Local AI (Super+A)",
+                f"Talk or type directly to {brand['agent_name']} — backed by local AitherZeal with full tools, memory, and Mission Control.",
+                "Open Mission Control",
+                ["awnix-mission-control"],
+            ),
+            (
+                "4. Essential Shortcuts",
+                "Super+Space: Launcher  ·  Super+A: Ask Agent  ·  Super+E: Files  ·  Super+Shift+M: Mute Mic  ·  Super+Shift+D: Mute Voice Alerts",
+                "Open Full Key Guide",
+                ["awnix-keyhud"],
+            ),
+        ]
+        for t_head, t_body, t_btn, t_argv in tour_items:
+            tc = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            tc.add_css_class("oobe-card")
+            tcol = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            tcol.set_hexpand(True)
+            th = Gtk.Label()
+            th.set_xalign(0.0)
+            th.set_markup(f"<b>{GLib.markup_escape_text(t_head)}</b>")
+            tb = Gtk.Label()
+            tb.set_xalign(0.0)
+            tb.set_wrap(True)
+            tb.set_markup(f"<span foreground='#94A3B8' size='x-small'>{GLib.markup_escape_text(t_body)}</span>")
+            ts = Gtk.Label()
+            ts.set_xalign(0.0)
+            tcol.append(th)
+            tcol.append(tb)
+            tcol.append(ts)
+            btn = Gtk.Button(label=t_btn)
+            btn.set_valign(Gtk.Align.CENTER)
+            btn.add_css_class("oobe-btn")
+
+            def _on_tour_click(_b, _argv=t_argv, _ts=ts):
+                ok_l, msg_l = _launch_checked(_argv)
+                col_l = "#34D399" if ok_l else "#FB7185"
+                _ts.set_markup(f"<span foreground='{col_l}' size='x-small'>{GLib.markup_escape_text(msg_l)}</span>")
+
+            btn.connect("clicked", _on_tour_click)
+            tc.append(tcol)
+            tc.append(btn)
+            p4.append(tc)
+        stack.add_named(p4, "s4")
+
+        # === STEP 6: READY TO ROLL ===
+        p5 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        summary_lbl = Gtk.Label()
+        summary_lbl.set_xalign(0.0)
+        summary_lbl.set_wrap(True)
+        _title(p5, "You're All Set!", f"{brand['brand']} is tuned to your preferences and ready to work alongside you.")
+        sum_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        sum_card.add_css_class("oobe-card")
+        sum_card.append(summary_lbl)
+        p5.append(sum_card)
+        stack.add_named(p5, "s5")
+
+        root.append(scroll)
+
+        # Footer Nav
+        foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        skip_btn = Gtk.Button(label="Skip Setup")
+        skip_btn.add_css_class("oobe-btn")
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        back_btn = Gtk.Button(label="Back")
+        back_btn.add_css_class("oobe-btn")
+        next_btn = Gtk.Button(label="Continue")
+        next_btn.add_css_class("oobe-primary")
+
+        def _render_live_badges(st: Dict[str, Any]):
+            nc = "#34D399" if st["net_connected"] else "#FBBF24"
+            mesh_s = (
+                f"   ·   AitherMesh: <span foreground='#34D399'><b>{GLib.markup_escape_text(st['mesh_ip'])}</b></span>"
+                if st.get("mesh_ip")
+                else "   ·   AitherMesh: <span foreground='#FBBF24'><b>offline</b></span>"
+            )
+            net_lbl.set_markup(
+                f"<span foreground='{nc}'><b>{'● Connected' if st['net_connected'] else '○ Offline'}</b></span> · "
+                f"{GLib.markup_escape_text(st['net_name'])}{mesh_s}"
+            )
+            _render_sso_ui(st)
+            ai_lbl.set_markup(
+                f"Model (:10000): <span foreground='{'#34D399' if st['model_up'] else '#FBBF24'}'><b>{'UP' if st['model_up'] else 'STANDBY'}</b></span> ({GLib.markup_escape_text(st['model_name'])})   ·   "
+                f"Agent (:10001): <span foreground='{'#34D399' if st['agent_up'] else '#FB7185'}'><b>{'UP' if st['agent_up'] else 'DOWN'}</b></span>"
+            )
+            ai_start_btn.set_visible(not st["model_up"])
+            _render_voice_ui(st)
+
+        _render_live_badges(stack_info)
+
+        def _trigger_badge_refresh(_b=None):
+            def _bg():
+                st = probe_local_stack()
+
+                def _ui():
+                    stack_info.update(st)
+                    _render_live_badges(stack_info)
+                    return False
+
+                GLib.idle_add(_ui)
+
+            threading.Thread(target=_bg, daemon=True).start()
+
+        sso_refresh_btn.connect("clicked", _trigger_badge_refresh)
+
+        def _sync_step():
+            idx = state["step"]
+            stack.set_visible_child_name(f"s{idx}")
+            step_lbl.set_text(f"STEP {idx + 1} / 6")
+            back_btn.set_visible(idx > 0)
+            next_btn.set_label("Finish & Start Working" if idx == 5 else "Continue")
+            if idx in (1, 2):
+                _trigger_badge_refresh()
+            if idx == 5:
+                sso_txt = f"Signed in ({stack_info['email']})" if stack_info["signed_in"] else "Local / Offline"
+                vp_txt = f"Enrolled ({stack_info['voice_samples']} sample(s))" if stack_info["voice_enrolled"] else "Open Mic (not enrolled)"
+                summary_lbl.set_markup(
+                    f"<b>Profile:</b> {GLib.markup_escape_text(state['display_name'])} ({GLib.markup_escape_text(state['role'])})\n"
+                    f"<b>Account:</b> {GLib.markup_escape_text(sso_txt)}\n"
+                    f"<b>Voice Profile:</b> {GLib.markup_escape_text(vp_txt)}\n"
+                    f"<b>Agent Mode:</b> {GLib.markup_escape_text(state['agent_mode'])}\n"
+                    f"<b>Vision Privacy:</b> {GLib.markup_escape_text(state['vision_level'])}\n"
+                    f"<b>Layout:</b> {GLib.markup_escape_text(state['layout_mode'])}\n\n"
+                    f"<span foreground='#94A3B8' size='small'>You can re-open this tour anytime from the Launcher (\"Welcome &amp; Guided Tour\").</span>"
+                )
+
+        def _finish(_b=None, *, skipped: bool = False):
+            apply_adaptation_profile(
+                display_name=state["display_name"],
+                role=state["role"],
+                agent_mode=state["agent_mode"],
+                vision_level=state["vision_level"],
+                layout_mode=state["layout_mode"],
+                post_live=True,
+                apply_layout=(not skipped) and (state["layout_touched"] or state["layout_mode"] != current_layout),
+            )
+            a.quit()
+
+        skip_btn.connect("clicked", lambda *_: _finish(skipped=True))
+        back_btn.connect("clicked", lambda *_: (state.__setitem__("step", max(0, state["step"] - 1)), _sync_step()))
+
+        def _on_next(_b):
+            if state["step"] >= 5:
+                _finish(skipped=False)
+            else:
+                state["step"] += 1
+                _sync_step()
+
+        next_btn.connect("clicked", _on_next)
+
+        foot.append(skip_btn)
+        foot.append(spacer)
+        foot.append(back_btn)
+        foot.append(next_btn)
+        root.append(foot)
+
+        def _refresh_live_badges():
+            if state["step"] not in (1, 2):
+                return True
+            _trigger_badge_refresh()
+            return True
+
+        GLib.timeout_add(2500, _refresh_live_badges)
+
+        _sync_step()
+        win.set_child(root)
+        win.present()
+
+    app.connect("activate", _on_activate)
+    return app.run([])
+
+
+def _self_test() -> int:
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="awnix-oobe-test-") as td:
+        d = Path(td)
+        (d / "desktop.json").write_text(json.dumps({"tenant": "tnt_garg", "brand": "GargBot"}), encoding="utf-8")
+        gb = detect_tenant_brand(d / "desktop.json")
+        assert gb["is_garg"] is True and gb["accent"] == "#F4B740"
+        assert should_run_oobe(d / "oobe-state.json") is True
+
+        # Multi-profile auth.json detection (adk login schema)
+        auth_p = d / "auth.json"
+        auth_p.write_text(json.dumps({
+            "active_profile": "portal",
+            "profiles": {
+                "local": {"access_token": "ignored-local"},
+                "portal": {"access_token": "tok_live_123", "user": {"email": "david@aitherium.com", "username": "david"}},
+            },
+        }), encoding="utf-8")
+        sso = read_sso_status(auth_p)
+        assert sso["signed_in"] is True and sso["email"] == "david@aitherium.com"
+
+        res = apply_adaptation_profile(
+            display_name="Jason Morse",
+            role="operations",
+            agent_mode="proactive",
+            vision_level="ondemand",
+            layout_mode="command",
+            cfg_dir=d,
+            post_live=False,
+        )
+        assert res["ok"] is True
+        assert should_run_oobe(d / "oobe-state.json") is False
+        assert _read_json(d / "vision-sense.json")["camera_watch_enabled"] is False
+    print("awnix-oobe --self-test: PASS")
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    if "--self-test" in argv:
+        return _self_test()
+    if "--reset" in argv:
+        OOBE_STATE_PATH.unlink(missing_ok=True)
+        print(json.dumps({"ok": True, "reset": True}))
+        return 0
+    if "--status" in argv:
+        print(json.dumps({
+            "should_run": should_run_oobe(),
+            "state": _read_json(OOBE_STATE_PATH),
+            "profile": _read_json(USER_PROFILE_PATH),
+            "brand": detect_tenant_brand(),
+            "sso": read_sso_status(),
+        }))
+        return 0
+    if "--if-needed" in argv and not should_run_oobe():
+        return 0
+    start_step = 4 if "--tour" in argv else 0
+    return _run_oobe_gui(start_step=start_step)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

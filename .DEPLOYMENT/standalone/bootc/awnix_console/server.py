@@ -52,6 +52,7 @@ TZ_RE = re.compile(r"^[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+){0,2}$")
 VOICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:_.-]{0,95}$")
 VOICE_REF_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\.(wav|mp3)$", re.I)
 POSTURE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$", re.I)
 DISPLAY_MONITOR_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 DISPLAY_MODE_RE = re.compile(r"^(?:preferred|\d{3,5}x\d{3,5}(?:@\d+(?:\.\d+)?)?)$")
 DEFAULT_VOICES = [
@@ -1140,13 +1141,411 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except ValueError as exc:
                 display_cfg["parse_error"] = str(exc)
 
+        # 6. Reduce Motion (Hyprland user override) & Calm Mode (user)
+        reduce_motion = self._read_reduce_motion(home)
+        calm_enabled = True
+        rc_cm, out_cm, _ = self._run_desktop_cli(
+            ["awnix-calm", "status", "--json"],
+            uid=uid, gid=gid, home=home, use_setpriv=use_setpriv, timeout=5,
+        )
+        if rc_cm == 0 and out_cm:
+            try:
+                cm_data = json.loads(out_cm)
+                if isinstance(cm_data, dict) and isinstance(cm_data.get("enabled"), bool):
+                    calm_enabled = cm_data["enabled"]
+            except ValueError as exc:
+                sys.stderr.write(f"awnix-console: calm status parse warning: {exc}\n")
+
         return {
             "timezone": {"current": tz_cur, "options": tz_opts},
             "scroll": {"mode": scroll_mode, "natural_scroll": scroll_mode == "natural"},
             "voice": voice_cfg,
             "posture": {"current": posture_cur, "postures": postures, "nodes": nodes},
             "display": display_cfg,
+            "motion": {"reduce_motion": reduce_motion},
+            "calm": {"enabled": calm_enabled},
         }
+
+    @staticmethod
+    def _read_reduce_motion(home: Path) -> bool:
+        uc = home / ".config" / "hypr" / "awnix-user.conf"
+        if not uc.is_file():
+            return False
+        try:
+            text = uc.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        return "awnix-reduce-motion:on" in text
+
+    def _write_reduce_motion(
+        self, home: Path, reduce_motion: bool, uid: int, gid: int, use_setpriv: bool,
+    ) -> None:
+        uc = home / ".config" / "hypr" / "awnix-user.conf"
+        existing = ""
+        if uc.is_file():
+            try:
+                existing = uc.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                existing = ""
+        cleaned = re.sub(
+            r"\n?# awnix-motion-start.*?# awnix-motion-end\n?",
+            "\n",
+            existing,
+            flags=re.S,
+        ).rstrip()
+        if reduce_motion:
+            block = (
+                "\n# awnix-motion-start\n"
+                "# awnix-reduce-motion:on\n"
+                "animations {\n"
+                "    enabled = false\n"
+                "}\n"
+                "# awnix-motion-end\n"
+            )
+            new_text = (cleaned + "\n" + block).lstrip("\n")
+        else:
+            new_text = (cleaned + "\n") if cleaned else ""
+        self._write_user_file(uc, new_text.encode("utf-8"), uid, gid, 0o644, home=home)
+        self._run_desktop_cli(
+            ["hyprctl", "keyword", "animations:enabled", "0" if reduce_motion else "1"],
+            uid=uid, gid=gid, home=home, use_setpriv=use_setpriv, timeout=3,
+        )
+
+    @staticmethod
+    def _sample_grouped_processes(limit: int = 12) -> List[Dict[str, Any]]:
+        """On-demand /proc snapshot grouped by cgroup unit or comm, keyed by (pid, starttime)."""
+        proc_root = Path("/proc")
+        if not proc_root.is_dir():
+            return []
+        page_bytes = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+        groups: Dict[str, Dict[str, Any]] = {}
+        try:
+            entries = list(proc_root.iterdir())
+        except OSError:
+            return []
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                stat_text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+                statm_parts = (entry / "statm").read_text(
+                    encoding="utf-8", errors="replace"
+                ).split()
+            except OSError:
+                continue
+            lp = stat_text.find("(")
+            rp = stat_text.rfind(")")
+            if lp < 0 or rp <= lp or len(statm_parts) < 2:
+                continue
+            comm = stat_text[lp + 1 : rp]
+            fields = stat_text[rp + 2 :].split()
+            if len(fields) < 20:
+                continue
+            try:
+                starttime = int(fields[19])
+                rss_bytes = int(statm_parts[1]) * page_bytes
+            except ValueError:
+                continue
+            group_key = comm
+            try:
+                cg = (entry / "cgroup").read_text(encoding="utf-8", errors="replace")
+                m = re.search(r"/([A-Za-z0-9_.@:-]+\.(?:service|scope))\b", cg)
+                if m:
+                    unit = m.group(1)
+                    if not unit.startswith(("init.scope", "session-", "user@")):
+                        group_key = unit
+            except OSError:
+                group_key = comm
+            row = groups.get(group_key)
+            if row is None:
+                groups[group_key] = {
+                    "id": group_key,
+                    "name": comm if group_key == comm else group_key,
+                    "process_count": 1,
+                    "rss_bytes": rss_bytes,
+                    "sample_identities": [f"{pid}:{starttime}"],
+                }
+            else:
+                row["process_count"] += 1
+                row["rss_bytes"] += rss_bytes
+                if len(row["sample_identities"]) < 4:
+                    row["sample_identities"].append(f"{pid}:{starttime}")
+        ranked = sorted(groups.values(), key=lambda g: g["rss_bytes"], reverse=True)[:limit]
+        for r in ranked:
+            r["rss_mb"] = round(r["rss_bytes"] / (1024 * 1024), 1)
+        return ranked
+
+    def _desktop_system_care(
+        self, uid: int, gid: int, home: Path, use_setpriv: bool
+    ) -> Dict[str, Any]:
+        """On-demand System Care aggregate (zero background polling when tab is closed)."""
+        # 1. Honest 3-state OS Security Posture
+        security: Dict[str, Any] = {
+            "findings": [],
+            "counts": {"enabled": 0, "disabled": 0, "unknown": 0},
+        }
+        sec_bin = shutil.which("awnix-security") or "/usr/bin/awnix-security"
+        if Path(sec_bin).is_file():
+            try:
+                sp = subprocess.run(
+                    [sec_bin, "status", "--json"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=12,
+                    stdin=subprocess.DEVNULL,
+                )
+                if sp.returncode == 0 and sp.stdout.strip():
+                    parsed = json.loads(sp.stdout)
+                    if isinstance(parsed, dict):
+                        security = parsed
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                sys.stderr.write(f"awnix-console: security audit warning: {exc}\n")
+
+        # 2. Calm Mode & live memory pressure
+        calm: Dict[str, Any] = {
+            "enabled": False, "daemon_running": False,
+            "calmed_count": 0, "calmed": [], "memory": {},
+        }
+        rc_c, out_c, _ = self._run_desktop_cli(
+            ["awnix-calm", "status", "--json"],
+            uid=uid, gid=gid, home=home, use_setpriv=use_setpriv, timeout=5,
+        )
+        if rc_c == 0 and out_c:
+            try:
+                parsed_c = json.loads(out_c)
+                if isinstance(parsed_c, dict):
+                    calm = parsed_c
+            except ValueError as exc:
+                sys.stderr.write(f"awnix-console: calm status warning: {exc}\n")
+
+        # 3. Grouped process consumers (sampled only during this GET)
+        processes = self._sample_grouped_processes(limit=12)
+
+        # 4. App orphans via awnix-apps (fail-soft if absent)
+        orphans: Optional[Dict[str, Any]] = None
+        apps_candidates = [home / ".local" / "bin" / "awnix-apps", Path("/usr/bin/awnix-apps")]
+        apps_bin = next((str(p) for p in apps_candidates if p.is_file()), None)
+        if apps_bin:
+            rc_o, out_o, _ = self._run_desktop_cli(
+                [apps_bin, "orphans", "--json"],
+                uid=uid, gid=gid, home=home, use_setpriv=use_setpriv, timeout=10,
+            )
+            if rc_o == 0 and out_o:
+                try:
+                    parsed_o = json.loads(out_o)
+                    if isinstance(parsed_o, dict):
+                        orphans = parsed_o
+                except ValueError as exc:
+                    sys.stderr.write(f"awnix-console: orphans status warning: {exc}\n")
+
+        # 5. Host hygiene policy & last receipt (read-only)
+        hygiene: Dict[str, Any] = {"settings": None, "last_sweep": None}
+        for key, fname in (("settings", "hygiene.json"), ("last_sweep", "hygiene-last.json")):
+            fp = home / ".aither" / fname
+            if fp.is_file():
+                try:
+                    hygiene[key] = json.loads(fp.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    sys.stderr.write(f"awnix-console: hygiene read warning ({fname}): {exc}\n")
+
+        # 6. User startup items (enabled user systemd units + XDG autostart entries)
+        startup: List[Dict[str, str]] = []
+        rc_su, out_su, _ = self._run_desktop_cli(
+            [
+                "systemctl", "--user", "list-unit-files",
+                "--state=enabled", "--no-legend", "--no-pager",
+            ],
+            uid=uid, gid=gid, home=home, use_setpriv=use_setpriv, timeout=5,
+        )
+        if rc_su == 0 and out_su:
+            for ln in out_su.splitlines()[:30]:
+                parts = ln.split()
+                if parts:
+                    st_val = parts[1] if len(parts) > 1 else "enabled"
+                    startup.append({
+                        "name": parts[0], "source": "systemd-user", "state": st_val,
+                    })
+        autostart_dir = home / ".config" / "autostart"
+        if autostart_dir.is_dir():
+            for df in sorted(autostart_dir.glob("*.desktop"))[:20]:
+                startup.append({"name": df.name, "source": "xdg-autostart", "state": "enabled"})
+
+        return {
+            "checked_at": time.time(),
+            "security": security,
+            "calm": calm,
+            "processes": processes,
+            "orphans": orphans,
+            "hygiene": hygiene,
+            "startup": startup,
+        }
+
+    @staticmethod
+    def _load_model_selector() -> Tuple[Any, Optional[Dict[str, Any]], Optional[str]]:
+        import importlib.util
+
+        sel_path = None
+        for cand in (BOOTC_DIR / "awnix-model-select.py", Path("/usr/local/sbin/awnix-model-select.py")):
+            if cand.is_file():
+                sel_path = cand
+                break
+        if sel_path is None:
+            return None, None, "awnix-model-select.py not found"
+        cat_path = None
+        for cand in (BOOTC_DIR / "awnix-models.yaml", Path("/usr/local/share/awnix/models.yaml")):
+            if cand.is_file():
+                cat_path = cand
+                break
+        if cat_path is None:
+            return None, None, "awnix-models.yaml not found"
+        try:
+            spec = importlib.util.spec_from_file_location("awnix_model_select_console", sel_path)
+            if spec is None or spec.loader is None:
+                return None, None, "cannot load awnix-model-select.py"
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            cfg = mod._load(cat_path)
+            return mod, cfg, None
+        except Exception as exc:  # noqa: BLE001
+            return None, None, f"model selector error: {exc}"
+
+    def _desktop_models_snapshot(self, home: Path) -> Tuple[int, Dict[str, Any]]:
+        sel, cfg, err = self._load_model_selector()
+        if sel is None or cfg is None:
+            return 501, {"state": "unavailable", "detail": err or "model selector unavailable"}
+        models_dir = home / ".local" / "share" / "awnix" / "models"
+        state_file = home / ".local" / "state" / "awnix" / "active-model.json"
+        active = _read_json(str(state_file)) or {}
+        installed_files: Dict[str, int] = {}
+        if models_dir.is_dir():
+            try:
+                for p in models_dir.iterdir():
+                    if p.is_file() and not p.is_symlink() and not p.name.endswith((".part", ".tmp")):
+                        installed_files[p.name] = p.stat().st_size
+            except OSError:
+                pass
+        hw = sel.detect_hardware(models_dir=models_dir)
+        matrix = sel.fit_matrix(cfg, hw)
+        active_id = str(active.get("id") or "")
+        for row in matrix.get("models") or []:
+            fname = str(row.get("file") or "")
+            row["installed"] = fname in installed_files
+            row["installed_bytes"] = installed_files.get(fname, 0)
+            row["active"] = bool(active_id and row.get("id") == active_id)
+        return 200, {
+            "hardware": matrix.get("hardware") or hw,
+            "recommended": matrix.get("recommended"),
+            "presets": matrix.get("presets") or {},
+            "models": matrix.get("models") or [],
+            "attachments": sorted((cfg.get("attachments") or {}).keys()),
+            "active": active or None,
+            "models_dir": str(models_dir),
+            "installed_files": sorted(installed_files.keys()),
+        }
+
+    def _desktop_models_post(
+        self,
+        body: Dict[str, Any],
+        uid: int,
+        gid: int,
+        home: Path,
+        use_setpriv: bool,
+    ) -> Tuple[int, Dict[str, Any]]:
+        sel, cfg, err = self._load_model_selector()
+        if sel is None or cfg is None:
+            return 501, {"state": "unavailable", "detail": err or "model selector unavailable"}
+        action = str(body.get("action") or "").strip()
+        model_id = str(body.get("id") or "").strip()
+        models = cfg.get("models") or {}
+        if not model_id or not MODEL_ID_RE.match(model_id) or model_id not in models:
+            return 422, {"state": "error", "detail": f"unknown model id: {model_id or '(empty)'}"}
+        m = models[model_id]
+        models_dir = home / ".local" / "share" / "awnix" / "models"
+        state_file = home / ".local" / "state" / "awnix" / "active-model.json"
+
+        if action == "plan":
+            try:
+                plan = sel.cartridge_plan(cfg, model_id)
+            except Exception as exc:  # noqa: BLE001
+                return 409, {"state": "error", "detail": str(exc)}
+            return 200, {"ok": True, "action": "plan", "plan": plan}
+
+        if action == "activate":
+            fname = str(m.get("file") or "")
+            target = models_dir / fname
+            if not fname or not target.is_file():
+                return 409, {
+                    "state": "error",
+                    "detail": f"model file not installed ({fname}); download it before activating",
+                }
+            atts = cfg.get("attachments") or {}
+            def _att_installed(key: str) -> str:
+                aid = m.get(key)
+                if not aid or aid not in atts:
+                    return ""
+                af = str((atts[aid] or {}).get("file") or "")
+                cand = models_dir / af
+                return str(cand) if (af and cand.is_file()) else ""
+            payload = {
+                "schema": 1,
+                "id": model_id,
+                "runtime": str(m.get("runtime") or "awzeal-bonsai"),
+                "file": str(target),
+                "ple_file": _att_installed("ple_attachment"),
+                "mmproj": _att_installed("vision_attachment"),
+                "drafter_file": _att_installed("drafter_attachment"),
+                "updated_at": int(time.time()),
+            }
+            raw_state = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+            self._write_user_file(state_file, raw_state, uid, gid, 0o644, home=home)
+            self._write_user_file(
+                home / ".config" / "awnix" / "model",
+                (model_id + "\n").encode("utf-8"),
+                uid,
+                gid,
+                0o644,
+                home=home,
+            )
+            cur_link = models_dir / "current.gguf"
+            try:
+                if cur_link.is_symlink() or cur_link.exists():
+                    cur_link.unlink()
+                cur_link.symlink_to(target)
+            except OSError:
+                pass
+            rc, _, _ = self._run_desktop_cli(
+                ["systemctl", "--user", "restart", "awnix-model.service"],
+                uid=uid, gid=gid, home=home, use_setpriv=use_setpriv, timeout=20,
+            )
+            return 200, {
+                "ok": True,
+                "action": "activate",
+                "active": payload,
+                "service_restarted": rc == 0,
+            }
+
+        if action == "remove":
+            active = _read_json(str(state_file)) or {}
+            if str(active.get("id") or "") == model_id:
+                return 409, {"state": "error", "detail": "cannot remove the currently active model"}
+            fname = str(m.get("file") or "")
+            if not fname or "/" in fname or "\\" in fname or ".." in fname:
+                return 422, {"state": "error", "detail": "invalid model filename"}
+            target = models_dir / fname
+            removed = False
+            if target.is_file() and not target.is_symlink():
+                try:
+                    if target.resolve().parent == models_dir.resolve():
+                        target.unlink()
+                        removed = True
+                except OSError as exc:
+                    return 409, {"state": "error", "detail": f"failed to remove model: {exc}"}
+            return 200, {"ok": True, "action": "remove", "id": model_id, "removed": removed}
+
+        return 422, {"state": "error", "detail": "action must be plan, activate, or remove"}
 
     def _desktop(self, method: str, rest: str) -> None:
         peer = self._resolve_desktop_user()
@@ -1157,6 +1556,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if method == "GET" and rest == "settings":
             snap = self._desktop_snapshot(uid, gid, home, use_setpriv)
             self._json(200, snap)
+            return
+
+        if method == "GET" and rest == "models":
+            code, payload = self._desktop_models_snapshot(home)
+            self._json(code, payload)
+            return
+
+        if method == "POST" and rest == "models":
+            body = self._body()
+            if body is None:
+                return
+            code, payload = self._desktop_models_post(body, uid, gid, home, use_setpriv)
+            self._json(code, payload)
+            return
+
+        if method == "GET" and rest == "system-care":
+            care = self._desktop_system_care(uid, gid, home, use_setpriv)
+            self._json(200, care)
             return
 
         if method == "POST" and rest == "voice-ref":
@@ -1387,6 +1804,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     except ValueError as exc:
                         parsed_disp["raw_warning"] = str(exc)
                 self._json(200, {"ok": True, "section": "display", "display": parsed_disp})
+                return
+
+            if section == "motion":
+                rm = body.get("reduce_motion")
+                if not isinstance(rm, bool):
+                    self._err(422, "reduce_motion must be a boolean")
+                    return
+                self._write_reduce_motion(home, rm, uid, gid, use_setpriv)
+                self._json(200, {"ok": True, "section": "motion", "reduce_motion": rm})
+                return
+
+            if section == "calm":
+                en = body.get("enabled")
+                if not isinstance(en, bool):
+                    self._err(422, "enabled must be a boolean")
+                    return
+                rc_c, out_c, err_c = self._run_desktop_cli(
+                    ["awnix-calm", "enable" if en else "disable"],
+                    uid=uid, gid=gid, home=home, use_setpriv=use_setpriv, timeout=10,
+                )
+                if rc_c is None:
+                    self._err(501, err_c or "awnix-calm is not installed", state="unavailable")
+                    return
+                if rc_c != 0:
+                    self._err(409, err_c or out_c or "calm mode update failed")
+                    return
+                self._json(200, {"ok": True, "section": "calm", "enabled": en})
                 return
 
             self._err(422, "unknown desktop settings section")

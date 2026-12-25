@@ -61,6 +61,27 @@ pick_browser() {
 }
 
 if bin=$(pick_browser); then
+    # Recover live Wayland/X11 display sockets if launched from a display-less daemon/PTY
+    if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+        _rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+        for _sock in "$_rt"/wayland-*; do
+            case "$_sock" in
+                *.lock) continue ;;
+            esac
+            if [ -S "$_sock" ]; then
+                export WAYLAND_DISPLAY="$(basename "$_sock")"
+                break
+            fi
+        done
+    fi
+    if [ -z "${DISPLAY:-}" ]; then
+        for _xsock in /tmp/.X11-unix/X*; do
+            if [ -S "$_xsock" ]; then
+                export DISPLAY=":$(basename "$_xsock" | sed 's/^X//')"
+                break
+            fi
+        done
+    fi
     case "$(basename "$bin")" in
         chromium|chromium-browser|google-chrome|brave-browser)
             ext_flag=""

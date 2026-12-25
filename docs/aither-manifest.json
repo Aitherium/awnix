@@ -43,16 +43,17 @@
     "awflow",
     "awdecide",
     "awstorage",
-    "awpermit"
+    "awpermit",
+    "awpredict"
   ],
   "metrics": {
     "files": {
       "value": 25,
-      "as_of": "2026-12-14T16:39:27-08:00"
+      "as_of": "2026-11-24T09:40:27Z"
     },
     "tests": {
       "value": 0,
-      "as_of": "2026-12-14T16:39:27-08:00"
+      "as_of": "2026-11-24T09:40:27Z"
     }
   }
 }

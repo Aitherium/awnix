@@ -1,0 +1,147 @@
+# ==============================================================================
+# Layer 1 Overlay: awnix-layer-gpu-nvidia -- Unified NVIDIA Open GPU Stack.
+#
+# Composable Layer-1 overlay built FROM localhost/awnix-layer-base:latest (or
+# another Layer-1 image via --build-arg BASE_IMAGE=...).
+#
+# Provides:
+#   - NVIDIA open kernel modules (kmod-nvidia-open-dkms, Blackwell/RTX 50xx/GB10)
+#     compiled against the IMAGE kernel (never build host `uname -r`)
+#   - MOK signing via BuildKit secrets (id=awnix-mok-key, id=awnix-mok-cert)
+#     with private-key leak scan and Secure Boot status unit
+#   - NVIDIA Container Toolkit + CDI (/etc/cdi/nvidia.yaml)
+#   - Hybrid AMD+NVIDIA safe modprobe/kargs + nouveau/nova_core blacklist
+#   - nvidia-persistenced.service.d/10-awnix-sysusers.conf bootc-switch guard
+#   - Reproducible dracut initramfs rebuild
+#
+# Build:
+#   podman build -f Containerfile.awnix-layer-gpu-nvidia \
+#       -t localhost/awnix-layer-gpu-nvidia:latest .
+# ==============================================================================
+ARG BASE_IMAGE=localhost/awnix-layer-base:latest
+FROM ${BASE_IMAGE}
+
+ARG AWNIX_REQUIRE_SIGNED=0
+ARG TARGETARCH
+ARG NVIDIA_DRIVER_VERSION=615.71.10-1.el10
+
+# ── NVIDIA Open GPU Stack (rhel10/x86_64 on amd64, rhel10/sbsa on arm64) ─────
+RUN set -eu; \
+    case "${TARGETARCH:-$(uname -m)}" in \
+      amd64|x86_64) CUDA_REPO_ARCH=x86_64 ;; \
+      arm64|aarch64) CUDA_REPO_ARCH=sbsa ;; \
+      *) echo "awnix-layer-gpu-nvidia: unsupported arch ${TARGETARCH:-$(uname -m)}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /etc/yum.repos.d/cuda-rhel10.repo \
+        "https://developer.download.nvidia.com/compute/cuda/repos/rhel10/${CUDA_REPO_ARCH}/cuda-rhel10.repo"; \
+    [ "$(ls -1 /usr/lib/modules | wc -l)" -eq 1 ] \
+        || { echo "awnix-layer-gpu-nvidia: expected exactly 1 kernel dir in /usr/lib/modules" >&2; exit 1; }; \
+    KVER="$(ls /usr/lib/modules | head -n1)"; \
+    KARCH="${KVER##*.}"; \
+    KBASE="${KVER%.*}"; \
+    KUP="${KBASE%%-*}"; \
+    KREL="${KBASE#*-}"; \
+    (dnf install -y --setopt=install_weak_deps=False \
+        "kernel-devel-${KVER}" "kernel-devel-matched-${KVER}" || \
+        dnf install -y --setopt=install_weak_deps=False \
+            "https://kojipkgs.fedoraproject.org/packages/kernel/${KUP}/${KREL}/${KARCH}/kernel-devel-${KVER}.rpm" \
+            "https://kojipkgs.fedoraproject.org/packages/kernel/${KUP}/${KREL}/${KARCH}/kernel-devel-matched-${KVER}.rpm"); \
+    dnf install -y --setopt=install_weak_deps=False \
+        dkms gcc make elfutils-libelf-devel openssl mokutil xz zstd \
+        "nvidia-driver-${NVIDIA_DRIVER_VERSION}" \
+        "nvidia-driver-cuda-${NVIDIA_DRIVER_VERSION}" \
+        "nvidia-driver-libs-${NVIDIA_DRIVER_VERSION}" \
+        "kmod-nvidia-open-dkms-${NVIDIA_DRIVER_VERSION}" \
+        cuda-toolkit; \
+    dnf clean all
+
+# ── Compile NVIDIA open kernel modules against the IMAGE kernel ──────────────
+RUN set -eu; \
+    KVER="$(ls /usr/lib/modules | head -n1)"; \
+    dkms autoinstall -k "${KVER}"; \
+    find "/usr/lib/modules/${KVER}" -name 'nvidia*.ko*' | grep -q . \
+        || { echo "awnix-layer-gpu-nvidia: dkms produced no nvidia modules for ${KVER}" >&2; exit 1; }
+
+# ── MOK signing via secret mount (key never lands in any image layer) ────────
+COPY sign-nvidia-kmods.sh /usr/libexec/awnix/sign-nvidia-kmods
+RUN --mount=type=secret,id=awnix-mok-key,target=/run/secrets/awnix-mok-key \
+    --mount=type=secret,id=awnix-mok-cert,target=/run/secrets/awnix-mok-cert \
+    set -eu; \
+    sed -i 's/\r$//' /usr/libexec/awnix/sign-nvidia-kmods; \
+    chmod 0755 /usr/libexec/awnix/sign-nvidia-kmods; \
+    AWNIX_REQUIRE_SIGNED="${AWNIX_REQUIRE_SIGNED}" /usr/libexec/awnix/sign-nvidia-kmods; \
+    rm -f /usr/libexec/awnix/sign-nvidia-kmods; \
+    test -s /usr/share/awnix/secureboot/kmod-manifest.json; \
+    rm -rf /var/lib/dkms; \
+    systemctl mask dkms.service
+
+# ── Assert MOK signature manifest + zero private key leaks ───────────────────
+RUN set -eu; \
+    KVER="$(ls /usr/lib/modules | head -n1)"; \
+    if grep -q '"signed": true' /usr/share/awnix/secureboot/kmod-manifest.json; then \
+        test -s /usr/share/awnix/secureboot/awnix-mok.der; \
+        for m in $(find "/usr/lib/modules/${KVER}" -name 'nvidia*.ko*'); do \
+            s="$(modinfo -F signer "$m")"; \
+            [ -n "$s" ] || { echo "awnix-layer-gpu-nvidia: $m unsigned" >&2; exit 1; }; \
+        done; \
+    elif [ "${AWNIX_REQUIRE_SIGNED}" = "1" ]; then \
+        echo "awnix-layer-gpu-nvidia: AWNIX_REQUIRE_SIGNED=1 and modules are unsigned" >&2; exit 1; \
+    fi; \
+    ! grep -rlsE 'BEGIN ([A-Z0-9]+ )*PRIVATE KEY' /usr/share/awnix /usr/libexec/awnix \
+        "/usr/lib/modules/${KVER}" /root /tmp /var/tmp 2>/dev/null | grep -q .
+
+# ── Secure Boot CLI + status unit + setup step ───────────────────────────────
+COPY awnix-secureboot.py /usr/libexec/awnix/awnix-secureboot
+COPY awnix-secureboot.service /usr/lib/systemd/system/awnix-secureboot.service
+COPY setup-steps/common/45-secureboot.json /usr/share/awnix-setup/steps.d/45-secureboot.json
+RUN set -eu; \
+    sed -i 's/\r$//' /usr/libexec/awnix/awnix-secureboot /usr/lib/systemd/system/awnix-secureboot.service; \
+    sed -i '1s|^#!/usr/bin/python3\.11$|#!/usr/bin/python3|' /usr/libexec/awnix/awnix-secureboot; \
+    chmod 0755 /usr/libexec/awnix/awnix-secureboot; \
+    chmod 0644 /usr/lib/systemd/system/awnix-secureboot.service; \
+    /usr/libexec/awnix/awnix-secureboot --self-test; \
+    systemctl enable awnix-secureboot.service
+
+# ── NVIDIA Container Toolkit + CDI + sysusers bootc-switch guard ─────────────
+RUN set -eu; \
+    curl -fsSL -o /etc/yum.repos.d/nvidia-container-toolkit.repo \
+        https://nvidia.github.io/libnvidia-container/stable/rpm/nvidia-container-toolkit.repo; \
+    dnf install -y --setopt=install_weak_deps=False nvidia-container-toolkit; \
+    dnf clean all; \
+    mkdir -p /etc/cdi /usr/lib/modprobe.d /usr/lib/bootc/kargs.d /usr/lib/dracut/dracut.conf.d \
+        /usr/lib/systemd/system/nvidia-persistenced.service.d; \
+    nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml 2>/dev/null || true; \
+    printf 'blacklist nouveau\nblacklist nova_core\noptions nouveau modeset=0\n' \
+        > /usr/lib/modprobe.d/blacklist-nouveau.conf; \
+    case "${TARGETARCH:-$(uname -m)}" in \
+      amd64|x86_64) \
+        printf 'options nvidia-drm modeset=0 fbdev=0\noptions nvidia NVreg_EnableS0ixPowerManagement=0 NVreg_PreserveVideoMemoryAllocations=0\n' \
+            > /usr/lib/modprobe.d/zz-awnix-nvidia-hybrid.conf ;; \
+      arm64|aarch64) \
+        printf 'options nvidia-drm modeset=1 fbdev=0\n' \
+            > /usr/lib/modprobe.d/zz-awnix-nvidia-hybrid.conf ;; \
+      *) echo "awnix-layer-gpu-nvidia: unsupported arch ${TARGETARCH:-$(uname -m)}" >&2; exit 1 ;; \
+    esac; \
+    printf 'kargs = ["modprobe.blacklist=nouveau", "rd.driver.blacklist=nouveau", "rd.driver.blacklist=nova-core"]\n' \
+        > /usr/lib/bootc/kargs.d/10-awnix-nvidia.toml; \
+    printf 'omit_drivers+=" nouveau nova_core nvidia nvidia_drm nvidia_modeset nvidia_uvm nvidia_peermem "\n' \
+        > /usr/lib/dracut/dracut.conf.d/99-awnix-nvidia.conf; \
+    printf '[Service]\nExecStartPre=+/usr/bin/systemd-sysusers /usr/lib/sysusers.d/nvidia-persistenced.conf\n' \
+        > /usr/lib/systemd/system/nvidia-persistenced.service.d/10-awnix-sysusers.conf; \
+    chmod 0644 /usr/lib/systemd/system/nvidia-persistenced.service.d/10-awnix-sysusers.conf; \
+    KVER="$(ls /usr/lib/modules | head -n1)"; \
+    mkdir -p /tmp/dracut; \
+    dracut --reproducible --no-hostonly --add ostree --tmpdir /tmp/dracut --force \
+        --kver "${KVER}" "/usr/lib/modules/${KVER}/initramfs.img"; \
+    rm -rf /tmp/dracut; \
+    test -s "/usr/lib/modules/${KVER}/initramfs.img"; \
+    test -s /usr/lib/systemd/system/aither-ai.slice; \
+    test -s /usr/share/aither/aitherd.lock.json; \
+    systemctl is-enabled aitherd-broker.socket aitherd-host.service aitherd-agent.service awnix-secureboot.service; \
+    bootc container lint
+
+LABEL com.aitheros.layer="awnix-layer-gpu-nvidia" \
+      com.aitheros.matrix-tier="layer-1" \
+      com.aitheros.description="awnix Layer-1 GPU overlay: NVIDIA open kmods, CDI, MOK signing, 10-awnix-sysusers.conf" \
+      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1" \
+      com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, inherited from awnix-layer-base. Licence texts ship in /usr/share/licenses/awnix/."

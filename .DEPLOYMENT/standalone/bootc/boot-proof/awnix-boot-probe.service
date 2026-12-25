@@ -1,0 +1,14 @@
+# The in-guest half of awnix-boot-proof.sh. Type=simple on purpose: the start job is
+# done the moment the script forks, so the probe never holds up the very startup it is
+# waiting for (`systemctl is-system-running --wait` from a oneshot would deadlock).
+[Unit]
+Description=awnix boot proof probe (reports the boot verdict on the serial console)
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/awnix-boot-probe
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

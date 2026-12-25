@@ -1,0 +1,35 @@
+[Unit]
+Description=AitherOS privileged host broker (32-verb literal allowlist, AF_UNIX listener)
+Documentation=man:aitherd(8)
+Requires=aitherd-broker.socket
+After=aitherd-broker.socket
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/bin/aitherd broker --systemd-socket
+Restart=on-failure
+RestartSec=2
+UMask=0077
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+# The broker itself listens strictly on AF_UNIX (/run/aitherd/broker.sock, verified
+# via kernel SO_DOMAIN in adopt_systemd_unix_socket), never TCP/UDP. AF_INET and
+# AF_INET6 are retained here solely because systemd's seccomp filter inherits to
+# allowlisted outbound child CLIs (awnix-update, aitheros license refresh, awpack-sync,
+# awnix-mesh, awnix-enroll, awnix-endpoints, awnix-fleet-checkin, awnix-tz-auto);
+# exotic address families (AF_PACKET, AF_VSOCK, AF_CAN, etc.) remain blocked.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+OOMScoreAdjust=-900
+MemorySwapMax=0
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUSERBASE=/nonexistent
+LogsDirectory=awnix
+LogsDirectoryMode=0750

@@ -45,7 +45,21 @@ DEMATERIALIZE_COUNT = 44
 MATERIALIZE_SMOKE_COUNT = 22
 DEMATERIALIZE_SMOKE_COUNT = 28
 
-CYAN_RGB = (0.0, 0.898, 1.0)               # #00E5FF
+def _load_live_accent_rgb(default: Tuple[float, float, float] = (0.0, 0.898, 1.0)) -> Tuple[float, float, float]:
+    try:
+        dg_p = Path.home() / ".config" / "awnix" / "theme" / "darkglass-live.json"
+        if dg_p.is_file():
+            dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(dg, dict):
+                raw_a = str(dg.get("accent") or "").strip().lstrip("#")
+                if len(raw_a) == 6:
+                    return (int(raw_a[0:2], 16) / 255.0, int(raw_a[2:4], 16) / 255.0, int(raw_a[4:6], 16) / 255.0)
+    except Exception:
+        pass
+    return default
+
+
+CYAN_RGB = _load_live_accent_rgb((0.0, 0.898, 1.0))  # Live DarkGlass accent (#00E5FF AitherOS / #10B981 UprizeOS / #F4B740 GargBot)
 ICE_WHITE_RGB = (0.878, 0.949, 0.996)      # #E0F2FE
 VIOLET_RGB = (0.753, 0.518, 0.988)         # #C084FC
 AMETHYST_RGB = (0.486, 0.227, 0.929)       # #7C3AED
@@ -69,6 +83,9 @@ IGNORED_CLASSES = frozenset(
 )
 IGNORED_TITLES = frozenset(
     {
+        "Aither",
+        "AitherOS",
+        "Aither nudge",
         "Aither spirit",
         "Aither swarm",
         "Aither spirit trail",
@@ -760,14 +777,38 @@ def handle_movewindowv2(
     *,
     refresh_clients_fn: Optional[Callable[[], Sequence[Dict[str, Any]]]] = None,
     now_t: Optional[float] = None,
+    on_minimize_fn: Optional[Callable[[str, int, str, str], None]] = None,
+    on_restore_fn: Optional[Callable[[str], None]] = None,
 ) -> Optional[str]:
     prev = cache.get(address)
     prev_special = bool(prev and (prev.workspace_id < 0 or prev.workspace_name.startswith("special:")))
-    dest_special = str(ws_name or "").strip().startswith("special:")
+    dest_name = str(ws_name or "").strip()
+    dest_special = dest_name.startswith("special:")
 
     if dest_special and not prev_special:
         if prev is not None:
-            engine.spawn_out(prev.x, prev.y, prev.w, prev.h, now_t=now_t)
+            suppress_fx = (
+                dest_name == "special:desk-nudge-muted"
+                or prev.cls in IGNORED_CLASSES
+                or prev.title in IGNORED_TITLES
+            )
+            is_tracked_special = (
+                dest_name in ("special:hotbar", "special:minimized")
+                or dest_name.startswith("special:stage-")
+            )
+            if (
+                on_minimize_fn is not None
+                and is_tracked_special
+                and prev.workspace_id > 0
+                and prev.cls not in IGNORED_CLASSES
+                and prev.title not in IGNORED_TITLES
+            ):
+                try:
+                    on_minimize_fn(prev.address, int(prev.workspace_id), prev.cls, prev.title)
+                except Exception:
+                    pass
+            if not suppress_fx:
+                engine.spawn_out(prev.x, prev.y, prev.w, prev.h, now_t=now_t)
             cache.upsert(
                 WindowBox(
                     address=prev.address,
@@ -781,10 +822,15 @@ def handle_movewindowv2(
                     workspace_name=ws_name,
                 )
             )
-            return "out"
+            return None if suppress_fx else "out"
         return None
 
     if not dest_special and prev_special:
+        if on_restore_fn is not None:
+            try:
+                on_restore_fn(address)
+            except Exception:
+                pass
         if refresh_clients_fn is not None:
             cache.sync_clients(refresh_clients_fn())
         cur = cache.get(address) or prev
@@ -1105,6 +1151,8 @@ class EpoxyGLRenderer:
 
 
 def _run_daemon() -> int:
+    os.environ.setdefault("GDK_DISABLE", "vulkan")
+    os.environ.setdefault("GSK_RENDERER", "gl")
     _preload_layer_shell()
     import cairo
     import gi
@@ -1342,17 +1390,55 @@ def _run_daemon() -> int:
                             elif ev == "closewindow":
                                 box = cache.pop(data)
                                 if box is not None:
-                                    engine.spawn_out(box.x, box.y, box.w, box.h)
+                                    is_hidden_special = (
+                                        box.workspace_id < 0
+                                        or box.workspace_name.startswith("special:")
+                                    ) and box.workspace_name != "special:awnix-right"
+                                    if box.workspace_name in ("special:hotbar", "special:minimized") or box.workspace_name.startswith("special:stage-"):
+                                        _ws_strip = Path.home() / ".local/bin/awnix-window-strip"
+                                        if _ws_strip.is_file():
+                                            subprocess.Popen(
+                                                [str(_ws_strip), "release-home", box.address],
+                                                stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL,
+                                            )
+                                    if (
+                                        not is_hidden_special
+                                        and box.cls not in IGNORED_CLASSES
+                                        and box.title not in IGNORED_TITLES
+                                    ):
+                                        engine.spawn_out(box.x, box.y, box.w, box.h)
                             elif ev == "movewindowv2":
                                 parts = data.split(",", 2)
                                 addr = parts[0] if len(parts) > 0 else ""
                                 ws_name = parts[2] if len(parts) > 2 else ""
+
+                                def _bg_record_home(a: str, wid: int, c: str, t: str) -> None:
+                                    _ws_strip = Path.home() / ".local/bin/awnix-window-strip"
+                                    if _ws_strip.is_file():
+                                        subprocess.Popen(
+                                            [str(_ws_strip), "record-home", a, str(wid), c, t],
+                                            stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.DEVNULL,
+                                        )
+
+                                def _bg_release_home(a: str) -> None:
+                                    _ws_strip = Path.home() / ".local/bin/awnix-window-strip"
+                                    if _ws_strip.is_file():
+                                        subprocess.Popen(
+                                            [str(_ws_strip), "release-home", a],
+                                            stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.DEVNULL,
+                                        )
+
                                 handle_movewindowv2(
                                     cache,
                                     engine,
                                     addr,
                                     ws_name,
                                     refresh_clients_fn=_hypr_clients,
+                                    on_minimize_fn=_bg_record_home,
+                                    on_restore_fn=_bg_release_home,
                                 )
                             elif ev in ("changefloatingmode", "fullscreen"):
                                 cache.sync_clients(_hypr_clients())

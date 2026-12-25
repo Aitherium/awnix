@@ -1,7 +1,7 @@
 """Event-driven Executive Assistant daemon (`aither-execd`) for Meeting-to-Deck flow.
 
 Subscribes to ``awnix-contextd`` (``http://127.0.0.1:9447/events``) or polls
-``aither-mail`` (``https://127.0.0.1:8205``) for new meeting invites, deduplicates
+``aither-mail`` (``https://127.0.0.1:8202``) for new meeting invites, deduplicates
 by ``message_id`` in SQLite WAL (``~/.local/state/awnix/execd-state.sqlite``),
 consults the Attention Governor (``GET /attention``) before surfacing a Fairy /
 ``awdesk`` Decision Card, and orchestrates the Meeting-to-Deck pipeline
@@ -72,8 +72,17 @@ DEFAULT_CONTEXTD_URL = (
     os.environ.get("AWNIX_CONTEXTD_URL", "").strip()
     or f"http://127.0.0.1:{DEFAULT_CONTEXTD_PORT}"
 )
-DEFAULT_MAIL_URL = "https://127.0.0.1:8205"
+DEFAULT_MAIL_URL = os.environ.get("AITHER_MAIL_URL", "https://127.0.0.1:8202").strip() or "https://127.0.0.1:8202"
 DEFAULT_LYRA_URL = "http://127.0.0.1:8789"
+
+
+def _local_daemon_token() -> str:
+    explicit = os.environ.get("AITHER_LOCAL_TOKEN_FILE", "").strip()
+    tok_path = Path(explicit) if explicit else (Path.home() / ".aither" / "daemon-token")
+    try:
+        return tok_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
 
 
 @dataclass(frozen=True)
@@ -229,6 +238,10 @@ def _http_json(
     headers = {"Accept": "application/json"}
     if data is not None:
         headers["Content-Type"] = "application/json"
+    if url.startswith(("http://127.0.0.1:", "http://localhost:", "http://[::1]:")):
+        tok = _local_daemon_token()
+        if tok:
+            headers["X-Aither-Local-Token"] = tok
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     ctx = None
     if insecure_local_tls and url.startswith("https://127.0.0.1"):

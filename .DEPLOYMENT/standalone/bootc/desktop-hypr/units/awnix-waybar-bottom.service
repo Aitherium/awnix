@@ -1,14 +1,22 @@
 [Unit]
-Description=AitherOS Bottom Window Taskbar (All Monitors)
-After=graphical-session.target
+Description=AitherOS Bottom Window Taskbar (All Monitors, Legacy Fallback)
+ConditionUser=!root
+ConditionEnvironment=WAYLAND_DISPLAY
 PartOf=graphical-session.target
+After=graphical-session.target
 ConditionPathExists=/usr/share/awnix/desktop/waybar-taskbar.jsonc
+ConditionPathExists=!/usr/lib/systemd/user/awnix-taskbar-top.service
+Conflicts=awnix-taskbar-top.service
 
 [Service]
 Type=simple
+Environment=GDK_BACKEND=wayland
+Environment=GTK_USE_PORTAL=0
+ExecStartPre=-/usr/bin/pkill -u %U -f "^/usr/bin/waybar -c /usr/share/awnix/desktop/waybar-taskbar[.]jsonc"
 ExecStart=/usr/bin/awnix-waybar-bottom
-Restart=always
+Restart=on-failure
 RestartSec=2
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=graphical-session.target

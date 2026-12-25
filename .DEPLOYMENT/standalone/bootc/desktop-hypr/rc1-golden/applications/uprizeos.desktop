@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=UprizeOS (New UI)
+GenericName=Switch Whole OS Desktop to UprizeOS
+Comment=Switch the full awnix OS theme (wallpaper, Waybar, GTK, Hyprland, Adaptive hotbar, Concentric radial) and open the UprizeOS Spatial Desktop UI (BeadSpace, Planet Earth Globe, Dynamic AI Apps)
+Exec=aither-desktop set-ui uprizeos --open
+Icon=preferences-desktop-theme
+Terminal=false
+Categories=System;
+Keywords=uprize;uprizeos;ui;theme;shell;new;activity;radial;globe;beadspace;
+StartupNotify=false

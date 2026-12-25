@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=AitherMail
+GenericName=Sovereign Local Email & Proton Bridge
+Comment=Read, triage, search, and send email through local AitherMail (:8205) and Proton Mail Bridge
+Exec=awnix-open-app "https://127.0.0.1:8205/" aither-mail
+Icon=mail-unread
+Terminal=false
+Categories=Network;Email;
+Keywords=aithermail;mail;email;inbox;proton;bridge;sovereign;
+StartupWMClass=aither-mail
+StartupNotify=false

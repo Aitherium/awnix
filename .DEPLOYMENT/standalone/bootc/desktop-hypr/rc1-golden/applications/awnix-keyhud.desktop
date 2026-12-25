@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Keybind HUD
+GenericName=Live Shortcut Inspector
+Comment=Inspect, filter, and run active Hyprland shortcuts by plane (Super+K / Super+/)
+Exec=awnix-keyhud
+Icon=preferences-desktop-keyboard-shortcuts
+Terminal=false
+Categories=Utility;System;
+Keywords=keybinds;shortcuts;hud;cheatsheet;hyprland;
+StartupNotify=false

@@ -102,16 +102,24 @@ RUN chmod 755 /opt/bonsai/lib/*.so* \
 COPY --chown=root:root serve-awnix-bonsai.sh /usr/local/sbin/serve-awnix-bonsai.sh
 COPY --chown=root:root awnix-model-select.py /usr/local/sbin/awnix-model-select.py
 COPY --chown=root:root awnix-models.yaml /usr/local/sbin/awnix-models.yaml
+COPY --chown=root:root os-tier-postures.yaml /usr/local/sbin/os-tier-postures.yaml
 RUN chmod 755 /usr/local/sbin/serve-awnix-bonsai.sh /usr/local/sbin/awnix-model-select.py \
-    && chmod 644 /usr/local/sbin/awnix-models.yaml
+    && chmod 644 /usr/local/sbin/awnix-models.yaml /usr/local/sbin/os-tier-postures.yaml
 
 # Read by serve-awnix-bonsai.sh. Set in the IMAGE rather than passed by every
 # caller: a launcher that needs an env var nobody remembers is a launcher that
 # fails at first boot on the box that needed it.
 ENV BONSAI_USER=bonsai
 # Serve on boot with no operator (the script was otherwise only reachable via cloud-init).
+COPY --chown=root:root aither-ai.slice /usr/lib/systemd/system/aither-ai.slice
+COPY --chown=root:root aither-ai.slice /usr/lib/systemd/user/aither-ai.slice
 COPY --chown=root:root awnix-bonsai.service /usr/lib/systemd/system/awnix-bonsai.service
-RUN sed -i 's/\r$//' /usr/lib/systemd/system/awnix-bonsai.service \
+RUN sed -i 's/\r$//' /usr/lib/systemd/system/aither-ai.slice \
+        /usr/lib/systemd/user/aither-ai.slice \
+        /usr/lib/systemd/system/awnix-bonsai.service \
+    && chmod 0644 /usr/lib/systemd/system/aither-ai.slice \
+        /usr/lib/systemd/user/aither-ai.slice \
+        /usr/lib/systemd/system/awnix-bonsai.service \
     && systemctl enable awnix-bonsai.service \
     && test "$(systemctl is-enabled awnix-bonsai.service)" = enabled
 
@@ -131,13 +139,28 @@ RUN AWNIX_CHECK_MODEL=bonsai2-2b bash /usr/local/libexec/awnix-model-load-check.
 # env, the loopback daemon and its boot proof sat in the repo uncopied, so `adk` on a
 # fresh box had no local endpoint at all (BON2-06). Stage them and prove the units
 # parse. check_awdk_on_awnix.py AWK005 enforces every line of this block.
-COPY --chown=root:root awdk/awdk-local.service awdk/awdk-local-health.service /usr/lib/systemd/system/
+COPY --chown=root:root awdk/aitherd-agent-key-init.service awdk/aitherd-agent.service awdk/awdk-local.service awdk/awdk-local-health.service /usr/lib/systemd/system/
 COPY --chown=root:root awdk/air_gap.yaml awdk/awdk.env /usr/lib/awdk/
 COPY --chown=root:root awdk/awnix-awdk.py /usr/libexec/awnix/awnix-awdk
 RUN sed -i 's/\r$//' /usr/libexec/awnix/awnix-awdk /usr/lib/awdk/awdk.env \
+        /usr/lib/systemd/system/aitherd-agent-key-init.service \
+        /usr/lib/systemd/system/aitherd-agent.service \
+    && chmod 0644 /usr/lib/systemd/system/aitherd-agent-key-init.service \
+        /usr/lib/systemd/system/aitherd-agent.service \
     && chmod 0755 /usr/libexec/awnix/awnix-awdk \
+    && (aitherd_bin="$(command -v aitherd 2>/dev/null || true)"; \
+        if [ -n "$aitherd_bin" ] && [ -x "$aitherd_bin" ] && [ "$aitherd_bin" != "/usr/bin/aitherd" ]; then \
+            ln -sfn "$aitherd_bin" /usr/bin/aitherd; \
+        elif [ ! -x /usr/bin/aitherd ]; then \
+            printf '#!/bin/sh\nexec /usr/bin/python3.11 -m adk.aitherd.cli "$@"\n' > /usr/bin/aitherd; \
+            chmod 0755 /usr/bin/aitherd; \
+        fi) \
+    && test -x /usr/bin/aitherd \
+    && /usr/bin/aitherd --help >/dev/null \
+    && python3.11 -c "import adk.aitherd" \
     && /usr/libexec/awnix/awnix-awdk --self-test \
-    && systemctl enable awdk-local.service awdk-local-health.service
+    && systemctl enable aitherd-agent.service awdk-local-health.service aitherd-agent-key-init.service \
+    && systemctl is-enabled awdk-local.service >/dev/null
 
 # ── the memory half ────────────────────────────────────────────────────────────────
 # These images ship llama.cpp (generation) and, until 2026-10-27, NOTHING that could

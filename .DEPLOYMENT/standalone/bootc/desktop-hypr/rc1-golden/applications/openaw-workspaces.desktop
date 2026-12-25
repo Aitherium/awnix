@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=openAW Workspaces
+GenericName=Sovereign Team Workspaces & Onboarding
+Comment=Open your private openAW Workspaces (Aitherium, Sales, Wesyn, Tasks, Docs & Onboarding)
+Exec=awnix-open-app "https://www.openaw.org/" openaw-workspaces
+Icon=openaw
+Terminal=false
+Categories=Office;Network;
+Keywords=openaw;workspace;sales;onboarding;projects;aitherium;

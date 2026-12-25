@@ -147,14 +147,21 @@ _AITHEROS_SETUP_VERIFY = ("aither-setup --self-test >/dev/null "
                           "&& systemctl is-enabled aither-setup.service >/dev/null ")
 
 #: The appliance CLI plane every awnix image inherits from Containerfile.awnix (license,
-#: console, update, component, endpoints). Pulled images never ran the build's RUN, so
-#: the layer verify re-asserts it.
-_AWNIX_PLANE_VERIFY = ("aitheros --self-test >/dev/null "
-                       "&& awnix --list-verbs | grep -qx update "
-                       "&& awnix --list-verbs | grep -qx component "
-                       "&& systemctl is-enabled awnix-console.service awnix-update.timer "
-                       "aither-license.timer >/dev/null "
-                       "&& test -s /usr/share/awnix-console/index.html ")
+#: console, update, component, endpoints, and the unified aitherd control plane).
+#: Pulled images never ran the build's RUN, so the layer verify re-asserts it.
+_AWNIX_PLANE_VERIFY = (
+    "aitheros --self-test >/dev/null "
+    "&& awnix --list-verbs | grep -qx update "
+    "&& awnix --list-verbs | grep -qx component "
+    "&& test -x /usr/bin/aitherd "
+    "&& test -s /usr/lib/awdk/awdk.env "
+    "&& systemctl is-enabled aitherd-broker.socket aitherd-console-tls-init.service "
+    "aitherd-host.service aitherd-agent.service awnix-console.service "
+    "awdk-local.service awnix-update.timer aither-license.timer >/dev/null "
+    "&& systemctl --global is-enabled aitherd-user.service >/dev/null "
+    "&& test -s /usr/share/aither/aitherd.lock.json "
+    "&& test -s /usr/share/awnix-console/index.html "
+)
 
 
 LAYERS: tuple[Layer, ...] = (
@@ -228,10 +235,13 @@ LAYERS: tuple[Layer, ...] = (
         verify_cmd=(
             "BIN=$(find /opt/bonsai/bin -name llama-server -type f | head -1) "
             "&& /opt/bonsai/lib/ld-linux-x86-64.so.2 --library-path /opt/bonsai/lib "
-            "\"$BIN\" --version && echo AWNIX_RUNNER_AI_LLAMA_SERVER_OK"
+            "\"$BIN\" --version "
+            "&& systemctl is-enabled aitherd-agent.service awdk-local.service "
+            "awdk-local-health.service >/dev/null "
+            "&& echo AWNIX_RUNNER_AI_LLAMA_SERVER_OK"
         ),
-        verify_label="the bundled GLIBCXX runtime actually resolves and llama-server runs "
-                      "(the fix for the GLIBCXX_3.4.30 gap -- see Containerfile.awnix-runner-ai)",
+        verify_label="the bundled GLIBCXX runtime actually resolves, llama-server runs, "
+                     "and aitherd-agent (+ awdk-local alias) is enabled",
     ),
     Layer(
         name="full",
@@ -270,6 +280,8 @@ LAYERS: tuple[Layer, ...] = (
             "\"$BIN\" --version "
             "&& command -v adk "
             "&& id bonsai "
+            "&& systemctl is-enabled aitherd-agent.service awdk-local.service "
+            "awdk-local-health.service >/dev/null "
             "&& echo AWNIX_AI_FULL_BOTH_HALVES_OK"
         ),
         verify_label="the aw* stack AND inference are both present in ONE image -- "
@@ -322,7 +334,8 @@ LAYERS: tuple[Layer, ...] = (
             "&& test -s /usr/share/licenses/awnix-desktop/LICENSE.BUSL-1.1 "
             "&& test -s /usr/share/licenses/awnix-desktop/LICENSE.Apache-2.0 "
             "&& systemctl is-enabled aither-weston.service "
-            "&& systemctl is-enabled aither-desktop.service "
+            "&& systemctl is-enabled aither-weston-shell.service "
+            "&& test ! -e /etc/systemd/system/aither-desktop.service "
             "&& echo AWNIX_DESKTOP_OK"
         ),
         verify_label="AitherDesktop imports and resolves, weston is present, the desk "
@@ -342,8 +355,12 @@ LAYERS: tuple[Layer, ...] = (
             "&& command -v awsh && python3 -c 'import adk' "
             "&& test -s /etc/sway/config.d/50-awnix.conf "
             "&& grep -q 'bindsym $mod+a exec' /etc/sway/config.d/50-awnix.conf "
-            "&& systemctl is-enabled greetd.service "
-            "&& systemctl is-enabled greenboot-healthcheck.service "
+            "&& systemctl is-enabled greetd.service greenboot-healthcheck.service "
+            "aitherd-broker.socket aitherd-console-tls-init.service "
+            "aitherd-host.service aitherd-agent.service awnix-console.service "
+            "awdk-local.service >/dev/null "
+            "&& systemctl --global is-enabled aitherd-user.service >/dev/null "
+            "&& test -s /usr/share/aither/aitherd.lock.json "
             "&& test \"$(systemctl get-default)\" = graphical.target "
             "&& echo AWNIX_DESKTOP_OPEN_OK"
         ),
@@ -361,10 +378,12 @@ LAYERS: tuple[Layer, ...] = (
         # bindings file, greetd starts the awnix session, the console is loopback-only.
         verify_cmd=(
             "command -v Hyprland && command -v waybar && command -v fuzzel "
-            "&& command -v swaylock && command -v foot && (command -v chromium || command -v chromium-browser) "
+            "&& command -v swaylock && command -v foot "
+            "&& (command -v chromium || command -v chromium-browser) "
             "&& command -v awnix-browser && command -v pwsh && command -v thunar "
             "&& /usr/local/bin/node -v | grep -qx v22.14.0 "
-            "&& /usr/bin/node -e 'new Intl.Segmenter(\"en\",{granularity:\"word\"}).segment(\"hello world\")' "
+            "&& /usr/bin/node -e 'new Intl.Segmenter(\"en\","
+            "{granularity:\"word\"}).segment(\"hello world\")' "
             "&& command -v nvim && command -v distrobox && command -v awsh "
             "&& awnix-theme --self-test >/dev/null && awnix-keys --self-test >/dev/null "
             "&& test \"$(ls /usr/share/awnix/themes/*.toml | wc -l)\" -ge 4 "
@@ -373,11 +392,17 @@ LAYERS: tuple[Layer, ...] = (
             "&& grep -q 'awnix-session' /etc/greetd/config.toml "
             "&& grep -qx 'AWNIX_CONSOLE_BIND=127.0.0.1' /usr/lib/awnix/console.d/desktop.conf "
             "&& /usr/libexec/awnix/awnix-component --self-test >/dev/null "
-            "&& systemctl is-enabled greetd.service awnix-console.service "
-            "awnix-rpc.service awnix-tz-auto.service >/dev/null "
+            "&& systemctl is-enabled greetd.service aitherd-broker.socket "
+            "aitherd-console-tls-init.service aitherd-host.service aitherd-agent.service "
+            "awnix-console.service awdk-local.service awnix-tz-auto.service >/dev/null "
+            "&& test -f /usr/lib/systemd/system/awnix-rpc.service "
+            "&& ! systemctl is-enabled awnix-rpc.service >/dev/null 2>&1 "
+            "&& test -s /usr/share/aither/aitherd.lock.json "
             "&& test \"$(systemctl get-default)\" = graphical.target "
-            "&& systemctl --global is-enabled awsh-agent.service awsh-harness.service "
-            "awnix-hub.service awrise.timer >/dev/null "
+            "&& systemctl --global is-enabled aitherd-user.service awsh-agent.service "
+            "awsh-harness.service awnix-hub.service awrise.timer aither-desktop.service "
+            "awnix-shell-ui.service >/dev/null "
+            "&& awnix-shell-ui --self-test >/dev/null "
             "&& awnix-agent-status --self-test >/dev/null "
             "&& command -v awnode && command -v awm && command -v awrise "
             "&& /usr/libexec/awnix/awnix-component info awrise --json "
@@ -387,13 +412,51 @@ LAYERS: tuple[Layer, ...] = (
             "&& grep -qx 'AWNIX_CONSOLE_USER_THEME=1' /usr/lib/awnix/console.d/desktop.conf "
             "&& echo AWNIX_HYPR_OK"
         ),
-        verify_label="Hyprland, waybar, fuzzel, swaylock, foot, Chromium/awnix-browser, pwsh, thunar, static Node v22.14.0, neovim, distrobox and "
+        verify_label="Hyprland, waybar, fuzzel, swaylock, foot, Chromium/awnix-browser, "
+                     "pwsh, thunar, static Node v22.14.0, neovim, distrobox and "
                      "awsh are present; awnix-theme and awnix-keys self-test; >=4 themes; the "
                      "binds were generated; greetd starts awnix-session; the console is "
-                     "loopback-only; the machine boots graphical; awnix-rpc and awnix-tz-auto are enabled; the agent, harness and hub "
+                     "loopback-only; the machine boots graphical; aitherd units + aliases "
+                     "and awnix-tz-auto are enabled; awnix-rpc is opt-in (disabled); "
+                     "the agent, harness, hub, aitherd-user, aither-desktop and awnix-shell-ui "
                      "user units and the awrise clock are enabled for every user; awnode, awm "
                      "and awrise are baked from the lock; the optional sign-in step ships; "
                      "Settings follows the desktop theme",
+    ),
+    Layer(
+        name="phone",
+        tag="localhost/awnix-phone:latest",
+        containerfile="Containerfile.awnix-phone",
+        # FROM desktop-open (fedora-bootc:42): EL9's kernel has no Allwinner support and
+        # Fedora's has every PinePhone driver (measured 2026-12-11). Arch-neutral on
+        # purpose: an x86_64 build proves the packaging; the kernel checks (device trees,
+        # modules) run inside the Containerfile on aarch64 only, because a pulled or
+        # cross-arch image never ran them.
+        verify_cmd=(
+            "command -v phosh-session && command -v phoc && command -v squeekboard "
+            "&& command -v kgx && command -v mmcli && command -v awsh && python3 -c 'import adk' "
+            "&& ! ldd /usr/bin/eg25-manager | grep -q 'not found' "
+            "&& test -s '/usr/share/eg25-manager/pine64,pinephone-1.2.toml' "
+            "&& grep -q 'device-tree-compatible(pine64,pinephone)' "
+            "/usr/lib/systemd/system/eg25-manager.service.d/10-awnix-phone.conf "
+            "&& test \"$(dd if=/usr/share/uboot/pinephone/u-boot-sunxi-with-spl.bin "
+            "bs=1 skip=4 count=8 2>/dev/null)\" = eGON.BT0 "
+            "&& awnix-phone-probe --self-test >/dev/null "
+            "&& grep -q '^user = \"phone\"$' /etc/greetd/config.toml "
+            "&& grep -qx 'PasswordAuthentication no' /etc/ssh/sshd_config.d/10-awnix-phone.conf "
+            "&& ! grep -q '^phone:' /etc/passwd "
+            "&& systemctl is-enabled greetd.service ModemManager.service "
+            "NetworkManager.service eg25-manager.service >/dev/null "
+            "&& ! systemctl is-enabled awnix-update.timer >/dev/null 2>&1 "
+            "&& test \"$(systemctl get-default)\" = graphical.target "
+            "&& echo AWNIX_PHONE_OK"
+        ),
+        verify_label="Phosh, phoc, the keyboard, a terminal, the modem tools, awsh and adk are "
+                     "present; eg25-manager links and is tied to the PinePhone's device tree; "
+                     "the bootloader is a sunxi SPL; the hardware probe self-tests; greetd "
+                     "starts the phone user, which the IMAGE does not contain; sshd takes "
+                     "keys only; the modem and network units are enabled and the update "
+                     "timer is off; the machine boots graphical",
     ),
     Layer(
         name="desktop-hypr-gpu",
@@ -407,13 +470,21 @@ LAYERS: tuple[Layer, ...] = (
             "&& command -v nvidia-smi >/dev/null && command -v nvidia-ctk >/dev/null "
             "&& command -v pwsh >/dev/null && command -v thunar >/dev/null "
             "&& /usr/local/bin/node -v | grep -qx v22.14.0 "
-            "&& /usr/bin/node -e 'new Intl.Segmenter(\"en\",{granularity:\"word\"}).segment(\"hello world\")' "
+            "&& /usr/bin/node -e 'new Intl.Segmenter(\"en\","
+            "{granularity:\"word\"}).segment(\"hello world\")' "
             "&& awsh --version | grep -qx 'awsh 2\\.0\\.1' "
             "&& python3 -c \"import awpack, awrepl, awseal, awrecover, awtunnel, awscreen\" "
             "&& command -v awpack >/dev/null "
             "&& grep -q 'blacklist nouveau' /usr/lib/modprobe.d/blacklist-nouveau.conf "
-            "&& systemctl is-enabled awnix-rpc.service awnix-tz-auto.service >/dev/null "
-            "&& (test \"$(uname -m)\" != x86_64 || (test -x /opt/bonsai/cuda/llama-server && test -x /opt/bonsai/cuda/ggml-rpc-server)) "
+            "&& systemctl is-enabled aitherd-broker.socket aitherd-console-tls-init.service "
+            "aitherd-host.service aitherd-agent.service awnix-tz-auto.service >/dev/null "
+            "&& systemctl --global is-enabled aitherd-user.service >/dev/null "
+            "&& test -s /usr/share/aither/aitherd.lock.json "
+            "&& test -f /usr/lib/systemd/system/awnix-rpc.service "
+            "&& ! systemctl is-enabled awnix-rpc.service >/dev/null 2>&1 "
+            "&& (test \"$(uname -m)\" != x86_64 || "
+            "(test -x /opt/bonsai/cuda/llama-server "
+            "&& test -x /opt/bonsai/cuda/ggml-rpc-server)) "
             "&& if [ -f /opt/awzeal/awzeal_serve.py ]; then "
             "test -x /usr/bin/awzeal-serve "
             "&& ! ldd /opt/awzeal/out-bonsai/libawzeal_cuda.so | grep -q 'not found' "
@@ -423,7 +494,11 @@ LAYERS: tuple[Layer, ...] = (
             "fi "
             "&& echo AWNIX_HYPR_GPU_OK"
         ),
-        verify_label="NVIDIA open kmods built for image kernel, nouveau blacklisted, PrismML CUDA 13.3 + awzeal CUDA 13 runtime verified, static Node v22.14.0 + pwsh + thunar + awnix-rpc + awnix-tz-auto active",
+        verify_label=(
+            "NVIDIA open kmods built for image kernel, nouveau blacklisted, "
+            "PrismML CUDA 13.3 + awzeal CUDA 13 runtime verified, static Node "
+            "v22.14.0 + pwsh + thunar + awnix-rpc opt-in + awnix-tz-auto active"
+        ),
     ),
     # ── awnix-full ─ the batteries-included variant ──────────────────────
     # This layer was declared in awnix-variants.yaml with `iso: true` and existed in
@@ -465,7 +540,8 @@ LAYERS: tuple[Layer, ...] = (
         verify_cmd=(
             "test -s /opt/bonsai/models/Ternary-Bonsai-2-2B-PTQ1_0.gguf "
             "&& test -s /opt/bonsai/models/Ternary-Bonsai-2-4B-PTQ1_0.gguf "
-            "&& [ \"$(stat -c%s /opt/bonsai/models/Ternary-Bonsai-2-4B-PTQ1_0.gguf)\" -gt 700000000 ] "
+            "&& [ \"$(stat -c%s /opt/bonsai/models/Ternary-Bonsai-2-4B-PTQ1_0.gguf)\" "
+            "-gt 700000000 ] "
             "&& test -f /opt/gobbonet/chat.html "
             "&& python3.11 -c \"from adk.packs.gobbonet import campaign_memory, cards, "
             "retrieval; print('pack ok')\" "
@@ -507,8 +583,11 @@ LAYERS: tuple[Layer, ...] = (
         optional_contexts=("mayasetup",),
         # Re-runs the image's own verify (pulled images never ran the build's RUN):
         # binaries link, server imports, recipe pinned, config renders, gate refuses.
-        verify_cmd="/usr/libexec/maya-inkling/verify-image | tail -1 | grep -qx MAYA_INKLING_APPLIANCE_OK "
-                   "&& echo MAYA_INKLING_APPLIANCE_OK",
+        verify_cmd=(
+            "/usr/libexec/maya-inkling/verify-image | tail -1 "
+            "| grep -qx MAYA_INKLING_APPLIANCE_OK "
+            "&& echo MAYA_INKLING_APPLIANCE_OK"
+        ),
         verify_label="maya-ik2 and maya-vision link, the Maya server imports, the recipe is "
                      "the pinned commit, the config renders, and the share gate refuses "
                      "keyless and non-/v1 requests",
@@ -671,15 +750,92 @@ LAYERS: tuple[Layer, ...] = (
         verify_cmd=(
             "test -s /opt/bonsai/models/Ternary-Bonsai-2-2B-PTQ1_0.gguf "
             "&& test -s /opt/bonsai/models/Ternary-Bonsai-2-4B-PTQ1_0.gguf "
-            "&& [ \"$(stat -c%s /opt/bonsai/models/Ternary-Bonsai-2-4B-PTQ1_0.gguf)\" -gt 700000000 ] "
+            "&& [ \"$(stat -c%s /opt/bonsai/models/Ternary-Bonsai-2-4B-PTQ1_0.gguf)\" "
+            "-gt 700000000 ] "
             "&& test -x /opt/qdrant/qdrant "
             "&& test -d /opt/gargbot/backend/portal_kit_backend "
             "&& python3.11 -c \"import sys; sys.path.insert(0, '/opt/gargbot/backend'); "
             "from app.config import Settings; print('backend config ok')\" "
             "&& test -L /etc/systemd/system/multi-user.target.wants/garg-firstboot.service "
+            "&& systemctl is-enabled aitherd-broker.socket aitherd-console-tls-init.service "
+            "aitherd-host.service aitherd-agent.service awdk-local.service "
+            "awnix-console.service >/dev/null "
+            "&& systemctl --global is-enabled aitherd-user.service >/dev/null "
+            "&& test -s /usr/share/aither/aitherd.lock.json "
             "&& echo GARG_APPLIANCE_OK"),
-        verify_label="Bonsai baked in, qdrant + the tenant backend staged, and "
-                     "garg-firstboot enabled (the image a first boot exercises)",
+        verify_label="Bonsai baked in, qdrant + the tenant backend staged, aitherd units + "
+                     "aliases active, and garg-firstboot enabled",
+    ),
+    # ── 3-layer composable bootc matrix (Phase 4 Track 4A) ──────────────────────
+    Layer(
+        name="layer-base",
+        tag="localhost/awnix-layer-base:latest",
+        containerfile="Containerfile.awnix-layer-base",
+        contexts=(("awnix_files", "../../../awnix/files"),),
+        verify_cmd=(
+            "/usr/local/bin/node -v | grep -qx v22.14.0 "
+            "&& command -v awsh && command -v adk "
+            "&& test -x /usr/local/bin/awzeal-microsec "
+            "&& test -s /usr/share/aither/aitherd.lock.json "
+            "&& systemctl is-enabled aitherd-broker.socket aitherd-console-tls-init.service "
+            "aitherd-host.service aitherd-agent.service awnix-console.service "
+            "awdk-local.service awnix-microsec-verify.service >/dev/null "
+            "&& systemctl --global is-enabled aitherd-user.service >/dev/null "
+            "&& echo AWNIX_LAYER_BASE_OK"
+        ),
+        verify_label="Layer-0 composable base: static Node v22.14.0, awzeal-microsec, "
+                     "aitherd broker/host/agent/user + aliases, and aitherd.lock.json",
+    ),
+    Layer(
+        name="layer-gpu-nvidia",
+        tag="localhost/awnix-layer-gpu-nvidia:latest",
+        containerfile="Containerfile.awnix-layer-gpu-nvidia",
+        verify_cmd=(
+            "KVER=\"$(ls /usr/lib/modules | head -n1)\" "
+            "&& find \"/usr/lib/modules/${KVER}\" -name 'nvidia*.ko*' | grep -q . "
+            "&& command -v nvidia-ctk >/dev/null "
+            "&& test -s /usr/share/awnix/secureboot/kmod-manifest.json "
+            "&& test -s /usr/lib/systemd/system/nvidia-persistenced.service.d/"
+            "10-awnix-sysusers.conf "
+            "&& systemctl is-enabled aitherd-broker.socket aitherd-host.service "
+            "aitherd-agent.service awnix-secureboot.service >/dev/null "
+            "&& echo AWNIX_LAYER_GPU_NVIDIA_OK"
+        ),
+        verify_label="Layer-1 GPU overlay: NVIDIA open kmods, CDI, MOK manifest, "
+                     "10-awnix-sysusers.conf, and inherited aitherd control plane",
+    ),
+    Layer(
+        name="layer-desktop",
+        tag="localhost/awnix-layer-desktop:latest",
+        containerfile="Containerfile.awnix-layer-desktop",
+        verify_cmd=(
+            "command -v Hyprland && command -v awnix-shell-ui && command -v awnix-contextd "
+            "&& test -x /usr/bin/aitherd "
+            "&& awnix-shell-ui --self-test >/dev/null "
+            "&& systemctl is-enabled greetd.service aitherd-broker.socket "
+            "aitherd-host.service aitherd-agent.service >/dev/null "
+            "&& systemctl --global is-enabled aitherd-user.service "
+            "awnix-shell-ui.service awnix-contextd.service >/dev/null "
+            "&& test \"$(systemctl get-default)\" = graphical.target "
+            "&& echo AWNIX_LAYER_DESKTOP_OK"
+        ),
+        verify_label="Layer-1 desktop overlay: Hyprland, awnix-shell-ui, awnix-contextd, "
+                     "and per-UID aitherd-user enabled",
+    ),
+    Layer(
+        name="layer-airgap",
+        tag="localhost/awnix-layer-airgap:latest",
+        containerfile="Containerfile.awnix-layer-airgap",
+        verify_cmd=(
+            "/usr/libexec/awnix/awnix-zero-ports verify-static --profile airgap "
+            "&& grep -qx 'IPAddressDeny=any' /usr/lib/systemd/system/aitherd-agent.service "
+            "&& grep -qx 'IPAddressAllow=localhost' /usr/lib/systemd/system/aitherd-agent.service "
+            "&& systemctl is-enabled aitherd-broker.socket aitherd-host.service "
+            "aitherd-agent.service >/dev/null "
+            "&& echo AWNIX_LAYER_AIRGAP_OK"
+        ),
+        verify_label="Layer-1 airgap overlay: zero-ports static proof and AFRL G2/G10 "
+                     "egress isolation verified",
     ),
 )
 
@@ -964,7 +1120,10 @@ def build_layer(layer: Layer, *, force: bool, verbose: bool = True,
             # The tail alone hid the cause on 2026-09-28: a verify stage printed its FAIL
             # rows, then ~4 KB of podman capability warnings pushed them out of the tail.
             key = [ln for ln in out.splitlines()
-                   if ("FAIL" in ln or "ERROR" in ln or "FATAL" in ln)
+                   if any(tok in ln for tok in (
+                       "FAIL", "ERROR", "FATAL", "Traceback", "ModuleNotFoundError",
+                       "ImportError", "NameError", "SyntaxError", "log tail",
+                   ))
                    and "raise ambient capability" not in ln]
             if key:
                 print(f"[{layer.name}] failure lines ({len(key)}):")
@@ -1339,7 +1498,10 @@ def main() -> int:
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 2
-        pulled = subprocess.run(["podman", "pull", args.iso_image])
+        pulled = subprocess.run(
+            ["podman", "pull", args.iso_image],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         if pulled.returncode != 0:
             print(f"--iso-published: could not pull {args.iso_image} "
                   f"(exit {pulled.returncode})", file=sys.stderr)
@@ -1689,8 +1851,16 @@ def _self_test() -> int:
     _real_which = shutil.which
     try:
         shutil.which = lambda _n, *_a, **_k: "/usr/bin/wsl"
-        check("with wsl present, commands go through the fleet distro",
-              _host_prefix()[:1] == ["wsl"] and _shell_bootc_dir().startswith("/mnt/c/"))
+        _wsl_dir = _shell_bootc_dir()
+        check(
+            "with wsl present, commands go through the fleet distro",
+            _host_prefix()[:1] == ["wsl"]
+            and (
+                _wsl_dir.startswith("/mnt/")
+                if os.name == "nt"
+                else _wsl_dir.endswith(".DEPLOYMENT/standalone/bootc")
+            ),
+        )
         shutil.which = lambda _n, *_a, **_k: None
         check("with no wsl, commands run bash DIRECTLY (the Linux/AWS host)",
               _host_prefix() == ["bash", "-s"])

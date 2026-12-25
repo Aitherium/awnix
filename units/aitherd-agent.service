@@ -1,0 +1,42 @@
+[Unit]
+Description=AitherOS local agent daemon (loopback only, AFRL G2/G10)
+After=local-fs.target network.target aitherd-agent-key-init.service
+Wants=aitherd-agent-key-init.service
+ConditionPathExists=/etc/awdk/config.yaml
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=awdk
+CacheDirectory=awdk
+Environment=HOME=/var/lib/awdk
+Environment=AITHER_DATA_DIR=/var/lib/awdk
+Environment=AITHER_OFFLINE=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUSERBASE=/nonexistent
+EnvironmentFile=-/usr/lib/awdk/awdk.env
+EnvironmentFile=-/etc/awdk/awdk.env
+LoadCredential=audit-signing-key:/etc/aither/audit-signing.key
+ExecStart=/usr/bin/aitherd agent --host 127.0.0.1 --port 9001
+Restart=on-failure
+RestartSec=5
+MemoryMax=4G
+MemorySwapMax=0
+
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=@system-service
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
+Alias=awdk-local.service

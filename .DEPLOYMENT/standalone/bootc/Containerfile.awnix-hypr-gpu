@@ -147,20 +147,31 @@ RUN set -eu; \
     esac
 
 # Aither Zeal (awzeal) CUDA 13 runtime + Python dependencies (optional build context `awzeal`)
+# Supports both flat context layout (`/tmp/awzeal-src/awzeal_serve.py`) and awzeal-core repo layout
+# (`python/`, `src/cuda/`, `src/portable/`), stages all companion `awzeal_*.py` modules (usage ledger,
+# Plane-1 registry, audio/voice/vision engines), compiles every cuBLAS-only CUDA kernel (`cuda`, `embed`,
+# `whisper`, `phoneme`, `chatterbox_t3`, and `qwen4_v2` when `.cuh` headers are present) plus C helpers
+# (`bonsai`, `nitrous`, `ple_cache`), and conditionally builds TensorRT kernels (`kokoro`, `chatterbox_s3gen`,
+# `sana`) whenever matching TensorRT headers + `libnvinfer.so` are installed in the build environment.
 RUN dnf install -y --setopt=install_weak_deps=False python3-numpy python3-pillow && \
     dnf clean all
 COPY --from=awzeal . /tmp/awzeal-src
 RUN set -eu; \
+    SRC_PY=""; SRC_CUDA=""; SRC_PORTABLE=""; \
     if [ -f /tmp/awzeal-src/awzeal_serve.py ]; then \
+      SRC_PY=/tmp/awzeal-src; SRC_CUDA=/tmp/awzeal-src; SRC_PORTABLE=/tmp/awzeal-src/portable; \
+    elif [ -f /tmp/awzeal-src/python/awzeal_serve.py ]; then \
+      SRC_PY=/tmp/awzeal-src/python; SRC_CUDA=/tmp/awzeal-src/src/cuda; SRC_PORTABLE=/tmp/awzeal-src/src/portable; \
+    fi; \
+    if [ -n "$SRC_PY" ]; then \
       mkdir -p /opt/awzeal/portable /opt/awzeal/out-bonsai; \
-      cp /tmp/awzeal-src/awzeal_serve.py /opt/awzeal/awzeal_serve.py; \
-      cp /tmp/awzeal-src/awzeal_plane.py /opt/awzeal/awzeal_plane.py; \
-      if [ -f /tmp/awzeal-src/awzeal_embed_engine.py ]; then \
-        cp /tmp/awzeal-src/awzeal_embed_engine.py /opt/awzeal/awzeal_embed_engine.py; \
-      fi; \
-      cp /tmp/awzeal-src/*.cu /opt/awzeal/; \
+      cp "$SRC_PY"/*.py /opt/awzeal/; \
+      for f in "$SRC_PY"/*.html; do [ -f "$f" ] && cp "$f" /opt/awzeal/ || true; done; \
+      cp "$SRC_CUDA"/*.cu /opt/awzeal/; \
+      for f in "$SRC_CUDA"/*.cuh "$SRC_CUDA"/*.h; do [ -f "$f" ] && cp "$f" /opt/awzeal/ || true; done; \
       chmod 0644 /opt/awzeal/*.py /opt/awzeal/*.cu; \
-      cp /tmp/awzeal-src/portable/bonsai.c /tmp/awzeal-src/portable/bonsai.h /tmp/awzeal-src/portable/unicode_flags.h /opt/awzeal/portable/; \
+      for f in /opt/awzeal/*.cuh /opt/awzeal/*.h /opt/awzeal/*.html; do [ -f "$f" ] && chmod 0644 "$f" || true; done; \
+      cp "$SRC_PORTABLE"/bonsai.c "$SRC_PORTABLE"/bonsai.h "$SRC_PORTABLE"/unicode_flags.h /opt/awzeal/portable/; \
       case "${TARGETARCH:-$(uname -m)}" in \
         amd64|x86_64) \
           CFLAGS_ARCH="-mavx2 -mfma -mf16c"; \
@@ -171,23 +182,66 @@ RUN set -eu; \
         *) echo "awnix-hypr-gpu: unsupported arch ${TARGETARCH:-$(uname -m)}" >&2; exit 1 ;; \
       esac; \
       gcc -O3 ${CFLAGS_ARCH} -shared -fPIC /opt/awzeal/portable/bonsai.c -lm -o /opt/awzeal/out-bonsai/libawzeal_bonsai.so; \
+      for csrc in /tmp/awzeal-src/awzeal_nitrous.c /tmp/awzeal-src/src/nitrous/awzeal_nitrous.c; do \
+        if [ -f "$csrc" ]; then \
+          gcc -O3 -shared -fPIC "$csrc" -lm -o /opt/awzeal/out-bonsai/libawzeal_nitrous.so; \
+          break; \
+        fi; \
+      done; \
+      for csrc in /tmp/awzeal-src/awzeal_ple_cache.c /tmp/awzeal-src/src/ple/awzeal_ple_cache.c; do \
+        if [ -f "$csrc" ]; then \
+          gcc -O3 -pthread -shared -fPIC "$csrc" -lm -o /opt/awzeal/out-bonsai/libawzeal_ple_cache.so; \
+          break; \
+        fi; \
+      done; \
       NVCC="$(command -v nvcc || ls -d /usr/local/cuda*/bin/nvcc /usr/local/cuda/bin/nvcc 2>/dev/null | head -n1)"; \
       test -x "$NVCC" || { echo "FATAL: nvcc not found" >&2; exit 1; }; \
+      NVCC_INC="-I/opt/awzeal -I$SRC_CUDA -I/tmp/awzeal-src -I/tmp/awzeal-src/src"; \
       "$NVCC" -O3 -shared -allow-unsupported-compiler -Xcompiler -fPIC ${NVCC_GENCODE} \
-          -I/tmp/awzeal-src /tmp/awzeal-src/awzeal_cuda_hooks.cu -lcublas \
+          ${NVCC_INC} "$SRC_CUDA/awzeal_cuda_hooks.cu" -lcublas \
           -o /opt/awzeal/out-bonsai/libawzeal_cuda.so; \
-      if [ -f /tmp/awzeal-src/awzeal_embed.cu ]; then \
+      if [ -f "$SRC_CUDA/awzeal_embed.cu" ]; then \
         "$NVCC" -O3 -shared -allow-unsupported-compiler -Xcompiler -fPIC ${NVCC_GENCODE} \
-            -I/tmp/awzeal-src /tmp/awzeal-src/awzeal_embed.cu -lcublas -ldl \
+            ${NVCC_INC} "$SRC_CUDA/awzeal_embed.cu" -lcublas -ldl \
             -o /opt/awzeal/out-bonsai/libawzeal_embed.so; \
-        chmod 0755 /opt/awzeal/out-bonsai/libawzeal_embed.so; \
-        ! ldd /opt/awzeal/out-bonsai/libawzeal_embed.so | grep -q 'not found'; \
+      fi; \
+      for mod in whisper phoneme chatterbox_t3; do \
+        if [ -f "$SRC_CUDA/awzeal_${mod}.cu" ]; then \
+          "$NVCC" -O3 -shared -allow-unsupported-compiler -Xcompiler -fPIC ${NVCC_GENCODE} \
+              ${NVCC_INC} "$SRC_CUDA/awzeal_${mod}.cu" -lcublas \
+              -o "/opt/awzeal/out-bonsai/libawzeal_${mod}.so"; \
+        fi; \
+      done; \
+      if [ -f "$SRC_CUDA/awzeal_qwen4_v2.cu" ] && [ -f "$SRC_CUDA/awzeal_moe_coalesced.cuh" ] && [ -f "$SRC_CUDA/awzeal_prefix_kv.cuh" ]; then \
+        "$NVCC" -O3 -shared -allow-unsupported-compiler -Xcompiler -fPIC ${NVCC_GENCODE} \
+            ${NVCC_INC} "$SRC_CUDA/awzeal_qwen4_v2.cu" -lcublas \
+            -o /opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so; \
+      fi; \
+      TRT_INC=""; TRT_LIB=""; \
+      for d in /usr/include /usr/include/x86_64-linux-gnu /usr/include/aarch64-linux-gnu; do \
+        [ -f "$d/NvInferRuntime.h" ] && { TRT_INC="$d"; break; }; \
+      done; \
+      for d in /usr/lib64 /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu; do \
+        [ -e "$d/libnvinfer.so" ] && { TRT_LIB="$d"; break; }; \
+      done; \
+      if [ -n "$TRT_INC" ] && [ -n "$TRT_LIB" ]; then \
+        for mod in kokoro chatterbox_s3gen sana; do \
+          if [ -f "$SRC_CUDA/awzeal_${mod}.cu" ]; then \
+            if [ "$mod" = "sana" ] && grep -q 'NV_TENSORRT_MAJOR 11' "$TRT_INC/NvInferVersion.h" 2>/dev/null && grep -q 'platformHasFastFp16' "$SRC_CUDA/awzeal_sana.cu"; then \
+              echo "awnix-hypr-gpu: skipping awzeal_sana.cu (requires TensorRT 10.x API; found TRT 11)"; \
+              continue; \
+            fi; \
+            "$NVCC" -O3 -shared -allow-unsupported-compiler -Xcompiler -fPIC ${NVCC_GENCODE} \
+                ${NVCC_INC} -I"$TRT_INC" "$SRC_CUDA/awzeal_${mod}.cu" -L"$TRT_LIB" -lnvinfer -lcublas \
+                -o "/opt/awzeal/out-bonsai/libawzeal_${mod}.so"; \
+          fi; \
+        done; \
       fi; \
       ldconfig; \
       printf '#!/bin/sh\nexec /usr/bin/python3 /opt/awzeal/awzeal_serve.py "$@"\n' > /usr/bin/awzeal-serve; \
-      chmod 0755 /usr/bin/awzeal-serve /opt/awzeal/out-bonsai/libawzeal_bonsai.so /opt/awzeal/out-bonsai/libawzeal_cuda.so; \
-      ! ldd /opt/awzeal/out-bonsai/libawzeal_bonsai.so /opt/awzeal/out-bonsai/libawzeal_cuda.so | grep -q 'not found'; \
-      /usr/bin/python3 -c "import ctypes, numpy, PIL; ctypes.CDLL('/opt/awzeal/out-bonsai/libawzeal_bonsai.so'); ctypes.CDLL('/opt/awzeal/out-bonsai/libawzeal_cuda.so'); print('AWZEAL_CUDA_LOAD_OK')"; \
+      chmod 0755 /usr/bin/awzeal-serve /opt/awzeal/out-bonsai/libawzeal_*.so; \
+      ! ldd /opt/awzeal/out-bonsai/libawzeal_*.so | grep -q 'not found'; \
+      /usr/bin/python3 -c "import ctypes, glob, numpy, PIL; libs = sorted(glob.glob('/opt/awzeal/out-bonsai/libawzeal_*.so')); [ctypes.CDLL(p) for p in libs]; print('AWZEAL_CUDA_LOAD_OK', len(libs), [p.rsplit('/', 1)[-1] for p in libs])"; \
       /usr/bin/awzeal-serve --help >/dev/null; \
     fi; \
     rm -rf /tmp/awzeal-src
@@ -218,8 +272,12 @@ RUN mkdir -p /etc/environment.d /etc/profile.d /usr/local/bin && \
     chmod 0644 /etc/profile.d/99-awnix-tty-hint.sh
 
 # Bake v1.0.0 aw* bricks + GHCR update channel metadata (awnix-hypr-gpu)
+COPY aither-ai.slice /usr/lib/systemd/system/aither-ai.slice
+COPY aither-ai.slice /usr/lib/systemd/user/aither-ai.slice
 COPY awnix-signers.conf /usr/share/awnix/signers.conf
 RUN set -eu; \
+    sed -i 's/\r$//' /usr/lib/systemd/system/aither-ai.slice /usr/lib/systemd/user/aither-ai.slice && \
+    chmod 0644 /usr/lib/systemd/system/aither-ai.slice /usr/lib/systemd/user/aither-ai.slice && \
     python3 -m pip install --no-cache-dir \
         "git+https://github.com/Aitherium/awpack.git@v1.0.0" \
         "git+https://github.com/Aitherium/awrepl.git@v1.0.0" \
@@ -235,6 +293,10 @@ RUN set -eu; \
     printf 'AWNIX_VARIANT=awnix-hypr-gpu\nAWNIX_IMAGE_REPO=ghcr.io/aitherium/awnix-hypr-gpu\nAWNIX_BUILD_EPOCH=%s\n' "$(date +%s)" \
         > /usr/lib/awnix/release.env && \
     systemctl enable awnix-update.timer && \
+    systemctl is-enabled aitherd-broker.socket aitherd-console-tls-init.service \
+        aitherd-host.service aitherd-agent.service >/dev/null && \
+    systemctl --global is-enabled aitherd-user.service >/dev/null && \
+    test -s /usr/share/aither/aitherd.lock.json && \
     bootc container lint
 
 LABEL com.aitheros.layer="awnix-hypr-gpu" \

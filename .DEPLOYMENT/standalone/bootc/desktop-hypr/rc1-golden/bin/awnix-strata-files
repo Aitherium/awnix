@@ -4,8 +4,9 @@
 set -euo pipefail
 
 if ! curl -fsS --max-time 1 http://127.0.0.1:9445/health >/dev/null 2>&1; then
+    STRATA_SERVER_BIN="$(command -v awnix-strata-server 2>/dev/null || echo /usr/bin/awnix-strata-server)"
     systemctl --user start awnix-strata-files.service >/dev/null 2>&1 || \
-        nohup /home/wzns/.local/bin/awnix-strata-server >/tmp/awnix-strata-server.log 2>&1 &
+        setsid "$STRATA_SERVER_BIN" >/tmp/awnix-strata-server.log 2>&1 </dev/null &
     for _ in $(seq 1 20); do
         curl -fsS --max-time 1 http://127.0.0.1:9445/health >/dev/null 2>&1 && break
         sleep 0.1

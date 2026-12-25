@@ -1,0 +1,16 @@
+[Unit]
+Description=AitherMesh Zero-Secret Off-LAN Headscale Bridge (adk.mesh_bridge)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/aither/headscale-bridge.env
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/aither/headscale-bridge.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/env python3 -m adk.mesh_bridge --target headscale --listen 127.0.0.1:443
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

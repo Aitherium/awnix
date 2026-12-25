@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=AitherChat
+GenericName=Local-First Sovereign Agent Chat
+Comment=Native AitherChat powered directly by local awsh-agent (:10001/chat) with X-Aither-Local-Token & session memory parity
+Exec=awnix-chat %U
+Icon=utilities-terminal
+Terminal=false
+Categories=Network;Chat;Utility;
+StartupWMClass=awnix-app-aitherchat
+Keywords=aither;aitherchat;chat;agent;awsh;local;memory;spirits;

@@ -610,7 +610,13 @@ COPY awnix-greenboot-fallback.sh /usr/libexec/awnix/awnix-greenboot-fallback.sh
 COPY awnix-greenboot-fallback.service /usr/lib/systemd/system/awnix-greenboot-fallback.service
 COPY awnix-greenboot-fallback.conf /usr/lib/systemd/system/greenboot-healthcheck.service.d/50-awnix-greenboot-fallback.conf
 COPY awsh/shell.yaml /usr/lib/awsh/shell.yaml
-COPY awsh/awsh-harness.service awsh/awsh-agent.service /usr/lib/systemd/user/
+COPY sysusers.d/aitherd.conf /usr/lib/sysusers.d/aitherd.conf
+COPY modules-load.d/wireguard.conf /usr/lib/modules-load.d/wireguard.conf
+COPY aitherd-broker.socket aitherd-broker.service aitherd-console-tls-init.service aitherd-host.service /usr/lib/systemd/system/
+COPY awdk/aitherd-agent-key-init.service awdk/aitherd-agent.service /usr/lib/systemd/system/
+COPY awdk/air_gap.yaml awdk/awdk.env /usr/lib/awdk/
+COPY awsh/awsh-harness.service awsh/awsh-agent.service awsh/aitherd-user.service /usr/lib/systemd/user/
+COPY aitherd.lock.json /usr/share/aither/aitherd.lock.json
 COPY awsh/awsh-offline.sh /etc/profile.d/awsh-offline.sh
 COPY awsh/awnix-awsh.py /usr/libexec/awnix/awnix-awsh
 
@@ -633,6 +639,12 @@ RUN set -eu; \
     sed -i 's/\r$//' /usr/lib/systemd/system/aither-license.service \
         /usr/lib/systemd/system/aither-license.timer /usr/lib/systemd/system/aither-license.path \
         /usr/lib/systemd/system/awnix-console.service /usr/lib/systemd/system/awnix-update.service \
+        /usr/lib/systemd/system/aitherd-broker.socket /usr/lib/systemd/system/aitherd-broker.service \
+        /usr/lib/systemd/system/aitherd-console-tls-init.service /usr/lib/systemd/system/aitherd-host.service \
+        /usr/lib/systemd/system/aitherd-agent-key-init.service /usr/lib/systemd/system/aitherd-agent.service \
+        /usr/lib/sysusers.d/aitherd.conf /usr/lib/modules-load.d/wireguard.conf \
+        /usr/lib/awdk/air_gap.yaml /usr/lib/awdk/awdk.env \
+        /usr/share/aither/aitherd.lock.json \
         /usr/lib/systemd/system/awnix-update.timer /usr/lib/systemd/system/awnix-component-sync.service \
         /usr/libexec/awnix/awpack-sync /usr/lib/systemd/system/awpack-sync.service /usr/lib/systemd/system/awpack-sync.timer \
         /usr/lib/systemd/system/awpack-sync-wake.service /usr/lib/NetworkManager/dispatcher.d/90-awpack-sync \
@@ -671,7 +683,30 @@ RUN set -eu; \
         printf '%s\n' "$verbs" | grep -qx "$v" \
             || { echo "FATAL: awnix verb $v is not offered by the dispatcher" >&2; exit 1; }; \
     done; \
-    systemctl enable aither-license.timer aither-license.path awnix-console.service awnix-update.timer awnix-component-sync.service awpack-sync.timer awpack-sync-wake.service; \
+    chmod 0644 /usr/lib/systemd/system/aitherd-broker.socket /usr/lib/systemd/system/aitherd-broker.service \
+        /usr/lib/systemd/system/aitherd-console-tls-init.service /usr/lib/systemd/system/aitherd-host.service \
+        /usr/lib/systemd/system/aitherd-agent-key-init.service /usr/lib/systemd/system/aitherd-agent.service \
+        /usr/lib/sysusers.d/aitherd.conf /usr/lib/modules-load.d/wireguard.conf \
+        /usr/lib/awdk/air_gap.yaml /usr/lib/awdk/awdk.env \
+        /usr/share/aither/aitherd.lock.json; \
+    id aitherd >/dev/null 2>&1 || useradd --system --home-dir /var/lib/aitherd --shell /sbin/nologin \
+        -c "AitherOS unprivileged host control plane" aitherd; \
+    aitherd_bin="$(command -v aitherd 2>/dev/null || true)"; \
+    if [ -n "$aitherd_bin" ] && [ -x "$aitherd_bin" ] && [ "$aitherd_bin" != "/usr/bin/aitherd" ]; then \
+        ln -sfn "$aitherd_bin" /usr/bin/aitherd; \
+    elif [ ! -x /usr/bin/aitherd ]; then \
+        printf '#!/bin/sh\nexec /usr/bin/python3.11 -m adk.aitherd.cli "$@"\n' > /usr/bin/aitherd; \
+        chmod 0755 /usr/bin/aitherd; \
+    fi; \
+    test -x /usr/bin/aitherd; \
+    /usr/bin/aitherd --help >/dev/null; \
+    python3.11 -c "import adk.aitherd"; \
+    test "$(readlink -f /usr/bin/aitherd)" != "$(readlink -f "$(command -v adk 2>/dev/null || true)" 2>/dev/null || true)"; \
+    test -s /usr/lib/awdk/awdk.env && test -s /usr/lib/awdk/air_gap.yaml; \
+    systemctl enable aither-license.timer aither-license.path aitherd-broker.socket aitherd-console-tls-init.service aitherd-host.service aitherd-agent-key-init.service aitherd-agent.service awnix-update.timer awnix-component-sync.service awpack-sync.timer awpack-sync-wake.service; \
+    systemctl is-enabled awnix-console.service >/dev/null; \
+    systemctl is-enabled awdk-local.service >/dev/null; \
+    test -s /usr/share/aither/aitherd.lock.json; \
     systemctl mask bootc-fetch-apply-updates.timer; \
     podman image trust show >/dev/null; \
     test -s /usr/share/awnix-console/index.html; \
@@ -697,6 +732,7 @@ RUN set -eu; \
         /usr/libexec/awnix/awnix-greenboot-fallback.sh /usr/libexec/awnix/awnix-awsh \
         /etc/profile.d/awsh-offline.sh /usr/lib/awsh/shell.yaml \
         /usr/lib/systemd/user/awsh-harness.service /usr/lib/systemd/user/awsh-agent.service \
+        /usr/lib/systemd/user/aitherd-user.service \
         /etc/chrony.d/50-awnix.conf /etc/logrotate.d/awnix \
         /usr/lib/systemd/journald.conf.d/50-awnix.conf \
         /usr/lib/systemd/system/logrotate.timer.d/50-awnix-hourly.conf \
@@ -736,7 +772,8 @@ RUN set -eu; \
     systemctl enable aither-license-lifecycle.timer; \
     systemctl enable awnix-mesh.path awnix-mesh.timer; \
     systemctl enable chronyd.service logrotate.timer awnix-secureboot.service; \
-    systemctl --global enable awsh-harness.service awsh-agent.service; \
+    chmod 0644 /usr/lib/systemd/user/aitherd-user.service; \
+    systemctl --global enable aitherd-user.service awsh-harness.service; \
     awsh --version >/dev/null
 
 # ── FLEET PLACEMENT: the join path (`awnix fleet join|status|leave`) ──────────
@@ -867,6 +904,8 @@ COPY 10-aither-oom-protect.conf /usr/lib/systemd/system/aither-headscale.service
 COPY 10-aither-oom-protect.conf /usr/lib/systemd/system/aither-headscale-caddy.service.d/10-aither-oom-protect.conf
 COPY aither-spark-selfheal.sh /usr/libexec/awnix/aither-spark-selfheal
 COPY aither-spark-selfheal.service aither-spark-selfheal.timer /usr/lib/systemd/system/
+COPY aither-headscale-bridge.service aither-pxe-server.service /usr/lib/systemd/system/
+COPY awnix-pxe.desktop /usr/share/applications/awnix-pxe.desktop
 COPY aither-ai.slice /usr/lib/systemd/user/aither-ai.slice
 COPY 20-ai-slice.conf /usr/lib/systemd/user/awnix-awzeal-35b.service.d/20-ai-slice.conf
 COPY 20-ai-slice.conf /usr/lib/systemd/user/awnix-aitherapex-284b.service.d/20-ai-slice.conf
@@ -904,7 +943,11 @@ RUN set -eu; \
     /usr/lib/NetworkManager/dispatcher.d/95-aither-hs-lan --self-test >/dev/null; \
     awnix --list-verbs | grep -qx enroll \
         || { echo "FATAL: awnix verb enroll is not offered by the dispatcher" >&2; exit 1; }; \
-    systemctl enable awnix-enroll.service awnix-reconcile.timer aither-beacon-refresh.timer
+    sed -i 's/\r$//' /usr/lib/systemd/system/aither-headscale-bridge.service /usr/lib/systemd/system/aither-pxe-server.service /usr/share/applications/awnix-pxe.desktop; \
+    dnf install -y --setopt=install_weak_deps=False ipxe-bootimgs-x86 || true; \
+    dnf install -y --setopt=install_weak_deps=False ipxe-bootimgs-aarch64 || true; \
+    dnf clean all; \
+    systemctl enable awnix-enroll.service awnix-reconcile.timer aither-beacon-refresh.timer aither-headscale-bridge.service aither-pxe-server.service
 
 # Bake awpack (repo-verb OTA manager) and awpatch (Ed25519 security-patch CLI)
 # from SHA-256-verified wheels (ota-wheels.txt) and assert /etc/aither/awpack.yaml

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=SalesCompel CRM
+GenericName=Open-Source Sovereign CRM
+Comment=Launch SalesCompel CRM workspace via native A2UI host
+Exec=awnix-a2ui-host launch --app salescompel
+Icon=x-office-address-book
+Terminal=false
+Categories=Office;
+Keywords=salescompel;crm;deals;contacts;pipeline;occupysaas;
+StartupWMClass=salescompel
+StartupNotify=false

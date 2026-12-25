@@ -1,5 +1,6 @@
 [Unit]
 Description=Keep the AitherOS _aither._tcp LAN beacon current
+ConditionPathExists=!/run/aitherd/scheduler.active
 
 [Timer]
 OnBootSec=45s

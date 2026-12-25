@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Game Mode
+GenericName=SteamOS Game Mode
+Comment=Full-screen SteamOS Gamescope mode with RTX 5070 offload and automatic AitherOS VRAM handoff
+Exec=/usr/bin/awnix-gamemode
+Icon=com.valvesoftware.Steam
+Terminal=false
+Type=Application
+Categories=Game;System;
+Keywords=steam;steamos;gamescope;gaming;proton;

@@ -7,7 +7,7 @@ annotated-types==0.8.0
 anyio==4.15.1
 awbrain==0.1.0
 awbrowse==0.1.0
-awdk==3.8.29
+awdk==4.2.10
 awfind==0.2.1
 awgit==1.12.0
 awgraph==1.4.12

@@ -10,7 +10,7 @@ Wants=aither-dns.service
 
 [Container]
 ContainerName=aitheros-tunnel-service
-Image=aitheros-tunnel-service:latest
+Image=ghcr.io/aitherium/aitheros-tunnel-service:latest
 Environment=AITHER_SERVICE=tunnel
 PublishPort=8310:8310
 PublishPort=41820:51820/udp
@@ -130,17 +130,21 @@ Environment=AITHER_WG_SUBNET=10.66.0.0/24
 Environment=AITHER_VPN_ROOT=1
 Environment=DEV_WORKSPACE_IMAGE=ghcr.io/aitherium/aitheros-dev-workspace:latest
 Environment=DEV_WORKSPACE_NETWORK=aitheros-fresh_aither-network
+Environment=DOCKER_HOST=tcp://aitheros-docker-proxy:2375
 EnvironmentFile=/etc/aither/aitheros-tunnel-service.env
 Volume=/var/lib/aitheros/AitherOS/Library:/app/AitherOS/Library
 Volume=aither-tunnel-data:/data/tunnel
-Volume=/run/podman/podman.sock:/var/run/docker.sock
+HealthCmd=healthcheck.sh 8310 /health
+HealthInterval=30s
+HealthTimeout=10s
+HealthStartPeriod=60s
+HealthRetries=3
 Network=aither-network.network
 NetworkAlias=aitheros-tunnel-service
 NetworkAlias=tunnel
 NetworkAlias=aither-tunnel-service
 Label=autoheal=true
 AddCapability=NET_ADMIN
-AddCapability=SYS_MODULE
 AddDevice=/dev/net/tun:/dev/net/tun
 PodmanArgs=--user root
 PodmanArgs=--sysctl net.ipv4.ip_forward=1

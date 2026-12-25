@@ -1,0 +1,725 @@
+#!/usr/bin/python3.11
+"""awnix-security -- honest 3-state OS security posture audit for awnix.
+
+Reports each control strictly as `enabled`, `disabled`, or `unknown`.
+A probe that is absent, unprivileged, or times out ALWAYS reports `unknown`
+with the exact reason -- never guessed green.
+
+CLI:
+  awnix-security [status] [--json]
+  awnix-security doctor [--json]     exit 0 ok, 1 disabled/risk found, 2 unknown
+  awnix-security --self-test
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+MAX_OUTPUT_BYTES = 65_536
+DEFAULT_TIMEOUT_S = 4.0
+PROTON_TIMEOUT_S = 6.0
+
+DEFAULT_PROTON_MIRROR_VAULT = "AitherSecrets-Mirror"
+DEFAULT_PROTON_BREAKGLASS_VAULT = "Aither-Breakglass"
+DEFAULT_PROTON_AGENT_NAME = "aither-secrets-mirror"
+PROTON_PAT_WARN_DAYS = 30
+PROTON_PAT_MAX_DAYS = 365
+
+HIGH_RISK_FLATPAK_GRANTS = (
+    "filesystem=host",
+    "filesystem=home",
+    "device=all",
+    "talk-name=org.freedesktop.Flatpak",
+)
+
+
+def _run_bounded(
+    argv: Sequence[str],
+    *,
+    timeout: float = DEFAULT_TIMEOUT_S,
+) -> Tuple[Optional[int], str, str, bool]:
+    """Run command with timeout and 64 KiB output cap. Returns (rc, stdout, stderr, timed_out)."""
+    try:
+        proc = subprocess.run(
+            list(argv),
+            capture_output=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+        )
+        out = proc.stdout[:MAX_OUTPUT_BYTES].decode("utf-8", errors="replace").strip()
+        err = proc.stderr[:MAX_OUTPUT_BYTES].decode("utf-8", errors="replace").strip()
+        return proc.returncode, out, err, False
+    except FileNotFoundError:
+        return None, "", f"not installed: {argv[0]}", False
+    except subprocess.TimeoutExpired:
+        return None, "", f"timed out after {timeout:.0f}s", True
+    except OSError as exc:
+        return None, "", str(exc), False
+
+
+def check_selinux(
+    run_cmd: Callable[..., Tuple[Optional[int], str, str, bool]] = _run_bounded,
+) -> Dict[str, Any]:
+    rc, out, err, timed_out = run_cmd(["getenforce"])
+    if timed_out or rc is None or rc != 0:
+        return {"id": "selinux", "label": "SELinux", "status": "unknown", "detail": err or "getenforce unavailable"}
+    val = out.strip().lower()
+    if val == "enforcing":
+        return {"id": "selinux", "label": "SELinux", "status": "enabled", "detail": "Enforcing"}
+    if val in ("permissive", "disabled"):
+        return {"id": "selinux", "label": "SELinux", "status": "disabled", "detail": out.strip()}
+    return {"id": "selinux", "label": "SELinux", "status": "unknown", "detail": out.strip() or "unrecognized output"}
+
+
+def check_secureboot(
+    run_cmd: Callable[..., Tuple[Optional[int], str, str, bool]] = _run_bounded,
+    *,
+    efivars_dir: Path = Path("/sys/firmware/efi/efivars"),
+) -> Dict[str, Any]:
+    rc, out, _err, timed_out = run_cmd(["/usr/libexec/awnix/awnix-secureboot", "status", "--json"])
+    if not timed_out and rc in (0, 1) and out:
+        try:
+            data = json.loads(out)
+            if isinstance(data, dict):
+                sb = data.get("secure_boot")
+                if sb is True:
+                    return {"id": "secureboot", "label": "Secure Boot", "status": "enabled", "detail": str(data.get("detail") or "Secure Boot enabled")}
+                if sb is False:
+                    return {"id": "secureboot", "label": "Secure Boot", "status": "disabled", "detail": str(data.get("detail") or "Secure Boot disabled")}
+        except ValueError:
+            pass
+    if efivars_dir.is_dir():
+        for p in efivars_dir.glob("SecureBoot-*"):
+            try:
+                raw = p.read_bytes()
+                if len(raw) >= 5:
+                    flag = raw[4]
+                    if flag == 1:
+                        return {"id": "secureboot", "label": "Secure Boot", "status": "enabled", "detail": "EFI SecureBoot=1"}
+                    if flag == 0:
+                        return {"id": "secureboot", "label": "Secure Boot", "status": "disabled", "detail": "EFI SecureBoot=0"}
+            except OSError as exc:
+                return {"id": "secureboot", "label": "Secure Boot", "status": "unknown", "detail": f"efivars unreadable: {exc}"}
+    return {"id": "secureboot", "label": "Secure Boot", "status": "unknown", "detail": "Secure Boot state unavailable"}
+
+
+def _has_crypt_ancestor(node: Dict[str, Any], in_crypt: bool = False) -> Tuple[bool, bool]:
+    """Return (saw_root_mount, root_is_encrypted) recursively over lsblk JSON."""
+    ntype = str(node.get("type") or "").lower()
+    fstype = str(node.get("fstype") or "").lower()
+    now_crypt = in_crypt or ntype == "crypt" or "luks" in fstype
+    mps: List[str] = []
+    if node.get("mountpoint"):
+        mps.append(str(node["mountpoint"]))
+    if isinstance(node.get("mountpoints"), list):
+        mps.extend(str(m) for m in node["mountpoints"] if m)
+    saw_root = any(mp in ("/", "/var", "/sysroot") for mp in mps)
+    root_enc = saw_root and now_crypt
+    for child in node.get("children") or []:
+        if isinstance(child, dict):
+            c_root, c_enc = _has_crypt_ancestor(child, now_crypt)
+            saw_root = saw_root or c_root
+            root_enc = root_enc or c_enc
+    return saw_root, root_enc
+
+
+def check_disk_encryption(
+    run_cmd: Callable[..., Tuple[Optional[int], str, str, bool]] = _run_bounded,
+) -> Dict[str, Any]:
+    rc, out, err, timed_out = run_cmd(["lsblk", "-J", "-o", "NAME,TYPE,FSTYPE,MOUNTPOINT,MOUNTPOINTS"])
+    if timed_out or rc is None or rc != 0 or not out:
+        return {"id": "disk_encryption", "label": "Disk Encryption (LUKS)", "status": "unknown", "detail": err or "lsblk unavailable"}
+    try:
+        parsed = json.loads(out)
+    except ValueError:
+        return {"id": "disk_encryption", "label": "Disk Encryption (LUKS)", "status": "unknown", "detail": "unparseable lsblk output"}
+    saw_root = False
+    root_enc = False
+    for dev in parsed.get("blockdevices") or []:
+        if isinstance(dev, dict):
+            sr, re_ = _has_crypt_ancestor(dev, False)
+            saw_root = saw_root or sr
+            root_enc = root_enc or re_
+    if root_enc:
+        return {"id": "disk_encryption", "label": "Disk Encryption (LUKS)", "status": "enabled", "detail": "Root/var backed by LUKS crypt volume"}
+    if saw_root:
+        return {"id": "disk_encryption", "label": "Disk Encryption (LUKS)", "status": "disabled", "detail": "Root filesystem is not on a LUKS volume"}
+    return {"id": "disk_encryption", "label": "Disk Encryption (LUKS)", "status": "unknown", "detail": "Could not map root mountpoint"}
+
+
+def check_firewall(
+    run_cmd: Callable[..., Tuple[Optional[int], str, str, bool]] = _run_bounded,
+) -> Dict[str, Any]:
+    rc, out, _err, timed_out = run_cmd(["firewall-cmd", "--state"])
+    if not timed_out and rc == 0 and "running" in out.lower():
+        return {"id": "firewall", "label": "Host Firewall", "status": "enabled", "detail": "firewalld running"}
+    if not timed_out and rc is not None and rc != 0 and "not running" in (out + " " + _err).lower():
+        return {"id": "firewall", "label": "Host Firewall", "status": "disabled", "detail": "firewalld not running"}
+
+    for unit in ("firewalld.service", "nftables.service"):
+        urc, uout, _uerr, uto = run_cmd(["systemctl", "is-active", unit])
+        if not uto and urc == 0 and uout.strip() == "active":
+            return {"id": "firewall", "label": "Host Firewall", "status": "enabled", "detail": f"{unit} active"}
+    urc, uout, _uerr, uto = run_cmd(["systemctl", "is-active", "firewalld.service", "nftables.service"])
+    if not uto and uout:
+        states = [s.strip() for s in uout.splitlines() if s.strip()]
+        if states and all(s in ("inactive", "failed", "dead") for s in states):
+            return {"id": "firewall", "label": "Host Firewall", "status": "disabled", "detail": "neither firewalld nor nftables service active"}
+    return {"id": "firewall", "label": "Host Firewall", "status": "unknown", "detail": "firewall-cmd absent and unit state inconclusive"}
+
+
+def check_immutable_os(
+    run_cmd: Callable[..., Tuple[Optional[int], str, str, bool]] = _run_bounded,
+) -> Dict[str, Any]:
+    rc, out, err, timed_out = run_cmd(["bootc", "status", "--json"])
+    if timed_out or rc is None or rc != 0 or not out:
+        detail = err or "bootc status unavailable"
+        if "root" in detail.lower() or "privilege" in detail.lower() or "permission" in detail.lower():
+            detail = "requires root privileges (run via awnix-console or sudo)"
+        return {"id": "immutable_os", "label": "Immutable OS (bootc)", "status": "unknown", "detail": detail, "rollbacks": []}
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return {"id": "immutable_os", "label": "Immutable OS (bootc)", "status": "unknown", "detail": "unparseable bootc JSON", "rollbacks": []}
+    status = data.get("status") or {}
+    booted = status.get("booted") or {}
+    img = (booted.get("image") or {}).get("image") or {}
+    image_ref = str(img.get("image") or "bootc image")
+    digest = str((booted.get("image") or {}).get("imageDigest") or "")
+    rollback = status.get("rollback")
+    staged = status.get("staged")
+    rollbacks: List[Dict[str, str]] = []
+    if isinstance(rollback, dict):
+        rb_img = ((rollback.get("image") or {}).get("image") or {}).get("image") or "rollback"
+        rb_dig = (rollback.get("image") or {}).get("imageDigest") or ""
+        rollbacks.append({"kind": "rollback", "image": str(rb_img), "digest": str(rb_dig)[:19]})
+    if isinstance(staged, dict):
+        st_img = ((staged.get("image") or {}).get("image") or {}).get("image") or "staged"
+        st_dig = (staged.get("image") or {}).get("imageDigest") or ""
+        rollbacks.append({"kind": "staged", "image": str(st_img), "digest": str(st_dig)[:19]})
+    detail = f"{image_ref} ({digest[:19]})" if digest else image_ref
+    return {
+        "id": "immutable_os",
+        "label": "Immutable OS (bootc)",
+        "status": "enabled",
+        "detail": detail,
+        "rollbacks": rollbacks,
+    }
+
+
+def check_flatpak_overrides(
+    *,
+    overrides_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    odir = overrides_dir or (Path.home() / ".local" / "share" / "flatpak" / "overrides")
+    if not odir.is_dir():
+        return {"id": "flatpak_overrides", "label": "Flatpak Sandbox Overrides", "status": "enabled", "detail": "No high-risk user overrides"}
+    flagged: List[str] = []
+    try:
+        for entry in sorted(odir.iterdir()):
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            try:
+                text = entry.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            hits = [g for g in HIGH_RISK_FLATPAK_GRANTS if g in text]
+            if hits:
+                flagged.append(f"{entry.name} ({', '.join(hits)})")
+    except OSError as exc:
+        return {"id": "flatpak_overrides", "label": "Flatpak Sandbox Overrides", "status": "unknown", "detail": str(exc)}
+    if flagged:
+        return {
+            "id": "flatpak_overrides",
+            "label": "Flatpak Sandbox Overrides",
+            "status": "disabled",
+            "detail": f"{len(flagged)} high-risk override(s): {', '.join(flagged[:4])}",
+        }
+    return {"id": "flatpak_overrides", "label": "Flatpak Sandbox Overrides", "status": "enabled", "detail": "No high-risk user overrides"}
+
+
+def _resolve_proton_credentials_store(
+    env: Optional[Dict[str, str]],
+    *,
+    config_paths: Optional[Sequence[Path]] = None,
+) -> Tuple[str, str]:
+    """Resolve PROTON_DRIVE_CREDENTIALS_STORE without reading any secret values."""
+    environ = env if env is not None else os.environ
+    val = (environ.get("PROTON_DRIVE_CREDENTIALS_STORE") or "").strip()
+    if val:
+        return val, "env"
+
+    if env is not None and config_paths is None:
+        return "unset", "unset"
+
+    paths = list(config_paths) if config_paths is not None else [
+        Path.home() / ".config" / "environment.d" / "65-proton-cli.conf",
+        Path("/etc/environment.d/65-proton-cli.conf"),
+        Path("/etc/profile.d/65-proton-cli.sh"),
+    ]
+    pattern = re.compile(
+        r"^\s*(?:export\s+)?PROTON_DRIVE_CREDENTIALS_STORE\s*=\s*['\"]?(?:\$\{PROTON_DRIVE_CREDENTIALS_STORE:-)?([A-Za-z0-9._-]+)\}?\s*['\"]?"
+    )
+    for cfg in paths:
+        try:
+            if not cfg.is_file():
+                continue
+            for line in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                m = pattern.match(stripped)
+                if m:
+                    return m.group(1).strip(), "config"
+        except OSError:
+            continue
+    return "unset", "unset"
+
+
+def _parse_expire_epoch(raw: Any) -> Optional[float]:
+    """Parse Unix epoch seconds or ISO-8601 timestamp into epoch seconds."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            pass
+        try:
+            dt = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def check_proton_escrow(
+    run_cmd: Callable[..., Tuple[Optional[int], str, str, bool]] = _run_bounded,
+    *,
+    env: Optional[Dict[str, str]] = None,
+    password_store_dir: Optional[Path] = None,
+    now: Optional[float] = None,
+    warn_days: int = PROTON_PAT_WARN_DAYS,
+    config_paths: Optional[Sequence[Path]] = None,
+) -> Dict[str, Any]:
+    """Check Proton Pass & Drive Escrow posture (zero secrets read or emitted)."""
+    environ = env if env is not None else os.environ
+    mirror_vault = (environ.get("PROTON_PASS_MIRROR_VAULT") or DEFAULT_PROTON_MIRROR_VAULT).strip()
+    breakglass_vault = (environ.get("PROTON_PASS_BREAKGLASS_VAULT") or DEFAULT_PROTON_BREAKGLASS_VAULT).strip()
+    agent_name = (environ.get("PROTON_PASS_AGENT_NAME") or DEFAULT_PROTON_AGENT_NAME).strip()
+    current_ts = float(now) if now is not None else time.time()
+    store_dir = (
+        password_store_dir
+        if password_store_dir is not None
+        else Path(environ.get("PASSWORD_STORE_DIR") or (Path.home() / ".password-store"))
+    )
+    creds_store, creds_store_source = _resolve_proton_credentials_store(env, config_paths=config_paths)
+
+    static_sod_collision = (
+        (not mirror_vault)
+        or (not breakglass_vault)
+        or (mirror_vault.lower() == breakglass_vault.lower())
+    )
+
+    probes: Dict[str, Sequence[str]] = {
+        "info": ["pass-cli", "info", "--output", "json"],
+        "vaults": ["pass-cli", "vault", "list", "--output", "json"],
+        "agents": ["pass-cli", "agent", "list", "--output", "json"],
+        "pdrive": ["proton-drive", "--help"],
+        "pass": ["pass", "--version"],
+    }
+    results: Dict[str, Tuple[Optional[int], str, str, bool]] = {}
+    if run_cmd is _run_bounded:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(probes)) as pool:
+            futs = {
+                key: pool.submit(_run_bounded, argv, timeout=PROTON_TIMEOUT_S)
+                for key, argv in probes.items()
+            }
+            for key, fut in futs.items():
+                results[key] = fut.result()
+    else:
+        for key, argv in probes.items():
+            results[key] = run_cmd(argv)
+
+    info_rc, info_out, _info_err, info_to = results["info"]
+    vault_rc, vault_out, _vault_err, vault_to = results["vaults"]
+    agent_rc, agent_out, _agent_err, agent_to = results["agents"]
+    pd_rc, _pd_out, _pd_err, pd_to = results["pdrive"]
+    pass_rc, _pass_out, _pass_err, pass_to = results["pass"]
+
+    pass_cli_missing = (not info_to) and (info_rc is None)
+    proton_drive_missing = (not pd_to) and (pd_rc is None)
+    pass_missing = (not pass_to) and (pass_rc is None)
+    any_timeout = info_to or vault_to or agent_to or pd_to or pass_to
+
+    pass_cli_installed = False if pass_cli_missing else (None if info_to else True)
+    proton_drive_installed = False if proton_drive_missing else (None if pd_to else (pd_rc == 0))
+    pass_installed = False if pass_missing else (None if pass_to else (pass_rc == 0))
+
+    pass_cli_session = "unknown"
+    if info_to:
+        pass_cli_session = "timeout"
+    elif pass_cli_missing:
+        pass_cli_session = "missing"
+    elif info_rc == 0:
+        try:
+            parsed_info = json.loads(info_out) if info_out else None
+            pass_cli_session = "active" if isinstance(parsed_info, dict) else "unknown"
+        except ValueError:
+            pass_cli_session = "unknown"
+    else:
+        pass_cli_session = "inactive"
+
+    mirror_vault_present: Optional[bool] = None
+    breakglass_vault_present: Optional[bool] = None
+    id_sod_collision = False
+    vault_parse_unknown = False
+    if pass_cli_session == "active" and not vault_to and vault_rc == 0:
+        try:
+            parsed_vaults = json.loads(vault_out) if vault_out else None
+            raw_vaults = (
+                parsed_vaults.get("vaults")
+                if isinstance(parsed_vaults, dict)
+                else parsed_vaults
+            )
+            if isinstance(raw_vaults, list):
+                by_name: Dict[str, str] = {}
+                for item in raw_vaults:
+                    if isinstance(item, dict) and isinstance(item.get("name"), str):
+                        by_name[item["name"]] = str(item.get("vault_id") or "")
+                mirror_vault_present = mirror_vault in by_name
+                breakglass_vault_present = breakglass_vault in by_name
+                if (
+                    mirror_vault_present
+                    and breakglass_vault_present
+                    and by_name[mirror_vault]
+                    and by_name[mirror_vault] == by_name[breakglass_vault]
+                ):
+                    id_sod_collision = True
+            else:
+                vault_parse_unknown = True
+        except ValueError:
+            vault_parse_unknown = True
+
+    pat_status = "unknown"
+    pat_days_remaining: Optional[int] = None
+    if pass_cli_session == "active" and not agent_to and agent_rc == 0:
+        try:
+            parsed_agents = json.loads(agent_out) if agent_out else None
+            raw_agents = (
+                parsed_agents.get("agents")
+                if isinstance(parsed_agents, dict)
+                else parsed_agents
+            )
+            if isinstance(raw_agents, list):
+                matched = None
+                for entry in raw_agents:
+                    if isinstance(entry, dict) and entry.get("name") == agent_name:
+                        matched = entry
+                        break
+                if matched is None:
+                    pat_status = "missing"
+                else:
+                    exp_ts = _parse_expire_epoch(matched.get("expire_time"))
+                    if exp_ts is None:
+                        pat_status = "unknown"
+                    else:
+                        pat_days_remaining = int((exp_ts - current_ts) // 86400)
+                        if pat_days_remaining <= 0:
+                            pat_status = "expired"
+                        elif pat_days_remaining <= warn_days:
+                            pat_status = "expiring"
+                        elif pat_days_remaining > PROTON_PAT_MAX_DAYS:
+                            pat_status = "policy_exceeded"
+                        else:
+                            pat_status = "ok"
+        except ValueError:
+            pat_status = "unknown"
+    elif pass_cli_session in ("inactive", "missing"):
+        pat_status = "unavailable"
+
+    pass_store_ready = (store_dir / ".gpg-id").is_file()
+    proton_drive_creds_cached = (store_dir / "ch.proton.drive").exists()
+    sod_ok = not (static_sod_collision or id_sod_collision)
+
+    meta: Dict[str, Any] = {
+        "pass_cli_installed": pass_cli_installed,
+        "pass_cli_session": pass_cli_session,
+        "proton_drive_installed": proton_drive_installed,
+        "pass_installed": pass_installed,
+        "pass_store_ready": pass_store_ready,
+        "proton_drive_creds_cached": proton_drive_creds_cached,
+        "credentials_store": creds_store,
+        "credentials_store_source": creds_store_source,
+        "mirror_vault": mirror_vault,
+        "breakglass_vault": breakglass_vault,
+        "sod_ok": sod_ok,
+        "mirror_vault_present": mirror_vault_present,
+        "breakglass_vault_present": breakglass_vault_present,
+        "pat_agent": agent_name,
+        "pat_status": pat_status,
+        "pat_days_remaining": pat_days_remaining,
+    }
+
+    if not sod_ok:
+        detail = f"SoD violation: mirror vault ({mirror_vault!r}) and breakglass vault ({breakglass_vault!r}) must be distinct"
+        return {
+            "id": "proton_escrow",
+            "label": "Proton Pass & Drive Escrow",
+            "status": "disabled",
+            "detail": detail,
+            "proton": meta,
+        }
+
+    missing_bins: List[str] = []
+    if pass_cli_missing:
+        missing_bins.append("pass-cli")
+    if proton_drive_missing:
+        missing_bins.append("proton-drive")
+    if pass_missing:
+        missing_bins.append("pass")
+    if missing_bins:
+        return {
+            "id": "proton_escrow",
+            "label": "Proton Pass & Drive Escrow",
+            "status": "unknown",
+            "detail": f"CLI not installed: {', '.join(missing_bins)}",
+            "proton": meta,
+        }
+
+    if any_timeout:
+        return {
+            "id": "proton_escrow",
+            "label": "Proton Pass & Drive Escrow",
+            "status": "unknown",
+            "detail": "Proton CLI probe timed out",
+            "proton": meta,
+        }
+
+    risks: List[str] = []
+    if pass_cli_session == "inactive":
+        risks.append("pass-cli session inactive")
+    elif pass_cli_session == "active":
+        if mirror_vault_present is False:
+            risks.append(f"missing vault {mirror_vault}")
+        if breakglass_vault_present is False:
+            risks.append(f"missing vault {breakglass_vault}")
+        if pat_status == "expired":
+            risks.append(f"PAT {agent_name} expired ({pat_days_remaining}d)")
+        elif pat_status == "expiring":
+            risks.append(f"PAT {agent_name} expires in {pat_days_remaining}d (<={warn_days}d)")
+        elif pat_status == "policy_exceeded":
+            risks.append(f"PAT {agent_name} TTL {pat_days_remaining}d exceeds {PROTON_PAT_MAX_DAYS}d policy")
+        elif pat_status == "missing":
+            risks.append(f"PAT agent {agent_name} not found")
+
+    if proton_drive_installed is False:
+        risks.append("proton-drive unusable")
+    if pass_installed is False:
+        risks.append("pass unusable")
+    if not pass_store_ready:
+        risks.append("pass store uninitialized")
+    if creds_store != "pass":
+        risks.append(f"PROTON_DRIVE_CREDENTIALS_STORE={creds_store} (expected pass)")
+
+    if risks:
+        return {
+            "id": "proton_escrow",
+            "label": "Proton Pass & Drive Escrow",
+            "status": "disabled",
+            "detail": "; ".join(risks),
+            "proton": meta,
+        }
+
+    if pass_cli_session != "active" or vault_parse_unknown or pat_status != "ok":
+        return {
+            "id": "proton_escrow",
+            "label": "Proton Pass & Drive Escrow",
+            "status": "unknown",
+            "detail": f"Proton posture inconclusive (session={pass_cli_session}, pat={pat_status})",
+            "proton": meta,
+        }
+
+    return {
+        "id": "proton_escrow",
+        "label": "Proton Pass & Drive Escrow",
+        "status": "enabled",
+        "detail": (
+            f"pass-cli active, PAT {agent_name} {pat_days_remaining}d left, "
+            f"proton-drive + pass store ready (store={creds_store}), SoD ok"
+        ),
+        "proton": meta,
+    }
+
+
+def collect_audit(
+    run_cmd: Callable[..., Tuple[Optional[int], str, str, bool]] = _run_bounded,
+    *,
+    overrides_dir: Optional[Path] = None,
+    efivars_dir: Path = Path("/sys/firmware/efi/efivars"),
+    env: Optional[Dict[str, str]] = None,
+    password_store_dir: Optional[Path] = None,
+    now: Optional[float] = None,
+    config_paths: Optional[Sequence[Path]] = None,
+) -> Dict[str, Any]:
+    findings = [
+        check_selinux(run_cmd),
+        check_secureboot(run_cmd, efivars_dir=efivars_dir),
+        check_disk_encryption(run_cmd),
+        check_firewall(run_cmd),
+        check_immutable_os(run_cmd),
+        check_flatpak_overrides(overrides_dir=overrides_dir),
+        check_proton_escrow(
+            run_cmd,
+            env=env,
+            password_store_dir=password_store_dir,
+            now=now,
+            config_paths=config_paths,
+        ),
+    ]
+    counts = {
+        "enabled": sum(1 for f in findings if f["status"] == "enabled"),
+        "disabled": sum(1 for f in findings if f["status"] == "disabled"),
+        "unknown": sum(1 for f in findings if f["status"] == "unknown"),
+    }
+    return {
+        "checked_at": time.time(),
+        "findings": findings,
+        "counts": counts,
+    }
+
+
+def self_test() -> int:
+    fixed_now = 1_800_000_000.0
+
+    def fake_ok(argv: Sequence[str], **_kw: Any) -> Tuple[Optional[int], str, str, bool]:
+        if argv[0] == "getenforce":
+            return 0, "Enforcing", "", False
+        if "awnix-secureboot" in argv[0]:
+            return 0, json.dumps({"secure_boot": True, "detail": "MOK enrolled"}), "", False
+        if argv[0] == "lsblk":
+            return 0, json.dumps({"blockdevices": [{"name": "nvme0n1p3", "type": "part", "fstype": "crypto_LUKS", "children": [{"name": "luks-root", "type": "crypt", "mountpoint": "/"}]}]}), "", False
+        if argv[0] == "firewall-cmd":
+            return 0, "running", "", False
+        if argv[0] == "bootc":
+            return 0, json.dumps({"status": {"booted": {"image": {"image": {"image": "ghcr.io/aitherium/awnix-hypr:latest"}, "imageDigest": "sha256:1234567890abcdef"}}}}), "", False
+        if argv[0] == "pass-cli" and argv[1] == "info":
+            return 0, json.dumps({"username": "tester", "session_has_lock": False}), "", False
+        if argv[0] == "pass-cli" and argv[1] == "vault":
+            return 0, json.dumps({"vaults": [
+                {"name": "AitherSecrets-Mirror", "vault_id": "v-mirror"},
+                {"name": "Aither-Breakglass", "vault_id": "v-breakglass"},
+            ]}), "", False
+        if argv[0] == "pass-cli" and argv[1] == "agent":
+            return 0, json.dumps([
+                {"pat_id": "opaque-id", "name": "aither-secrets-mirror", "expire_time": int(fixed_now + 90 * 86400)},
+            ]), "", False
+        if argv[0] == "proton-drive":
+            return 0, "Usage:\n    auth login", "", False
+        if argv[0] == "pass":
+            return 0, "v1.7.4", "", False
+        return None, "", "absent", False
+
+    with tempfile.TemporaryDirectory(prefix="awnix-sec-test-") as td:
+        tmp = Path(td)
+        pstore = tmp / "pass-store"
+        pstore.mkdir()
+        (pstore / ".gpg-id").write_text("TESTKEY\n", encoding="utf-8")
+        good_env = {"PROTON_DRIVE_CREDENTIALS_STORE": "pass"}
+        res = collect_audit(
+            run_cmd=fake_ok,
+            overrides_dir=tmp / "ov",
+            efivars_dir=tmp / "efi",
+            env=good_env,
+            password_store_dir=pstore,
+            now=fixed_now,
+        )
+        assert res["counts"] == {"enabled": 7, "disabled": 0, "unknown": 0}, res
+
+        # Missing / failing probes MUST stay `unknown` (never fabricated green)
+        def fake_missing(_argv: Sequence[str], **_kw: Any) -> Tuple[Optional[int], str, str, bool]:
+            return None, "", "not installed", False
+
+        res_unk = collect_audit(
+            run_cmd=fake_missing,
+            overrides_dir=tmp / "ov",
+            efivars_dir=tmp / "efi",
+            env=good_env,
+            password_store_dir=pstore,
+            now=fixed_now,
+        )
+        by_id = {f["id"]: f["status"] for f in res_unk["findings"]}
+        for k in ("selinux", "secureboot", "disk_encryption", "firewall", "immutable_os", "proton_escrow"):
+            assert by_id[k] == "unknown", (k, by_id)
+
+        # SoD collision MUST fail closed as disabled
+        res_sod = check_proton_escrow(
+            run_cmd=fake_ok,
+            env={
+                "PROTON_DRIVE_CREDENTIALS_STORE": "pass",
+                "PROTON_PASS_MIRROR_VAULT": "Aither-Breakglass",
+                "PROTON_PASS_BREAKGLASS_VAULT": "Aither-Breakglass",
+            },
+            password_store_dir=pstore,
+            now=fixed_now,
+        )
+        assert res_sod["status"] == "disabled" and not res_sod["proton"]["sod_ok"], res_sod
+
+        # High-risk Flatpak override flagged as disabled
+        ov = tmp / "ov"
+        ov.mkdir()
+        (ov / "com.bad.App").write_text("[Context]\nfilesystems=host;\nfilesystem=host\n", encoding="utf-8")
+        res_ov = check_flatpak_overrides(overrides_dir=ov)
+        assert res_ov["status"] == "disabled" and "com.bad.App" in res_ov["detail"]
+
+    print("awnix-security self-test: PASS")
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="awnix-security", description="3-state OS security posture audit for awnix")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--status", action="store_true", help="Alias for status verb")
+    ap.add_argument("verb", nargs="?", default="status", choices=("status", "doctor"))
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        return self_test()
+
+    audit = collect_audit()
+    if args.json:
+        print(json.dumps(audit, indent=2))
+    else:
+        for f in audit["findings"]:
+            print(f"{f['label']:<28} {f['status']:<10} {f['detail']}")
+
+    verb = "status" if args.status else args.verb
+    if verb == "doctor":
+        if audit["counts"]["disabled"] > 0:
+            return 1
+        if audit["counts"]["unknown"] > 0:
+            return 2
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

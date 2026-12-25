@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "layer": "layer-2-oci-lock",
+  "install_path": "/usr/share/aither/aitherd.lock.json",
+  "generator": "AitherOS/dev/tools/gen_aitherd_lock.py",
+  "verification": {
+    "tool": "cosign",
+    "mode": "keyless",
+    "oidc_issuer": "https://token.actions.githubusercontent.com",
+    "rekor_url": "https://rekor.sigstore.dev",
+    "require_digest": true,
+    "forbid_mutable_tags": true
+  },
+  "images": {
+    "aitherd-core": {
+      "id": "aitherd-core",
+      "role": "control-plane-core",
+      "repository": "ghcr.io/aitherium/aitherd-core",
+      "digest": "sha256:048dc36446d09b27f68affeaf8a41c7b3779149536d6860a5bc15b07df839a5a",
+      "ref": "ghcr.io/aitherium/aitherd-core@sha256:048dc36446d09b27f68affeaf8a41c7b3779149536d6860a5bc15b07df839a5a",
+      "digest_status": "bootstrap-pinned",
+      "boundary_isolated": false,
+      "network_boundary": "internal-aither-net",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "cosign": {
+        "oidc_issuer": "https://token.actions.githubusercontent.com",
+        "certificate_identity_regexp": "^https://github\\.com/Aitherium/(AitherOS|awnix)/\\.github/workflows/(build-awnix-iso|publish-aitheros-appliance|build-and-publish-images)\\.yml@refs/heads/(develop|main)$"
+      }
+    },
+    "aither-secrets": {
+      "id": "aither-secrets",
+      "role": "vault-identity-boundary",
+      "repository": "ghcr.io/aitherium/aither-secrets",
+      "digest": "sha256:3019709e6b5974970502eb524c5bab26bbc85fa44f3226ed3741edf3e9290227",
+      "ref": "ghcr.io/aitherium/aither-secrets@sha256:3019709e6b5974970502eb524c5bab26bbc85fa44f3226ed3741edf3e9290227",
+      "digest_status": "bootstrap-pinned",
+      "boundary_isolated": true,
+      "network_boundary": "vault-unix-and-internal",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "cosign": {
+        "oidc_issuer": "https://token.actions.githubusercontent.com",
+        "certificate_identity_regexp": "^https://github\\.com/Aitherium/AitherOS/\\.github/workflows/(build-awnix-iso|publish-aitheros-appliance)\\.yml@refs/heads/develop$"
+      }
+    },
+    "aither-tunnel": {
+      "id": "aither-tunnel",
+      "role": "egress-ingress-tunnel-boundary",
+      "repository": "ghcr.io/aitherium/aither-tunnel",
+      "digest": "sha256:b677444d08d2e37d6f3fef824b1c129e806c8e08fe3a4aac27289457be82170e",
+      "ref": "ghcr.io/aitherium/aither-tunnel@sha256:b677444d08d2e37d6f3fef824b1c129e806c8e08fe3a4aac27289457be82170e",
+      "digest_status": "bootstrap-pinned",
+      "boundary_isolated": true,
+      "network_boundary": "egress-isolated",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "cosign": {
+        "oidc_issuer": "https://token.actions.githubusercontent.com",
+        "certificate_identity_regexp": "^https://github\\.com/Aitherium/AitherOS/\\.github/workflows/(build-awnix-iso|publish-aitheros-appliance)\\.yml@refs/heads/develop$"
+      }
+    },
+    "aither-veil": {
+      "id": "aither-veil",
+      "role": "web-ui-edge-boundary",
+      "repository": "ghcr.io/aitherium/aither-veil",
+      "digest": "sha256:a27bfdf36271c9cf8cfe72ec90c7453b47781f2d6944342dfcc165eac61ae6f8",
+      "ref": "ghcr.io/aitherium/aither-veil@sha256:a27bfdf36271c9cf8cfe72ec90c7453b47781f2d6944342dfcc165eac61ae6f8",
+      "digest_status": "bootstrap-pinned",
+      "boundary_isolated": true,
+      "network_boundary": "edge-ui-isolated",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "cosign": {
+        "oidc_issuer": "https://token.actions.githubusercontent.com",
+        "certificate_identity_regexp": "^https://github\\.com/Aitherium/AitherOS/\\.github/workflows/(build-awnix-iso|publish-aitheros-appliance)\\.yml@refs/heads/develop$"
+      }
+    }
+  },
+  "lock_sha256": "sha256:5effcfe943982a9b291afed83d6de3d6597d4c8e2f77fe8279bc7f3dd5487e50"
+}

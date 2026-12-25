@@ -1,59 +1,256 @@
 #!/usr/bin/env python3
 """awnix-window-strip — Scrollable & Compactable Spatial Hyprland window bar for Waybar.
 
-Lists open windows in exact physical order: (workspace_id, x, y), with:
-  - Dynamic title compaction so the bar NEVER overflows past the right controls
-  - 1-click Compact toggle (icons + workspace number only vs titles)
-  - Scrollable viewport (`scroll-left` / `scroll-right` + mouse wheel)
-
-Usage:
-  awnix-window-strip slot <0..7>       # print Waybar JSON for visible slot i
-  awnix-window-strip focus <0..7>      # focus/restore window in visible slot i
-  awnix-window-strip minimize <0..7>   # move window in visible slot i to special:minimized
-  awnix-window-strip close <0..7>      # close window in visible slot i
-  awnix-window-strip scroll-left       # scroll viewport left by 1
-  awnix-window-strip scroll-right      # scroll viewport right by 1
-  awnix-window-strip nav-left          # Waybar JSON for ◀ indicator
-  awnix-window-strip nav-right         # Waybar JSON for ▶ indicator
-  awnix-window-strip toggle-compact    # toggle compact icon-only mode
-  awnix-window-strip compact-btn       # Waybar JSON for compact toggle pill
+Supports both Row 2 taskbar (`slot 0..9`) and Unified 32px Single Top Bar (`slot 0..3 --unified`).
 """
 from __future__ import annotations
 
+import html
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 STATE_FILE = Path.home() / ".cache/awnix/window-strip-state.json"
+MINIMIZED_HOMES_FILE = Path.home() / ".local/state/awnix/minimized-homes.json"
+MINIMIZED_WS_CONF = Path.home() / ".config/hypr/conf.d/79-awnix-minimized-workspaces.conf"
+VISIBLE_SLOTS_UNIFIED = 4
 VISIBLE_SLOTS_NORMAL = 6
 VISIBLE_SLOTS_COMPACT = 10
 
 IGNORE_TITLES = {
+    "Aither",
     "Aither spirit",
     "Aither spirit trail",
     "Aither taskbar",
+    "Aither taskbar · open",
     "Aither pinned fairy",
     "Aither swarm",
     "Aither nudge",
     "awconnect",
 }
 
+IGNORE_CLASSES = {
+    "desk",
+    "awnix-stage",
+    "awnix-radial",
+    "awnix-palette",
+    "awnix-draw-type",
+    "awnix-desktop-scrubber",
+    "awnix-control-center",
+    "awnix-keyhud",
+    "xdg-desktop-portal-gtk",
+    "org.freedesktop.impl.portal.desktop.gtk",
+    "xdg-desktop-portal-hyprland",
+}
+
 ICON_MAP = (
     ("antigravity", "⚡"),
+    ("aitherone", "󰈙"),
+    ("aitherium", "◈"),
     ("chromium", "󰊯"),
     ("chrome", "󰊯"),
     ("foot", "󰆍"),
+    ("awsh", "󰆍"),
+    ("pwsh", "󰆍"),
     ("code", "󰨞"),
     ("thunar", "󰉋"),
     ("strata", "󰉋"),
+    ("discord", "󰙯"),
+    ("blender", "󰂫"),
     ("desk", "✦"),
     ("mpv", "󰐌"),
     ("pavucontrol", "󰕾"),
 )
+
+
+def _norm_addr(addr: Any) -> str:
+    s = str(addr or "").strip().lower()
+    if not s:
+        return ""
+    return s if s.startswith("0x") else f"0x{s}"
+
+
+def load_minimized_homes(path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
+    """Return {norm_addr: {'home_ws': int, 'class': str, 'title': str, 'ts': float}}."""
+    p = path or MINIMIZED_HOMES_FILE
+    try:
+        if p.is_file():
+            raw = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict):
+                out: Dict[str, Dict[str, Any]] = {}
+                for k, v in raw.items():
+                    nk = _norm_addr(k)
+                    if not nk or not isinstance(v, dict):
+                        continue
+                    try:
+                        hws = int(v.get("home_ws") or 0)
+                    except (TypeError, ValueError):
+                        hws = 0
+                    if hws > 0:
+                        out[nk] = {
+                            "home_ws": hws,
+                            "class": str(v.get("class") or ""),
+                            "title": str(v.get("title") or ""),
+                            "ts": float(v.get("ts") or 0.0),
+                        }
+                return out
+    except Exception:
+        pass
+    return {}
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def save_minimized_homes(homes: Dict[str, Dict[str, Any]], path: Optional[Path] = None) -> None:
+    p = path or MINIMIZED_HOMES_FILE
+    try:
+        _atomic_write_text(p, json.dumps(homes, indent=2, sort_keys=True) + "\n")
+    except Exception:
+        pass
+
+
+def sync_persistent_minimized_workspaces(
+    homes: Dict[str, Dict[str, Any]],
+    *,
+    conf_path: Optional[Path] = None,
+    apply_hypr: bool = True,
+) -> Set[int]:
+    """Keep every desktop (>1) owning >=1 minimized window persistent in Hyprland, and release once empty."""
+    cp = conf_path or MINIMIZED_WS_CONF
+    want_ws: Set[int] = set()
+    for info in (homes or {}).values():
+        try:
+            wid = int((info or {}).get("home_ws") or 0)
+        except (TypeError, ValueError):
+            wid = 0
+        if wid > 1:
+            want_ws.add(wid)
+
+    prev_ws: Set[int] = set()
+    try:
+        if cp.is_file():
+            for m in re.finditer(r"^\s*workspace\s*=\s*(\d+)\s*,\s*persistent\s*:\s*true", cp.read_text(encoding="utf-8", errors="ignore"), re.M):
+                wid = int(m.group(1))
+                if wid > 1:
+                    prev_ws.add(wid)
+    except Exception:
+        pass
+
+    lines = [
+        "# Managed dynamically by awnix-window-strip — keeps desktops persistent while they own minimized apps.",
+    ]
+    for wid in sorted(want_ws):
+        lines.append(f"workspace = {wid}, persistent:true")
+    content = "\n".join(lines) + "\n"
+    try:
+        if not cp.is_file() or cp.read_text(encoding="utf-8", errors="ignore") != content:
+            _atomic_write_text(cp, content)
+    except Exception:
+        pass
+
+    if apply_hypr and shutil.which("hyprctl"):
+        added = want_ws - prev_ws
+        removed = prev_ws - want_ws
+        for wid in sorted(added):
+            subprocess.run(
+                ["hyprctl", "keyword", "workspace", f"{wid}, persistent:true"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        if removed:
+            # Hyprland 0.45.x only drops removed workspace rules on reload; only reload when unpinning.
+            subprocess.run(
+                ["hyprctl", "reload"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+    return want_ws
+
+
+def _notify_waybar_strip() -> None:
+    """Trigger immediate (<20ms) Waybar refresh on custom/minimized & custom/win-* via RTMIN+15."""
+    if shutil.which("pkill"):
+        try:
+            subprocess.Popen(
+                ["pkill", "-RTMIN+15", "-x", "waybar"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+
+def record_minimized_home(
+    addr: str,
+    home_ws: int,
+    cls: str = "",
+    title: str = "",
+    *,
+    homes_path: Optional[Path] = None,
+    conf_path: Optional[Path] = None,
+    apply_hypr: bool = True,
+) -> Dict[str, Dict[str, Any]]:
+    """Record a window's home desktop and immediately pin that desktop persistent in Hyprland."""
+    na = _norm_addr(addr)
+    homes = load_minimized_homes(homes_path)
+    if na and int(home_ws or 0) > 0:
+        homes[na] = {
+            "home_ws": int(home_ws),
+            "class": str(cls or ""),
+            "title": str(title or ""),
+            "ts": time.time(),
+        }
+        save_minimized_homes(homes, homes_path)
+        sync_persistent_minimized_workspaces(homes, conf_path=conf_path, apply_hypr=apply_hypr)
+        if apply_hypr:
+            _notify_waybar_strip()
+    return homes
+
+
+def release_minimized_homes(
+    addrs: Sequence[str] = (),
+    *,
+    live_clients: Optional[List[Dict[str, Any]]] = None,
+    homes_path: Optional[Path] = None,
+    conf_path: Optional[Path] = None,
+    apply_hypr: bool = True,
+) -> Dict[str, Dict[str, Any]]:
+    """Remove restored/closed addresses (and stale non-docked/non-staged entries) and unpin desktops once empty."""
+    homes = load_minimized_homes(homes_path)
+    changed = False
+    for a in addrs:
+        na = _norm_addr(a)
+        if na and na in homes:
+            del homes[na]
+            changed = True
+    if live_clients is not None:
+        tracked_addrs = {_norm_addr(c.get("address")) for c in _docked_clients(live_clients)}
+        for c in live_clients:
+            if isinstance(c, dict) and str((c.get("workspace") or {}).get("name") or "").startswith("special:stage-"):
+                tracked_addrs.add(_norm_addr(c.get("address")))
+        for k in list(homes.keys()):
+            if k not in tracked_addrs:
+                del homes[k]
+                changed = True
+    if changed:
+        save_minimized_homes(homes, homes_path)
+        sync_persistent_minimized_workspaces(homes, conf_path=conf_path, apply_hypr=apply_hypr)
+        if apply_hypr:
+            _notify_waybar_strip()
+    return homes
 
 
 def _load_state() -> Dict[str, Any]:
@@ -85,60 +282,327 @@ def _hypr_json(cmd: str) -> Any:
         return None
 
 
+REGULAR_BROWSER_CLASSES = {
+    "chromium-browser",
+    "chromium",
+    "google-chrome",
+    "firefox",
+    "brave-browser",
+}
+
+
 def _clean_title(cls: str, title: str, max_len: int) -> str:
+    cl = (cls or "").strip().lower()
     t = (title or "").strip()
-    t = re.sub(r"\s*[-—]\s*(Chromium|Google Chrome)$", "", t, flags=re.I)
-    t = re.sub(r"^Google Antigravity\s*[-—]\s*", "AGY · ", t, flags=re.I)
-    t = re.sub(r"\s*[-—]\s*Google Antigravity$", "", t, flags=re.I)
-    if t.lower() == "aither — aither browser":
-        t = "Aither"
+    tlow = t.lower()
+    if cl in REGULAR_BROWSER_CLASSES:
+        t = re.sub(r"\s*[-—]\s*(Chromium|Google Chrome|Mozilla Firefox|Brave)$", "", t, flags=re.I)
+        tlow = t.lower()
+        if "antigravity" in tlow:
+            t = "Antigravity"
+        elif "aitherium live" in tlow:
+            t = "Aitherium Live"
+        elif "uprizeos" in tlow:
+            t = "UprizeOS"
+        elif "linkedin" in tlow:
+            t = "LinkedIn"
+        elif tlow.endswith("/ x") or tlow == "x":
+            t = "X"
+        elif tlow.startswith("index of "):
+            t = "Downloads"
+        elif not t or tlow in ("new tab", "chromium", "google chrome"):
+            t = "Browser"
+    else:
+        t = re.sub(r"\s*[-—]\s*(Chromium|Google Chrome)$", "", t, flags=re.I)
+        t = re.sub(r"^Google Antigravity\s*[-—]\s*", "", t, flags=re.I)
+        t = re.sub(r"\s*[-—]\s*Google Antigravity$", "", t, flags=re.I)
+        if "strata" in cl or "aitherstrata" in tlow:
+            t = "Strata Files"
+        elif cl == "foot" and (not t or tlow == "foot"):
+            t = "Terminal"
+        elif "antigravity" in cl:
+            t = t if t else "Antigravity"
+        elif tlow in ("aither — aither browser", "aither"):
+            t = "Aither"
     if not t:
         t = cls or "Window"
     return t[:max_len] + ("…" if len(t) > max_len else "")
 
 
 def _icon_for(cls: str, title: str) -> str:
-    s = f"{cls} {title}".lower()
+    cl = (cls or "").strip().lower()
+    if cl in REGULAR_BROWSER_CLASSES:
+        return "󰊯"
+    s = f"{cl} {(title or '').lower()}"
     for key, ico in ICON_MAP:
         if key in s:
             return ico
     return "󰖯"
 
 
-def _sorted_windows() -> List[Dict[str, Any]]:
+def _stage_mode_active() -> bool:
+    try:
+        p = Path.home() / ".config/awnix/layout-mode.json"
+        if p.is_file():
+            d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(d, dict) and str(d.get("mode") or "").strip().lower() in ("cascade", "stage"):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+DOCKED_SPECIAL_NAMES = frozenset({"special:hotbar", "special:minimized"})
+
+
+def _docked_clients(clients: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Return real user windows parked in special:hotbar or special:minimized."""
+    out: List[Dict[str, Any]] = []
+    for c in clients:
+        if not isinstance(c, dict):
+            continue
+        ws_name = str((c.get("workspace") or {}).get("name") or "")
+        if ws_name not in DOCKED_SPECIAL_NAMES:
+            continue
+        title = str(c.get("title") or "").strip()
+        cls = str(c.get("class") or "").strip()
+        cls_low = cls.lower()
+        if (
+            c.get("pinned") is True
+            or cls_low in IGNORE_CLASSES
+            or title in IGNORE_TITLES
+            or cls in IGNORE_TITLES
+            or "copilot_sidepanel" in cls_low
+            or "embed_taskbar" in cls_low
+        ):
+            continue
+        out.append(c)
+    return out
+
+
+def build_docked_pill_payload(
+    clients: List[Dict[str, Any]],
+    monitors: List[Dict[str, Any]] | None = None,
+    homes: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Waybar custom/minimized payload showing ALL docked/minimized windows grouped by home desktop."""
+    docked = _docked_clients(clients)
+    special_open = False
+    for m in (monitors or []):
+        if isinstance(m, dict):
+            sp = str((m.get("specialWorkspace") or {}).get("name") or "")
+            if sp in DOCKED_SPECIAL_NAMES:
+                special_open = True
+                break
+    if not docked:
+        return {"text": "", "tooltip": "", "class": "empty"}
+
+    home_map = load_minimized_homes() if homes is None else homes
+    by_ws: Dict[int, List[Dict[str, Any]]] = {}
+    for c in docked:
+        na = _norm_addr(c.get("address"))
+        hws = int((home_map.get(na) or {}).get("home_ws") or 0)
+        by_ws.setdefault(hws, []).append(c)
+
+    # Compact inline hint on the top bar: e.g. "D3:󰈙◈ D5:󰊯"
+    ws_chunks: List[str] = []
+    for wid in sorted(k for k in by_ws.keys() if k > 0)[:3]:
+        icos = "".join(_icon_for(str(c.get("class") or ""), str(c.get("title") or "")) for c in by_ws[wid][:3])
+        extra = "+" if len(by_ws[wid]) > 3 else ""
+        ws_chunks.append(f"D{wid}:{icos}{extra}")
+    if 0 in by_ws and len(ws_chunks) < 3:
+        icos = "".join(_icon_for(str(c.get("class") or ""), str(c.get("title") or "")) for c in by_ws[0][:3])
+        ws_chunks.append(icos)
+    inline_hint = " ".join(ws_chunks)
+
+    # Rich grouped tooltip listing every minimized app by its desktop
+    tip_lines: List[str] = []
+    for wid in sorted(k for k in by_ws.keys() if k > 0):
+        names = [
+            f"{_icon_for(str(c.get('class') or ''), str(c.get('title') or ''))} "
+            f"{_clean_title(str(c.get('class') or ''), str(c.get('title') or ''), 22)}"
+            for c in by_ws[wid][:6]
+        ]
+        more = f" +{len(by_ws[wid]) - 6} more" if len(by_ws[wid]) > 6 else ""
+        tip_lines.append(f"• Desktop {wid}: " + " · ".join(names) + more)
+    if 0 in by_ws:
+        names = [
+            f"{_icon_for(str(c.get('class') or ''), str(c.get('title') or ''))} "
+            f"{_clean_title(str(c.get('class') or ''), str(c.get('title') or ''), 22)}"
+            for c in by_ws[0][:6]
+        ]
+        more = f" +{len(by_ws[0]) - 6} more" if len(by_ws[0]) > 6 else ""
+        prefix = "• Docked: " if tip_lines else ""
+        tip_lines.append(prefix + " · ".join(names) + more)
+    summary_block = "\n".join(tip_lines)
+
+    # Also include a compact map of active apps across real desktops so hovering shows where EVERYTHING is
+    active_by_ws: Dict[int, List[str]] = {}
+    for c in clients or []:
+        if not isinstance(c, dict) or c.get("mapped") is False or c.get("pinned") is True:
+            continue
+        ws_id = int((c.get("workspace") or {}).get("id") or 0)
+        if ws_id <= 0:
+            continue
+        cls = str(c.get("class") or "").strip()
+        title = str(c.get("title") or "").strip()
+        if cls.lower() in IGNORE_CLASSES or title in IGNORE_TITLES or cls in IGNORE_TITLES:
+            continue
+        active_by_ws.setdefault(ws_id, []).append(f"{_icon_for(cls, title)} {_clean_title(cls, title, 16)}")
+    active_lines = [
+        f"• Desktop {wid}: " + " · ".join(active_by_ws[wid][:4]) + (f" +{len(active_by_ws[wid]) - 4}" if len(active_by_ws[wid]) > 4 else "")
+        for wid in sorted(active_by_ws.keys())
+    ]
+    active_section = ("\n\nActive desktops:\n" + "\n".join(active_lines)) if active_lines else ""
+
+    n = len(docked)
+    if special_open:
+        return {
+            "text": f"⚠ {n} · {inline_hint}" if inline_hint else f"⚠ {n} docked",
+            "tooltip": html.escape(
+                f"{n} app(s) inside Dock Overlay:\n{summary_block}{active_section}\n\n"
+                "Left-click: Restore onto real desktop · Right-click: Restore last · Middle-click: Desktop Overview",
+                quote=False,
+            ),
+            "class": ["has-minimized", "urgent"],
+        }
+    return {
+        "text": f"⬇ {n} · {inline_hint}" if inline_hint else f"⬇ {n} docked",
+        "tooltip": html.escape(
+            f"{n} minimized app(s):\n{summary_block}{active_section}\n\n"
+            "Left-click: Restore this desktop's (or all) apps · Right-click: Restore last · Middle-click: Desktop Overview",
+            quote=False,
+        ),
+        "class": "has-minimized",
+    }
+
+
+def restore_docked_windows(
+    *,
+    one: bool = False,
+    homes_path: Optional[Path] = None,
+    conf_path: Optional[Path] = None,
+) -> int:
+    """Move docked/minimized windows onto their home desktop (or active desktop) and release persistence once empty."""
     clients = _hypr_json("clients") or []
+    docked = _docked_clients(clients)
+    if not docked:
+        release_minimized_homes(live_clients=clients, homes_path=homes_path, conf_path=conf_path)
+        return 0
+    mons = _hypr_json("monitors") or []
+    aws = _hypr_json("activeworkspace") or {}
+    cur_ws = int(aws.get("id") or 1)
+    if cur_ws <= 0:
+        cur_ws = 1
+
+    homes = load_minimized_homes(homes_path)
+    docked_on_cur = [
+        c for c in docked
+        if int((homes.get(_norm_addr(c.get("address"))) or {}).get("home_ws") or 0) == cur_ws
+    ]
+    if one:
+        targets = (docked_on_cur or docked)[:1]
+    else:
+        targets = docked_on_cur if docked_on_cur else docked
+
+    cmds: List[str] = []
+    restored_addrs: List[str] = []
+    last_addr = ""
+    last_target_ws = cur_ws
+    for c in targets:
+        addr = str(c.get("address") or "")
+        if not addr:
+            continue
+        hws = int((homes.get(_norm_addr(addr)) or {}).get("home_ws") or 0)
+        target_ws = cur_ws if one else (hws if hws > 0 else cur_ws)
+        last_addr = addr
+        last_target_ws = target_ws
+        restored_addrs.append(addr)
+        cmds.append(f"dispatch movetoworkspacesilent {target_ws},address:{addr}")
+    for m in mons if isinstance(mons, list) else []:
+        sp = str((m.get("specialWorkspace") or {}).get("name") or "")
+        if sp in DOCKED_SPECIAL_NAMES:
+            cmds.append(f"dispatch togglespecialworkspace {sp.split(':', 1)[1]}")
+    if last_target_ws != cur_ws and last_target_ws > 0:
+        cmds.append(f"dispatch workspace {last_target_ws}")
+    if last_addr:
+        cmds.append(f"dispatch alterzorder top,address:{last_addr}")
+        cmds.append(f"dispatch focuswindow address:{last_addr}")
+    if cmds:
+        subprocess.run(["hyprctl", "--batch", " ; ".join(cmds)], check=False)
+    if restored_addrs:
+        release_minimized_homes(restored_addrs, homes_path=homes_path, conf_path=conf_path)
+    return len(targets)
+
+
+def _sorted_windows(
+    *,
+    active_ws: int = 0,
+    scope_active_ws: bool = False,
+    clients: Optional[List[Dict[str, Any]]] = None,
+    homes: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    clients = (_hypr_json("clients") or []) if clients is None else clients
+    home_map = load_minimized_homes() if homes is None else homes
     visible: List[Dict[str, Any]] = []
+    stage_ws_for_active = f"special:stage-{active_ws}" if active_ws > 0 else ""
     for c in clients:
         if not isinstance(c, dict):
             continue
         title = str(c.get("title") or "").strip()
         cls = str(c.get("class") or "").strip()
+        cls_low = cls.lower()
         ws = c.get("workspace") or {}
         ws_name = str(ws.get("name") or "")
         ws_id = int(ws.get("id") or 0)
-        if title in IGNORE_TITLES or cls in IGNORE_TITLES:
+        if (
+            c.get("pinned") is True
+            or cls_low in IGNORE_CLASSES
+            or title in IGNORE_TITLES
+            or cls in IGNORE_TITLES
+            or "copilot_sidepanel" in cls_low
+            or "embed_taskbar" in cls_low
+        ):
             continue
-        if ws_name in ("special:minimized", "special:desk-nudge-muted") or c.get("mapped") is False:
+        if ws_name in ("special:desk-nudge-muted", "special:awnix-right", "special:awnix-left") or c.get("mapped") is False:
             continue
+        addr = str(c.get("address") or "")
+        is_minimized = ws_name in DOCKED_SPECIAL_NAMES
+        home_ws = int((home_map.get(_norm_addr(addr)) or {}).get("home_ws") or 0) if is_minimized else (ws_id if ws_id > 0 else 0)
+        if scope_active_ws and active_ws > 0:
+            if is_minimized:
+                if home_ws != active_ws:
+                    continue
+            elif ws_id != active_ws and ws_name != stage_ws_for_active:
+                continue
         at = c.get("at") or [0, 0]
+        sz = c.get("size") or [0, 0]
         x = int(at[0]) if len(at) > 0 else 0
         y = int(at[1]) if len(at) > 1 else 0
+        w_px = int(sz[0]) if len(sz) > 0 else 0
+        h_px = int(sz[1]) if len(sz) > 1 else 0
+        effective_ws = home_ws if (is_minimized and home_ws > 0) else (ws_id if ws_id > 0 else 999)
         visible.append({
-            "address": str(c.get("address") or ""),
+            "address": addr,
             "ws_id": ws_id,
             "ws_name": ws_name,
+            "home_ws": home_ws,
+            "minimized": is_minimized,
             "x": x,
             "y": y,
+            "w": w_px,
+            "h": h_px,
+            "floating": bool(c.get("floating")),
             "class": cls,
             "title": title,
-            "sort_key": (ws_id if ws_id > 0 else 999, x, y, str(c.get("address") or "")),
+            "sort_key": (effective_ws, 1 if is_minimized else 0, x, y, addr),
         })
     visible.sort(key=lambda w: w["sort_key"])
     return visible
 
 
-def _clamped_window_slice(wins: List[Dict[str, Any]], st: Dict[str, Any]):
-    cap = VISIBLE_SLOTS_COMPACT if st["compact"] else VISIBLE_SLOTS_NORMAL
+def _clamped_window_slice(wins: List[Dict[str, Any]], st: Dict[str, Any], max_slots: int = VISIBLE_SLOTS_NORMAL):
+    cap = VISIBLE_SLOTS_COMPACT if (st["compact"] and max_slots > VISIBLE_SLOTS_NORMAL) else max_slots
     max_off = max(0, len(wins) - cap)
     off = min(max(0, st["offset"]), max_off)
     if off != st["offset"]:
@@ -147,27 +611,143 @@ def _clamped_window_slice(wins: List[Dict[str, Any]], st: Dict[str, Any]):
     return wins[off:off + cap], off, max_off, cap
 
 
+def format_slot_payload(
+    w: Dict[str, Any],
+    *,
+    n_vis: int,
+    compact: bool,
+    unified: bool,
+    active_addr: str,
+    active_ws: int,
+) -> Dict[str, Any]:
+    addr = w["address"]
+    is_min = bool(w.get("minimized")) or w["ws_name"] in DOCKED_SPECIAL_NAMES
+    hws = int(w.get("home_ws") or 0)
+    if is_min:
+        ws_badge = f"{hws}⬇" if hws > 0 else "⬇"
+    else:
+        ws_badge = str(w["ws_id"]) if w["ws_id"] > 0 else ("⬇" if w["ws_name"].startswith("special:") else "✦")
+    ico = _icon_for(w["class"], w["title"])
+    if compact:
+        text = f"{ws_badge}·{ico}"
+    elif unified:
+        max_ch = 16 if n_vis <= 2 else (13 if n_vis == 3 else 11)
+        short = _clean_title(w["class"], w["title"], max_ch if is_min else (max_ch + 2))
+        text = f"⬇ {ico} {short}" if is_min else f"{ico} {short}"
+    else:
+        max_ch = 24 if n_vis <= 4 else (16 if n_vis == 5 else 13)
+        short = _clean_title(w["class"], w["title"], max_ch)
+        text = f"{ws_badge} · {ico} {short}"
+    cls_list = ["win"]
+    if compact:
+        cls_list.append("compact")
+    if unified:
+        cls_list.append("unified")
+    if addr and addr == active_addr and not is_min:
+        cls_list.append("active")
+    elif is_min or w["ws_id"] < 0:
+        cls_list.append("shelved")
+        if is_min:
+            cls_list.append("minimized")
+    elif w["ws_id"] == active_ws:
+        cls_list.append("same-ws")
+    else:
+        cls_list.append("other-ws")
+    if is_min:
+        desk_lbl = f"Desktop {hws}" if hws > 0 else "Docked"
+        raw_tip = (
+            f"[{desk_lbl} · Minimized] {w['title']} ({w['class']})\n"
+            f"Left-click: Restore to {desk_lbl} · Middle: Close"
+        )
+    else:
+        tip_extra = " (shelved — click to restore here)" if w["ws_id"] < 0 else ""
+        raw_tip = (
+            f"[WS {ws_badge}] {w['title']} ({w['class']}) @ ({w['x']},{w['y']}){tip_extra}\n"
+            "Left: focus/restore · Scroll: pan bar · Right: minimize · Middle: close"
+        )
+    return {
+        "text": html.escape(text, quote=False),
+        "tooltip": html.escape(raw_tip, quote=False),
+        "class": cls_list,
+    }
+
+
+def minimize_active_window(
+    *,
+    homes_path: Optional[Path] = None,
+    conf_path: Optional[Path] = None,
+) -> bool:
+    """Minimize the currently focused real window to special:minimized while pinning its home desktop persistent."""
+    aw = _hypr_json("activewindow") or {}
+    addr = str(aw.get("address") or "")
+    cls = str(aw.get("class") or "")
+    title = str(aw.get("title") or cls or "Window")
+    ws = aw.get("workspace") or {}
+    ws_id = int(ws.get("id") or 0)
+    if not addr or cls.lower() in IGNORE_CLASSES or title in IGNORE_TITLES or aw.get("pinned") is True:
+        return False
+    if ws_id > 0:
+        record_minimized_home(addr, ws_id, cls, title, homes_path=homes_path, conf_path=conf_path)
+    subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"special:minimized,address:{addr}"], check=False)
+    return True
+
+
 def main(argv: List[str]) -> int:
-    if len(argv) < 2:
+    unified = "--unified" in argv
+    clean_argv = [a for a in argv if a != "--unified"]
+    if len(clean_argv) < 2:
         print(json.dumps({"text": "", "class": "empty"}))
         return 0
-    action = argv[1]
+    action = clean_argv[1]
+    if action == "docked-pill":
+        clients = _hypr_json("clients") or []
+        mons = _hypr_json("monitors") or []
+        # Auto-prune stale addresses whose windows were closed or restored elsewhere
+        release_minimized_homes(live_clients=clients)
+        print(json.dumps(build_docked_pill_payload(clients, mons)))
+        return 0
+    if action == "restore-docked":
+        restore_docked_windows(one=("--one" in clean_argv))
+        return 0
+    if action == "minimize-active":
+        minimize_active_window()
+        return 0
+    if action == "record-home" and len(clean_argv) >= 4:
+        try:
+            record_minimized_home(
+                clean_argv[2],
+                int(clean_argv[3]),
+                clean_argv[4] if len(clean_argv) > 4 else "",
+                clean_argv[5] if len(clean_argv) > 5 else "",
+            )
+        except ValueError:
+            pass
+        return 0
+    if action == "release-home" and len(clean_argv) >= 3:
+        release_minimized_homes([clean_argv[2]])
+        return 0
     st = _load_state()
-    wins = _sorted_windows()
-    sliced, off, max_off, cap = _clamped_window_slice(wins, st)
+    aws = _hypr_json("activeworkspace") or {}
+    cur_ws = int(aws.get("id") or 0)
+    wins = _sorted_windows(active_ws=cur_ws, scope_active_ws=unified)
+    max_slots = VISIBLE_SLOTS_UNIFIED if unified else (VISIBLE_SLOTS_COMPACT if st["compact"] else VISIBLE_SLOTS_NORMAL)
+    sliced, off, max_off, _cap = _clamped_window_slice(wins, st, max_slots=max_slots)
 
     if action == "scroll-left":
         st["offset"] = max(0, off - 1)
         _save_state(st)
+        _notify_waybar_strip()
         return 0
     if action == "scroll-right":
         st["offset"] = min(max_off, off + 1)
         _save_state(st)
+        _notify_waybar_strip()
         return 0
     if action == "toggle-compact":
         st["compact"] = not st["compact"]
         st["offset"] = 0
         _save_state(st)
+        _notify_waybar_strip()
         return 0
     if action == "nav-left":
         if off > 0:
@@ -189,11 +769,11 @@ def main(argv: List[str]) -> int:
         print(json.dumps({"text": lbl, "tooltip": tip, "class": cls}))
         return 0
 
-    if len(argv) < 3:
+    if len(clean_argv) < 3:
         print(json.dumps({"text": "", "class": "empty"}))
         return 0
     try:
-        idx = int(argv[2])
+        idx = int(clean_argv[2])
     except ValueError:
         print(json.dumps({"text": "", "class": "empty"}))
         return 0
@@ -208,50 +788,68 @@ def main(argv: List[str]) -> int:
 
     if action == "slot":
         aw = _hypr_json("activewindow") or {}
-        aws = _hypr_json("activeworkspace") or {}
-        active_addr = str(aw.get("address") or "")
-        active_ws = int(aws.get("id") or 0)
-        ws_badge = str(w["ws_id"]) if w["ws_id"] > 0 else ("⬇" if w["ws_name"].startswith("special:") else "✦")
-        ico = _icon_for(w["class"], w["title"])
-        # Dynamic title budget so the bar stays crisp and never overflows
-        n_vis = len(sliced)
-        if st["compact"]:
-            text = f"{ws_badge}·{ico}"
-        else:
-            max_ch = 24 if n_vis <= 4 else (16 if n_vis == 5 else 13)
-            short = _clean_title(w["class"], w["title"], max_ch)
-            text = f"{ws_badge} · {ico} {short}"
-        cls_list = ["win"]
-        if st["compact"]:
-            cls_list.append("compact")
-        if addr and addr == active_addr:
-            cls_list.append("active")
-        elif w["ws_id"] < 0:
-            cls_list.append("shelved")
-        elif w["ws_id"] == active_ws:
-            cls_list.append("same-ws")
-        else:
-            cls_list.append("other-ws")
-        tip_extra = " (shelved — click to restore here)" if w["ws_id"] < 0 else ""
-        print(json.dumps({
-            "text": text,
-            "tooltip": f"[WS {ws_badge}] {w['title']} ({w['class']}) @ ({w['x']},{w['y']}){tip_extra}\nLeft: focus/restore · Scroll: pan bar · Right: minimize · Middle: close",
-            "class": cls_list,
-        }))
+        payload = format_slot_payload(
+            w,
+            n_vis=len(sliced),
+            compact=st["compact"],
+            unified=unified,
+            active_addr=str(aw.get("address") or ""),
+            active_ws=cur_ws,
+        )
+        print(json.dumps(payload))
         return 0
 
     if action == "focus" and addr:
+        stage_on = _stage_mode_active()
+        stage_bin = Path.home() / ".local/bin/awnix-stage"
+        cls_low = str(w.get("class") or "").strip().lower()
+        is_stage_exempt = (
+            cls_low.startswith("xdg-desktop-portal")
+            or cls_low.startswith("org.freedesktop.impl.portal.")
+            or cls_low in ("zenity", "kdialog", "com.moonlight_stream.moonlight", "moonlight", "awbeam")
+        )
+        batch_cmds: List[str] = []
+        if stage_on and not is_stage_exempt and stage_bin.exists():
+            if w["ws_id"] > 0 and w["ws_id"] != cur_ws:
+                subprocess.run(["hyprctl", "dispatch", "workspace", str(w["ws_id"])], check=False)
+            elif w["ws_id"] < 0 and not w["ws_name"].startswith("special:stage-"):
+                target_ws = cur_ws if cur_ws > 0 else 1
+                subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"{target_ws},address:{addr}"], check=False)
+            subprocess.run([str(stage_bin), "promote", addr], check=False)
+            return 0
         if w["ws_id"] < 0:
-            aws = _hypr_json("activeworkspace") or {}
-            cur_ws = int(aws.get("id") or 1)
-            subprocess.run(["hyprctl", "dispatch", "movetoworkspace", f"{cur_ws},address:{addr}"], check=False)
-        elif w["ws_id"] > 0:
+            target_ws = int(w.get("home_ws") or 0) or (cur_ws if cur_ws > 0 else 1)
+            batch_cmds.append(f"dispatch movetoworkspacesilent {target_ws},address:{addr}")
+            if not stage_on and w.get("floating"):
+                batch_cmds.append(f"dispatch settiled address:{addr}")
+            if target_ws != cur_ws:
+                batch_cmds.append(f"dispatch workspace {target_ws}")
+        elif w["ws_id"] > 0 and w["ws_id"] != cur_ws:
             subprocess.run(["hyprctl", "dispatch", "workspace", str(w["ws_id"])], check=False)
-        subprocess.run(["hyprctl", "dispatch", "focuswindow", f"address:{addr}"], check=False)
+        # If focusing a tiled window while Stage Manager is OFF and a stray floating app overlaps it,
+        # retile the covering floating window so it cannot stay plastered over the clicked app.
+        if not stage_on and not w.get("floating"):
+            ax, ay, aw_px, ah_px = w.get("x", 0), w.get("y", 0), w.get("w", 0), w.get("h", 0)
+            target_ws_id = w["ws_id"] if w["ws_id"] > 0 else cur_ws
+            for other in wins:
+                if other["address"] == addr or not other.get("floating") or other["ws_id"] != target_ws_id:
+                    continue
+                bx, by, bw_px, bh_px = other.get("x", 0), other.get("y", 0), other.get("w", 0), other.get("h", 0)
+                if aw_px <= 0 or bw_px <= 0 or not (ax + aw_px <= bx or bx + bw_px <= ax or ay + ah_px <= by or by + bh_px <= ay):
+                    batch_cmds.append(f"dispatch settiled address:{other['address']}")
+        batch_cmds.append(f"dispatch alterzorder top,address:{addr}")
+        batch_cmds.append(f"dispatch focuswindow address:{addr}")
+        subprocess.run(["hyprctl", "--batch", " ; ".join(batch_cmds)], check=False)
+        if w["ws_id"] < 0:
+            release_minimized_homes([addr])
     elif action == "minimize" and addr:
+        if w["ws_id"] > 0:
+            record_minimized_home(addr, w["ws_id"], w.get("class", ""), w.get("title", ""))
         subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"special:minimized,address:{addr}"], check=False)
     elif action == "close" and addr:
         subprocess.run(["hyprctl", "dispatch", "closewindow", f"address:{addr}"], check=False)
+        if w["ws_id"] < 0:
+            release_minimized_homes([addr])
     return 0
 
 

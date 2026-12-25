@@ -1,0 +1,76 @@
+# ==============================================================================
+# Layer 1 Overlay: awnix-layer-desktop -- Wayland + aitherd-user + Shell UI.
+#
+# Composable Layer-1 overlay built FROM localhost/awnix-layer-base:latest (or
+# localhost/awnix-layer-gpu-nvidia:latest via --build-arg BASE_IMAGE=...).
+# Strictly PUBLIC-SAFE: ships zero private tenant binaries or customer configs;
+# every enabled systemd unit's ExecStart binary is installed by Layer 0 or here.
+#
+# Provides:
+#   - Wayland compositors (Hyprland + sway fallback + portals + greetd/tuigreet)
+#   - PipeWire + WirePlumber user audio plane
+#   - Unified GTK4/Layer-Shell/WebKitGTK shell UI (`awnix-shell-ui`, integrating
+#     with optional `aither-desktop.service` overlays via After=/Wants=)
+#   - Hardened `awnix-contextd` (yields to `aitherd-user.service` when
+#     `$XDG_RUNTIME_DIR/aither/user.sock` is active)
+#   - Per-UID `aitherd-user.service` (`$XDG_RUNTIME_DIR/aither/user.sock`)
+#   - Loopback console desktop drop-in + `aither-ai.slice` OOM isolation
+#
+# Build:
+#   podman build -f Containerfile.awnix-layer-desktop \
+#       -t localhost/awnix-layer-desktop:latest .
+# ==============================================================================
+ARG BASE_IMAGE=localhost/awnix-layer-base:latest
+FROM ${BASE_IMAGE}
+
+RUN dnf -y install --setopt=install_weak_deps=False \
+        hyprland sway xdg-desktop-portal-hyprland xdg-desktop-portal-gtk \
+        waybar fuzzel foot mako swaybg swayidle swaylock \
+        greetd tuigreet \
+        grim slurp wl-clipboard libnotify xdg-user-dirs xdg-utils \
+        pipewire pipewire-pulseaudio pipewire-alsa pipewire-utils wireplumber \
+        gtk4 gtk4-layer-shell webkitgtk6.0 python3-gobject python3-cairo \
+        NetworkManager bluez \
+        jetbrains-mono-fonts-all google-noto-sans-fonts \
+    && dnf clean all
+
+# ── Strictly public-safe desktop shell UI + contextd + configs ───────────────
+COPY desktop-hypr/console-desktop.conf /usr/lib/awnix/console.d/desktop.conf
+COPY desktop-open/awnix.conf /etc/sway/config.d/50-awnix.conf
+COPY desktop-hypr/rc1-golden/bin/awnix-shell-ui /usr/bin/awnix-shell-ui
+COPY desktop-hypr/rc1-golden/bin/awnix-contextd /usr/bin/awnix-contextd
+COPY desktop-hypr/rc1-golden/systemd-user/awnix-shell-ui.service /usr/lib/systemd/user/awnix-shell-ui.service
+COPY desktop-hypr/rc1-golden/systemd-user/awnix-contextd.service /usr/lib/systemd/user/awnix-contextd.service
+
+RUN set -eu; \
+    for b in /usr/bin/awnix-shell-ui /usr/bin/awnix-contextd; do \
+        sed -i 's/\r$//' "$b"; \
+        chmod 0755 "$b"; \
+    done; \
+    for u in /usr/lib/awnix/console.d/desktop.conf \
+             /etc/sway/config.d/50-awnix.conf \
+             /usr/lib/systemd/user/awnix-shell-ui.service \
+             /usr/lib/systemd/user/awnix-contextd.service; do \
+        sed -i 's/\r$//' "$u"; \
+        chmod 0644 "$u"; \
+    done; \
+    test -x /usr/bin/awnix-shell-ui && test -x /usr/bin/awnix-contextd; \
+    test -x /usr/bin/aitherd; \
+    /usr/bin/awnix-shell-ui --self-test; \
+    printf '[terminal]\nvt = 1\n\n[default_session]\ncommand = "tuigreet --time --remember --cmd Hyprland"\nuser = "greetd"\n' \
+        > /etc/greetd/config.toml; \
+    systemctl enable greetd.service NetworkManager.service bluetooth.service; \
+    systemctl --global enable pipewire.socket pipewire-pulse.socket wireplumber.service \
+        aitherd-user.service awnix-shell-ui.service awnix-contextd.service; \
+    systemctl --global is-enabled aitherd-user.service awnix-shell-ui.service awnix-contextd.service; \
+    systemctl is-enabled aitherd-broker.socket aitherd-host.service aitherd-agent.service greetd.service; \
+    test -s /usr/lib/systemd/user/aither-ai.slice; \
+    test -s /usr/share/aither/aitherd.lock.json; \
+    systemctl set-default graphical.target; \
+    bootc container lint
+
+LABEL com.aitheros.layer="awnix-layer-desktop" \
+      com.aitheros.matrix-tier="layer-1" \
+      com.aitheros.description="awnix Layer-1 desktop overlay: Wayland Hyprland, aitherd-user, awnix-shell-ui, and hardened awnix-contextd" \
+      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1" \
+      com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, inherited from awnix-layer-base. Licence texts ship in /usr/share/licenses/awnix/."

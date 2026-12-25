@@ -1,0 +1,21 @@
+# The image awnix-boot-proof.sh boots: the layer under test plus ONE probe unit and a
+# serial console. Nothing else changes, so what boots is the product image's own unit
+# set. Never tagged for a registry, never published -- it lives on the proof runner.
+#
+#   podman build -f Containerfile.boot-proof --build-arg BASE=localhost/awnix-hypr:latest \
+#       -t localhost/awnix-boot-proof:latest .
+ARG BASE=localhost/awnix-hypr:latest
+FROM ${BASE}
+
+COPY awnix-boot-probe.sh /usr/libexec/awnix-boot-probe
+COPY awnix-boot-probe.service /usr/lib/systemd/system/awnix-boot-probe.service
+
+# tty0 stays a console so the greeter's VT exists; ttyS0 is listed last, which makes it
+# /dev/console, so systemd's own status lines ("Failed to start ...") reach the log.
+RUN set -eux; \
+    sed -i 's/\r$//' /usr/libexec/awnix-boot-probe; \
+    chmod 0755 /usr/libexec/awnix-boot-probe; \
+    mkdir -p /usr/lib/bootc/kargs.d; \
+    printf 'kargs = ["console=tty0", "console=ttyS0,115200n8"]\n' \
+        > /usr/lib/bootc/kargs.d/90-awnix-boot-proof.toml; \
+    systemctl enable awnix-boot-probe.service

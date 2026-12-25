@@ -28,9 +28,9 @@ Paths starting `awdk/` are from the repo root. Rows that name the deployment tre
 
 | Surface | Path | Notes |
 | --- | --- | --- |
-| Native Android phone app | `awdk/android/aither/` | Full AitherOS shell + `AssistActivity`, `SettingsActivity`, `DeskLink`, `MeshActivity`, `Updater.java` |
-| Native Wear OS watch app | `awdk/android/aither-wear/` | Standalone watch app (`WearActivity`, `WearApi`, `WearVoice`, `WearTile`, `WearUpdater`) |
-| Wear OS watch face | `awdk/android/aither-watchface/` | Watch Face Format v2 (resources only, no dex) |
+| Native Android phone app | `awmobile/aither/` | Full AitherOS shell + `AssistActivity`, `SettingsActivity`, `DeskLink`, `MeshActivity`, `Updater.java` |
+| Native Wear OS watch app | `awmobile/aither-wear/` | Standalone watch app (`WearActivity`, `WearApi`, `WearVoice`, `WearTile`, `WearUpdater`) |
+| Wear OS watch face | `awmobile/aither-watchface/` | Watch Face Format v2 (resources only, no dex) |
 | Web OS / Portal (Veil) | `apps/AitherVeil/` | Living OS desktop/phone web UI, blog, `/app` download manifest (`public/aither-android.json`) |
 | Core Services | `services/` & `apps/` | Genesis, Security Core / Identity, MicroScheduler, Comet, Pulse, Flux |
 | `aw*` Bricks & Packages | `packages/aw*/` & `awdk/` | `awpool`, `awgit`, `awrise`, `awstorage`, `awvoice`, `adk`, etc. |

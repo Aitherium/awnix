@@ -43,6 +43,7 @@ Stdlib only, Python 3.10-compatible (the repo checker imports it on 3.10).
 from __future__ import annotations
 
 import argparse
+import http.client
 import ipaddress
 import json
 import os
@@ -50,6 +51,7 @@ import re
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -71,10 +73,17 @@ DAEMONS: Tuple[Tuple[str, str, str, str, bool], ...] = (
     ("hub", "awnix-hub.service", "AWNIX_HUB_PORT", "MCP hub", False),
 )
 #: The per-uid port block -- the SAME formula as units/60-awnix-ports (a test holds them
-#: together). Below 32768 so no ephemeral client port can be holding it.
-PORT_BASE, PORT_UID_MIN, PORT_UID_MAX, PORT_STRIDE = 10000, 1000, 6000, 4
-PORT_OFFSETS = {"AWNIX_MODEL_PORT": 0, "AWNIX_AGENT_PORT": 1, "AWNIX_HARNESS_PORT": 2,
-                "AWNIX_HUB_PORT": 3}
+#: together). Phase 3 shrinks stride 4 -> 2: base+0 = model, base+1 = aitherd-user single
+#: loopback port (with legacy per-service aliases pointing to base+1). Below 32768 so no
+#: ephemeral client port can hold it, and UID 1001 (10002..10003) never collides with :10004.
+PORT_BASE, PORT_UID_MIN, PORT_UID_MAX, PORT_STRIDE = 10000, 1000, 6000, 2
+PORT_OFFSETS = {
+    "AWNIX_MODEL_PORT": 0,
+    "AWNIX_USER_PORT": 1,
+    "AWNIX_AGENT_PORT": 1,
+    "AWNIX_HARNESS_PORT": 1,
+    "AWNIX_HUB_PORT": 1,
+}
 #: The uid --build-proof starts the daemons' ports for (the build runs as root).
 PROOF_UID = 1000
 
@@ -92,7 +101,14 @@ def current_ports(env: Optional[Dict[str, str]] = None,
     """The ports the session was given (environment), else derived from the uid."""
     env = dict(os.environ) if env is None else env
     try:
-        given = {var: int(env[var]) for var in PORT_OFFSETS}
+        given: Dict[str, int] = {}
+        for var in PORT_OFFSETS:
+            if var in env:
+                given[var] = int(env[var])
+            elif var == "AWNIX_USER_PORT" and "AWNIX_AGENT_PORT" in env:
+                given[var] = int(env["AWNIX_AGENT_PORT"])
+            else:
+                raise KeyError(var)
         return given
     except (KeyError, ValueError):
         pass
@@ -130,6 +146,106 @@ def is_loopback_host(host: str) -> bool:
 
 def health_url(port: int) -> str:
     return "http://127.0.0.1:%d/health" % port
+
+
+def user_sock_path(
+    env: Optional[Dict[str, str]] = None, uid: Optional[int] = None
+) -> Optional[Path]:
+    """Per-UID ``aitherd user`` Unix socket path (``$XDG_RUNTIME_DIR/aither/user.sock``)."""
+    env_map = os.environ if env is None else env
+    explicit = (env_map.get("AITHERD_USER_SOCK") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    rt = (env_map.get("XDG_RUNTIME_DIR") or "").strip()
+    if rt:
+        return Path(rt) / "aither" / "user.sock"
+    if uid is None:
+        getuid = getattr(os, "getuid", None)
+        uid = getuid() if getuid is not None else None
+    if uid is not None:
+        return Path("/run/user/%d/aither/user.sock" % uid)
+    return None
+
+
+def validate_user_sock(
+    sock_path: Path, expected_uid: Optional[int] = None
+) -> Tuple[bool, str]:
+    """Validate ``user.sock`` strictly via ``os.lstat`` (non-symlink, 0600, expected UID)."""
+    try:
+        st = os.lstat(sock_path)
+    except FileNotFoundError:
+        return False, "missing"
+    except OSError as exc:
+        return False, "stat_failed:%s" % exc
+    if stat.S_ISLNK(st.st_mode):
+        return False, "symlink_refused"
+    if not stat.S_ISSOCK(st.st_mode):
+        return False, "not_a_socket"
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o077) != 0:
+        return False, "unsafe_mode:%s" % oct(mode)
+    getuid = getattr(os, "getuid", None)
+    want_uid = (
+        int(expected_uid)
+        if expected_uid is not None
+        else (int(getuid()) if getuid is not None else None)
+    )
+    if want_uid is not None and st.st_uid != want_uid:
+        return False, "wrong_uid:%d!=expected:%d" % (st.st_uid, want_uid)
+    try:
+        pst = os.lstat(sock_path.parent)
+    except OSError as exc:
+        return False, "unsafe_parent:stat_failed:%s" % exc
+    if stat.S_ISLNK(pst.st_mode):
+        return False, "unsafe_parent:symlink_refused"
+    if not stat.S_ISDIR(pst.st_mode):
+        return False, "unsafe_parent:not_a_dir"
+    pmode = stat.S_IMODE(pst.st_mode)
+    if (pmode & 0o022) != 0:
+        return False, "unsafe_parent:mode:%s" % oct(pmode)
+    if want_uid is not None and pst.st_uid != want_uid:
+        return False, "unsafe_parent:wrong_uid:%d!=expected:%d" % (pst.st_uid, want_uid)
+    return True, "ok"
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, sock_path: Path, timeout: float = 1.5) -> None:
+        self._sock_path = str(sock_path)
+        super().__init__("localhost", 80, timeout=timeout)
+
+    def connect(self) -> None:
+        if not hasattr(socket, "AF_UNIX"):
+            raise OSError("AF_UNIX unavailable")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect(self._sock_path)
+        except OSError:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+def answers_uds(
+    sock_path: Path,
+    path: str = "/health",
+    timeout: float = 1.5,
+    expected_uid: Optional[int] = None,
+) -> bool:
+    """True iff validated ``user.sock`` answers HTTP < 500 on ``path``."""
+    valid, _reason = validate_user_sock(sock_path, expected_uid=expected_uid)
+    if not valid:
+        return False
+    conn = _UnixHTTPConnection(sock_path, timeout=timeout)
+    try:
+        conn.request("GET", path, headers={"Host": "localhost"})
+        resp = conn.getresponse()
+        resp.read()
+        return 200 <= resp.status < 500
+    except (OSError, http.client.HTTPException, ValueError):
+        return False
+    finally:
+        conn.close()
 
 
 def answers(url: str, timeout: float = 1.5) -> bool:
@@ -293,20 +409,47 @@ def listener_owner(port: int, proc_net: Optional[Path] = None) -> Optional[int]:
 def report(probe: Callable[[str], bool] = answers, home: Optional[Path] = None,
            hub: Optional[bool] = None, ports: Optional[Dict[str, int]] = None,
            owner: Callable[[int], Optional[int]] = listener_owner,
-           uid: Optional[int] = None) -> Dict[str, Any]:
+           uid: Optional[int] = None,
+           user_sock: Optional[Path] = None,
+           uds_probe: Optional[Callable[[Path], bool]] = None) -> Dict[str, Any]:
     home = Path.home() if home is None else home
     hub = hub_shipped() if hub is None else hub
+    getuid = getattr(os, "getuid", None)
+    my_uid = getuid() if getuid else None
     if uid is None:
-        getuid = getattr(os, "getuid", None)
-        uid = getuid() if getuid else None
-    ports = current_ports(uid=uid) if ports is None else ports
+        uid = my_uid
+    if ports is None:
+        port_env = {} if (uid is not None and my_uid is not None and uid != my_uid) else None
+        ports = current_ports(env=port_env, uid=uid)
     account = signed_in(home)
+
+    # Unix-first user.sock probe for user-session daemons (agent/harness/hub).
+    # Only auto-discover host user.sock when running with the default live probe
+    # so unit tests supplying a mock HTTP probe are not polluted by host state.
+    eff_sock = user_sock
+    if eff_sock is None and uds_probe is None and probe is answers and uid is not None:
+        eff_sock = user_sock_path(uid=uid)
+    uds_state: Tuple[bool, str] = (False, "missing")
+    uds_up = False
+    if eff_sock is not None:
+        uds_state = validate_user_sock(eff_sock, expected_uid=uid)
+        if uds_state[0]:
+            probe_fn = uds_probe or (lambda p: answers_uds(p, expected_uid=uid))
+            uds_up = bool(probe_fn(eff_sock))
+
     rows = []
     up: Dict[str, bool] = {}
     for name, unit, var, label, required in DAEMONS:
         port = (ports or {}).get(var)
         holder = owner(port) if port else None
-        if port is None:
+        is_user_svc = name in ("agent", "harness", "hub")
+        if is_user_svc and eff_sock is not None and not uds_state[0] and uds_state[1] != "missing":
+            up[name] = False
+            note = "refused unsafe user.sock (%s): not trusted" % uds_state[1]
+        elif is_user_svc and uds_up:
+            up[name] = True
+            note = "up via %s" % eff_sock
+        elif port is None:
             up[name] = False
             note = "no per-user port for uid %s: the desktop starts no daemon for it" % uid
         elif holder is not None and uid is not None and holder != uid:
@@ -633,9 +776,10 @@ def self_test() -> int:
                                                       encoding="utf-8")
         chk(signed_in(home), "a saved credential -> signed in")
         mine = ports_for_uid(1000) or {}
+        mine_sep_hub = {**mine, "AWNIX_HUB_PORT": 10099}
         live = (":%d/" % mine["AWNIX_AGENT_PORT"], ":%d/" % mine["AWNIX_HARNESS_PORT"])
         rep = report(lambda url: url.endswith("/health") and any(p in url for p in live),
-                     home, hub=False, ports=mine, owner=lambda p: None, uid=1000)
+                     home, hub=False, ports=mine_sep_hub, owner=lambda p: None, uid=1000)
         bar = waybar(rep)
         chk("needs awnode >= 0.3.1" in bar["tooltip"], "a lock without the hub is said plainly")
         chk(rep["state"] == "up" and bar["class"] == "up", "report + waybar agree on the state")
@@ -651,12 +795,14 @@ def self_test() -> int:
             "a uid with no port block probes nobody else's daemon")
         a, b = ports_for_uid(1000) or {}, ports_for_uid(1001) or {}
         chk(not set(a.values()) & set(b.values()) and max((ports_for_uid(5999) or {}).values())
-            < 32768 and ports_for_uid(999) is None and ports_for_uid(6000) is None,
-            "per-uid port blocks never overlap and stay below the ephemeral range")
+            < 32768 and ports_for_uid(999) is None and ports_for_uid(6000) is None
+            and 10004 not in set(b.values()),
+            "per-uid stride-2 port blocks never overlap, stay < 32768, and avoid :10004")
         chk(current_ports({"AWNIX_MODEL_PORT": "1", "AWNIX_AGENT_PORT": "2",
                            "AWNIX_HARNESS_PORT": "3", "AWNIX_HUB_PORT": "4"}, uid=0)
-            == {"AWNIX_MODEL_PORT": 1, "AWNIX_AGENT_PORT": 2, "AWNIX_HARNESS_PORT": 3,
-                "AWNIX_HUB_PORT": 4}, "the session's own ports win over the derived ones")
+            == {"AWNIX_MODEL_PORT": 1, "AWNIX_USER_PORT": 2, "AWNIX_AGENT_PORT": 2,
+                "AWNIX_HARNESS_PORT": 3, "AWNIX_HUB_PORT": 4},
+            "the session's own ports win over the derived ones")
         unit = home / "u.service"
         unit.write_text("[Unit]\nAfter=a\n[Service]\nEnvironment=A=1 B=2\n"
                         "ExecStartPre=-/bin/pre --q\nExecStart=/bin/x --host 127.0.0.1 %h/y\n",

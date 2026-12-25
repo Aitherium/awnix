@@ -9,10 +9,10 @@ Wants=aither-dns.service
 
 [Container]
 ContainerName=aitheros-mail
-Image=aitheros-communication-core:latest
+Image=ghcr.io/aitherium/aitheros-communication-core:latest
 Environment=AITHER_SERVICE=MailCore
-PublishPort=8206:8206
-Environment=AITHER_PORT=8206
+PublishPort=127.0.0.1:8202:8202
+Environment=AITHER_PORT=8202
 Environment=AITHER_EMBEDDINGS_URL=http://aither-vllm-code-embed:8229
 Environment=AITHER_VLLMEMBEDDINGS_URL=http://aither-vllm-code-embed:8229
 Environment=AITHER_EMBED_SPACE=aither-code-embed
@@ -120,7 +120,7 @@ Environment=AITHER_RUNTIME_ISOLATION_PROBE=0
 Environment=AITHER_KV_AFFINITY_ROUTING=0
 Environment=AITHER_KV_WORKSPACE_SHARING=0
 Environment=AITHER_KV_LOCAL_NODE=
-Environment=AITHERMAILCORE_PORT=8206
+Environment=AITHERMAILCORE_PORT=8202
 Environment=AITHER_MODULE=services.communication.mail_core
 Environment=AITHER_LIBRARY=/app/AitherOS/Library
 Environment=AITHER_SMTP_BACKEND=postgres
@@ -130,6 +130,11 @@ Environment=AITHER_MAIL_IMAP_ENABLED=1
 Environment=AITHER_MAIL_IMAP_PORT=1143
 EnvironmentFile=/etc/aither/aitheros-mail.env
 Volume=/var/lib/aitheros/AitherOS/Library:/app/AitherOS/Library
+HealthCmd=healthcheck.sh 8202 /health
+HealthInterval=30s
+HealthTimeout=10s
+HealthStartPeriod=60s
+HealthRetries=3
 Network=aither-network.network
 NetworkAlias=aitheros-mail
 NetworkAlias=aither-mail

@@ -85,6 +85,8 @@
   },
   "host_dirs": [
     "/var/lib/aitheros/AitherOS/Library",
+    "/var/lib/aitheros/AitherOS/Library/Data/tls",
+    "/var/lib/aitheros/AitherOS/Library/Output/uploads",
     "/var/lib/aitheros/data/persona-characters",
     "/var/lib/aitheros/data/polls",
     "/var/lib/aitheros/data/portal-artifacts",

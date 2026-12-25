@@ -3,6 +3,9 @@
 # /usr/lib/NetworkManager/dispatcher.d/90-awnix-mesh (0755). When any connection comes
 # up and an AitherMesh join is pending, finish it now instead of waiting for the timer.
 # Never blocks NM: the service is started with --no-block.
+# 1-release rollback bridge: defer to aitherd-host's internal scheduler when active.
+[ -e /run/aitherd/scheduler.active ] && exit 0
+[ -n "${AWNIX_SCHEDULER_ACTIVE_FILE:-}" ] && [ -e "$AWNIX_SCHEDULER_ACTIVE_FILE" ] && exit 0
 [ "$2" = "up" ] || [ "$2" = "connectivity-change" ] || exit 0
 [ -e /var/lib/awnix/mesh/pending.json ] || exit 0
 [ "$1" = "aithernet0" ] && exit 0

@@ -1,0 +1,36 @@
+[Unit]
+Description=Generate initial AitherOS agent audit signing key before aitherd-agent starts
+Documentation=man:aitherd(8)
+ConditionPathExists=!/etc/aither/audit-signing.key
+Before=aitherd-agent.service
+DefaultDependencies=no
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+Group=root
+ExecStart=/usr/bin/aitherd agent --init-key --audit-key-file /etc/aither/audit-signing.key
+UMask=0077
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+DevicePolicy=closed
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=none
+SystemCallArchitectures=native
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUSERBASE=/nonexistent
+
+[Install]
+WantedBy=multi-user.target

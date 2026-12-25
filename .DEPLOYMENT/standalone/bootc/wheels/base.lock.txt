@@ -26,7 +26,7 @@ anyio==4.15.1 --hash=sha256:6152fdbbf9a77fdec97731721bebf7c4c44f7c29b424b0065826
 attrs==26.1.0 --hash=sha256:c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309  # file=attrs-26.1.0-py3-none-any.whl
 awbrain==0.1.0 --hash=sha256:16c36e613c9a68aced4bf64d24afbaaf246973910a0711c672e0bdab4a700b81  # file=awbrain-0.1.0-py3-none-any.whl
 awbrowse==0.1.0 --hash=sha256:f64ddd8c4d26f62c63553ebdcda4a828dde2dc77fe58d621d97f4ff4bc44b7f9  # file=awbrowse-0.1.0-py3-none-any.whl
-awdk==3.8.29 --hash=sha256:066a2635c08e176a5cde798f15785c298d7171f81d1dee0072e886e06a0ffef2  # file=awdk-3.8.29-py3-none-any.whl
+awdk==4.2.10 --hash=sha256:b9272f4091ce25283f97844109b9261ebb50b7df3cdbf7881daf34c318071a6a  # file=awdk-4.2.10-py3-none-any.whl
 awgit==1.12.0 --hash=sha256:0356130ee77dfae4663a6c139a7a89bfa72e7b289bfc8503024b5e5f87304320  # file=awgit-1.12.0-py3-none-any.whl
 awgraph==1.4.12 --hash=sha256:09a874d683fda7226a8bc5e5146be56e6cdfb39f2e1436f99ab14031e1d7ce94  # file=awgraph-1.4.12-py3-none-any.whl
 awm==0.3.1 --hash=sha256:c9637e6f12cb67a813003645500a7ca622b5f811d5d15e970000a4fed2fba4bd  # file=awm-0.3.1-py3-none-any.whl

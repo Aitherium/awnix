@@ -41,7 +41,10 @@ REPO="$REGHOST/awnix-drill"
 SERIAL="$WORK/serial.log"
 dead() { echo "DRILL-DEAD: $*"; exit 2; }
 
-rm -rf "$WORK"; mkdir -p "$WORK/n" "$WORK/n1s" "$WORK/n1u" "$WORK/out" "$WORK/reg" || dead "no work dir"
+rm -rf "$WORK"; mkdir -p "$WORK/n" "$WORK/n1s" "$WORK/n1u" "$WORK/out" "$WORK/reg" "$WORK/tmp" "$WORK/xdg" || dead "no work dir"
+chmod 0700 "$WORK/xdg"
+export TMPDIR="$WORK/tmp"
+export XDG_RUNTIME_DIR="$WORK/xdg"
 for t in podman qemu-system-x86_64 openssl curl; do command -v "$t" >/dev/null || dead "$t missing"; done
 [ -e /dev/kvm ] || dead "/dev/kvm missing"
 

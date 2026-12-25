@@ -28,15 +28,18 @@ wheels:
   awdit==0.1.0:
     url: https://files.pythonhosted.org/packages/2d/86/a2fda7a4190764d7583ae23e34067a9cdf6fe1efd666f5fcbc8b6a433604/awdit-0.1.0-py3-none-any.whl
     sha256: 896d23f20592bc7027d2ca2c6bae4e058a7b33e02865d510394fb792f0b7403d
-  awdk==3.8.108:
-    url: https://files.pythonhosted.org/packages/d4/75/f199b3fbc57c6dec75ff0dfee6e98fb06f8040e7d8dc405db6232747f612/awdk-3.8.108-py3-none-any.whl
-    sha256: 8c30823f380dd6da2232a2a5de96c87602b1128dee550944fef15473351fc5e9
+  awdk==4.2.10:
+    url: https://files.pythonhosted.org/packages/9e/5e/f34294ae8a39ee118d0f846e3a16ae79414983f35853706527870d658dc4/awdk-4.2.10-py3-none-any.whl
+    sha256: b9272f4091ce25283f97844109b9261ebb50b7df3cdbf7881daf34c318071a6a
   awgit==1.14.1:
     url: https://files.pythonhosted.org/packages/78/96/5eed127acef444da54ccd8f8bd095655398f2ad07989e385f13caff0ef8b/awgit-1.14.1-py3-none-any.whl
     sha256: e851a8f5c51626cba9154ca0a10b80dcfe3441d1e97cea34130899b1323ec2b3
   awgraph==1.4.19:
     url: https://files.pythonhosted.org/packages/42/65/662130e62786467de6b1ecaa313b1e5b5c6e5ec49c93bd84e7a1e6b0175b/awgraph-1.4.19-py3-none-any.whl
     sha256: bed9b543049ff0d29e8f0d2da5e0045123ee72482271c32532613d59f141ec7f
+  awpredict==0.3.1:
+    url: https://files.pythonhosted.org/packages/38/86/162bbe4f1de3d0835672d211e695ffc2ae9be960059d993b232efe8e8ac4/awpredict-0.3.1-py3-none-any.whl
+    sha256: 88cc3b10219ec9c8230759e24170cefb6213b34162ed3399ed5652ec8607694c
   awrelay==0.5.3:
     url: https://files.pythonhosted.org/packages/78/5f/2cca2c939bf2c5850c22eec8cf991609e3427f47b2d520eda43da453119d/awrelay-0.5.3-py3-none-any.whl
     sha256: 99c5d78fc2e147d08c53d58b519b27ff4dd018e31a652aded4fa832aab398641
@@ -220,6 +223,9 @@ wheels:
   psutil==7.2.2:
     url: https://files.pythonhosted.org/packages/b5/70/5d8df3b09e25bce090399cf48e452d25c935ab72dad19406c77f4e828045/psutil-7.2.2-cp36-abi3-manylinux2010_x86_64.manylinux_2_12_x86_64.manylinux_2_28_x86_64.whl
     sha256: 076a2d2f923fd4821644f5ba89f059523da90dc9014e85f8e45a5774ca5bc6f9
+  ptyprocess==0.7.0:
+    url: https://files.pythonhosted.org/packages/22/a6/858897256d0deac81a172289110f31629fc4cee19b6f01283303e18c8db3/ptyprocess-0.7.0-py2.py3-none-any.whl
+    sha256: 4b41f3967fce3af57cc7e94b888626c18bf37a083e3651ca8feeb66d492fef35
   pycparser==3.12:
     url: https://files.pythonhosted.org/packages/b6/ae/315bbeee126a769cbde43cf4908acb4b40408d8bf8bbf334dd7368d8dadf/pycparser-3.12-py3-none-any.whl
     sha256: a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e
@@ -412,8 +418,8 @@ components:
   requires_license: false
   entitlement: core
   available: false
-  reason: "not a pip-installable brick (see the repo \u2014 one binary per OS from\
-    \ the `aitheros-v*` release)"
+  reason: not a pip-installable brick (see the repo — one binary per OS from the `aitheros-v*`
+    release)
   deps: []
 - id: awask
   name: awask
@@ -564,8 +570,8 @@ components:
   requires_license: false
   entitlement: core
   available: false
-  reason: "not a pip-installable brick (see the repo \u2014 built by awdk/packaging/build_executable.py\
-    \ --narrow)"
+  reason: not a pip-installable brick (see the repo — built by awdk/packaging/build_executable.py
+    --narrow)
   deps: []
 - id: awdata
   name: awdata
@@ -670,9 +676,9 @@ components:
 - id: awdk
   name: awdk
   kind: pypi
-  version: 3.8.108
-  pin: sha256:8c30823f380dd6da2232a2a5de96c87602b1128dee550944fef15473351fc5e9
-  url: https://files.pythonhosted.org/packages/d4/75/f199b3fbc57c6dec75ff0dfee6e98fb06f8040e7d8dc405db6232747f612/awdk-3.8.108-py3-none-any.whl
+  version: 4.2.10
+  pin: sha256:b9272f4091ce25283f97844109b9261ebb50b7df3cdbf7881daf34c318071a6a
+  url: https://files.pythonhosted.org/packages/9e/5e/f34294ae8a39ee118d0f846e3a16ae79414983f35853706527870d658dc4/awdk-4.2.10-py3-none-any.whl
   provides:
   - adk
   - adk-awdelegate
@@ -683,6 +689,7 @@ components:
   - adk-workspace
   - aither-adk
   - aither-hearth
+  - aitherd
   - awdk
   requires_license: false
   entitlement: core
@@ -695,6 +702,7 @@ components:
   - anyio==4.16.0
   - awgit==1.14.1
   - awgraph==1.4.19
+  - awpredict==0.3.1
   - awrelay==0.5.3
   - awreport==0.2.0
   - awsettings==0.3.14
@@ -715,9 +723,10 @@ components:
   - markupsafe==3.0.4
   - opentelemetry-api==1.45.2
   - primp==2.0.1
+  - ptyprocess==0.7.0
   - pycparser==3.12
-  - pydantic==2.14.4
   - pydantic-core==2.50.5
+  - pydantic==2.14.4
   - python-dotenv==1.2.4
   - pyyaml==6.0.4
   - qrcode==8.2
@@ -1054,7 +1063,7 @@ components:
   requires_license: false
   entitlement: core
   available: false
-  reason: "not a pip-installable brick (read it \u2014 https://aitherium.github.io/awknowledge/)"
+  reason: not a pip-installable brick (read it — https://aitherium.github.io/awknowledge/)
   deps: []
 - id: awlab
   name: awlab
@@ -1215,9 +1224,10 @@ components:
   - annotated-types==0.8.0
   - anyio==4.16.0
   - attrs==26.1.0
-  - awdk==3.8.108
+  - awdk==4.2.10
   - awgit==1.14.1
   - awgraph==1.4.19
+  - awpredict==0.3.1
   - awrelay==0.5.3
   - awreport==0.2.0
   - awsettings==0.3.14
@@ -1229,24 +1239,25 @@ components:
   - ddgs==9.16.1
   - fastapi==0.165.0
   - h11==0.16.0
-  - httpcore==1.0.9
   - httpcore2==2.16.2
+  - httpcore==1.0.9
   - httptools==0.9.0
-  - httpx==0.28.1
   - httpx2==2.16.2
+  - httpx==0.28.1
   - idna==3.20
   - jinja2==3.1.6
-  - jsonschema==4.26.0
   - jsonschema-specifications==2025.9.1
+  - jsonschema==4.26.0
   - lxml==6.1.3
   - markupsafe==3.0.4
-  - mcp==2.3.0
   - mcp-types==2.3.0
+  - mcp==2.3.0
   - opentelemetry-api==1.45.2
   - primp==2.0.1
+  - ptyprocess==0.7.0
   - pycparser==3.12
-  - pydantic==2.14.4
   - pydantic-core==2.50.5
+  - pydantic==2.14.4
   - pyjwt==2.15.1
   - python-dotenv==1.2.4
   - python-multipart==0.0.34
@@ -1496,9 +1507,10 @@ components:
   - annotated-doc==0.0.7
   - annotated-types==0.8.0
   - anyio==4.16.0
-  - awdk==3.8.108
+  - awdk==4.2.10
   - awgit==1.14.1
   - awgraph==1.4.19
+  - awpredict==0.3.1
   - awrelay==0.5.3
   - awreport==0.2.0
   - awsettings==0.3.14
@@ -1519,9 +1531,10 @@ components:
   - markupsafe==3.0.4
   - opentelemetry-api==1.45.2
   - primp==2.0.1
+  - ptyprocess==0.7.0
   - pycparser==3.12
-  - pydantic==2.14.4
   - pydantic-core==2.50.5
+  - pydantic==2.14.4
   - python-dotenv==1.2.4
   - pyyaml==6.0.4
   - qrcode==8.2
