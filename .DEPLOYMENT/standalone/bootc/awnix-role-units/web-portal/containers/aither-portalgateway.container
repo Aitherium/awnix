@@ -3,7 +3,7 @@
 Description=AitherOS Role (container): PortalGateway
 After=aither-genesis.service aither-secrets.service
 Wants=aither-genesis.service aither-secrets.service
-After=aither-tier1.target
+After=aither-network.service
 After=aither-dns.service
 Wants=aither-dns.service
 
@@ -143,4 +143,4 @@ TimeoutStartSec=120
 ExecStartPre=/usr/libexec/aither/role-entitlement-check PortalGateway addon:automation
 
 [Install]
-WantedBy=aither-tier2.target
+WantedBy=aither-platform.target

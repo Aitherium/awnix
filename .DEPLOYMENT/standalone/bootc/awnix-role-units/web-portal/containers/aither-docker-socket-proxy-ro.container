@@ -1,0 +1,56 @@
+# Read-only Podman/Docker socket proxy for AitherTunnel telemetry (ps/inspect/events).
+# Strict zero-mutation policy: POST=0, BUILD=0, EXEC=0. All mutating container/workspace
+# actions MUST flow through authenticated AITHER_AWRUN_URL / deploy-executor endpoints.
+[Unit]
+Description=AitherOS Read-Only Container Socket Proxy (for AitherTunnel)
+StartLimitIntervalSec=0
+After=aither-network.service podman.socket
+Requires=podman.socket
+
+[Container]
+ContainerName=aitheros-docker-proxy-ro
+Image=ghcr.io/tecnativa/docker-socket-proxy:latest
+Volume=/run/podman/podman.sock:/var/run/docker.sock:ro
+Environment=POST=0
+Environment=BUILD=0
+Environment=EXEC=0
+Environment=COMMIT=0
+Environment=CONTAINERS=1
+Environment=EVENTS=1
+Environment=INFO=1
+Environment=NETWORKS=1
+Environment=IMAGES=0
+Environment=VOLUMES=0
+Environment=AUTH=0
+Environment=SECRETS=0
+Environment=SWARM=0
+Environment=NODES=0
+Environment=SERVICES=0
+Environment=TASKS=0
+Environment=SYSTEM=0
+Environment=PLUGINS=0
+Environment=DISTRIBUTION=0
+Environment=SESSION=0
+Environment=PING=1
+Environment=VERSION=1
+ReadOnlyRootfs=true
+NoNewPrivileges=true
+Tmpfs=/run:rw,noexec,nosuid,size=16m
+Network=aither-network.network
+NetworkAlias=aitheros-docker-proxy-ro
+NetworkAlias=aither-docker-proxy-ro
+HealthCmd=wget -qO- http://127.0.0.1:2375/_ping
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+PodmanArgs=--memory=128m
+PodmanArgs=--cpus=0.25
+
+[Service]
+Slice=aither-crit.slice
+Restart=always
+RestartSec=5
+TimeoutStartSec=60
+
+[Install]
+WantedBy=aither-platform.target

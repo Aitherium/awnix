@@ -3,7 +3,12 @@
 # pool, embedder or kernel/platform-ring units (RSU001). Do not edit by hand.
 aither-aither-omniparser.service
 aither-assetvision.service
+aither-awzeal-35b.service
+aither-awzeal-loyal6gb.service
+aither-awzeal-plane1.service
 aither-comfyui.service
 aither-llamacpp-bonsai.service
+aither-llamacpp-bonsai4b-tc.service
 aither-sana.service
 aither-vllm-gemma4-12b.service
+aither-voicecloner.service

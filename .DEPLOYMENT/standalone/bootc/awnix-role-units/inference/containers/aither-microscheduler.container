@@ -2,7 +2,7 @@
 [Unit]
 Description=AitherOS Role (container): Inference Routing
 Wants=aither-acta.service aither-compute.service aither-flux.service aither-mesh.service aither-portalgateway.service aither-pulse.service aither-sana.service aither-strata.service aither-watch.service
-After=aither-tier0.target
+After=aither-network.service aither-secrets.service
 After=aither-dns.service
 Wants=aither-dns.service
 
@@ -170,4 +170,4 @@ TimeoutStartSec=120
 ExecStartPre=/usr/libexec/aither/role-entitlement-check MicroScheduler core
 
 [Install]
-WantedBy=aither-tier1.target
+WantedBy=aither-platform.target

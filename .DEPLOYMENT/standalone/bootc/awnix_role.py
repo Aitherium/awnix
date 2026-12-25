@@ -49,6 +49,7 @@ import argparse
 import base64
 import copy
 import datetime as _dt
+import hashlib
 import json
 import os
 import re
@@ -92,7 +93,111 @@ AITHERD_RESOLVED_CONFIG_DEFAULT = "/run/aither/aitherd.resolved.json"
 AITHERD_SECRETS_SOCK_DEFAULT = "/run/aither-secrets/vault.sock"
 AITHERD_STATE_FILE_DEFAULT = "/run/aitherd-core/state.json"
 AITHERD_CORE_IMAGE_DEFAULT = "ghcr.io/aitherium/aitherd-core:latest"
+AITHERD_LOCK_PATH_DEFAULT = "/usr/share/aither/aitherd.lock.json"
+AITHERD_CORE_ENV_FILE_DEFAULT = "/etc/aither/aitheros-secrets.env"
 AITHERD_CORE_UNIT = "aitherd-core.service"
+_LOCK_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_LOCK_REPO_RE = re.compile(r"^ghcr\.io/aitherium/[a-z0-9][a-z0-9._-]*$")
+_VERIFIED_LOCK_STATUSES = frozenset({"verified", "registry-verified"})
+
+
+def _compute_aitherd_lock_sha256(doc: Dict[str, Any]) -> str:
+    payload = {
+        "schema_version": doc.get("schema_version"),
+        "layer": doc.get("layer"),
+        "install_path": doc.get("install_path"),
+        "generator": doc.get("generator"),
+        "verification": doc.get("verification"),
+        "images": doc.get("images"),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def aitherd_lock_path() -> Path:
+    env = os.environ.get("AWNIX_AITHERD_LOCK_PATH", "").strip()
+    if env:
+        return Path(env)
+    installed = Path(AITHERD_LOCK_PATH_DEFAULT)
+    if installed.is_file():
+        return installed
+    return Path(__file__).resolve().with_name("aitherd.lock.json")
+
+
+def resolve_locked_image(
+    image_id: str,
+    fallback: str,
+    *,
+    lock_path: Optional[Path] = None,
+    warn_fn: Any = None,
+) -> Tuple[str, Optional[str]]:
+    """Resolve an OCI image from ``aitherd.lock.json``.
+
+    Prefers the immutable ``<repo>@sha256:<digest>`` pin when ``digest_status``
+    is ``"verified"`` or ``"registry-verified"`` and ``lock_sha256`` validates.
+    Emits an explicit warning and falls back cleanly when ``"bootstrap-pinned"``,
+    absent, or invalid.
+    """
+    path = lock_path or aitherd_lock_path()
+
+    def _warn(msg: str) -> Tuple[str, str]:
+        if warn_fn is not None:
+            warn_fn(msg)
+        else:
+            print(f"WARNING: {msg}", file=sys.stderr)
+        return fallback, msg
+
+    if not path.is_file():
+        return fallback, None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return _warn(
+            f"aitherd.lock.json ({path}) unreadable ({type(exc).__name__}); "
+            f"falling back to {fallback}"
+        )
+    if not isinstance(doc, dict):
+        return _warn(f"aitherd.lock.json ({path}) is not a JSON object; falling back to {fallback}")
+
+    declared_sha = str(doc.get("lock_sha256") or "")
+    expected_sha = _compute_aitherd_lock_sha256(doc)
+    if declared_sha != expected_sha:
+        return _warn(
+            f"aitherd.lock.json ({path}) failed lock_sha256 integrity check; "
+            f"falling back to {fallback}"
+        )
+
+    entry = (doc.get("images") or {}).get(image_id)
+    if not isinstance(entry, dict):
+        return _warn(
+            f"aitherd.lock.json ({path}) missing image {image_id!r}; falling back to {fallback}"
+        )
+
+    status = str(entry.get("digest_status") or "").strip().lower()
+    repo = str(entry.get("repository") or "").strip()
+    digest = str(entry.get("digest") or "").strip()
+    ref = str(entry.get("ref") or "").strip()
+
+    if status == "bootstrap-pinned":
+        return _warn(
+            f"aitherd.lock.json ({path}) image {image_id!r} has digest_status="
+            f"'bootstrap-pinned' (synthetic digest); falling back to {fallback}"
+        )
+    if status not in _VERIFIED_LOCK_STATUSES:
+        return _warn(
+            f"aitherd.lock.json ({path}) image {image_id!r} has unverified "
+            f"digest_status={status!r}; falling back to {fallback}"
+        )
+    if (
+        not _LOCK_REPO_RE.match(repo)
+        or not _LOCK_DIGEST_RE.match(digest)
+        or ref != f"{repo}@{digest}"
+    ):
+        return _warn(
+            f"aitherd.lock.json ({path}) image {image_id!r} has invalid pinned ref "
+            f"{ref!r}; falling back to {fallback}"
+        )
+    return ref, None
 AITHER_PLATFORM_TARGET = "aither-platform.target"
 AITHER_NETWORK_QUADLET = "aither-network.network"
 COMMON_UNITS_SUBDIR = "common"
@@ -537,10 +642,14 @@ class Box:
         self.aitherd_state_file = _env_path(
             "AWNIX_AITHERD_STATE_FILE", AITHERD_STATE_FILE_DEFAULT
         )
-        self.aitherd_core_image = (
-            os.environ.get("AWNIX_AITHERD_CORE_IMAGE", "").strip()
-            or AITHERD_CORE_IMAGE_DEFAULT
-        )
+        explicit_core_img = os.environ.get("AWNIX_AITHERD_CORE_IMAGE", "").strip()
+        if explicit_core_img:
+            self.aitherd_core_image = explicit_core_img
+            self.aitherd_core_image_warning: Optional[str] = None
+        else:
+            img, warn = resolve_locked_image("aitherd-core", AITHERD_CORE_IMAGE_DEFAULT)
+            self.aitherd_core_image = img
+            self.aitherd_core_image_warning = warn
         data, _ = read_json(state_path)
         self.state: Dict[str, Any] = data if data is not None else {"version": 1, "roles": {}}
         self.state.setdefault("roles", {})
@@ -1411,10 +1520,13 @@ def render_aitherd_core_quadlet(
         f"Exec={' '.join(exec_parts)}",
         "Environment=MALLOC_ARENA_MAX=2",
         "Environment=AITHER_MULTI_APP=1",
+        "Environment=AITHER_INTERSERVICE_TLS=true",
+        "Environment=AITHER_CA_BUNDLE=/app/AitherOS/Library/Data/tls/ca-chain.pem",
         f"Environment=AITHER_SECRETS_SOCK={box.aitherd_secrets_sock}",
     ]
     if "mail_core" in ordered:
         lines.append("Environment=AITHER_MAIL_PORT=8202")
+    lines.append(f"EnvironmentFile={box.secret_env_dir / 'aitheros-secrets.env'}")
 
     seen_ports: Set[int] = set()
     for rid in ordered:
@@ -1424,11 +1536,12 @@ def render_aitherd_core_quadlet(
                 seen_ports.add(p)
                 lines.append(f"PublishPort=127.0.0.1:{p}:{p}")
 
-    # Vault socket (ro), resolved config (ro), writable state tmpfs, TLS (ro),
-    # and preserved role data volumes (NEVER /var/lib/aither-secrets or /data/secrets).
+    # Vault socket (ro), resolved config (ro), writable state tmpfs, shared Library
+    # & TLS (ro), and preserved role data volumes (NEVER /var/lib/aither-secrets or /data/secrets).
     volumes: List[str] = [
         "/run/aither-secrets:/run/aither-secrets:ro",
         f"{box.aitherd_resolved_config.parent}:{box.aitherd_resolved_config.parent}:ro",
+        "/var/lib/aitheros/AitherOS/Library:/app/AitherOS/Library:Z",
         "/var/lib/aitheros/AitherOS/Library/Data/tls:/app/AitherOS/Library/Data/tls:ro,Z",
         "/var/lib/aitheros/data:/data:Z",
     ]

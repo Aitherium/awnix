@@ -27,7 +27,7 @@
       ],
       "cosign": {
         "oidc_issuer": "https://token.actions.githubusercontent.com",
-        "certificate_identity_regexp": "^https://github\\.com/Aitherium/(AitherOS|awnix)/\\.github/workflows/(build-awnix-iso|publish-aitheros-appliance|build-and-publish-images)\\.yml@refs/heads/(develop|main)$"
+        "certificate_identity_regexp": "^https://github\\.com/Aitherium/(AitherOS|awnix)/\\.github/workflows/(build-aitherd-core|build-awnix-iso|publish-aitheros-appliance|build-and-publish-images)\\.yml@refs/heads/(develop|main)$"
       }
     },
     "aither-secrets": {
@@ -85,5 +85,5 @@
       }
     }
   },
-  "lock_sha256": "sha256:5effcfe943982a9b291afed83d6de3d6597d4c8e2f77fe8279bc7f3dd5487e50"
+  "lock_sha256": "sha256:73c1abb2817e013f7ca161868f14c94ef4c2096a93193b412bb9bfa10b7d5995"
 }

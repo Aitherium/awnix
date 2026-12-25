@@ -98,6 +98,7 @@
         "storage"
       ],
       "ring": "feature",
+      "runtime": "aitherd",
       "services": [
         "Recover"
       ],
@@ -167,6 +168,7 @@
       "removable": false,
       "requires_roles": [],
       "ring": "platform",
+      "runtime": "aitherd",
       "services": [
         "SecurityCore",
         "Identity",
@@ -206,6 +208,7 @@
       "removable": true,
       "requires_roles": [],
       "ring": "feature",
+      "runtime": "aitherd",
       "services": [
         "MicroScheduler"
       ],
@@ -260,6 +263,7 @@
         "identity"
       ],
       "ring": "feature",
+      "runtime": "aitherd",
       "services": [
         "MailCore",
         "Mail"
@@ -299,6 +303,7 @@
       "removable": false,
       "requires_roles": [],
       "ring": "kernel",
+      "runtime": "aitherd",
       "services": [
         "Genesis"
       ],
@@ -348,6 +353,7 @@
         "storage"
       ],
       "ring": "feature",
+      "runtime": "aitherd",
       "services": [
         "StrataMeshReplicationTrigger"
       ],
@@ -400,6 +406,7 @@
         "identity"
       ],
       "ring": "platform",
+      "runtime": "aitherd",
       "services": [
         "Strata"
       ],
@@ -444,6 +451,7 @@
         "platform"
       ],
       "ring": "feature",
+      "runtime": "aitherd",
       "services": [
         "Veil",
         "PortalGateway",

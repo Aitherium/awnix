@@ -171,13 +171,18 @@ def load_file(path: Path) -> Dict[str, Any]:
             doc = json.loads(text)
         except ValueError as exc:
             raise SpecError(f"{p}: {exc}") from exc
-    else:
-        if yaml is None:
-            raise CannotJudgeError(f"{p} is YAML and PyYAML is not installed")
+    elif yaml is not None:
         try:
             doc = yaml.safe_load(text)
         except yaml.YAMLError as exc:  # type: ignore[union-attr]
             raise SpecError(f"{p}: {exc}") from exc
+    else:
+        # YAML 1.2 is a superset of JSON; support JSON-formatted .yaml files
+        # (e.g. /etc/aither/aitherd-core.yaml) even on minimal images without PyYAML.
+        try:
+            doc = json.loads(text)
+        except ValueError as exc:
+            raise CannotJudgeError(f"{p} is YAML and PyYAML is not installed") from exc
     if not isinstance(doc, dict):
         raise SpecError(f"{p}: a layer must be a mapping")
     return doc
@@ -576,6 +581,114 @@ def apply(r: Resolved, rendered: Dict[str, Dict[str, Any]], out_root: Path,
     return changed
 
 
+# ─── aitherd-core boot config materialization ───────────────────────────────
+
+
+def render_aitherd_core_resolved(
+    config_path: Path,
+    out_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Compile persistent ``/etc/aither/aitherd-core.yaml`` into ``aitherd.resolved.json``.
+
+    Validates roles, integer ports (1..65535), peer URLs, and SPEC004 env
+    guards. When ``out_path`` is provided, writes atomically with mode ``0644``
+    so ``aitherd-core.service`` passes Stage 0 on every reboot after ``/run``
+    tmpfs clears.
+    """
+    src = load_file(config_path)
+
+    raw_peers = src.get("peers") or {}
+    if not isinstance(raw_peers, dict):
+        raise SpecError(f"{config_path}: peers must be a mapping")
+    peers: Dict[str, str] = {}
+    for raw_k, raw_v in sorted(raw_peers.items()):
+        key = str(raw_k).strip()
+        val = str(raw_v).strip()
+        if not key or not (val.startswith("http://") or val.startswith("https://")):
+            raise SpecError(f"{config_path}: peer {key!r} must be an http(s) URL, got {val!r}")
+        _guard_value(f"PEER_{key.upper()}", val, f"{config_path}.peers")
+        peers[key] = val
+
+    raw_roles = src.get("roles") or []
+    if not isinstance(raw_roles, list) or not all(isinstance(r, str) for r in raw_roles):
+        raise SpecError(f"{config_path}: roles must be a list of strings")
+    roles: List[str] = []
+    for r in raw_roles:
+        rs = r.strip()
+        if rs and rs not in peers and rs not in roles:
+            roles.append(rs)
+
+    raw_ports = src.get("ports") or {}
+    if not isinstance(raw_ports, dict):
+        raise SpecError(f"{config_path}: ports must be a mapping")
+    ports: Dict[str, int] = {}
+    for raw_k, raw_v in sorted(raw_ports.items()):
+        key = str(raw_k).strip()
+        if isinstance(raw_v, bool) or not isinstance(raw_v, int) or not (1 <= raw_v <= 65535):
+            raise SpecError(
+                f"{config_path}: ports.{key} must be an integer in 1..65535, got {raw_v!r}"
+            )
+        if key not in peers:
+            ports[key] = raw_v
+
+    raw_env = src.get("env") or {}
+    if not isinstance(raw_env, dict):
+        raise SpecError(f"{config_path}: env must be a mapping")
+    env: Dict[str, str] = {}
+    for raw_k, raw_v in sorted(raw_env.items()):
+        key = str(raw_k).strip()
+        val = str(raw_v)
+        _guard_value(key, val, f"{config_path}.env")
+        env[key] = val
+
+    secrets_sock = str(src.get("secrets_sock") or "/run/aither-secrets/vault.sock").strip()
+    bind_host = str(src.get("bind_host") or "0.0.0.0").strip()
+    if not secrets_sock or not bind_host:
+        raise SpecError(f"{config_path}: bind_host and secrets_sock must be non-empty")
+
+    body: Dict[str, Any] = {
+        "schema": "aitherd-core-resolved/v1",
+        "roles": roles,
+        "bind_host": bind_host,
+        "secrets_sock": secrets_sock,
+        "ports": ports,
+        "peers": peers,
+        "env": env,
+    }
+    raw_tls = src.get("tls")
+    if isinstance(raw_tls, dict):
+        body["tls"] = raw_tls
+    digest = hashlib.sha256(
+        json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+    resolved = dict(body)
+    resolved["hash"] = digest
+
+    if out_path is not None:
+        dest = Path(out_path)
+        if dest.is_symlink():
+            raise SpecError(f"refusing to write resolved config through symlink: {dest}")
+        parent_existed = dest.parent.exists()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if not parent_existed:
+            os.chmod(dest.parent, 0o755)
+        fd, tmp_name = tempfile.mkstemp(prefix=".aitherd-resolved-", dir=str(dest.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(resolved, indent=2, sort_keys=True) + "\n")
+            os.chmod(tmp_name, 0o644)
+            if dest.is_symlink():
+                raise SpecError(f"refusing to replace symlink target: {dest}")
+            os.replace(tmp_name, dest)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError as unlink_err:
+                sys.stderr.write(f"awspec: cleanup failed for {tmp_name}: {unlink_err}\n")
+            raise
+    return resolved
+
+
 # ─── CLI ─────────────────────────────────────────────────────────────────────
 
 
@@ -627,6 +740,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             s.add_argument("--reload", action="store_true")
             s.add_argument("--install-root", default="/",
                            help="prefix for install: paths (default /)")
+    rc_sub = sub.add_parser("render-aitherd-core")
+    rc_sub.add_argument("--config", default="/etc/aither/aitherd-core.yaml",
+                        help="persistent aitherd-core.yaml path")
+    rc_sub.add_argument("--out", default="/run/aither/aitherd.resolved.json",
+                        help="resolved JSON destination (atomic 0644)")
+    rc_sub.add_argument("--dry-run", action="store_true", help="print, write nothing")
     a = ap.parse_args(argv)
     if a.self_test:
         return self_test()
@@ -634,6 +753,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         ap.print_help()
         return 2
     try:
+        if a.cmd == "render-aitherd-core":
+            doc = render_aitherd_core_resolved(
+                Path(a.config),
+                None if a.dry_run else Path(a.out),
+            )
+            if a.dry_run:
+                print(json.dumps(doc, indent=2, sort_keys=True))
+            else:
+                print(f"awspec: rendered {a.out} (hash={doc['hash']}, {len(doc['roles'])} role(s))")
+            return 0
         r = _inputs(a)
         if a.cmd == "resolve":
             print(json.dumps({"hash": r.hash, "spec": r.data}, indent=1, sort_keys=True))
@@ -749,6 +878,26 @@ def self_test() -> int:
     chk('Environment="Q=a b"' in render(resolve([sp, site, prod, base]), ["q"])["q"]["content"],
         "a drop-in value with a space was not quoted")
     chk(_quote("a $(id)`x`") == '"a \\$(id)\\`x\\`"', "env value not shell-escaped")
+    with tempfile.TemporaryDirectory(prefix="awspec-core-test-") as td:
+        cfg = Path(td) / "aitherd-core.yaml"
+        out_f = Path(td) / "run" / "aitherd.resolved.json"
+        cfg.write_text(json.dumps({
+            "version": 1,
+            "roles": ["directory", "security_core"],
+            "ports": {"directory": 9001, "security_core": 9002},
+            "peers": {"mail_core": "https://peer.local:9003"},
+            "secrets_sock": "/run/aither-secrets/vault.sock",
+        }), encoding="utf-8")
+        doc = render_aitherd_core_resolved(cfg, out_f)
+        chk(out_f.is_file() and (out_f.stat().st_mode & 0o777) == 0o644,
+            "render_aitherd_core_resolved did not write 0644")
+        chk(doc["roles"] == ["directory", "security_core"] and bool(doc["hash"]),
+            "render_aitherd_core_resolved lost roles/hash")
+        bad_cfg = Path(td) / "bad.yaml"
+        bad_cfg.write_text(json.dumps({"roles": ["directory"], "env": {"API_KEY": "x"}}),
+                           encoding="utf-8")
+        chk(_refused(lambda: render_aitherd_core_resolved(bad_cfg)),
+            "render_aitherd_core_resolved allowed SPEC004 credential env")
     if bad:
         for b in bad:
             print(f"SELF-TEST FAIL: {b}")

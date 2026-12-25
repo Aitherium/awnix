@@ -4,7 +4,8 @@ Description=AitherOS Role (container): Secure Tunnel
 After=aither-identity.service aither-securitycore.service
 Wants=aither-identity.service aither-securitycore.service
 Wants=aither-pulse.service
-After=aither-tier2.target
+After=aither-network.service aither-docker-socket-proxy-ro.service
+Wants=aither-docker-socket-proxy-ro.service
 After=aither-dns.service
 Wants=aither-dns.service
 
@@ -130,7 +131,8 @@ Environment=AITHER_WG_SUBNET=10.66.0.0/24
 Environment=AITHER_VPN_ROOT=1
 Environment=DEV_WORKSPACE_IMAGE=ghcr.io/aitherium/aitheros-dev-workspace:latest
 Environment=DEV_WORKSPACE_NETWORK=aitheros-fresh_aither-network
-Environment=DOCKER_HOST=tcp://aitheros-docker-proxy:2375
+Environment=DOCKER_HOST=tcp://aitheros-docker-proxy-ro:2375
+Environment=AITHER_AWRUN_URL=http://host.containers.internal:8771
 EnvironmentFile=/etc/aither/aitheros-tunnel-service.env
 Volume=/var/lib/aitheros/AitherOS/Library:/app/AitherOS/Library
 Volume=aither-tunnel-data:/data/tunnel
@@ -158,4 +160,4 @@ TimeoutStartSec=120
 ExecStartPre=/usr/libexec/aither/role-entitlement-check Tunnel addon:mesh
 
 [Install]
-WantedBy=aither-tier3.target
+WantedBy=aither-platform.target

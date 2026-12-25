@@ -3,7 +3,7 @@
 Description=AitherOS Role (container): Mail
 After=aither-secrets.service
 Wants=aither-secrets.service
-After=aither-tier0.target
+After=aither-network.service aither-securitycore.service
 After=aither-dns.service
 Wants=aither-dns.service
 
@@ -150,4 +150,4 @@ TimeoutStartSec=120
 ExecStartPre=/usr/libexec/aither/role-entitlement-check MailCore addon:business
 
 [Install]
-WantedBy=aither-tier1.target
+WantedBy=aither-platform.target
