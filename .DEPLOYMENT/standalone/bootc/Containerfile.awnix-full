@@ -186,12 +186,18 @@ LABEL com.aitheros.layer="awnix-full" \
 #
 # sync-gobbonet-fork.yml keeps that fork current with the vendored tree; without
 # it this clone would pin the image to whatever the fork last happened to hold.
-# Overridable repo URL so builds are not permanently coupled to a personal fork;
-# note Aitherium/gawbbonet is the Python CLI package (no chat.html), so override
-# GOBBONET_REPO to an Aitherium org mirror of the GobboNet web UI once mirrored.
-ARG GOBBONET_REPO=https://github.com/wizzense/GobboNet.git
+# Optional GobboNet web UI bundle. No personal GitHub repository is cloned by
+# default (Aitherium/gawbbonet is the Python CLI package without chat.html).
+# Pass --build-arg GOBBONET_REPO=<git-url> (e.g. an Aitherium org mirror of the
+# GobboNet web UI) to bundle /opt/gobbonet and verify `adk gobbonet` at build time.
+ARG GOBBONET_REPO=
 ARG GOBBONET_REF=main
-RUN git clone --depth 1 --branch "${GOBBONET_REF}" \
+RUN set -eu; \
+    if [ -z "${GOBBONET_REPO:-}" ]; then \
+        echo 'gobbonet: skipped (pass --build-arg GOBBONET_REPO=<git-url> to bundle optional web UI)'; \
+        exit 0; \
+    fi; \
+    git clone --depth 1 --branch "${GOBBONET_REF}" \
         "${GOBBONET_REPO}" /opt/gobbonet \
     && rm -rf /opt/gobbonet/.git \
     && test -f /opt/gobbonet/chat.html \
@@ -229,6 +235,10 @@ RUN git clone --depth 1 --branch "${GOBBONET_REF}" \
 # assertion exists to end. 60 x 3s keeps the failure signal (a server that
 # NEVER starts) while not timing out a server that merely started slowly.
 RUN set -eu; \
+    if [ -z "${GOBBONET_REPO:-}" ]; then \
+        echo 'gobbonet: UI not bundled (GOBBONET_REPO unset); skipping adk gobbonet smoke'; \
+        exit 0; \
+    fi; \
     adk gobbonet --ui /opt/gobbonet --port 8080 --no-open >/tmp/gobbonet.log 2>&1 & \
     ok=0; \
     for i in $(seq 1 60); do \

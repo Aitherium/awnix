@@ -570,6 +570,66 @@ class TestDocsWindowsContainersWorkflows(unittest.TestCase):
         self.assertIn(expected_oci, cf_open)
         self.assertIn("licenses/LICENSE.MITNC-1.0", cf_open)
 
+    def test_all_containerfiles_free_of_personal_github_repos_and_gobbonet_opt_in(self):
+        containerfiles = [REPO_ROOT / "Containerfile", *sorted(BOOTC_DIR.glob("Containerfile*"))]
+        self.assertGreaterEqual(len(containerfiles), 13)
+        personal_repo_rx = re.compile(r"github\.com/wizzense/|\bwizzense\b", re.IGNORECASE)
+        for cf_path in containerfiles:
+            text = cf_path.read_text(encoding="utf-8")
+            self.assertIsNone(
+                personal_repo_rx.search(text),
+                f"{cf_path.relative_to(REPO_ROOT)} references personal GitHub handle/repo",
+            )
+
+        cf_full = (BOOTC_DIR / "Containerfile.awnix-full").read_text(encoding="utf-8")
+        self.assertRegex(cf_full, r"(?m)^ARG GOBBONET_REPO=\s*$")
+
+        run_bodies: list[str] = []
+        lines = cf_full.splitlines()
+        idx = 0
+        while idx < len(lines):
+            raw_line = lines[idx]
+            if raw_line.startswith("RUN "):
+                block = [raw_line[4:]]
+                while lines[idx].rstrip().endswith("\\") and idx + 1 < len(lines):
+                    idx += 1
+                    block.append(lines[idx])
+                body = "\n".join(block)
+                if "GOBBONET_REPO" in body or "/opt/gobbonet" in body:
+                    run_bodies.append(body)
+            idx += 1
+
+        self.assertEqual(
+            len(run_bodies),
+            2,
+            f"Expected 2 GobboNet RUN blocks (clone + smoke), found {len(run_bodies)}",
+        )
+        with tempfile.TemporaryDirectory() as empty_bin:
+            minimal_env = {"PATH": empty_bin, "GOBBONET_REPO": "", "GOBBONET_REF": "main"}
+            for i, body in enumerate(run_bodies, start=1):
+                syntax = subprocess.run(
+                    ["/bin/sh", "-n", "-c", body],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(
+                    syntax.returncode,
+                    0,
+                    f"GobboNet RUN block #{i} failed /bin/sh -n: {syntax.stderr}",
+                )
+                proc = subprocess.run(
+                    ["/bin/sh", "-c", body],
+                    env=minimal_env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"GobboNet RUN block #{i} failed with empty GOBBONET_REPO: stdout={proc.stdout!r} stderr={proc.stderr!r}",
+                )
+                self.assertIn("gobbonet:", proc.stdout)
+
     def test_workflows_contracts(self):
         build_iso = (REPO_ROOT / ".github" / "workflows" / "build-iso.yml").read_text(encoding="utf-8")
         self.assertIn('"$LAYER" = "desktop-open" ] && [ "$TYPE" != "iso"', build_iso)
