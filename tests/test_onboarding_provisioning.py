@@ -401,6 +401,84 @@ class TestAwsAmiScript(unittest.TestCase):
         header = "\n".join((REPO_ROOT / "awnix-aws-ami.sh").read_text(encoding="utf-8").splitlines()[:8])
         self.assertIn("--cidr", header)
 
+    def test_t5_c3_03_aws_ami_mktemp_outdir_and_symlink_guard(self):
+        import os
+        import stat
+
+        script_path = REPO_ROOT / "awnix-aws-ami.sh"
+        script_text = script_path.read_text(encoding="utf-8")
+
+        # Syntax check + bash --self-test
+        syn = subprocess.run(["sh", "-n", str(script_path)], capture_output=True, text=True)
+        self.assertEqual(syn.returncode, 0, syn.stderr)
+        st = subprocess.run(["bash", str(script_path), "--self-test"], capture_output=True, text=True)
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.assertIn("self-test OK", st.stdout)
+
+        self.assertIn('OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/awnix-ami-output.XXXXXX")"', script_text)
+        self.assertIn("refusing to overwrite symlink", script_text)
+
+        # Strip final `main "$@"` invocation in an isolated temp copy so we can empirically
+        # exercise resolve_defaults() + write_user_data() directly against pre-planted symlinks.
+        sourced_body = script_text.rsplit('main "$@"', 1)[0]
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            lib_sh = td_path / "ami_lib.sh"
+            lib_sh.write_text(sourced_body, encoding="utf-8")
+
+            pubkey = td_path / "id_ed25519.pub"
+            pubkey.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey test@example\n", encoding="utf-8")
+
+            victim = td_path / "victim.txt"
+            victim.write_text("ORIGINAL_VICTIM_CONTENT\n", encoding="utf-8")
+
+            # 1. Pre-plant static $TMPDIR/awnix-ami-output/user-data.yaml -> victim; real resolve_defaults + write_user_data
+            # MUST allocate a randomized 0700 mktemp dir instead of touching the static dir or victim.
+            tmp_env_dir = td_path / "tmp_work"
+            static_dir = tmp_env_dir / "awnix-ami-output"
+            static_dir.mkdir(parents=True)
+            (static_dir / "user-data.yaml").symlink_to(victim)
+
+            probe1 = subprocess.run(
+                [
+                    "sh",
+                    "-c",
+                    f'. "{lib_sh}" && SSH_KEY_FILE="{pubkey}" && resolve_defaults && write_user_data && printf "OUT=%s\\n" "$OUT_DIR"',
+                ],
+                env=dict(os.environ, TMPDIR=str(tmp_env_dir)),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(probe1.returncode, 0, f"stderr={probe1.stderr}")
+            out_line = [ln for ln in probe1.stdout.splitlines() if ln.startswith("OUT=")]
+            self.assertEqual(len(out_line), 1, probe1.stdout)
+            alloc_dir = Path(out_line[0].split("=", 1)[1])
+            self.assertNotEqual(alloc_dir.resolve(), static_dir.resolve())
+            self.assertTrue(alloc_dir.name.startswith("awnix-ami-output."))
+            self.assertEqual(stat.S_IMODE(os.lstat(alloc_dir).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(alloc_dir / "user-data.yaml").st_mode), 0o600)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "ORIGINAL_VICTIM_CONTENT\n")
+
+            # 2. Direct symlink at $USERDATA MUST be refused by write_user_data() and leave victim untouched.
+            sym_dir = td_path / "sym_case"
+            sym_dir.mkdir()
+            sym_userdata = sym_dir / "user-data.yaml"
+            sym_userdata.symlink_to(victim)
+
+            probe2 = subprocess.run(
+                [
+                    "sh",
+                    "-c",
+                    f'. "{lib_sh}" && OUT_DIR="{sym_dir}" && USERDATA="{sym_userdata}" && SSH_KEY_FILE="{pubkey}" && write_user_data',
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(probe2.returncode, 0, "write_user_data must refuse symlink target")
+            self.assertIn("refusing to overwrite symlink", probe2.stderr)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "ORIGINAL_VICTIM_CONTENT\n")
+
+
 
 class TestDoctorAndBuildImages(unittest.TestCase):
     """M-05 (awnix-doctor.sh) & H-11 (desktop-open non-ISO guard)."""

@@ -308,7 +308,11 @@ resolve_defaults() {
         esac
     fi
     if [ -z "$OUT_DIR" ]; then
-        OUT_DIR=${TMPDIR:-/tmp}/awnix-ami-output
+        if [ "$DRY" -eq 0 ] && [ "$PLAN" -eq 0 ] && [ "$CLEANUP" -eq 0 ]; then
+            OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/awnix-ami-output.XXXXXX")" || die "failed to create temp output dir"
+        else
+            OUT_DIR=${TMPDIR:-/tmp}/awnix-ami-output
+        fi
     fi
     USERDATA=$OUT_DIR/user-data.yaml
     if [ -z "$BUCKET" ]; then
@@ -416,6 +420,7 @@ preflight() {
     esac
     say "account $ACCOUNT, region $REGION, engine $ENGINE"
 
+    [ ! -L "$OUT_DIR" ] || die "refusing to use symlink output dir: $OUT_DIR"
     mkdir -p "$OUT_DIR"
     FREE_KB=$(df -Pk "$OUT_DIR" | awk 'NR==2 {print $4}')
     NEED_KB=$(( (${AWNIX_AMI_MIN_FREE_GB:-20}) * 1024 * 1024 ))
@@ -478,6 +483,7 @@ ensure_role() {
 }
 
 run_bib() {
+    [ ! -L "$OUT_DIR" ] || die "refusing to use symlink output dir: $OUT_DIR"
     mkdir -p "$OUT_DIR"
     LOG=$OUT_DIR/bootc-image-builder.log
     say "building $IMAGE and uploading to s3://$BUCKET (this is the long step)"
@@ -524,8 +530,12 @@ ensure_sg() {
 
 write_user_data() {
     [ -n "$SSH_KEY_FILE" ] || return 0
+    [ ! -L "$OUT_DIR" ] || die "refusing to use symlink output dir: $OUT_DIR"
+    [ ! -L "$USERDATA" ] || die "refusing to overwrite symlink: $USERDATA"
     KEYLINE=$(sed -n '1p' "$SSH_KEY_FILE")
-    cat > "$USERDATA" <<EOF
+    (
+        umask 077
+        cat > "$USERDATA" <<EOF
 #cloud-config
 users:
   - default
@@ -537,6 +547,7 @@ users:
     ssh_authorized_keys:
       - $KEYLINE
 EOF
+    )
     chmod 600 "$USERDATA"
     say "user-data written for $USER_NAME: $USERDATA"
 }
