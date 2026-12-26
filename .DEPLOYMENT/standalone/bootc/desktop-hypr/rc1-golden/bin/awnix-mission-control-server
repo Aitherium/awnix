@@ -2520,14 +2520,14 @@ document.getElementById("prompt").addEventListener("keydown", e => { if (e.key =
       pid = e.pointerId;
       bar.style.cursor = "grabbing";
       try { bar.setPointerCapture(pid); } catch {}
-      fetch("/api/win/drag_start", {method:"POST", body:"{}"}).catch(() => {});
+      fetch("/api/win/drag_start", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}).catch(() => {});
     });
     bar.addEventListener("pointermove", (e) => {
       if (!dragging) return;
       const now = performance.now();
       if (now - lastSend < 16) return;
       lastSend = now;
-      fetch("/api/win/drag_move", {method:"POST", body:"{}"}).catch(() => {});
+      fetch("/api/win/drag_move", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}).catch(() => {});
     });
     const endDrag = () => {
       if (!dragging) return;
@@ -2539,7 +2539,7 @@ document.getElementById("prompt").addEventListener("keydown", e => { if (e.key =
     bar.addEventListener("pointercancel", endDrag);
     bar.addEventListener("dblclick", (e) => {
       if (e.target.closest("button,input,select,a")) return;
-      fetch("/api/win/fullscreen", {method:"POST", body:"{}"}).catch(() => {});
+      fetch("/api/win/fullscreen", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}).catch(() => {});
     });
   })();
 
@@ -2737,7 +2737,7 @@ async function syncLayoutBtn() {
 async function toggleLayout() {
   toast("Switching desktop layout…");
   try {
-    const d = await fetch("/api/layout/toggle", { method: "POST" }).then(r => r.json());
+    const d = await fetch("/api/layout/toggle", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).then(r => r.json());
     if (d.ok) {
       toast(d.layout === "desktop" ? "Restored Full Desktop" : "Switched to Minimal Mode");
       syncLayoutBtn();

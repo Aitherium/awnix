@@ -33,7 +33,7 @@ import threading
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("AWNIX_STRATA_PORT", "9445"))
@@ -1390,14 +1390,14 @@ document.addEventListener("keydown", (e) => {
     pid = e.pointerId;
     bar.style.cursor = "grabbing";
     try { bar.setPointerCapture(pid); } catch {}
-    fetch("/api/win/drag_start", {method:"POST", body:"{}"}).catch(() => {});
+    fetch("/api/win/drag_start", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}).catch(() => {});
   });
   bar.addEventListener("pointermove", (e) => {
     if (!dragging) return;
     const now = performance.now();
     if (now - lastSend < 16) return;
     lastSend = now;
-    fetch("/api/win/drag_move", {method:"POST", body:"{}"}).catch(() => {});
+    fetch("/api/win/drag_move", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}).catch(() => {});
   });
   const endDrag = () => {
     if (!dragging) return;
@@ -1409,7 +1409,7 @@ document.addEventListener("keydown", (e) => {
   bar.addEventListener("pointercancel", endDrag);
   bar.addEventListener("dblclick", (e) => {
     if (e.target.closest("button,input,select,a,.crumb")) return;
-    fetch("/api/win/fullscreen", {method:"POST", body:"{}"}).catch(() => {});
+    fetch("/api/win/fullscreen", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}).catch(() => {});
   });
 })();
 

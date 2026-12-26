@@ -29,6 +29,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -1289,8 +1290,8 @@ def _run_left_rail() -> int:
         def _sig_pin(_sn, _fr):
             def _dp():
                 st["pinned"] = not st["pinned"]
-                st["visible"] = True
-                _sync_handle()
+                st["expanded"] = True
+                _apply_geometry()
                 return False
             GLib.idle_add(_dp)
 

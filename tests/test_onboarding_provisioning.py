@@ -1415,6 +1415,349 @@ class TestT5C903Rc1GoldenLocalDaemonHardening(unittest.TestCase):
             ctx_srv.shutdown()
             ctx_srv.server_close()
 
+    def test_t5_c9_03_window_bridge_live_loopback_both_shell_mode_scripts(self):
+        import http.server
+        import re as _re
+        import threading
+        from unittest import mock
+
+        scripts = [
+            ("awnix_shell_mode_rc1_t5_r5b", BOOTC_DIR / "desktop-hypr" / "rc1-golden" / "bin" / "awnix-shell-mode"),
+            ("awnix_shell_mode_bin_t5_r5b", BOOTC_DIR / "desktop-hypr" / "bin" / "awnix-shell-mode"),
+        ]
+        for mod_name, script_path in scripts:
+            with self.subTest(script=str(script_path.relative_to(REPO_ROOT))):
+                mod = self._load_script_with_env(mod_name, script_path, {})
+                self.assertIs(mod.re, _re)
+
+                created = {}
+                ready = threading.Event()
+                real_server_cls = http.server.ThreadingHTTPServer
+                real_thread_cls = threading.Thread
+
+                class _CapturingServer(real_server_cls):
+                    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+                        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+                        created["srv"] = self
+                        ready.set()
+
+                def _capturing_thread(*args, **kwargs):
+                    th = real_thread_cls(*args, **kwargs)
+                    created["thread"] = th
+                    return th
+
+                hypr_calls = []
+                launch_calls = []
+                signal_calls = []
+                with (
+                    mock.patch.object(mod, "WIN_BRIDGE_PORT", 0),
+                    mock.patch.object(http.server, "ThreadingHTTPServer", _CapturingServer),
+                    mock.patch.object(mod.threading, "Thread", side_effect=_capturing_thread),
+                    mock.patch.object(mod, "_hyprctl", side_effect=lambda *a, **_kw: hypr_calls.append(a) or ""),
+                    mock.patch.object(mod, "_launch", side_effect=lambda *a, **_kw: launch_calls.append(a)),
+                    mock.patch.object(mod, "_signal_pid", side_effect=lambda *a, **_kw: signal_calls.append(a)),
+                ):
+                    mod._start_window_bridge()
+                    self.assertTrue(ready.wait(timeout=5.0), "window bridge server did not start")
+                    srv = created["srv"]
+                    th = created["thread"]
+                    port = srv.server_address[1]
+                    try:
+                        # 1. Valid POST /focus -> 200, invokes _hyprctl
+                        st, hdrs, raw = self._raw_http(
+                            port, "POST", "/focus",
+                            {
+                                "Host": f"127.0.0.1:{port}",
+                                "Origin": "http://127.0.0.1:3000",
+                                "Content-Type": "application/json",
+                            },
+                            json.dumps({"address": "0x1234abcd"}).encode(),
+                        )
+                        self.assertEqual(st, 200)
+                        self.assertEqual(json.loads(raw.decode()), {"ok": True})
+                        self.assertEqual(hdrs.get("access-control-allow-origin"), "http://127.0.0.1:3000")
+                        self.assertEqual(hypr_calls, [("dispatch", "focuswindow", "address:0x1234abcd")])
+
+                        # 2. Valid POST /close -> 200, invokes _hyprctl
+                        hypr_calls.clear()
+                        st, _, raw = self._raw_http(
+                            port, "POST", "/close",
+                            {
+                                "Host": f"127.0.0.1:{port}",
+                                "Origin": "http://127.0.0.1:3000",
+                                "Content-Type": "application/json",
+                            },
+                            json.dumps({"address": "0x1234abcd"}).encode(),
+                        )
+                        self.assertEqual(st, 200)
+                        self.assertEqual(json.loads(raw.decode()), {"ok": True})
+                        self.assertEqual(hypr_calls, [("dispatch", "closewindow", "address:0x1234abcd")])
+
+                        # 3. Invalid non-hex address -> 200, no NameError, does NOT invoke _hyprctl
+                        hypr_calls.clear()
+                        for bad_addr in ("; id", "0xZZZZ", "0x" + "a" * 17, "not-hex", ""):
+                            st, _, raw = self._raw_http(
+                                port, "POST", "/focus",
+                                {
+                                    "Host": f"127.0.0.1:{port}",
+                                    "Origin": "http://127.0.0.1:3000",
+                                    "Content-Type": "application/json",
+                                },
+                                json.dumps({"address": bad_addr}).encode(),
+                            )
+                            self.assertEqual(st, 200, f"bad_addr={bad_addr!r} crashed or failed")
+                            self.assertEqual(json.loads(raw.decode()), {"ok": True})
+                        self.assertEqual(hypr_calls, [], f"invalid address triggered _hyprctl: {hypr_calls}")
+
+                        # 4. POST /cmd with safe payload -> 200, no NameError
+                        st, _, raw = self._raw_http(
+                            port, "POST", "/cmd",
+                            {
+                                "Host": f"127.0.0.1:{port}",
+                                "Origin": "http://127.0.0.1:3000",
+                                "Content-Type": "application/json",
+                            },
+                            json.dumps({"action": "toggle-left"}).encode(),
+                        )
+                        self.assertEqual(st, 200)
+                        self.assertEqual(json.loads(raw.decode()), {"ok": True})
+                        self.assertEqual(len(signal_calls), 1)
+                        self.assertEqual(launch_calls, [])
+
+                        # 5. Spoofed Host -> 403
+                        hypr_calls.clear()
+                        st, _, _ = self._raw_http(
+                            port, "POST", "/focus",
+                            {
+                                "Host": f"evil.example:{port}",
+                                "Origin": "http://127.0.0.1:3000",
+                                "Content-Type": "application/json",
+                            },
+                            json.dumps({"address": "0x1234abcd"}).encode(),
+                        )
+                        self.assertEqual(st, 403)
+
+                        # 6. Disallowed Origin -> 403
+                        st, _, _ = self._raw_http(
+                            port, "POST", "/focus",
+                            {
+                                "Host": f"127.0.0.1:{port}",
+                                "Origin": "https://evil.example",
+                                "Content-Type": "application/json",
+                            },
+                            json.dumps({"address": "0x1234abcd"}).encode(),
+                        )
+                        self.assertEqual(st, 403)
+
+                        # 7. Content-Type: text/plain -> 415
+                        st, _, _ = self._raw_http(
+                            port, "POST", "/focus",
+                            {
+                                "Host": f"127.0.0.1:{port}",
+                                "Origin": "http://127.0.0.1:3000",
+                                "Content-Type": "text/plain",
+                            },
+                            json.dumps({"address": "0x1234abcd"}).encode(),
+                        )
+                        self.assertEqual(st, 415)
+                        self.assertEqual(hypr_calls, [])
+                    finally:
+                        srv.shutdown()
+                        srv.server_close()
+                        th.join(timeout=5)
+
+    def test_t5_c9_03_embedded_html_post_fetches_include_json_content_type_and_live_ui_routes(self):
+        import http.server
+        import re as _re
+        import threading
+        import types
+        from unittest import mock
+
+        rc1_bin = BOOTC_DIR / "desktop-hypr" / "rc1-golden" / "bin"
+        ui_scripts = [
+            rc1_bin / "awnix-strata-server",
+            rc1_bin / "awnix-mission-control-server",
+            rc1_bin / "awnix-console-ui",
+        ]
+        # Static regression audit: every embedded HTML/JS fetch()/api() POST call targeting a
+        # JSON POST route must explicitly specify Content-Type: application/json (excluding the
+        # intentionally non-JSON binary /api/upload route in awnix-strata-server).
+        call_start_re = _re.compile(r"""\b(?:fetch|api)\s*\(\s*([^,\n]+),\s*\{""")
+        found_post_calls = 0
+        for script_path in ui_scripts:
+            src = script_path.read_text(encoding="utf-8")
+            for m in call_start_re.finditer(src):
+                url_expr = m.group(1).strip()
+                depth = 1
+                idx = m.end()
+                while idx < len(src) and depth > 0:
+                    ch = src[idx]
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                    idx += 1
+                opts_body = src[m.end() : idx - 1]
+                if not _re.search(r"""method\s*:\s*['"]POST['"]""", opts_body, _re.IGNORECASE):
+                    continue
+                if "/api/upload" in url_expr:
+                    continue
+                found_post_calls += 1
+                self.assertRegex(
+                    opts_body,
+                    r"""['"]Content-Type['"]\s*:\s*['"]application/json['"]""",
+                    msg=f"{script_path.name} POST call to {url_expr} missing Content-Type: application/json: {opts_body!r}",
+                )
+        # Ensure we audited all embedded JSON POST calls across all 3 UI daemons (36 total)
+        self.assertGreaterEqual(found_post_calls, 35)
+
+        # Explicitly verify the 7 previously-regressed HTML POST lines include application/json
+        strata_src = (rc1_bin / "awnix-strata-server").read_text(encoding="utf-8")
+        for ep in ("/api/win/drag_start", "/api/win/drag_move", "/api/win/fullscreen"):
+            self.assertIn(
+                f'fetch("{ep}", {{method:"POST", headers:{{"Content-Type":"application/json"}}, body:"{{}}"}})',
+                strata_src,
+            )
+        mc_src = (rc1_bin / "awnix-mission-control-server").read_text(encoding="utf-8")
+        for ep in ("/api/win/drag_start", "/api/win/drag_move", "/api/win/fullscreen"):
+            self.assertIn(
+                f'fetch("{ep}", {{method:"POST", headers:{{"Content-Type":"application/json"}}, body:"{{}}"}})',
+                mc_src,
+            )
+        self.assertIn(
+            'fetch("/api/layout/toggle", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })',
+            mc_src,
+        )
+        # Verify apiJson helper in mission-control-server also sets Content-Type: application/json
+        self.assertIn(
+            'Object.assign({ headers: { "Content-Type": "application/json", "Accept": "application/json" } }, opts || {})',
+            mc_src,
+        )
+
+        # Live loopback check 1: awnix-strata-server POST /api/win/drag_start
+        with tempfile.TemporaryDirectory() as td:
+            tok_file = Path(td) / "strata_ui.token"
+            strata_mod = self._load_script_with_env(
+                "awnix_strata_ui_post_t5_r5b",
+                rc1_bin / "awnix-strata-server",
+                {"AWNIX_STRATA_TOKEN_FILE": str(tok_file), "AWNIX_STRATA_TOKEN": ""},
+            )
+            tok = strata_mod.SESSION_TOKEN
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), strata_mod.StrataHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                def _fake_strata_check_output(cmd, **_kw):
+                    if "activewindow" in cmd:
+                        return json.dumps({"address": "0x1234", "at": [10, 20], "floating": True})
+                    return "100, 200"
+
+                with (
+                    mock.patch.object(strata_mod.subprocess, "check_output", side_effect=_fake_strata_check_output),
+                    mock.patch.object(strata_mod.subprocess, "run"),
+                ):
+                    # Missing / text/plain Content-Type -> 415
+                    st, _, _ = self._raw_http(
+                        port, "POST", "/api/win/drag_start",
+                        {"Host": f"127.0.0.1:{port}", "Authorization": f"Bearer {tok}", "Content-Type": "text/plain"},
+                        b"{}",
+                    )
+                    self.assertEqual(st, 415)
+                    st, _, _ = self._raw_http(
+                        port, "POST", "/api/win/drag_start",
+                        {"Host": f"127.0.0.1:{port}", "Authorization": f"Bearer {tok}"},
+                        b"{}",
+                    )
+                    self.assertEqual(st, 415)
+                    # With Content-Type: application/json + Bearer token -> 200
+                    st, _, raw = self._raw_http(
+                        port, "POST", "/api/win/drag_start",
+                        {"Host": f"127.0.0.1:{port}", "Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                        b"{}",
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertEqual(json.loads(raw.decode()), {"ok": True})
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=5)
+
+        # Live loopback check 2: awnix-mission-control-server POST /api/win/drag_start & POST /api/layout/toggle
+        with tempfile.TemporaryDirectory() as td:
+            tok_file = Path(td) / "mc_ui.token"
+            fake_a2a = types.SimpleNamespace(
+                DEFAULT_MODE="local_5070",
+                VALID_MODES=("local_5070", "a2a_mesh"),
+                MeshChatResult=dict,
+                _load_mesh_env=lambda: None,
+                normalize_mode=lambda m: m or "local_5070",
+            )
+            fake_cog = types.SimpleNamespace(
+                BRAIN_HTML="<html><body>brain</body></html>",
+                SPINE=types.SimpleNamespace(lock=threading.Lock(), disabled_layers=set()),
+            )
+            fake_vr = types.SimpleNamespace(a2a_mesh=fake_a2a, cognitive_console=fake_cog)
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "voice_room": fake_vr,
+                    "voice_room.a2a_mesh": fake_a2a,
+                    "voice_room.cognitive_console": fake_cog,
+                },
+            ):
+                mc_mod = self._load_script_with_env(
+                    "awnix_mc_ui_post_t5_r5b",
+                    rc1_bin / "awnix-mission-control-server",
+                    {"AWNIX_MC_TOKEN_FILE": str(tok_file), "AWNIX_MC_TOKEN": ""},
+                )
+            tok = mc_mod.SESSION_TOKEN
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), mc_mod.MCHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                def _fake_mc_check_output(cmd, **_kw):
+                    if "toggle-layout" in cmd:
+                        return json.dumps({"layout": "minimal"})
+                    return "100, 200"
+
+                with (
+                    mock.patch.object(mc_mod, "hypr_json", return_value={"address": "0x5678", "at": [15, 25], "floating": True}),
+                    mock.patch.object(mc_mod.subprocess, "check_output", side_effect=_fake_mc_check_output),
+                    mock.patch.object(mc_mod.subprocess, "run"),
+                ):
+                    for route, expected_keys in (
+                        ("/api/win/drag_start", {"ok": True}),
+                        ("/api/layout/toggle", {"ok": True, "layout": "minimal"}),
+                    ):
+                        # Without Content-Type -> 415
+                        st, _, _ = self._raw_http(
+                            port, "POST", route,
+                            {"Host": f"127.0.0.1:{port}", "Authorization": f"Bearer {tok}"},
+                            b"{}",
+                        )
+                        self.assertEqual(st, 415, f"expected 415 without Content-Type on {route}")
+                        # With text/plain -> 415
+                        st, _, _ = self._raw_http(
+                            port, "POST", route,
+                            {"Host": f"127.0.0.1:{port}", "Authorization": f"Bearer {tok}", "Content-Type": "text/plain"},
+                            b"{}",
+                        )
+                        self.assertEqual(st, 415, f"expected 415 with text/plain on {route}")
+                        # With Content-Type: application/json + Bearer token -> 200
+                        st, _, raw = self._raw_http(
+                            port, "POST", route,
+                            {"Host": f"127.0.0.1:{port}", "Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                            b"{}",
+                        )
+                        self.assertEqual(st, 200, f"expected 200 with application/json on {route}: {raw!r}")
+                        self.assertEqual(json.loads(raw.decode()), expected_keys)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()
