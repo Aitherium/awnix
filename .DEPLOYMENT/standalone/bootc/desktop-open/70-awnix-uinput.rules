@@ -1,0 +1,4 @@
+# Grant active local graphical seat user (uaccess, ordered < 73-seat-late.rules)
+# and input group read/write access to /dev/uinput so per-user ydotoold works
+# cleanly for awnix-remote (:9449) without a root-only or world-writable socket.
+KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", GROUP="input", MODE="0660", TAG+="uaccess"

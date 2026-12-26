@@ -29,7 +29,7 @@ FROM quay.io/fedora/fedora-bootc:42@sha256:077182b6ba853b3348d0bede602ac30b9e656
 
 RUN dnf -y install --setopt=install_weak_deps=False \
         sway swaybg swayidle swaylock waybar foot wofi mako \
-        grim slurp wl-clipboard tesseract \
+        grim slurp wl-clipboard tesseract ydotool wtype \
         greetd tuigreet \
         greenboot \
         python3-pip git curl jq tar xz \
@@ -108,6 +108,9 @@ COPY awnix-components.lock.yaml awnix-components.lock.json /usr/share/awnix/
 COPY awnix-update.conf /etc/awnix/update.conf
 COPY sysusers.d/aitherd.conf /usr/lib/sysusers.d/aitherd.conf
 COPY modules-load.d/wireguard.conf /usr/lib/modules-load.d/wireguard.conf
+COPY modules-load.d/uinput.conf /usr/lib/modules-load.d/uinput.conf
+COPY desktop-open/70-awnix-uinput.rules /usr/lib/udev/rules.d/70-awnix-uinput.rules
+COPY desktop-open/ydotoold.service /usr/lib/systemd/user/ydotoold.service
 COPY aitherd-broker.socket aitherd-broker.service aitherd-console-tls-init.service aitherd-host.service /usr/lib/systemd/system/
 COPY awdk/aitherd-agent-key-init.service awdk/aitherd-agent.service /usr/lib/systemd/system/
 COPY awdk/air_gap.yaml awdk/awdk.env /usr/lib/awdk/
@@ -120,6 +123,9 @@ COPY registries.d-aitherium.yaml /etc/containers/registries.d/aitherium.yaml
 RUN set -eu; \
     sed -i 's/\r$//' /usr/bin/awnix /usr/libexec/awnix/* \
         /usr/lib/sysusers.d/aitherd.conf /usr/lib/modules-load.d/wireguard.conf \
+        /usr/lib/modules-load.d/uinput.conf \
+        /usr/lib/udev/rules.d/70-awnix-uinput.rules \
+        /usr/lib/systemd/user/ydotoold.service \
         /usr/share/aither/aitherd.lock.json \
         /usr/lib/systemd/system/aitherd-broker.socket /usr/lib/systemd/system/aitherd-broker.service \
         /usr/lib/systemd/system/aitherd-console-tls-init.service /usr/lib/systemd/system/aitherd-host.service \
@@ -128,6 +134,9 @@ RUN set -eu; \
         /usr/lib/awdk/air_gap.yaml /usr/lib/awdk/awdk.env; \
     sed -i 's|^ExecStart=/usr/bin/python3\.11 |ExecStart=/usr/bin/python3 |' /usr/lib/systemd/user/aitherd-user.service; \
     chmod 0644 /usr/lib/sysusers.d/aitherd.conf /usr/lib/modules-load.d/wireguard.conf \
+        /usr/lib/modules-load.d/uinput.conf \
+        /usr/lib/udev/rules.d/70-awnix-uinput.rules \
+        /usr/lib/systemd/user/ydotoold.service \
         /usr/share/aither/aitherd.lock.json \
         /usr/lib/systemd/system/aitherd-broker.socket /usr/lib/systemd/system/aitherd-broker.service \
         /usr/lib/systemd/system/aitherd-console-tls-init.service /usr/lib/systemd/system/aitherd-host.service \
@@ -147,6 +156,10 @@ RUN set -eu; \
     /usr/bin/aitherd --help >/dev/null; \
     python3 -c "import adk.aitherd, jeepney"; \
     test -s /usr/lib/modules-load.d/wireguard.conf; \
+    test -s /usr/lib/modules-load.d/uinput.conf; \
+    test -s /usr/lib/udev/rules.d/70-awnix-uinput.rules; \
+    test -s /usr/lib/systemd/user/ydotoold.service; \
+    command -v ydotool >/dev/null && command -v ydotoold >/dev/null && command -v wtype >/dev/null; \
     test "$(readlink -f /usr/bin/aitherd)" != "$(readlink -f "$(command -v adk 2>/dev/null || true)" 2>/dev/null || true)"; \
     test -s /usr/lib/awdk/awdk.env && test -s /usr/lib/awdk/air_gap.yaml; \
     for f in awnix-component awnix-baked-inventory; do \
@@ -160,9 +173,12 @@ RUN set -eu; \
     /usr/libexec/awnix/awnix-update --self-test >/dev/null; \
     /usr/libexec/awnix/awnix-baked-inventory --variant awnix-desktop-open \
         --out /usr/share/awnix/components.d/baked.yaml; \
+    systemctl disable ydotool.service >/dev/null 2>&1 || true; \
+    ! systemctl is-enabled ydotool.service >/dev/null 2>&1; \
     systemctl enable aitherd-broker.socket aitherd-console-tls-init.service \
         aitherd-host.service aitherd-agent-key-init.service aitherd-agent.service awnix-update.timer; \
-    systemctl --global enable aitherd-user.service; \
+    systemctl --global enable aitherd-user.service ydotoold.service; \
+    systemctl --global is-enabled ydotoold.service; \
     systemctl mask bootc-fetch-apply-updates.timer
 
 # The licence texts the label names, each a byte copy of its repo source (AWV013):

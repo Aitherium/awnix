@@ -27,7 +27,7 @@ RUN dnf -y install --setopt=install_weak_deps=False \
         hyprland sway xdg-desktop-portal-hyprland xdg-desktop-portal-gtk \
         waybar fuzzel foot mako swaybg swayidle swaylock \
         greetd tuigreet \
-        grim slurp wl-clipboard libnotify xdg-user-dirs xdg-utils \
+        grim slurp wl-clipboard ydotool wtype libnotify xdg-user-dirs xdg-utils \
         pipewire pipewire-pulseaudio pipewire-alsa pipewire-utils wireplumber \
         gtk4 gtk4-layer-shell webkitgtk6.0 python3-gobject python3-cairo \
         NetworkManager bluez \
@@ -37,6 +37,9 @@ RUN dnf -y install --setopt=install_weak_deps=False \
 # ── Strictly public-safe desktop shell UI + contextd + configs ───────────────
 COPY desktop-hypr/console-desktop.conf /usr/lib/awnix/console.d/desktop.conf
 COPY desktop-open/awnix.conf /etc/sway/config.d/50-awnix.conf
+COPY modules-load.d/uinput.conf /usr/lib/modules-load.d/uinput.conf
+COPY desktop-open/70-awnix-uinput.rules /usr/lib/udev/rules.d/70-awnix-uinput.rules
+COPY desktop-open/ydotoold.service /usr/lib/systemd/user/ydotoold.service
 COPY desktop-hypr/rc1-golden/bin/awnix-shell-ui /usr/bin/awnix-shell-ui
 COPY desktop-hypr/rc1-golden/bin/awnix-contextd /usr/bin/awnix-contextd
 COPY desktop-hypr/rc1-golden/systemd-user/awnix-shell-ui.service /usr/lib/systemd/user/awnix-shell-ui.service
@@ -49,6 +52,9 @@ RUN set -eu; \
     done; \
     for u in /usr/lib/awnix/console.d/desktop.conf \
              /etc/sway/config.d/50-awnix.conf \
+             /usr/lib/modules-load.d/uinput.conf \
+             /usr/lib/udev/rules.d/70-awnix-uinput.rules \
+             /usr/lib/systemd/user/ydotoold.service \
              /usr/lib/systemd/user/awnix-shell-ui.service \
              /usr/lib/systemd/user/awnix-contextd.service; do \
         sed -i 's/\r$//' "$u"; \
@@ -56,13 +62,19 @@ RUN set -eu; \
     done; \
     test -x /usr/bin/awnix-shell-ui && test -x /usr/bin/awnix-contextd; \
     test -x /usr/bin/aitherd; \
+    command -v ydotool >/dev/null && command -v ydotoold >/dev/null && command -v wtype >/dev/null; \
+    test -s /usr/lib/modules-load.d/uinput.conf; \
+    test -s /usr/lib/udev/rules.d/70-awnix-uinput.rules; \
+    test -s /usr/lib/systemd/user/ydotoold.service; \
     /usr/bin/awnix-shell-ui --self-test; \
     printf '[terminal]\nvt = 1\n\n[default_session]\ncommand = "tuigreet --time --remember --cmd Hyprland"\nuser = "greetd"\n' \
         > /etc/greetd/config.toml; \
+    systemctl disable ydotool.service >/dev/null 2>&1 || true; \
+    ! systemctl is-enabled ydotool.service >/dev/null 2>&1; \
     systemctl enable greetd.service NetworkManager.service bluetooth.service; \
     systemctl --global enable pipewire.socket pipewire-pulse.socket wireplumber.service \
-        aitherd-user.service awnix-shell-ui.service awnix-contextd.service; \
-    systemctl --global is-enabled aitherd-user.service awnix-shell-ui.service awnix-contextd.service; \
+        aitherd-user.service awnix-shell-ui.service awnix-contextd.service ydotoold.service; \
+    systemctl --global is-enabled aitherd-user.service awnix-shell-ui.service awnix-contextd.service ydotoold.service; \
     systemctl is-enabled aitherd-broker.socket aitherd-host.service aitherd-agent.service greetd.service; \
     test -s /usr/lib/systemd/user/aither-ai.slice; \
     test -s /usr/share/aither/aitherd.lock.json; \

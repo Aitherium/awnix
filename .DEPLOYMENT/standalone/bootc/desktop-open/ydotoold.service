@@ -1,0 +1,13 @@
+[Unit]
+Description=ydotool daemon (per-user Wayland remote input)
+ConditionUser=!root
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ydotoold --socket-path=%t/.ydotool_socket --socket-perm=0600
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
