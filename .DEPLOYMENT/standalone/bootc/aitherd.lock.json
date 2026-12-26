@@ -16,9 +16,9 @@
       "id": "aitherd-core",
       "role": "control-plane-core",
       "repository": "ghcr.io/aitherium/aitherd-core",
-      "digest": "sha256:d9294d61bf2ea016236e7dad8524edab54f7abe67563791c876f7c22aefdf13d",
-      "ref": "ghcr.io/aitherium/aitherd-core@sha256:d9294d61bf2ea016236e7dad8524edab54f7abe67563791c876f7c22aefdf13d",
-      "digest_status": "registry-verified",
+      "digest": "sha256:076c66210a6f055de208897f09fbcf0b9781963c8aa1425b6c9ca3200e52ec88",
+      "ref": "ghcr.io/aitherium/aitherd-core@sha256:076c66210a6f055de208897f09fbcf0b9781963c8aa1425b6c9ca3200e52ec88",
+      "digest_status": "cosign-verified",
       "boundary_isolated": false,
       "network_boundary": "internal-aither-net",
       "platforms": [
@@ -34,9 +34,9 @@
       "id": "aither-secrets",
       "role": "vault-identity-boundary",
       "repository": "ghcr.io/aitherium/aitheros-secrets",
-      "digest": "sha256:00a7e09e1225f8cf0ee2136477d9af2eb4d8c03bb8f219a72ab3e354c64d21e3",
-      "ref": "ghcr.io/aitherium/aitheros-secrets@sha256:00a7e09e1225f8cf0ee2136477d9af2eb4d8c03bb8f219a72ab3e354c64d21e3",
-      "digest_status": "registry-verified",
+      "digest": "sha256:8b479babbe210badc76bf4604b54a1a7a26f96b12af56155b326390cc55a5b9b",
+      "ref": "ghcr.io/aitherium/aitheros-secrets@sha256:8b479babbe210badc76bf4604b54a1a7a26f96b12af56155b326390cc55a5b9b",
+      "digest_status": "cosign-verified",
       "boundary_isolated": true,
       "network_boundary": "vault-unix-and-internal",
       "platforms": [
@@ -52,9 +52,9 @@
       "id": "aither-tunnel",
       "role": "egress-ingress-tunnel-boundary",
       "repository": "ghcr.io/aitherium/aitheros-tunnel-service",
-      "digest": "sha256:5310b348e826a055129ede8e5a7cf3e9addd574ef52d6fb0fa4a8f58e7751de5",
-      "ref": "ghcr.io/aitherium/aitheros-tunnel-service@sha256:5310b348e826a055129ede8e5a7cf3e9addd574ef52d6fb0fa4a8f58e7751de5",
-      "digest_status": "registry-verified",
+      "digest": "sha256:48d8556f69c80581a58e9e19e93326c59ace0f9ac0a443a098687fdbf9355480",
+      "ref": "ghcr.io/aitherium/aitheros-tunnel-service@sha256:48d8556f69c80581a58e9e19e93326c59ace0f9ac0a443a098687fdbf9355480",
+      "digest_status": "cosign-verified",
       "boundary_isolated": true,
       "network_boundary": "egress-isolated",
       "platforms": [
@@ -70,9 +70,9 @@
       "id": "aither-veil",
       "role": "web-ui-edge-boundary",
       "repository": "ghcr.io/aitherium/aitheros-veil",
-      "digest": "sha256:f281c6cd2691953c3e5fd22115ec1a41e8931bc66974b7efba1573f8447c6108",
-      "ref": "ghcr.io/aitherium/aitheros-veil@sha256:f281c6cd2691953c3e5fd22115ec1a41e8931bc66974b7efba1573f8447c6108",
-      "digest_status": "registry-verified",
+      "digest": "sha256:b1a9123b6b21cac464bbc544a05f269303324602fcc75b9e2c1bacf8fb0a84f6",
+      "ref": "ghcr.io/aitherium/aitheros-veil@sha256:b1a9123b6b21cac464bbc544a05f269303324602fcc75b9e2c1bacf8fb0a84f6",
+      "digest_status": "cosign-verified",
       "boundary_isolated": true,
       "network_boundary": "edge-ui-isolated",
       "platforms": [
@@ -85,5 +85,5 @@
       }
     }
   },
-  "lock_sha256": "sha256:d1a84fdffe5ae6fa80abd1913d969ed9ddb08a0c640f460e7fc94978e40720f2"
+  "lock_sha256": "sha256:ecab24c497b76f2e5af89515639e3839e85e06fcc13ec973a301f3a8680bbb58"
 }

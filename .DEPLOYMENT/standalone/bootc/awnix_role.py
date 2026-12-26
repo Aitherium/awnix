@@ -98,7 +98,7 @@ AITHERD_CORE_ENV_FILE_DEFAULT = "/etc/aither/aitheros-secrets.env"
 AITHERD_CORE_UNIT = "aitherd-core.service"
 _LOCK_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _LOCK_REPO_RE = re.compile(r"^ghcr\.io/aitherium/[a-z0-9][a-z0-9._-]*$")
-_VERIFIED_LOCK_STATUSES = frozenset({"verified", "registry-verified"})
+_VERIFIED_LOCK_STATUSES = frozenset({"verified", "registry-verified", "cosign-verified"})
 
 
 def _compute_aitherd_lock_sha256(doc: Dict[str, Any]) -> str:
