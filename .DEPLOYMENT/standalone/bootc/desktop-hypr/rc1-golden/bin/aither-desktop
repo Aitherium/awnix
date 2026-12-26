@@ -39,6 +39,7 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import os
 import re
@@ -63,6 +64,7 @@ DESK_THEME_JSON = HOME / ".config/Desk/theme.json"
 DARKGLASS_CSS = THEME_DIR / "darkglass-themes.css"
 AWKIT_CSS = THEME_DIR / "awkit.css"
 WAYBAR_CSS = THEME_DIR / "waybar.css"
+IPC_HOST = os.environ.get("AITHER_DESKTOP_HOST", "127.0.0.1")
 IPC_PORT = 47936
 HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -668,7 +670,7 @@ def run_daemon() -> int:
                         for ln in env_p.read_text(encoding="utf-8", errors="ignore").splitlines():
                             if ln.startswith("AITHER_INTERNAL_SECRET="):
                                 want = ln.split("=", 1)[1].strip().strip("'\"")
-                                if want and got == want:
+                                if want and hmac.compare_digest(got, want):
                                     return True
                 except Exception:
                     pass
@@ -841,8 +843,9 @@ def run_daemon() -> int:
             except Exception:
                 pass
 
+    bind_host = os.environ.get("AITHER_DESKTOP_HOST", "127.0.0.1")
     ThreadingHTTPServer.allow_reuse_address = True
-    srv = ThreadingHTTPServer(("0.0.0.0", IPC_PORT), Handler)
+    srv = ThreadingHTTPServer((bind_host, IPC_PORT), Handler)
 
     def _sig(_s: int, _f: Any) -> None:
         stop_evt.set()
@@ -853,7 +856,7 @@ def run_daemon() -> int:
 
     t = threading.Thread(target=_watcher_loop, daemon=True, name="aither-desktop-watch")
     t.start()
-    print(f"aither-desktop supervisor + DarkGlass IPC listening on http://127.0.0.1:{IPC_PORT}", flush=True)
+    print(f"aither-desktop supervisor + DarkGlass IPC listening on http://{bind_host}:{IPC_PORT}", flush=True)
     srv.serve_forever()
     return 0
 

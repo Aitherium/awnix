@@ -1025,7 +1025,396 @@ class TestTier5VoiceRemoteTls(unittest.TestCase):
             compile(script.read_text(encoding="utf-8"), str(script), "exec")
 
 
+class TestT5C903Rc1GoldenLocalDaemonHardening(unittest.TestCase):
+    """T5-C9-03: rc1-golden local daemons enforce AUI-01 Host/Origin/Content-Type/Bearer auth & HOME confinement."""
+
+    @staticmethod
+    def _load_script_with_env(mod_name: str, path: Path, env_overrides: dict):
+        import importlib.machinery
+        import importlib.util
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, env_overrides, clear=False):
+            loader = importlib.machinery.SourceFileLoader(mod_name, str(path))
+            spec = importlib.util.spec_from_loader(mod_name, loader)
+            assert spec is not None
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            return mod
+
+    @staticmethod
+    def _raw_http(port: int, method: str, target: str, headers: dict, body: bytes = b"") -> tuple[int, dict, bytes]:
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.putrequest(method, target, skip_host=True, skip_accept_encoding=True)
+            for k, v in headers.items():
+                conn.putheader(k, v)
+            if body or method in ("POST", "PUT"):
+                if not any(k.lower() == "content-length" for k in headers):
+                    conn.putheader("Content-Length", str(len(body)))
+            conn.endheaders()
+            if body:
+                conn.send(body)
+            resp = conn.getresponse()
+            raw = resp.read()
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, hdrs, raw
+        finally:
+            conn.close()
+
+    def test_t5_c9_03_mission_control_blocks_unauth_csrf_host_spoof_and_raw_cmd(self):
+        import http.server
+        import os
+        import stat
+        import threading
+        import types
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            tok_file = Path(td) / "mc.token"
+            fake_a2a = types.SimpleNamespace(
+                DEFAULT_MODE="local_5070",
+                VALID_MODES=("local_5070", "a2a_mesh"),
+                MeshChatResult=dict,
+                _load_mesh_env=lambda: None,
+                normalize_mode=lambda m: m or "local_5070",
+            )
+            fake_cog = types.SimpleNamespace(
+                BRAIN_HTML="<html><body>brain</body></html>",
+                SPINE=types.SimpleNamespace(lock=threading.Lock(), disabled_layers=set()),
+            )
+            fake_vr = types.SimpleNamespace(a2a_mesh=fake_a2a, cognitive_console=fake_cog)
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "voice_room": fake_vr,
+                    "voice_room.a2a_mesh": fake_a2a,
+                    "voice_room.cognitive_console": fake_cog,
+                },
+            ):
+                mod = self._load_script_with_env(
+                    "awnix_mc_t5_c9_03",
+                    BOOTC_DIR / "desktop-hypr" / "rc1-golden" / "bin" / "awnix-mission-control-server",
+                    {"AWNIX_MC_TOKEN_FILE": str(tok_file), "AWNIX_MC_TOKEN": ""},
+                )
+            self.assertTrue(tok_file.is_file())
+            self.assertEqual(stat.S_IMODE(os.lstat(tok_file).st_mode), 0o600)
+            tok = mod.SESSION_TOKEN
+            self.assertGreaterEqual(len(tok), 16)
+
+            spawned = []
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), mod.MCHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                with mock.patch.object(mod, "_spawn", side_effect=lambda cmd, **_kw: spawned.append(cmd)):
+                    payload = json.dumps({"action": "cmd", "cmd": "id > /tmp/pwned"}).encode()
+
+                    # 1. Spoofed Host -> 403
+                    st, _, _ = self._raw_http(
+                        port, "POST", "/api/action",
+                        {"Host": f"attacker.evil:{port}", "Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+                        payload,
+                    )
+                    self.assertEqual(st, 403)
+
+                    # 2. Cross-site Origin -> 403
+                    st, _, _ = self._raw_http(
+                        port, "POST", "/api/action",
+                        {"Host": f"127.0.0.1:{port}", "Origin": "https://evil.example", "Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+                        payload,
+                    )
+                    self.assertEqual(st, 403)
+
+                    # 3. CORS-simple text/plain -> 415
+                    st, _, _ = self._raw_http(
+                        port, "POST", "/api/action",
+                        {"Host": f"127.0.0.1:{port}", "Content-Type": "text/plain"},
+                        payload,
+                    )
+                    self.assertEqual(st, 415)
+
+                    # 4. Unauthenticated POST /api/action & GET /api/spirits -> 401
+                    st, _, _ = self._raw_http(
+                        port, "POST", "/api/action",
+                        {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
+                        payload,
+                    )
+                    self.assertEqual(st, 401)
+                    st, _, _ = self._raw_http(port, "GET", "/api/spirits", {"Host": f"127.0.0.1:{port}"})
+                    self.assertEqual(st, 401)
+
+                    # 5. Even authenticated action=="cmd" MUST be rejected with 403 (zero subprocesses)
+                    st, _, raw = self._raw_http(
+                        port, "POST", "/api/action",
+                        {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+                        payload,
+                    )
+                    self.assertEqual(st, 403)
+                    self.assertEqual(spawned, [], f"unexpected subprocess spawns: {spawned}")
+
+                    # 6. Authenticated GET /api/spirits works with Bearer and X-Aither-Local-Token
+                    st, _, _ = self._raw_http(
+                        port, "GET", "/api/spirits",
+                        {"Host": f"127.0.0.1:{port}", "Authorization": f"Bearer {tok}"},
+                    )
+                    self.assertEqual(st, 200)
+                    st, _, _ = self._raw_http(
+                        port, "GET", "/api/spirits",
+                        {"Host": f"127.0.0.1:{port}", "X-Aither-Local-Token": tok},
+                    )
+                    self.assertEqual(st, 200)
+
+                    # 7. Root HTML injects token bootstrap and frame-deny headers
+                    st, hdrs, body = self._raw_http(port, "GET", "/", {"Host": f"127.0.0.1:{port}"})
+                    self.assertEqual(st, 200)
+                    self.assertEqual(hdrs.get("x-frame-options"), "DENY")
+                    self.assertIn("__AWNIX_MC_TOKEN_BOOTSTRAPPED__", body.decode("utf-8", errors="ignore"))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_t5_c9_03_strata_server_confines_home_and_enforces_auth_host_origin_ct(self):
+        import http.server
+        import os
+        import stat
+        import threading
+        import urllib.parse
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            inside_file = fake_home / "notes.txt"
+            inside_file.write_text("SAFE-INSIDE-HOME", encoding="utf-8")
+
+            outside_dir = root / "outside"
+            outside_dir.mkdir()
+            outside_secret = outside_dir / "secret.txt"
+            outside_secret.write_text("STRATA-OUTSIDE-HOME-SECRET-12345", encoding="utf-8")
+            os.symlink(str(outside_secret), fake_home / "escape_link.txt")
+
+            tok_file = root / "strata.token"
+            mod = self._load_script_with_env(
+                "awnix_strata_t5_c9_03",
+                BOOTC_DIR / "desktop-hypr" / "rc1-golden" / "bin" / "awnix-strata-server",
+                {"AWNIX_STRATA_TOKEN_FILE": str(tok_file), "AWNIX_STRATA_TOKEN": ""},
+            )
+            self.assertEqual(stat.S_IMODE(os.lstat(tok_file).st_mode), 0o600)
+            mod.HOME = fake_home
+            mod.INBOX_DIR = fake_home / "Downloads" / "StrataInbox"
+            tok = mod.SESSION_TOKEN
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), mod.StrataHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                q_outside = urllib.parse.quote(str(outside_secret), safe="")
+                q_inside = urllib.parse.quote(str(inside_file), safe="")
+                q_home = urllib.parse.quote(str(fake_home), safe="")
+                q_out_dir = urllib.parse.quote(str(outside_dir), safe="")
+
+                # 1. Unauthenticated read & upload -> 401
+                st, _, raw = self._raw_http(port, "GET", f"/api/preview?path={q_inside}", {"Host": f"127.0.0.1:{port}"})
+                self.assertEqual(st, 401)
+                self.assertNotIn(b"SAFE-INSIDE-HOME", raw)
+
+                st, _, _ = self._raw_http(
+                    port, "POST", f"/api/upload?dir={q_home}&name=unauth.txt",
+                    {"Host": f"127.0.0.1:{port}", "Content-Type": "text/plain"},
+                    b"pwned",
+                )
+                self.assertEqual(st, 401)
+                self.assertFalse((fake_home / "unauth.txt").exists())
+
+                # 2. Spoofed Host, cross-site Origin, and text/plain on /api/action -> 403 / 415
+                st, _, _ = self._raw_http(
+                    port, "GET", f"/api/preview?path={q_inside}",
+                    {"Host": f"attacker.evil:{port}", "Authorization": f"Bearer {tok}"},
+                )
+                self.assertEqual(st, 403)
+                st, _, _ = self._raw_http(
+                    port, "GET", f"/api/preview?path={q_inside}",
+                    {"Host": f"127.0.0.1:{port}", "Origin": "https://evil.example", "Authorization": f"Bearer {tok}"},
+                )
+                self.assertEqual(st, 403)
+                st, _, _ = self._raw_http(
+                    port, "POST", "/api/action",
+                    {"Host": f"127.0.0.1:{port}", "Content-Type": "text/plain", "Authorization": f"Bearer {tok}"},
+                    b'{"action":"mkdir","path":"","name":"x"}',
+                )
+                self.assertEqual(st, 415)
+
+                # 3. Authenticated outside-HOME read/raw/symlink/upload/mkdir/rename MUST be rejected
+                for path_q in (
+                    f"/api/preview?path={q_outside}",
+                    "/api/preview?path=../../outside/secret.txt",
+                    f"/api/preview?path={urllib.parse.quote(str(fake_home / 'escape_link.txt'), safe='')}",
+                    f"/api/raw?path={q_outside}",
+                    "/api/raw?path=../../outside/secret.txt",
+                ):
+                    st, _, raw = self._raw_http(
+                        port, "GET", path_q,
+                        {"Host": f"127.0.0.1:{port}", "Authorization": f"Bearer {tok}"},
+                    )
+                    self.assertEqual(st, 403, f"expected 403 for {path_q}, got {st}: {raw!r}")
+                    self.assertNotIn(b"STRATA-OUTSIDE-HOME-SECRET-12345", raw)
+
+                st, _, _ = self._raw_http(
+                    port, "POST", f"/api/upload?dir={q_out_dir}&name=evil.txt",
+                    {"Host": f"127.0.0.1:{port}", "Authorization": f"Bearer {tok}", "Content-Type": "application/octet-stream"},
+                    b"escape",
+                )
+                self.assertEqual(st, 403)
+                self.assertFalse((outside_dir / "evil.txt").exists())
+
+                for bad_name in ("..", ".", "../escape.txt", "a/b"):
+                    st, _, _ = self._raw_http(
+                        port, "POST", f"/api/upload?dir={q_home}&name={urllib.parse.quote(bad_name, safe='')}",
+                        {"Host": f"127.0.0.1:{port}", "Authorization": f"Bearer {tok}", "Content-Type": "application/octet-stream"},
+                        b"escape",
+                    )
+                    self.assertEqual(st, 400, f"upload should reject name={bad_name!r}")
+                    st, _, _ = self._raw_http(
+                        port, "POST", "/api/action",
+                        {"Host": f"127.0.0.1:{port}", "Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                        json.dumps({"action": "mkdir", "path": str(fake_home), "name": bad_name}).encode(),
+                    )
+                    self.assertEqual(st, 400, f"mkdir should reject name={bad_name!r}")
+
+                # 4. Authenticated valid inside-HOME preview succeeds
+                st, _, raw = self._raw_http(
+                    port, "GET", f"/api/preview?path={q_inside}",
+                    {"Host": f"127.0.0.1:{port}", "Authorization": f"Bearer {tok}"},
+                )
+                self.assertEqual(st, 200)
+                self.assertIn(b"SAFE-INSIDE-HOME", raw)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_t5_c9_03_console_ui_aither_desktop_and_contextd_hardening(self):
+        import http.server
+        import os
+        import stat
+        import threading
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            tok_file = Path(td) / "console.token"
+            mod = self._load_script_with_env(
+                "awnix_console_t5_c9_03",
+                BOOTC_DIR / "desktop-hypr" / "rc1-golden" / "bin" / "awnix-console-ui",
+                {"AWNIX_CONSOLE_UI_TOKEN_FILE": str(tok_file), "AWNIX_CONSOLE_UI_TOKEN": ""},
+            )
+            self.assertEqual(stat.S_IMODE(os.lstat(tok_file).st_mode), 0o600)
+            tok = mod.SESSION_TOKEN
+
+            popens = []
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), mod._Handler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                with mock.patch.object(mod.subprocess, "Popen", side_effect=lambda cmd, **_kw: popens.append(cmd)):
+                    restart_body = json.dumps({"unit": "awnix-voice-remote.service"}).encode()
+
+                    # Unauthenticated -> 401
+                    st, _, _ = self._raw_http(
+                        port, "POST", "/api/restart-unit",
+                        {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
+                        restart_body,
+                    )
+                    self.assertEqual(st, 401)
+
+                    # Spoofed Host -> 403
+                    st, _, _ = self._raw_http(
+                        port, "POST", "/api/restart-unit",
+                        {"Host": f"attacker.evil:{port}", "Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+                        restart_body,
+                    )
+                    self.assertEqual(st, 403)
+
+                    # Cross-site Origin -> 403
+                    st, _, _ = self._raw_http(
+                        port, "POST", "/api/restart-unit",
+                        {"Host": f"127.0.0.1:{port}", "Origin": "https://evil.example", "Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+                        restart_body,
+                    )
+                    self.assertEqual(st, 403)
+
+                    # text/plain -> 415
+                    st, _, _ = self._raw_http(
+                        port, "POST", "/api/restart-unit",
+                        {"Host": f"127.0.0.1:{port}", "Content-Type": "text/plain"},
+                        restart_body,
+                    )
+                    self.assertEqual(st, 415)
+
+                    self.assertEqual(popens, [], f"unexpected subprocess spawns: {popens}")
+
+                    # Root HTML injects token bootstrap
+                    st, hdrs, body = self._raw_http(port, "GET", "/", {"Host": f"127.0.0.1:{port}"})
+                    self.assertEqual(st, 200)
+                    self.assertEqual(hdrs.get("x-frame-options"), "DENY")
+                    self.assertIn("__AWNIX_CONSOLE_TOKEN_BOOTSTRAPPED__", body.decode("utf-8", errors="ignore"))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        # Verify aither-desktop defaults bind host to 127.0.0.1 and uses hmac.compare_digest
+        desktop_src = (BOOTC_DIR / "desktop-hypr" / "rc1-golden" / "bin" / "aither-desktop").read_text(encoding="utf-8")
+        self.assertIn('os.environ.get("AITHER_DESKTOP_HOST", "127.0.0.1")', desktop_src)
+        self.assertNotIn('ThreadingHTTPServer(("0.0.0.0"', desktop_src)
+        self.assertIn("hmac.compare_digest(got, want)", desktop_src)
+        self.assertNotIn("if want and got == want:", desktop_src)
+        compile(desktop_src, "aither-desktop", "exec")
+
+        # Verify sibling awnix-contextd blocks spoofed Host, cross-site Origin, and text/plain POST
+        ctx_mod = self._load_script_with_env(
+            "awnix_contextd_t5_c9_03",
+            BOOTC_DIR / "desktop-hypr" / "rc1-golden" / "bin" / "awnix-contextd",
+            {},
+        )
+        bus = ctx_mod.ContextBus()
+        ctx_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ctx_mod._make_handler(bus))
+        ctx_port = ctx_srv.server_address[1]
+        ctx_th = threading.Thread(target=ctx_srv.serve_forever, daemon=True)
+        ctx_th.start()
+        try:
+            st, _, _ = self._raw_http(
+                ctx_port, "POST", "/event",
+                {"Host": f"attacker.evil:{ctx_port}", "Content-Type": "application/json"},
+                b'{"type":"test"}',
+            )
+            self.assertEqual(st, 403)
+            st, _, _ = self._raw_http(
+                ctx_port, "POST", "/event",
+                {"Host": f"127.0.0.1:{ctx_port}", "Origin": "https://evil.example", "Content-Type": "application/json"},
+                b'{"type":"test"}',
+            )
+            self.assertEqual(st, 403)
+            st, _, _ = self._raw_http(
+                ctx_port, "POST", "/event",
+                {"Host": f"127.0.0.1:{ctx_port}", "Content-Type": "text/plain"},
+                b'{"type":"test"}',
+            )
+            self.assertEqual(st, 415)
+            st, _, _ = self._raw_http(
+                ctx_port, "POST", "/event",
+                {"Host": f"127.0.0.1:{ctx_port}", "Content-Type": "application/json"},
+                b'{"type":"test.ok"}',
+            )
+            self.assertEqual(st, 200)
+        finally:
+            ctx_srv.shutdown()
+            ctx_srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
-
-

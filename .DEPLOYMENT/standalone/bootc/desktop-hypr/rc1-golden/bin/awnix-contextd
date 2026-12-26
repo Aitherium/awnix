@@ -397,7 +397,34 @@ def _make_handler(bus: ContextBus):
             self.end_headers()
             self.wfile.write(raw)
 
+        def _check_host_origin(self, *, require_json_ct: bool = False) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            host_only = host.split("]", 1)[0][1:] if host.startswith("[") else host.split(":", 1)[0]
+            if host_only not in ("127.0.0.1", "localhost", "::1"):
+                self._send_json(403, {"ok": False, "error": "forbidden host header"})
+                return False
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                try:
+                    ou = urllib.parse.urlparse(origin)
+                except ValueError:
+                    self._send_json(403, {"ok": False, "error": "cross-origin request blocked"})
+                    return False
+                ohost = (ou.hostname or "").lower()
+                if ou.scheme != "http" or ohost not in ("127.0.0.1", "localhost", "::1"):
+                    self._send_json(403, {"ok": False, "error": "cross-origin request blocked"})
+                    return False
+            if require_json_ct:
+                raw_ct = (self.headers.get("Content-Type") or "").strip()
+                ct = raw_ct.split(";", 1)[0].strip().lower() if raw_ct else ""
+                if ct != "application/json":
+                    self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
+                    return False
+            return True
+
         def do_GET(self) -> None:
+            if not self._check_host_origin(require_json_ct=False):
+                return
             parsed = urllib.parse.urlparse(self.path)
             p = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
@@ -446,12 +473,20 @@ def _make_handler(bus: ContextBus):
             self._send_json(404, {"ok": False, "error": "not found"})
 
         def do_POST(self) -> None:
+            if not self._check_host_origin(require_json_ct=True):
+                return
             p = urllib.parse.urlparse(self.path).path
             n = int(self.headers.get("Content-Length", "0") or 0)
+            if n < 0 or n > 1024 * 1024:
+                self._send_json(413, {"ok": False, "error": "request body too large"})
+                return
             try:
                 body = json.loads(self.rfile.read(n).decode("utf-8", errors="ignore")) if n else {}
             except Exception:
                 body = {}
+            if not isinstance(body, dict):
+                self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
+                return
             if p == "/event":
                 etype = str(body.get("type") or "").strip()
                 if not etype:
