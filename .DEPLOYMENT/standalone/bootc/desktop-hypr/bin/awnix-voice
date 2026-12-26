@@ -1465,14 +1465,14 @@ PY
     stop_tts
     [ ! -f "$TTS_PID_FILE" ] || { echo "FAIL: tts.pid not removed" >&2; return 1; }
     vjson=$(cmd_voices --json) || { echo "FAIL: cmd_voices --json failed" >&2; return 1; }
-    "$py" -B -c 'import json,sys; d=json.loads(sys.argv[1]); ids={v["id"] for v in d["voices"]}; assert "local:aither" in ids and "chatterbox:aither" in ids' "$vjson" \
-        || { echo "FAIL: cmd_voices --json assertion failed" >&2; return 1; }
+    "$py" -B -c 'import json,sys; d=json.loads(sys.argv[1]); ids={v["id"] for v in d["voices"]}; sys.exit(0 if ("local:aither" in ids and "chatterbox:aither" in ids) else 1)' "$vjson" \
+        || { echo "FAIL: cmd_voices --json check failed" >&2; return 1; }
     wb=$(emit_waybar) || { echo "FAIL: emit_waybar failed" >&2; return 1; }
-    "$py" -B -c 'import json,sys; d=json.loads(sys.argv[1]); assert "tooltip" in d and "class" in d' "$wb" \
-        || { echo "FAIL: emit_waybar JSON assertion failed" >&2; return 1; }
+    "$py" -B -c 'import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if (isinstance(d, dict) and "tooltip" in d and "class" in d) else 1)' "$wb" \
+        || { echo "FAIL: emit_waybar JSON check failed" >&2; return 1; }
     js=$(emit_json_status) || { echo "FAIL: emit_json_status failed" >&2; return 1; }
-    "$py" -B -c 'import json,sys; d=json.loads(sys.argv[1]); assert "state" in d and "log_file" in d and "process_lock" in d' "$js" \
-        || { echo "FAIL: emit_json_status JSON assertion failed" >&2; return 1; }
+    "$py" -B -c 'import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if (isinstance(d, dict) and "state" in d and "log_file" in d and "process_lock" in d) else 1)' "$js" \
+        || { echo "FAIL: emit_json_status JSON check failed" >&2; return 1; }
     card_py=$(_write_voice_card_script) || { echo "FAIL: _write_voice_card_script failed" >&2; return 1; }
     [ -n "$card_py" ] && [ -f "$card_py" ] || { echo "FAIL: voice card script missing" >&2; return 1; }
     "$py" -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' "$card_py" "$tmp/voice_card.pyc" \

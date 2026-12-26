@@ -779,6 +779,42 @@ class TestZeroOwnerInfrastructureLeaks(unittest.TestCase):
         self.assertIn('re.fullmatch(r"[A-Za-z0-9._-]+", mesh_peer)', gest)
         self.assertIn("shlex.quote(mesh_peer)", gest)
 
+    def test_t5_c1_07_install_sh_uses_mktemp_and_selftests_resist_pythonoptimize(self):
+        import os
+
+        # 1. install.sh must use atomic mktemp -d (not predictable $$ + mkdir -p)
+        inst_text = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+        self.assertNotIn("awnix-install.$$", inst_text)
+        self.assertIn('WORK="$(mktemp -d "${TMPDIR:-/tmp}/awnix-install.XXXXXX")"', inst_text)
+
+        sh_syn = subprocess.run(["sh", "-n", str(REPO_ROOT / "install.sh")], capture_output=True, text=True)
+        self.assertEqual(sh_syn.returncode, 0, sh_syn.stderr)
+
+        # 2. awnix-vision & awnix-voice self_test must not use Python assert and must fail closed under PYTHONOPTIMIZE=1
+        bin_dir = BOOTC_DIR / "desktop-hypr" / "bin"
+        for name in ("awnix-vision", "awnix-voice"):
+            script_path = bin_dir / name
+            text = script_path.read_text(encoding="utf-8")
+            st_idx = text.index("self_test() {")
+            st_body = text[st_idx:]
+            self.assertNotIn(" assert ", st_body, f"{name} self_test still uses PYTHONOPTIMIZE-strippable assert")
+
+            # Sabotage emit_waybar in an isolated copy and verify PYTHONOPTIMIZE=1 still fails closed!
+            with tempfile.TemporaryDirectory() as td:
+                sabotaged = Path(td) / name
+                patched = text.replace("wb=$(emit_waybar)", 'wb=\'{"class":"BROKEN","broken":true}\'', 1)
+                self.assertNotEqual(patched, text, f"failed to patch emit_waybar in {name}")
+                sabotaged.write_text(patched, encoding="utf-8")
+                sabotaged.chmod(0o755)
+                env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONOPTIMIZE="1")
+                res = subprocess.run(["sh", str(sabotaged), "--self-test"], env=env, capture_output=True, text=True)
+                self.assertNotEqual(
+                    res.returncode,
+                    0,
+                    f"{name} --self-test falsely passed under PYTHONOPTIMIZE=1: stdout={res.stdout!r}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
+

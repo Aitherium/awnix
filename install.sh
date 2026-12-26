@@ -234,8 +234,8 @@ else
 fi
 
 # ── 3. fetch + verify ─────────────────────────────────────────────────────────────
-WORK="${TMPDIR:-/tmp}/awnix-install.$$"
-mkdir -p "$WORK"; trap 'rm -rf "$WORK"' EXIT
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/awnix-install.XXXXXX")" || die "failed to create temp workspace"
+trap 'rm -rf "$WORK"' EXIT
 if [ -n "$PARTS" ]; then
   : > "$WORK/$IMAGE"
   for p in $PARTS; do

@@ -833,32 +833,32 @@ cmd_watch_toggle() {
 }
 
 self_test() {
-    tmp=$(mktemp -d "${TMPDIR:-/tmp}/awnix-vision-test-XXXXXX")
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/awnix-vision-test-XXXXXX") || { echo "FAIL: mktemp -d failed" >&2; return 1; }
     trap 'rm -rf "$tmp"' EXIT
     export XDG_RUNTIME_DIR="$tmp/xdg"
     export XDG_STATE_HOME="$tmp/state"
-    mkdir -p "$XDG_RUNTIME_DIR" "$XDG_STATE_HOME"
+    mkdir -p "$XDG_RUNTIME_DIR" "$XDG_STATE_HOME" || { echo "FAIL: mkdir XDG dirs failed" >&2; return 1; }
     RUNTIME_DIR="$XDG_RUNTIME_DIR/awnix-vision"
     PID_FILE="$RUNTIME_DIR/watch.pid"
     TTS_PID_FILE="$RUNTIME_DIR/tts.pid"
     STATE_FILE="$RUNTIME_DIR/state"
     STATE_JSON="$RUNTIME_DIR/state.json"
-    mkdir -p "$RUNTIME_DIR"
+    mkdir -p "$RUNTIME_DIR" || { echo "FAIL: mkdir RUNTIME_DIR failed" >&2; return 1; }
 
     if analyze_img "$tmp/missing.png" "test" >/dev/null 2>&1; then
         echo "FAIL: missing image accepted" >&2
         return 1
     fi
-    plain=$(sanitize_plain_text "**Hello** \`world\`")
+    plain=$(sanitize_plain_text "**Hello** \`world\`") || { echo "FAIL: sanitize_plain_text exited non-zero" >&2; return 1; }
     [ "$plain" = "Hello world" ] || { echo "FAIL: sanitize_plain_text=$plain" >&2; return 1; }
     sleep 5 </dev/null >/dev/null 2>&1 &
     tpid=$!
-    printf '%s\n' "$tpid" > "$TTS_PID_FILE"
+    printf '%s\n' "$tpid" > "$TTS_PID_FILE" || { echo "FAIL: writing tts.pid failed" >&2; return 1; }
     stop_tts
     [ ! -f "$TTS_PID_FILE" ] || { echo "FAIL: tts.pid not removed" >&2; return 1; }
     wb=$(emit_waybar) || { echo "FAIL: emit_waybar failed" >&2; return 1; }
-    python3 -B -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["class"]=="ready" and "text" in d and "tooltip" in d' "$wb" \
-        || { echo "FAIL: emit_waybar JSON assertion failed" >&2; return 1; }
+    python3 -B -c 'import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if (isinstance(d, dict) and d.get("class")=="ready" and "text" in d and "tooltip" in d) else 1)' "$wb" \
+        || { echo "FAIL: emit_waybar JSON check failed" >&2; return 1; }
     echo "SELF-TEST PASS"
 }
 
