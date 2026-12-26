@@ -1415,11 +1415,11 @@ emit_waybar() {
 }
 
 self_test() {
-    tmp=$(mktemp -d "${TMPDIR:-/tmp}/awnix-voice-test-XXXXXX")
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/awnix-voice-test-XXXXXX") || { echo "FAIL: mktemp failed" >&2; return 1; }
     trap 'rm -rf "$tmp"' EXIT
     py=$(voice_python)
     wav="$tmp/vad.wav"
-    "$py" -B - "$wav" <<'PY'
+    "$py" -B - "$wav" <<'PY' || { echo "FAIL: failed to generate vad.wav" >&2; return 1; }
 import array, math, struct, sys, wave
 out = sys.argv[1]
 sr = 16000
@@ -1439,7 +1439,7 @@ PY
     [ "$rc" -eq 0 ] || { echo "FAIL: vad_wait_silence returned $rc" >&2; return 1; }
     # Verify AMD ACP DMIC stream-open transient pop (200ms @ 25k amp) + quiet DMIC speech (850 RMS)
     dmic_wav="$tmp/dmic_vad.wav"
-    "$py" -B - "$dmic_wav" <<'PY'
+    "$py" -B - "$dmic_wav" <<'PY' || { echo "FAIL: failed to generate dmic_vad.wav" >&2; return 1; }
 import array, math, sys, wave
 out = sys.argv[1]
 sr = 16000
@@ -1464,15 +1464,21 @@ PY
     printf '%s\n' "$tpid" > "$TTS_PID_FILE"
     stop_tts
     [ ! -f "$TTS_PID_FILE" ] || { echo "FAIL: tts.pid not removed" >&2; return 1; }
-    vjson=$(cmd_voices --json)
-    "$py" -B -c 'import json,sys; d=json.loads(sys.argv[1]); ids={v["id"] for v in d["voices"]}; assert "local:aither" in ids and "chatterbox:aither" in ids' "$vjson"
-    wb=$(emit_waybar)
-    "$py" -B -c 'import json,sys; d=json.loads(sys.argv[1]); assert "tooltip" in d and "class" in d' "$wb"
-    js=$(emit_json_status)
-    "$py" -B -c 'import json,sys; d=json.loads(sys.argv[1]); assert "state" in d and "log_file" in d and "process_lock" in d' "$js"
-    card_py=$(_write_voice_card_script)
-    "$py" -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' "$card_py" "$tmp/voice_card.pyc"
-    "$py" -B "$card_py" --validate
+    vjson=$(cmd_voices --json) || { echo "FAIL: cmd_voices --json failed" >&2; return 1; }
+    "$py" -B -c 'import json,sys; d=json.loads(sys.argv[1]); ids={v["id"] for v in d["voices"]}; assert "local:aither" in ids and "chatterbox:aither" in ids' "$vjson" \
+        || { echo "FAIL: cmd_voices --json assertion failed" >&2; return 1; }
+    wb=$(emit_waybar) || { echo "FAIL: emit_waybar failed" >&2; return 1; }
+    "$py" -B -c 'import json,sys; d=json.loads(sys.argv[1]); assert "tooltip" in d and "class" in d' "$wb" \
+        || { echo "FAIL: emit_waybar JSON assertion failed" >&2; return 1; }
+    js=$(emit_json_status) || { echo "FAIL: emit_json_status failed" >&2; return 1; }
+    "$py" -B -c 'import json,sys; d=json.loads(sys.argv[1]); assert "state" in d and "log_file" in d and "process_lock" in d' "$js" \
+        || { echo "FAIL: emit_json_status JSON assertion failed" >&2; return 1; }
+    card_py=$(_write_voice_card_script) || { echo "FAIL: _write_voice_card_script failed" >&2; return 1; }
+    [ -n "$card_py" ] && [ -f "$card_py" ] || { echo "FAIL: voice card script missing" >&2; return 1; }
+    "$py" -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' "$card_py" "$tmp/voice_card.pyc" \
+        || { echo "FAIL: voice card py_compile failed" >&2; return 1; }
+    "$py" -B "$card_py" --validate \
+        || { echo "FAIL: voice card --validate failed" >&2; return 1; }
     # Verify EXIT trap clears process.lock, resets state to ready, and writes voice.log on STT failure
     (
         export XDG_RUNTIME_DIR="$tmp/rt"
@@ -1487,10 +1493,10 @@ PY
         STATE_JSON="$RUNTIME_DIR/state.json"
         LOG_FILE="$tmp/st/awnix/voice.log"
         WAV_FILE="$RUNTIME_DIR/missing.wav"
-        mkdir -p "$RUNTIME_DIR"
-        set_state "thinking"
+        mkdir -p "$RUNTIME_DIR" || exit 1
+        set_state "thinking" || exit 1
         stop_and_process "process"
-    )
+    ) || { echo "FAIL: stop_and_process self-test subshell failed" >&2; return 1; }
     [ ! -d "$tmp/rt/awnix-voice/process.lock" ] || { echo "FAIL: process.lock leaked" >&2; return 1; }
     [ "$(cat "$tmp/rt/awnix-voice/state")" = "ready" ] || { echo "FAIL: state not reset to ready" >&2; return 1; }
     [ -s "$tmp/st/awnix/voice.log" ] || { echo "FAIL: voice.log not written" >&2; return 1; }

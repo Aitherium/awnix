@@ -22,7 +22,8 @@ BOOTC = HYPR.parent
 
 def _no_bytecode_env(base: dict[str, str]) -> dict[str, str]:
     env = dict(base)
-    env.setdefault("PYTHONDONTWRITEBYTECODE", os.environ.get("PYTHONDONTWRITEBYTECODE", "1"))
+    if not env.get("PYTHONDONTWRITEBYTECODE"):
+        env["PYTHONDONTWRITEBYTECODE"] = os.environ.get("PYTHONDONTWRITEBYTECODE") or "1"
     pycache_prefix = os.environ.get("PYTHONPYCACHEPREFIX")
     if pycache_prefix:
         env.setdefault("PYTHONPYCACHEPREFIX", pycache_prefix)
@@ -171,7 +172,7 @@ class TestM4Deliverables(unittest.TestCase):
             self.assertIn("local:aither", ids)
             self.assertIn("chatterbox:aither", ids)
 
-            r_ctl = subprocess.run([sys.executable, str(voice_ctl), "--self-test"], env=env, capture_output=True, text=True, check=False)
+            r_ctl = subprocess.run([sys.executable, "-B", str(voice_ctl), "--self-test"], env=env, capture_output=True, text=True, check=False)
             self.assertEqual(r_ctl.returncode, 0, r_ctl.stderr)
             self.assertIn("SELF-TEST PASS", r_ctl.stdout)
 
@@ -233,13 +234,14 @@ class TestM4Deliverables(unittest.TestCase):
         bio = HYPR / "bin" / "awnix-bio-auth"
         posture = HYPR / "bin" / "awnix-posture"
         rc_sh = HYPR / "bin" / "awnix-rc"
-        r_bio = subprocess.run([sys.executable, str(bio), "--self-test"], capture_output=True, text=True, check=False)
+        env = _no_bytecode_env(dict(os.environ))
+        r_bio = subprocess.run([sys.executable, "-B", str(bio), "--self-test"], env=env, capture_output=True, text=True, check=False)
         self.assertEqual(r_bio.returncode, 0, r_bio.stderr)
 
-        r_pos = subprocess.run(["sh", str(posture), "--self-test"], capture_output=True, text=True, check=False)
+        r_pos = subprocess.run(["sh", str(posture), "--self-test"], env=env, capture_output=True, text=True, check=False)
         self.assertEqual(r_pos.returncode, 0, r_pos.stderr)
 
-        r_rc = subprocess.run(["sh", str(rc_sh), "--help"], capture_output=True, text=True, check=False)
+        r_rc = subprocess.run(["sh", str(rc_sh), "--help"], env=env, capture_output=True, text=True, check=False)
         self.assertEqual(r_rc.returncode, 0, r_rc.stderr)
 
     def test_07_bio_auth_no_pil_dark_jpg_png_filters_and_ordered_passphrase(self) -> None:
@@ -333,7 +335,11 @@ class TestM4Deliverables(unittest.TestCase):
             self.assertEqual(r_nopil.returncode, 0, f"python3.11 -s probe failed: {r_nopil.stderr}")
 
             # Self-test must also pass under -s
-            r_st = subprocess.run([sys.executable, "-s", str(bio), "--self-test"], capture_output=True, text=True, check=False)
+            r_st = subprocess.run(
+                [sys.executable, "-B", "-s", str(bio), "--self-test"],
+                env=_no_bytecode_env(dict(os.environ)),
+                capture_output=True, text=True, check=False,
+            )
             self.assertEqual(r_st.returncode, 0, r_st.stderr)
 
             # Ordered passphrase check (end-to-end CLI)
@@ -358,11 +364,11 @@ class TestM4Deliverables(unittest.TestCase):
                     "AWNIX_BIO_FACE_REF": str(tp / "face.png"),
                     "AWNIX_VISION_URL": f"http://127.0.0.1:{srv.server_address[1]}",
                 })
-                r_en = subprocess.run([sys.executable, "-s", str(bio), "enroll", "--passphrase", "open aither desktop", "--frame", str(sub_png), "--no-fprintd", "--json"], env=env, capture_output=True, text=True, check=False)
+                r_en = subprocess.run([sys.executable, "-B", "-s", str(bio), "enroll", "--passphrase", "open aither desktop", "--frame", str(sub_png), "--no-fprintd", "--json"], env=env, capture_output=True, text=True, check=False)
                 self.assertEqual(r_en.returncode, 0, r_en.stderr)
-                r_rev = subprocess.run([sys.executable, "-s", str(bio), "verify", "--passphrase", "desktop aither open", "--frame", str(sub_png), "--no-unlock", "--json"], env=env, capture_output=True, text=True, check=False)
+                r_rev = subprocess.run([sys.executable, "-B", "-s", str(bio), "verify", "--passphrase", "desktop aither open", "--frame", str(sub_png), "--no-unlock", "--json"], env=env, capture_output=True, text=True, check=False)
                 self.assertEqual(r_rev.returncode, 1, f"Reversed passphrase unexpectedly succeeded: {r_rev.stdout}")
-                r_ok = subprocess.run([sys.executable, "-s", str(bio), "verify", "--passphrase", "open aither desktop", "--frame", str(up_png), "--no-unlock", "--json"], env=env, capture_output=True, text=True, check=False)
+                r_ok = subprocess.run([sys.executable, "-B", "-s", str(bio), "verify", "--passphrase", "open aither desktop", "--frame", str(up_png), "--no-unlock", "--json"], env=env, capture_output=True, text=True, check=False)
                 self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
             finally:
                 srv.shutdown()
@@ -420,9 +426,9 @@ class TestM4Deliverables(unittest.TestCase):
                 self.assertEqual(r_bad.returncode, 2, f"Expected exit 2 for dangling {flag}, got {r_bad.returncode}")
 
             # 3. Sparse --user config merge preserves --system engine & voice
-            r_sys = subprocess.run([sys.executable, str(voice_ctl), "set", "--engine", "chatterbox", "--voice", "chatterbox:lyra", "--system", "--json"], env=env, capture_output=True, text=True, check=False)
+            r_sys = subprocess.run([sys.executable, "-B", str(voice_ctl), "set", "--engine", "chatterbox", "--voice", "chatterbox:lyra", "--system", "--json"], env=env, capture_output=True, text=True, check=False)
             self.assertEqual(r_sys.returncode, 0, r_sys.stderr)
-            r_usr = subprocess.run([sys.executable, str(voice_ctl), "set", "--speed", "1.25", "--user", "--json"], env=env, capture_output=True, text=True, check=False)
+            r_usr = subprocess.run([sys.executable, "-B", str(voice_ctl), "set", "--speed", "1.25", "--user", "--json"], env=env, capture_output=True, text=True, check=False)
             self.assertEqual(r_usr.returncode, 0, r_usr.stderr)
             merged = json.loads(r_usr.stdout)["config"]
             self.assertEqual(merged["engine"], "chatterbox")
@@ -436,15 +442,15 @@ class TestM4Deliverables(unittest.TestCase):
             victim = tp / "victim.txt"
             victim.write_text("KEEP", encoding="utf-8")
             (tp / "usr_clips" / "sym.wav").symlink_to(victim)
-            r_sym = subprocess.run([sys.executable, str(voice_ctl), "upload-clip", "--name", "sym.wav", "--file", str(wav_src), "--user", "--json"], env=env, capture_output=True, text=True, check=False)
+            r_sym = subprocess.run([sys.executable, "-B", str(voice_ctl), "upload-clip", "--name", "sym.wav", "--file", str(wav_src), "--user", "--json"], env=env, capture_output=True, text=True, check=False)
             self.assertEqual(r_sym.returncode, 1)
             self.assertNotIn("Traceback", r_sym.stderr)
             self.assertFalse(json.loads(r_sym.stderr.strip().splitlines()[-1])["ok"])
             self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP")
 
             # 5. custom:<stem> auto-resolves ref_clip, clears on local:aither, and forwards custom:<stem> in say
-            self.assertEqual(subprocess.run([sys.executable, str(voice_ctl), "upload-clip", "--name", "hero.wav", "--file", str(wav_src), "--user", "--json"], env=env, capture_output=True, text=True, check=False).returncode, 0)
-            r_cust = subprocess.run([sys.executable, str(voice_ctl), "set", "--voice", "custom:hero", "--user", "--json"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(subprocess.run([sys.executable, "-B", str(voice_ctl), "upload-clip", "--name", "hero.wav", "--file", str(wav_src), "--user", "--json"], env=env, capture_output=True, text=True, check=False).returncode, 0)
+            r_cust = subprocess.run([sys.executable, "-B", str(voice_ctl), "set", "--voice", "custom:hero", "--user", "--json"], env=env, capture_output=True, text=True, check=False)
             self.assertEqual(r_cust.returncode, 0, r_cust.stderr)
             cust_cfg = json.loads(r_cust.stdout)["config"]
             self.assertEqual(cust_cfg["engine"], "custom")
@@ -493,7 +499,7 @@ class TestM4Deliverables(unittest.TestCase):
             self.assertIn("--voice custom:hero", awvoice_log.read_text(encoding="utf-8"))
 
             # Switching back to local:aither clears ref_clip
-            r_clr = subprocess.run([sys.executable, str(voice_ctl), "set", "--voice", "local:aither", "--user", "--json"], env=env, capture_output=True, text=True, check=False)
+            r_clr = subprocess.run([sys.executable, "-B", str(voice_ctl), "set", "--voice", "local:aither", "--user", "--json"], env=env, capture_output=True, text=True, check=False)
             self.assertEqual(r_clr.returncode, 0)
             self.assertEqual(json.loads(r_clr.stdout)["config"]["ref_clip"], "")
 
@@ -749,9 +755,9 @@ class TestM4Deliverables(unittest.TestCase):
                     "AITHER_VOICE_URL": "http://127.0.0.1:1",
                 })
                 for cname in ("hero.wav", "other.wav"):
-                    r_up = subprocess.run([sys.executable, str(voice_ctl), "upload-clip", "--name", cname, "--file", str(wav_src), "--user", "--json"], env=v_env, capture_output=True, text=True, check=False)
+                    r_up = subprocess.run([sys.executable, "-B", str(voice_ctl), "upload-clip", "--name", cname, "--file", str(wav_src), "--user", "--json"], env=v_env, capture_output=True, text=True, check=False)
                     self.assertEqual(r_up.returncode, 0, r_up.stderr)
-                r_set = subprocess.run([sys.executable, str(voice_ctl), "set", "--voice", "custom:hero", "--user", "--json"], env=v_env, capture_output=True, text=True, check=False)
+                r_set = subprocess.run([sys.executable, "-B", str(voice_ctl), "set", "--voice", "custom:hero", "--user", "--json"], env=v_env, capture_output=True, text=True, check=False)
                 self.assertEqual(r_set.returncode, 0, r_set.stderr)
 
                 r_say_local = subprocess.run(["sh", str(voice_sh), "say", "--voice", "local:aither", "Speak local override"], env=v_env, capture_output=True, text=True, check=False)
@@ -759,7 +765,7 @@ class TestM4Deliverables(unittest.TestCase):
                 self.assertEqual(cloner_reqs, [], f"awnix-voice say --voice local:aither leaked ref_clip to VoiceCloner: {cloner_reqs}")
                 self.assertIn("--voice local:aither", awvoice_log.read_text(encoding="utf-8"))
 
-                r_ts_local = subprocess.run([sys.executable, str(voice_ctl), "test-say", "--voice", "local:aither", "--text", "Ctl local override", "--json"], env=v_env, capture_output=True, text=True, check=False)
+                r_ts_local = subprocess.run([sys.executable, "-B", str(voice_ctl), "test-say", "--voice", "local:aither", "--text", "Ctl local override", "--json"], env=v_env, capture_output=True, text=True, check=False)
                 self.assertEqual(r_ts_local.returncode, 0, r_ts_local.stderr)
                 self.assertTrue(json.loads(r_ts_local.stdout)["ok"])
                 self.assertEqual(cloner_reqs, [], f"awnix-voice-ctl test-say --voice local:aither leaked ref_clip to VoiceCloner: {cloner_reqs}")
@@ -771,14 +777,14 @@ class TestM4Deliverables(unittest.TestCase):
                 self.assertEqual(cloner_reqs[-1]["voice"], "custom:other")
                 self.assertTrue(cloner_reqs[-1].get("ref_clip", "").endswith("other.wav"))
 
-                r_ts_other = subprocess.run([sys.executable, str(voice_ctl), "test-say", "--voice", "custom:other", "--text", "Ctl other custom", "--json"], env=v_env, capture_output=True, text=True, check=False)
+                r_ts_other = subprocess.run([sys.executable, "-B", str(voice_ctl), "test-say", "--voice", "custom:other", "--text", "Ctl other custom", "--json"], env=v_env, capture_output=True, text=True, check=False)
                 self.assertEqual(r_ts_other.returncode, 0, r_ts_other.stderr)
                 self.assertEqual(len(cloner_reqs), 2)
                 self.assertEqual(cloner_reqs[-1]["voice"], "custom:other")
                 self.assertTrue(cloner_reqs[-1].get("ref_clip", "").endswith("other.wav"))
 
                 # Explicit --ref-clip "" overrides persisted cfg["ref_clip"]
-                r_ts_empty_clip = subprocess.run([sys.executable, str(voice_ctl), "test-say", "--ref-clip", "", "--text", "No ref clip", "--json"], env=v_env, capture_output=True, text=True, check=False)
+                r_ts_empty_clip = subprocess.run([sys.executable, "-B", str(voice_ctl), "test-say", "--ref-clip", "", "--text", "No ref clip", "--json"], env=v_env, capture_output=True, text=True, check=False)
                 self.assertEqual(r_ts_empty_clip.returncode, 0, r_ts_empty_clip.stderr)
                 self.assertEqual(len(cloner_reqs), 3)
                 self.assertNotIn("ref_clip", cloner_reqs[-1])
@@ -788,16 +794,16 @@ class TestM4Deliverables(unittest.TestCase):
                 real_clip.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
                 (tp / "usr_clips" / "sym_real.wav").symlink_to(real_clip)
 
-                r_vo = subprocess.run([sys.executable, str(voice_ctl), "voices", "--json"], env=v_env, capture_output=True, text=True, check=False)
+                r_vo = subprocess.run([sys.executable, "-B", str(voice_ctl), "voices", "--json"], env=v_env, capture_output=True, text=True, check=False)
                 self.assertEqual(r_vo.returncode, 0, r_vo.stderr)
                 vo_ids = {v["id"] for v in json.loads(r_vo.stdout)["voices"]}
                 self.assertIn("custom:real_clip", vo_ids)
                 self.assertNotIn("custom:sym_real", vo_ids)
 
-                r_sym_set = subprocess.run([sys.executable, str(voice_ctl), "set", "--voice", "custom:sym_real", "--user", "--json"], env=v_env, capture_output=True, text=True, check=False)
+                r_sym_set = subprocess.run([sys.executable, "-B", str(voice_ctl), "set", "--voice", "custom:sym_real", "--user", "--json"], env=v_env, capture_output=True, text=True, check=False)
                 self.assertEqual(r_sym_set.returncode, 1)
 
-                r_st = subprocess.run([sys.executable, str(voice_ctl), "status", "--json"], env=v_env, capture_output=True, text=True, check=False)
+                r_st = subprocess.run([sys.executable, "-B", str(voice_ctl), "status", "--json"], env=v_env, capture_output=True, text=True, check=False)
                 self.assertEqual(r_st.returncode, 0, r_st.stderr)
                 clip_names = {c["name"] for c in json.loads(r_st.stdout)["ref_clips"]}
                 self.assertIn("real_clip.wav", clip_names)
@@ -948,18 +954,18 @@ class TestM4Deliverables(unittest.TestCase):
                 "AWNIX_VOICE_SYSTEM_CLIPS_DIR": str(sys_clips),
                 "AWNIX_VOICE_USER_CLIPS_DIR": str(usr_clips),
             })
-            r_vo = subprocess.run([sys.executable, str(voice_ctl), "voices", "--json"], env=v_env, capture_output=True, text=True, check=False)
+            r_vo = subprocess.run([sys.executable, "-B", str(voice_ctl), "voices", "--json"], env=v_env, capture_output=True, text=True, check=False)
             self.assertEqual(r_vo.returncode, 0, r_vo.stderr)
             shared_entries = [v for v in json.loads(r_vo.stdout)["voices"] if v["id"] == "custom:shared"]
             self.assertEqual(len(shared_entries), 1)
             self.assertEqual(shared_entries[0]["ref_clip"], str(usr_shared))
 
-            r_st = subprocess.run([sys.executable, str(voice_ctl), "status", "--json"], env=v_env, capture_output=True, text=True, check=False)
+            r_st = subprocess.run([sys.executable, "-B", str(voice_ctl), "status", "--json"], env=v_env, capture_output=True, text=True, check=False)
             self.assertEqual(r_st.returncode, 0, r_st.stderr)
             shared_clips = [c for c in json.loads(r_st.stdout)["ref_clips"] if c["name"] == "shared.wav"]
             self.assertEqual([c["scope"] for c in shared_clips], ["user", "system"])
 
-            r_set = subprocess.run([sys.executable, str(voice_ctl), "set", "--voice", "custom:shared", "--user", "--json"], env=v_env, capture_output=True, text=True, check=False)
+            r_set = subprocess.run([sys.executable, "-B", str(voice_ctl), "set", "--voice", "custom:shared", "--user", "--json"], env=v_env, capture_output=True, text=True, check=False)
             self.assertEqual(r_set.returncode, 0, r_set.stderr)
             self.assertEqual(json.loads(r_set.stdout)["config"]["ref_clip"], str(usr_shared))
 
@@ -973,7 +979,7 @@ class TestM4Deliverables(unittest.TestCase):
 
             for sym_voice, sym_path in (("custom:sym_real", sym_real), ("custom:sym_dangling", sym_dangling)):
                 r_sym = subprocess.run(
-                    [sys.executable, str(voice_ctl), "set", "--voice", sym_voice, "--ref-clip", str(sym_path), "--user", "--json"],
+                    [sys.executable, "-B", str(voice_ctl), "set", "--voice", sym_voice, "--ref-clip", str(sym_path), "--user", "--json"],
                     env=v_env,
                     capture_output=True,
                     text=True,
@@ -1022,6 +1028,7 @@ class TestM5DesktopUXF62F65(unittest.TestCase):
         browser_sh = HYPR / "bin" / "awnix-browser"
         syn = subprocess.run(
             ["bash", "-n", str(browser_sh)],
+            env=_no_bytecode_env(dict(os.environ)),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1156,7 +1163,8 @@ class TestM5DesktopUXF62F65(unittest.TestCase):
                 self.assertEqual(pal_mod.check_radial_glyphs_pango(glyphs), [])
 
         res = subprocess.run(
-            [sys.executable, str(pal_path), "--self-test"],
+            [sys.executable, "-B", str(pal_path), "--self-test"],
+            env=_no_bytecode_env(dict(os.environ)),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1193,8 +1201,10 @@ class TestM5DesktopUXF62F65(unittest.TestCase):
         self.assertIn("Gtk.WindowHandle()", v_txt)
         self.assertIn("close-request", v_txt)
         self.assertIn("GLib.set_prgname(\"awnix-vision\")", v_txt)
+        env = _no_bytecode_env(dict(os.environ))
         r_vis = subprocess.run(
             ["sh", str(vision_sh), "--self-test"],
+            env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1211,6 +1221,7 @@ class TestM5DesktopUXF62F65(unittest.TestCase):
         self.assertIn("close-request", vo_txt)
         r_vo = subprocess.run(
             ["sh", str(voice_sh), "--self-test"],
+            env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",

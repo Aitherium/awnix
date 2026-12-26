@@ -2,6 +2,7 @@
 """awnix-theme -- see /usr/lib/awnix-desktop/awnix_desktop/theme.py."""
 import sys
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, "/usr/lib/awnix-desktop")
 from awnix_desktop.theme import main  # noqa: E402
 

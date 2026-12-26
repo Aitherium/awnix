@@ -38,7 +38,7 @@ stop_tts() {
 }
 
 sanitize_plain_text() {
-    python3 - "$1" <<'PY' 2>/dev/null || printf '%s' "$1"
+    python3 -B - "$1" <<'PY' 2>/dev/null || printf '%s' "$1"
 import re, sys
 txt = sys.argv[1]
 txt = re.sub(r"```[a-zA-Z0-9_-]*\n?", "", txt).replace("```", "")
@@ -65,7 +65,7 @@ set_state() {
     src="${2:-screen}"
     detail="${3:-}"
     printf '%s\n' "$st" > "$STATE_FILE"
-    python3 - "$STATE_JSON" "$st" "$src" "$detail" <<'PY' 2>/dev/null || true
+    python3 -B - "$STATE_JSON" "$st" "$src" "$detail" <<'PY' 2>/dev/null || true
 import json, pathlib, sys, time
 path, st, src, detail = sys.argv[1:5]
 data = {
@@ -109,7 +109,7 @@ emit_waybar() {
         error)    icon="󰈉"; text="error";    cls="error" ;;
         *)        icon="󰈈"; text="vision";   cls="ready" ;;
     esac
-    python3 - "$icon" "$text" "$cls" "$STATE_JSON" <<'PY'
+    python3 -B - "$icon" "$text" "$cls" "$STATE_JSON" <<'PY'
 import json, pathlib, sys
 icon, text, cls, sj = sys.argv[1:5]
 detail = ""
@@ -138,9 +138,9 @@ analyze_img() {
 
     send_img="$img"
     scaled_tmp=""
-    if python3 -c "import PIL" >/dev/null 2>&1; then
+    if python3 -B -c "import PIL" >/dev/null 2>&1; then
         scaled_tmp="$RUNTIME_DIR/scaled_$$.png"
-        if python3 - "$img" "$scaled_tmp" <<'PY' 2>/dev/null
+        if python3 -B - "$img" "$scaled_tmp" <<'PY' 2>/dev/null
 import sys
 from PIL import Image
 src, dst = sys.argv[1], sys.argv[2]
@@ -170,7 +170,7 @@ PY
         fi
     fi
 
-    python3 - "$VISION_URL" "$VISION_MODEL" "$send_img" "$prompt" <<'PY'
+    python3 -B - "$VISION_URL" "$VISION_MODEL" "$send_img" "$prompt" <<'PY'
 import base64
 import json
 import mimetypes
@@ -353,7 +353,7 @@ cmd_oneshot() {
         reply=$(sanitize_plain_text "$reply")
         set_state "ready" "$kind" "$reply"
         if command -v wl-copy >/dev/null 2>&1 && [ -n "${WAYLAND_DISPLAY:-}" ]; then
-            python3 - "$reply" <<'PY' >/dev/null 2>&1 || true
+            python3 -B - "$reply" <<'PY' >/dev/null 2>&1 || true
 import subprocess, sys, tempfile
 with tempfile.TemporaryFile() as tf:
     tf.write(sys.argv[1].encode("utf-8"))
@@ -369,7 +369,7 @@ with tempfile.TemporaryFile() as tf:
 PY
         fi
         if [ "$json_out" -eq 1 ]; then
-            python3 - "$kind" "$reply" <<'PY'
+            python3 -B - "$kind" "$reply" <<'PY'
 import json, sys
 print(json.dumps({"ok": True, "source": sys.argv[1], "answer": sys.argv[2]}))
 PY
@@ -390,7 +390,7 @@ PY
 }
 
 voice_is_enabled() {
-    python3 - <<'PY' 2>/dev/null
+    python3 -B - <<'PY' 2>/dev/null
 import json, os, pathlib, sys
 sys_p = pathlib.Path(os.environ.get("AWNIX_VOICE_SYSTEM_CONFIG", "/etc/awnix/voice.json"))
 usr_p = pathlib.Path(os.environ.get("AWNIX_VOICE_USER_CONFIG", str(pathlib.Path(os.environ.get("XDG_CONFIG_HOME", pathlib.Path.home() / ".config")) / "awnix" / "voice.json")))
@@ -419,7 +419,7 @@ speak_vision_answer() {
     vbin=$(command -v awnix-voice 2>/dev/null || printf '%s' "$HOME/.local/bin/awnix-voice")
     [ -x "$vbin" ] || return 0
     stop_tts
-    python3 - "$vbin" "$ans" "$TTS_PID_FILE" <<'PY' >/dev/null 2>&1 || true
+    python3 -B - "$vbin" "$ans" "$TTS_PID_FILE" <<'PY' >/dev/null 2>&1 || true
 import pathlib, subprocess, sys
 vbin, ans, pid_file = sys.argv[1:4]
 proc = subprocess.Popen(
@@ -447,7 +447,7 @@ show_vision_dialog() {
     fi
     ans_file="$RUNTIME_DIR/last_answer.txt"
     printf '%s' "$ans" > "$ans_file"
-    if ! python3 -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk' >/dev/null 2>&1; then
+    if ! python3 -B -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk' >/dev/null 2>&1; then
         note "$ans"
         return 0
     fi
@@ -684,7 +684,7 @@ def on_activate(gtk_app: Gtk.Application) -> None:
 app.connect("activate", on_activate)
 app.run([])
 PY
-    nohup python3 "$dialog_py" "$src_kind" "$ans_file" "$TTS_PID_FILE" </dev/null >/dev/null 2>&1 &
+    nohup python3 -B "$dialog_py" "$src_kind" "$ans_file" "$TTS_PID_FILE" </dev/null >/dev/null 2>&1 &
     echo "$!" > "$dpid_file"
 }
 
@@ -701,7 +701,7 @@ cmd_watch_stop() {
 }
 
 frame_digest() {
-    python3 - "$1" <<'PY' 2>/dev/null || sha256sum "$1" | awk '{print $1}'
+    python3 -B - "$1" <<'PY' 2>/dev/null || sha256sum "$1" | awk '{print $1}'
 import hashlib, pathlib, sys
 p = pathlib.Path(sys.argv[1])
 try:
@@ -716,7 +716,7 @@ PY
 }
 
 log_observation() {
-    python3 - "$OBS_LOG" "$1" "$2" <<'PY' 2>/dev/null || true
+    python3 -B - "$OBS_LOG" "$1" "$2" <<'PY' 2>/dev/null || true
 import json, pathlib, sys, time
 log_path, src, summary = sys.argv[1:4]
 entry = {
@@ -792,7 +792,7 @@ cmd_watch_start() {
         screen|webcam|both) ;;
         *) echo "awnix-vision: invalid --source '$src' (expected screen|webcam|both)" >&2; exit 2 ;;
     esac
-    if ! python3 - "$every" <<'PY' 2>/dev/null
+    if ! python3 -B - "$every" <<'PY' 2>/dev/null
 import math, sys
 try:
     v = float(sys.argv[1])
@@ -856,8 +856,9 @@ self_test() {
     printf '%s\n' "$tpid" > "$TTS_PID_FILE"
     stop_tts
     [ ! -f "$TTS_PID_FILE" ] || { echo "FAIL: tts.pid not removed" >&2; return 1; }
-    wb=$(emit_waybar)
-    python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["class"]=="ready" and "text" in d and "tooltip" in d' "$wb"
+    wb=$(emit_waybar) || { echo "FAIL: emit_waybar failed" >&2; return 1; }
+    python3 -B -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["class"]=="ready" and "text" in d and "tooltip" in d' "$wb" \
+        || { echo "FAIL: emit_waybar JSON assertion failed" >&2; return 1; }
     echo "SELF-TEST PASS"
 }
 
