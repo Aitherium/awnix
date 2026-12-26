@@ -4405,7 +4405,7 @@ def _kids_draw_read_local_image(raw_path: str) -> Tuple[Optional[bytes], str]:
         target = Path(p_str).expanduser().resolve()
         home_root = Path.home().resolve()
         tmp_root = Path("/tmp").resolve()
-        in_allowed = str(target).startswith(str(home_root)) or str(target).startswith(str(tmp_root))
+        in_allowed = target.is_relative_to(home_root) or target.is_relative_to(tmp_root)
         ext = target.suffix.lower()
         mime_map = {
             ".png": "image/png",
@@ -5780,9 +5780,16 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
 
         if p == "/api/action":
             act = str(data.get("action") or "")
-            addr = str(data.get("addr") or "")
+            addr = str(data.get("addr") or "").strip()
             if act == "focus" and addr:
-                ws = int(data.get("ws") or 0)
+                if not re.fullmatch(r"0x[0-9a-fA-F]{1,16}", addr):
+                    self._json(400, {"ok": False, "error": "invalid window address"})
+                    return
+                try:
+                    ws = int(data.get("ws") or 0)
+                except (TypeError, ValueError):
+                    self._json(400, {"ok": False, "error": "invalid workspace id"})
+                    return
                 if ws > 0:
                     _spawn(["hyprctl", "--batch", f"dispatch workspace {ws} ; dispatch focuswindow address:{addr} ; dispatch alterzorder top,address:{addr}"])
                 else:
@@ -5790,6 +5797,9 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 self._json(200, {"ok": True})
                 return
             if act == "close" and addr:
+                if not re.fullmatch(r"0x[0-9a-fA-F]{1,16}", addr):
+                    self._json(400, {"ok": False, "error": "invalid window address"})
+                    return
                 _spawn(["hyprctl", "dispatch", "closewindow", f"address:{addr}"])
                 self._json(200, {"ok": True})
                 return

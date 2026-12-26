@@ -1758,6 +1758,343 @@ class TestT5C903Rc1GoldenLocalDaemonHardening(unittest.TestCase):
                 srv.server_close()
                 th.join(timeout=5)
 
+    def test_t5_c11_01_aither_desktop_blocks_csrf_dns_rebinding_origin_spoof_and_gpu_lease_bypass(self):
+        import os
+        import threading
+        from unittest import mock
+
+        rc1_bin = BOOTC_DIR / "desktop-hypr" / "rc1-golden" / "bin"
+        mod = self._load_script_with_env(
+            "aither_desktop_t5_c11_01",
+            rc1_bin / "aither-desktop",
+            {},
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_dir = root / ".config" / "awnix"
+            theme_dir = cfg_dir / "theme"
+            rt_dir = root / "run"
+            rt_dir.mkdir(parents=True, exist_ok=True)
+            (rt_dir / "wayland-1").write_text("", encoding="utf-8")
+            sec_env = cfg_dir / "voice-cloner.env"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            internal_secret = "test-internal-gpu-lease-secret-998877"
+            sec_env.write_text(f"AITHER_INTERNAL_SECRET={internal_secret}\n", encoding="utf-8")
+
+            stopped_units = []
+            killed_pids = []
+            captured_srv = {}
+            srv_ready = threading.Event()
+            real_server_cls = mod.ThreadingHTTPServer
+
+            class _EphemeralServer(real_server_cls):
+                def __init__(self, addr, handler_cls):
+                    super().__init__(("127.0.0.1", 0), handler_cls)
+                    captured_srv["srv"] = self
+                    srv_ready.set()
+
+            def _fake_subproc_run(cmd, *a, **kw):
+                if isinstance(cmd, list) and "stop" in cmd:
+                    stopped_units.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            def _fake_check_output(cmd, *a, **kw):
+                return "999999 awnix-desktop-canvas\n"
+
+            with (
+                mock.patch.object(mod, "HOME", root),
+                mock.patch.object(mod, "RT_DIR", rt_dir),
+                mock.patch.object(mod, "CFG_DIR", cfg_dir),
+                mock.patch.object(mod, "THEME_DIR", theme_dir),
+                mock.patch.object(mod, "DESKTOP_CFG", cfg_dir / "desktop.json"),
+                mock.patch.object(mod, "DARKGLASS_LIVE_JSON", theme_dir / "darkglass-live.json"),
+                mock.patch.object(mod, "DESK_THEME_JSON", root / ".config" / "Desk" / "theme.json"),
+                mock.patch.object(mod, "DARKGLASS_CSS", theme_dir / "darkglass-themes.css"),
+                mock.patch.object(mod, "AWKIT_CSS", theme_dir / "awkit.css"),
+                mock.patch.object(mod, "WAYBAR_CSS", theme_dir / "waybar.css"),
+                mock.patch.object(mod, "ThreadingHTTPServer", _EphemeralServer),
+                mock.patch.object(mod.Path, "home", staticmethod(lambda: root)),
+                mock.patch.object(mod.subprocess, "run", side_effect=_fake_subproc_run),
+                mock.patch.object(mod.subprocess, "check_output", side_effect=_fake_check_output),
+                mock.patch.object(mod.subprocess, "Popen", return_value=mock.MagicMock()),
+                mock.patch.object(mod.os, "kill", side_effect=lambda pid, sig: killed_pids.append((pid, sig))),
+                mock.patch.object(mod.signal, "signal", return_value=None),
+                mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-1"}, clear=False),
+            ):
+                th = threading.Thread(target=mod.run_daemon, daemon=True)
+                th.start()
+                self.assertTrue(srv_ready.wait(timeout=5), "aither-desktop test server did not start")
+                srv = captured_srv["srv"]
+                port = srv.server_address[1]
+                try:
+                    mod.IPC_PORT = port
+                    stopped_units.clear()
+                    killed_pids.clear()
+                    before_cfg = json.loads((cfg_dir / "desktop.json").read_text(encoding="utf-8"))
+
+                    # EXPLOIT_A1: Cross-origin CORS-simple text/plain POST /config -> 403, zero side effects
+                    csrf_body = json.dumps({"modules": {"canvas": False, "port9001": False, "gestures": False}}).encode()
+                    st, hdrs, _ = self._raw_http(
+                        port, "POST", "/config",
+                        {"Host": f"127.0.0.1:{port}", "Origin": "https://evil.example", "Content-Type": "text/plain"},
+                        csrf_body,
+                    )
+                    self.assertEqual(st, 403)
+                    self.assertNotIn("access-control-allow-origin", hdrs)
+                    self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+                    self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
+
+                    # EXPLOIT_A2: Same-host text/plain POST /config without Origin -> 415, zero side effects
+                    st, _, _ = self._raw_http(
+                        port, "POST", "/config",
+                        {"Host": f"127.0.0.1:{port}", "Content-Type": "text/plain"},
+                        csrf_body,
+                    )
+                    self.assertEqual(st, 415)
+                    self.assertEqual(stopped_units, [])
+                    self.assertEqual(killed_pids, [])
+                    self.assertEqual(
+                        json.loads((cfg_dir / "desktop.json").read_text(encoding="utf-8")),
+                        before_cfg,
+                    )
+
+                    # EXPLOIT_B: DNS rebinding Host header spoofing (arbitrary, IPv4-mapped IPv6, wrong port) -> 403
+                    for bad_host in (
+                        f"attacker.example:{port}",
+                        f"[::ffff:127.0.0.1]:{port}",
+                        "127.0.0.1:9999",
+                        "localhost.evil.example",
+                    ):
+                        st, hdrs, _ = self._raw_http(port, "GET", "/config", {"Host": bad_host})
+                        self.assertEqual(st, 403, f"expected 403 for Host={bad_host}")
+                        self.assertNotIn("access-control-allow-origin", hdrs)
+
+                    # EXPLOIT_C: Origin: null + PNA + /gpu/lease/acquire bypass -> 403, no reflection, no PNA, no lease
+                    st, hdrs, _ = self._raw_http(
+                        port, "OPTIONS", "/gpu/lease/acquire",
+                        {
+                            "Host": f"127.0.0.1:{port}",
+                            "Origin": "null",
+                            "Access-Control-Request-Private-Network": "true",
+                        },
+                    )
+                    self.assertEqual(st, 403)
+                    self.assertNotIn("access-control-allow-origin", hdrs)
+                    self.assertNotIn("access-control-allow-private-network", hdrs)
+
+                    st, hdrs, raw = self._raw_http(
+                        port, "POST", "/gpu/lease/acquire",
+                        {
+                            "Host": f"127.0.0.1:{port}",
+                            "Origin": "null",
+                            "Access-Control-Request-Private-Network": "true",
+                            "Content-Type": "application/json",
+                        },
+                        b'{"vram_mb":24576}',
+                    )
+                    self.assertEqual(st, 403)
+                    self.assertNotIn("access-control-allow-origin", hdrs)
+                    self.assertNotIn("access-control-allow-private-network", hdrs)
+                    self.assertNotIn(b'"granted": true', raw)
+
+                    # Browser/Origin request to /gpu/lease/acquire even from allowed loopback origin MUST require X-Internal-Key
+                    st, _, _ = self._raw_http(
+                        port, "POST", "/gpu/lease/acquire",
+                        {
+                            "Host": f"127.0.0.1:{port}",
+                            "Origin": f"http://127.0.0.1:{port}",
+                            "Content-Type": "application/json",
+                        },
+                        b'{"vram_mb":4096}',
+                    )
+                    self.assertEqual(st, 403)
+                    st, hdrs, raw = self._raw_http(
+                        port, "POST", "/gpu/lease/acquire",
+                        {
+                            "Host": f"127.0.0.1:{port}",
+                            "Origin": f"http://127.0.0.1:{port}",
+                            "Content-Type": "application/json",
+                            "X-Internal-Key": internal_secret,
+                        },
+                        b'{"vram_mb":4096}',
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertEqual(hdrs.get("access-control-allow-origin"), f"http://127.0.0.1:{port}")
+                    self.assertTrue(json.loads(raw.decode()).get("granted"))
+
+                    # EXPLOIT_D: Prefix-spoofed & disallowed origins -> 403 without ACAO or PNA
+                    for bad_origin in (
+                        "http://localhost.evil.example",
+                        "http://127.0.0.1.evil.example",
+                        "http://[::ffff:127.0.0.1]:47936",
+                        "file://",
+                        "https://aitherium.com:8443",
+                        "https://aitherium.com@evil.example",
+                        "https://aitherium.com/path",
+                    ):
+                        st, hdrs, _ = self._raw_http(
+                            port, "GET", "/status",
+                            {
+                                "Host": f"127.0.0.1:{port}",
+                                "Origin": bad_origin,
+                                "Access-Control-Request-Private-Network": "true",
+                            },
+                        )
+                        self.assertEqual(st, 403, f"expected 403 for Origin={bad_origin}")
+                        self.assertNotIn("access-control-allow-origin", hdrs)
+                        self.assertNotIn("access-control-allow-private-network", hdrs)
+
+                    # Content-Length & JSON object validation on POST
+                    st, _, _ = self._raw_http(
+                        port, "POST", "/config",
+                        {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json", "Content-Length": "-1"},
+                    )
+                    self.assertEqual(st, 400)
+                    st, _, _ = self._raw_http(
+                        port, "POST", "/config",
+                        {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json", "Content-Length": "70000"},
+                    )
+                    self.assertEqual(st, 413)
+                    st, _, _ = self._raw_http(
+                        port, "POST", "/config",
+                        {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
+                        b'["not-a-dict"]',
+                    )
+                    self.assertEqual(st, 400)
+
+                    # Absent Origin MUST NOT emit Access-Control-Allow-Origin: *
+                    st, hdrs, _ = self._raw_http(port, "GET", "/status", {"Host": f"127.0.0.1:{port}"})
+                    self.assertEqual(st, 200)
+                    self.assertNotIn("access-control-allow-origin", hdrs)
+                    self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+                    self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
+
+                    # Valid loopback CLI _api() round-trips remain 100% compatible
+                    st_res = mod._api("GET", "/status")
+                    self.assertIsNotNone(st_res)
+                    self.assertTrue(st_res.get("ok"))
+                    cfg_res = mod._api("GET", "/config")
+                    self.assertIsNotNone(cfg_res)
+                    self.assertEqual(cfg_res.get("schema"), 1)
+                    post_res = mod._api("POST", "/config", {"layout_mode": "minimal"})
+                    self.assertIsNotNone(post_res)
+                    self.assertTrue(post_res.get("ok"))
+                    self.assertEqual(post_res["config"]["layout_mode"], "minimal")
+                    # Valid non-browser loopback GPU lease acquire -> heartbeat -> release
+                    st, _, raw = self._raw_http(
+                        port, "POST", "/gpu/lease/acquire",
+                        {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
+                        b'{"vram_mb":2048,"consumer_id":"voice-cloner"}',
+                    )
+                    self.assertEqual(st, 200)
+                    lease_tok = json.loads(raw.decode())["token"]
+                    st, _, _ = self._raw_http(
+                        port, "POST", "/gpu/lease/release",
+                        {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
+                        json.dumps({"token": lease_tok}).encode(),
+                    )
+                    self.assertEqual(st, 200)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    th.join(timeout=5)
+
+    def test_t5_c11_defense_in_depth_mission_control_focus_hex_and_kids_draw_prefix(self):
+        import http.server
+        import threading
+        import types
+        from unittest import mock
+
+        rc1_bin = BOOTC_DIR / "desktop-hypr" / "rc1-golden" / "bin"
+        base_dir = "/var/tmp" if Path("/var/tmp").is_dir() else None
+        with tempfile.TemporaryDirectory(dir=base_dir) as td:
+            root = Path(td)
+            tok_file = root / "mc_did.token"
+            fake_home = root / "user"
+            sibling_home = root / "user2"
+            fake_home.mkdir()
+            sibling_home.mkdir()
+            allowed_png = fake_home / "ok.png"
+            sibling_png = sibling_home / "secret.png"
+            allowed_png.write_bytes(b"\x89PNG-OK")
+            sibling_png.write_bytes(b"\x89PNG-SIBLING-SECRET")
+
+            fake_a2a = types.SimpleNamespace(
+                DEFAULT_MODE="local_5070",
+                VALID_MODES=("local_5070", "a2a_mesh"),
+                MeshChatResult=dict,
+                _load_mesh_env=lambda: None,
+                normalize_mode=lambda m: m or "local_5070",
+            )
+            fake_cog = types.SimpleNamespace(
+                BRAIN_HTML="<html><body>brain</body></html>",
+                SPINE=types.SimpleNamespace(lock=threading.Lock(), disabled_layers=set()),
+            )
+            fake_vr = types.SimpleNamespace(a2a_mesh=fake_a2a, cognitive_console=fake_cog)
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "voice_room": fake_vr,
+                    "voice_room.a2a_mesh": fake_a2a,
+                    "voice_room.cognitive_console": fake_cog,
+                },
+            ):
+                mc_mod = self._load_script_with_env(
+                    "awnix_mc_t5_c11_did",
+                    rc1_bin / "awnix-mission-control-server",
+                    {"AWNIX_MC_TOKEN_FILE": str(tok_file), "AWNIX_MC_TOKEN": ""},
+                )
+
+            # 1. _kids_draw_read_local_image must reject sibling prefix dir (/.../user2 vs /.../user)
+            with mock.patch.object(mc_mod.Path, "home", staticmethod(lambda: fake_home)):
+                ok_bytes, ok_mime = mc_mod._kids_draw_read_local_image(str(allowed_png))
+                self.assertEqual(ok_bytes, b"\x89PNG-OK")
+                self.assertEqual(ok_mime, "image/png")
+                sib_bytes, sib_mime = mc_mod._kids_draw_read_local_image(str(sibling_png))
+                self.assertIsNone(sib_bytes)
+                self.assertEqual(sib_mime, "")
+
+            # 2. /api/action focus/close must reject non-hex Hyprland addr injection -> 400 & zero spawns
+            tok = mc_mod.SESSION_TOKEN
+            spawned = []
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), mc_mod.MCHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                with mock.patch.object(mc_mod, "_spawn", side_effect=lambda cmd, **_kw: spawned.append(cmd)):
+                    for act in ("focus", "close"):
+                        st, _, _ = self._raw_http(
+                            port, "POST", "/api/action",
+                            {
+                                "Host": f"127.0.0.1:{port}",
+                                "Authorization": f"Bearer {tok}",
+                                "Content-Type": "application/json",
+                            },
+                            json.dumps({"action": act, "ws": 1, "addr": "0x1; dispatch exec id"}).encode(),
+                        )
+                        self.assertEqual(st, 400, f"expected 400 on injected {act} addr")
+                    self.assertEqual(spawned, [])
+
+                    # Valid hex address still succeeds
+                    st, _, _ = self._raw_http(
+                        port, "POST", "/api/action",
+                        {
+                            "Host": f"127.0.0.1:{port}",
+                            "Authorization": f"Bearer {tok}",
+                            "Content-Type": "application/json",
+                        },
+                        json.dumps({"action": "focus", "ws": 2, "addr": "0x1234abcd"}).encode(),
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertEqual(len(spawned), 1)
+                    self.assertIn("address:0x1234abcd", spawned[0][2])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()
