@@ -214,6 +214,61 @@
       ],
       "title": "Inference Routing"
     },
+    "intel-feeds": {
+      "config": {
+        "AITHER_FEEDS_DATA_DIR": {
+          "default": "/data/intel-feeds",
+          "description": "Directory holding the quarantined/verified intelligence feeds SQLite WAL ledger.",
+          "type": "string"
+        },
+        "AITHER_FEEDS_MAX_BYTES": {
+          "default": 268435456,
+          "description": "Hard byte cap across all 6 feeds (default 256 MiB for 12 GiB laptops).",
+          "type": "int"
+        },
+        "AITHER_FEEDS_VISIBILITY": {
+          "default": "public_appliance",
+          "description": "Maximum feed visibility tier permitted on this box (customer appliances stay public_appliance).",
+          "type": "enum",
+          "values": [
+            "public_appliance",
+            "operator_only"
+          ]
+        }
+      },
+      "data_volumes": [
+        "aither-intel-feeds-data"
+      ],
+      "deploy": [
+        "IntelFeeds"
+      ],
+      "entitlement": [
+        "core"
+      ],
+      "hooks": {
+        "backup": {
+          "http": "GET /feeds/backup/sqlite",
+          "save_to": "{backup_dir}/intel-feeds/{ts}/feeds.db",
+          "service": "IntelFeeds"
+        },
+        "replicate": {
+          "none": "Intelligence feeds sync independently per node or via signed offline .feedpack bundles."
+        },
+        "restore": {
+          "http": "POST /feeds/compact",
+          "note": "Restore feeds.db into AITHER_FEEDS_DATA_DIR offline, then run POST /feeds/compact.",
+          "service": "IntelFeeds"
+        }
+      },
+      "removable": true,
+      "requires_roles": [],
+      "ring": "feature",
+      "runtime": "aitherd",
+      "services": [
+        "IntelFeeds"
+      ],
+      "title": "Intelligence Feeds"
+    },
     "mail": {
       "config": {
         "AITHER_ADMIN_EMAIL": {
@@ -490,6 +545,16 @@
       "port": 8115,
       "type": "sub_service",
       "unit": "aither-identity"
+    },
+    "IntelFeeds": {
+      "compound_host": null,
+      "entitlement": "core",
+      "health": "/feeds/health",
+      "http_only": false,
+      "installable": true,
+      "port": 8248,
+      "type": "service",
+      "unit": "aither-intelfeeds"
     },
     "Mail": {
       "compound_host": "MailCore",

@@ -521,7 +521,8 @@ def entitlement_main(argv: Sequence[str]) -> int:
     cls = argv[1] if len(argv) > 1 else ""
     cat, _ = read_json(catalog_path())
     if not cls:
-        cls = str(((cat or {}).get("services") or {}).get(service, {}).get("entitlement") or "unset")
+        svc_entry = ((cat or {}).get("services") or {}).get(service, {})
+        cls = str(svc_entry.get("entitlement") or "unset")
     ok, reason = decide(service, cls, (cat or {}).get("policy") or {},
                         _env_path("AITHER_APPLIANCE_LICENSE", LICENCE_DEFAULT),
                         _env_path("AITHER_LICENSE_STATUS", LICENCE_STATUS_DEFAULT))
@@ -553,8 +554,15 @@ class Runner:
             self.say("WOULD: " + " ".join(argv))
             return 0, ""
         try:
-            r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
-                               check=False)
+            r = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
         except (OSError, subprocess.TimeoutExpired) as e:
             return 127, f"{type(e).__name__}: {e}"
         return r.returncode, (r.stdout or "") + (r.stderr or "")
@@ -661,7 +669,8 @@ class Box:
 
         def visit(x: str, path: List[str]) -> None:
             if x not in self.roles:
-                raise SystemExit(f"awnix role: unknown role {x!r} (known: {', '.join(sorted(self.roles))})")
+                known = ", ".join(sorted(self.roles))
+                raise SystemExit(f"awnix role: unknown role {x!r} (known: {known})")
             if seen.get(x) == 2:
                 return
             if seen.get(x) == 1:
@@ -748,7 +757,8 @@ def resolve_config(rid: str, role: Dict[str, Any], prior: Dict[str, str],
         if not isinstance(sch, dict) or sch.get("type") == "secret":
             continue
         if k not in values and "default" in sch:
-            values[k] = str(sch["default"]).lower() if isinstance(sch["default"], bool) else str(sch["default"])
+            dflt = sch["default"]
+            values[k] = str(dflt).lower() if isinstance(dflt, bool) else str(dflt)
         if sch.get("required") and not values.get(k):
             errors.append(f"{rid}: {k} is required (--set {k}=...)")
     return values, errors
@@ -1129,6 +1139,7 @@ AITHERD_ROLE_ORDER: Tuple[str, ...] = (
     "portal_gateway",
     "mail_core",
     "strata_mesh_repl",
+    "intel_feeds",
 )
 
 #: Catalog service name -> canonical aitherd-core role_id.
@@ -1147,6 +1158,7 @@ AITHERD_SERVICE_TO_ROLE: Dict[str, str] = {
     "MailCore": "mail_core",
     "Mail": "mail_core",
     "StrataMeshReplicationTrigger": "strata_mesh_repl",
+    "IntelFeeds": "intel_feeds",
 }
 
 #: Friendly CLI aliases accepted by ``--peer <role>=<url>``.
@@ -1169,6 +1181,8 @@ AITHERD_PEER_ALIASES: Dict[str, str] = {
     "mail": "mail_core",
     "strata_mesh_repl": "strata_mesh_repl",
     "replication_partner": "strata_mesh_repl",
+    "intel_feeds": "intel_feeds",
+    "intelfeeds": "intel_feeds",
 }
 
 #: Per-role ports, peer env vars, legacy DNS aliases, and persistent volume mounts.
@@ -1269,6 +1283,16 @@ AITHERD_ROLE_SPECS: Dict[str, Dict[str, Any]] = {
             "aither-stratameshreplicationtrigger", "aitheros-strata-mesh-repl",
         ),
         "volumes": ("aither-strata-mesh-repl-state:/data/replication",),
+    },
+    "intel_feeds": {
+        "port": 8248,
+        "extra_ports": (),
+        "peer_env": ("AITHER_INTEL_FEEDS_URL", "INTEL_FEEDS_URL"),
+        "aliases": (
+            "intel-feeds", "aither-intel-feeds",
+            "aither-intelfeeds", "aitheros-intel-feeds",
+        ),
+        "volumes": ("aither-intel-feeds-data:/data/intel-feeds",),
     },
 }
 
@@ -1526,6 +1550,8 @@ def render_aitherd_core_quadlet(
     ]
     if "mail_core" in ordered:
         lines.append("Environment=AITHER_MAIL_PORT=8202")
+    if "intel_feeds" in ordered:
+        lines.append("Environment=AITHER_FEEDS_DATA_DIR=/data/intel-feeds")
     lines.append(f"EnvironmentFile={box.secret_env_dir / 'aitheros-secrets.env'}")
 
     seen_ports: Set[int] = set()
@@ -2493,13 +2519,18 @@ def _migrate_to_legacy(
 # ── verbs ─────────────────────────────────────────────────────────────────────
 
 def cmd_list(box: Box, runner: Runner) -> int:
-    runner.say(f"{'ROLE':<20} {'RING':<9} {'STATE':<10} {'LICENCE':<8} {'ENTITLEMENT':<30} SERVICES")
+    hdr = f"{'ROLE':<20} {'RING':<9} {'STATE':<10} {'LICENCE':<8} {'ENTITLEMENT':<30} SERVICES"
+    runner.say(hdr)
     for rid in sorted(box.roles):
         r = box.roles[rid]
         ok, _ = box.entitled(rid)
         state = "installed" if rid in box.installed() else "available"
-        runner.say(f"{rid:<20} {r.get('ring', ''):<9} {state:<10} {'ok' if ok else 'DENIED':<8} "
-                   f"{','.join(r.get('entitlement') or []):<30} {', '.join(r.get('services') or [])}")
+        ents = ",".join(r.get("entitlement") or [])
+        svcs_s = ", ".join(r.get("services") or [])
+        runner.say(
+            f"{rid:<20} {r.get('ring', ''):<9} {state:<10} "
+            f"{'ok' if ok else 'DENIED':<8} {ents:<30} {svcs_s}"
+        )
     return 0
 
 
@@ -2850,8 +2881,9 @@ def cmd_remove(box: Box, runner: Runner, rid: str) -> int:
             runner.run(["systemctl", "daemon-reload"])
         box.installed().pop(rid, None)
         box.save_state(runner)
-    runner.say(f"  {rid}: removed (config kept in {box.env_dir / (rid + '.env')}, data volumes kept: "
-               f"{', '.join(role.get('data_volumes') or []) or 'none'})")
+    kept_vols = ", ".join(role.get("data_volumes") or []) or "none"
+    env_file = box.env_dir / (rid + ".env")
+    runner.say(f"  {rid}: removed (config kept in {env_file}, data volumes kept: {kept_vols})")
     if not runner.apply:
         runner.say("dry run -- nothing changed. Re-run with --apply to act.")
     return 0
@@ -2997,7 +3029,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(__doc__.split("\n\n")[1] if __doc__ else "awnix role ...")
         return 0 if args else 2
     if args[0] != "role":
-        print(f"awnix: unknown command {args[0]!r} (only `role` is implemented here)", file=sys.stderr)
+        print(
+            f"awnix: unknown command {args[0]!r} (only `role` is implemented here)",
+            file=sys.stderr,
+        )
         return 2
     return role_main(args[1:])
 
