@@ -26,7 +26,7 @@ anyio==4.15.1 --hash=sha256:6152fdbbf9a77fdec97731721bebf7c4c44f7c29b424b0065826
 attrs==26.1.0 --hash=sha256:c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309  # file=attrs-26.1.0-py3-none-any.whl
 awbrain==0.1.0 --hash=sha256:16c36e613c9a68aced4bf64d24afbaaf246973910a0711c672e0bdab4a700b81  # file=awbrain-0.1.0-py3-none-any.whl
 awbrowse==0.1.0 --hash=sha256:f64ddd8c4d26f62c63553ebdcda4a828dde2dc77fe58d621d97f4ff4bc44b7f9  # file=awbrowse-0.1.0-py3-none-any.whl
-awdk==4.2.10 --hash=sha256:b9272f4091ce25283f97844109b9261ebb50b7df3cdbf7881daf34c318071a6a  # file=awdk-4.2.10-py3-none-any.whl
+awdk==4.2.11 --hash=sha256:53864801c9e2f8d6e7a9d8c909b82205093fa756f2de6b6d3ef619d4abba117f  # file=awdk-4.2.11-py3-none-any.whl
 awgit==1.12.0 --hash=sha256:0356130ee77dfae4663a6c139a7a89bfa72e7b289bfc8503024b5e5f87304320  # file=awgit-1.12.0-py3-none-any.whl
 awgraph==1.4.12 --hash=sha256:09a874d683fda7226a8bc5e5146be56e6cdfb39f2e1436f99ab14031e1d7ce94  # file=awgraph-1.4.12-py3-none-any.whl
 awm==0.3.1 --hash=sha256:c9637e6f12cb67a813003645500a7ca622b5f811d5d15e970000a4fed2fba4bd  # file=awm-0.3.1-py3-none-any.whl
@@ -57,6 +57,7 @@ httptools==0.8.0 --hash=sha256:57278e6fa0424c42a8a3e454828ab4f0aff27b40cddf96795
 httpx==0.28.1 --hash=sha256:d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad  # file=httpx-0.28.1-py3-none-any.whl
 httpx-sse==0.4.3 --hash=sha256:0ac1c9fe3c0afad2e0ebb25a934a59f4c7823b60792691f779fad2c5568830fc  # file=httpx_sse-0.4.3-py3-none-any.whl
 idna==3.20 --hash=sha256:ab7ae7122974553370f0bdb919e1a960b2cd1bc1ef0276416d896db81c14582c  # file=idna-3.20-py3-none-any.whl
+jeepney==0.9.0 --hash=sha256:97e5714520c16fc0a45695e5365a2e11b81ea79bba796e26f9f1d178cb182683  # file=jeepney-0.9.0-py3-none-any.whl
 jinja2==3.1.6 --hash=sha256:85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67  # file=jinja2-3.1.6-py3-none-any.whl
 jsonschema==4.26.0 --hash=sha256:d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce  # file=jsonschema-4.26.0-py3-none-any.whl
 jsonschema-specifications==2025.9.1 --hash=sha256:98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe  # file=jsonschema_specifications-2025.9.1-py3-none-any.whl

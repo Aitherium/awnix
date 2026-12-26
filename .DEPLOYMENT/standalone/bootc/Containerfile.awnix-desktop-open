@@ -107,6 +107,7 @@ COPY awnix-baked-inventory.py /usr/libexec/awnix/awnix-baked-inventory
 COPY awnix-components.lock.yaml awnix-components.lock.json /usr/share/awnix/
 COPY awnix-update.conf /etc/awnix/update.conf
 COPY sysusers.d/aitherd.conf /usr/lib/sysusers.d/aitherd.conf
+COPY modules-load.d/wireguard.conf /usr/lib/modules-load.d/wireguard.conf
 COPY aitherd-broker.socket aitherd-broker.service aitherd-console-tls-init.service aitherd-host.service /usr/lib/systemd/system/
 COPY awdk/aitherd-agent-key-init.service awdk/aitherd-agent.service /usr/lib/systemd/system/
 COPY awdk/air_gap.yaml awdk/awdk.env /usr/lib/awdk/
@@ -118,14 +119,16 @@ COPY containers-policy.json /etc/containers/policy.json
 COPY registries.d-aitherium.yaml /etc/containers/registries.d/aitherium.yaml
 RUN set -eu; \
     sed -i 's/\r$//' /usr/bin/awnix /usr/libexec/awnix/* \
-        /usr/lib/sysusers.d/aitherd.conf /usr/share/aither/aitherd.lock.json \
+        /usr/lib/sysusers.d/aitherd.conf /usr/lib/modules-load.d/wireguard.conf \
+        /usr/share/aither/aitherd.lock.json \
         /usr/lib/systemd/system/aitherd-broker.socket /usr/lib/systemd/system/aitherd-broker.service \
         /usr/lib/systemd/system/aitherd-console-tls-init.service /usr/lib/systemd/system/aitherd-host.service \
         /usr/lib/systemd/system/aitherd-agent-key-init.service /usr/lib/systemd/system/aitherd-agent.service \
         /usr/lib/systemd/user/aitherd-user.service \
         /usr/lib/awdk/air_gap.yaml /usr/lib/awdk/awdk.env; \
     sed -i 's|^ExecStart=/usr/bin/python3\.11 |ExecStart=/usr/bin/python3 |' /usr/lib/systemd/user/aitherd-user.service; \
-    chmod 0644 /usr/lib/sysusers.d/aitherd.conf /usr/share/aither/aitherd.lock.json \
+    chmod 0644 /usr/lib/sysusers.d/aitherd.conf /usr/lib/modules-load.d/wireguard.conf \
+        /usr/share/aither/aitherd.lock.json \
         /usr/lib/systemd/system/aitherd-broker.socket /usr/lib/systemd/system/aitherd-broker.service \
         /usr/lib/systemd/system/aitherd-console-tls-init.service /usr/lib/systemd/system/aitherd-host.service \
         /usr/lib/systemd/system/aitherd-agent-key-init.service /usr/lib/systemd/system/aitherd-agent.service \
@@ -142,7 +145,8 @@ RUN set -eu; \
     fi; \
     test -x /usr/bin/aitherd; \
     /usr/bin/aitherd --help >/dev/null; \
-    python3 -c "import adk.aitherd"; \
+    python3 -c "import adk.aitherd, jeepney"; \
+    test -s /usr/lib/modules-load.d/wireguard.conf; \
     test "$(readlink -f /usr/bin/aitherd)" != "$(readlink -f "$(command -v adk 2>/dev/null || true)" 2>/dev/null || true)"; \
     test -s /usr/lib/awdk/awdk.env && test -s /usr/lib/awdk/air_gap.yaml; \
     for f in awnix-component awnix-baked-inventory; do \

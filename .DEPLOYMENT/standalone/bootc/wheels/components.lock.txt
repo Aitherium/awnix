@@ -12,7 +12,7 @@
 # target awdecide==0.4.0
 # target awdelphi==0.1.0
 # target awdit==0.1.0
-# target awdk==4.2.10
+# target awdk==4.2.11
 # target awembed==0.1.1
 # target awevolve==0.1.0
 # target awfind==0.2.1
@@ -71,7 +71,7 @@ awclassify==0.1.0 --hash=sha256:c9c2d09b325c83e76477a781cfea7f23e82031848d94434a
 awdecide==0.4.0 --hash=sha256:a0859ffd954acc1d85b0ab52a7ebcaf7ae2c4e56131b190637a7721ce4ff2112  # file=awdecide-0.4.0-py3-none-any.whl
 awdelphi==0.1.0 --hash=sha256:10ed1c924e8a6ea1ae93d5b91a5f5ec68afca19d67c71c9cbe17cf1b55d438d6  # file=awdelphi-0.1.0-py3-none-any.whl
 awdit==0.1.0 --hash=sha256:896d23f20592bc7027d2ca2c6bae4e058a7b33e02865d510394fb792f0b7403d  # file=awdit-0.1.0-py3-none-any.whl
-awdk==4.2.10 --hash=sha256:b9272f4091ce25283f97844109b9261ebb50b7df3cdbf7881daf34c318071a6a  # file=awdk-4.2.10-py3-none-any.whl
+awdk==4.2.11 --hash=sha256:53864801c9e2f8d6e7a9d8c909b82205093fa756f2de6b6d3ef619d4abba117f  # file=awdk-4.2.11-py3-none-any.whl
 awembed==0.1.1 --hash=sha256:a03a1834d6b43d42106b86ad523341b19b1ae48df07760bf54284fe9fc9d83a2  # file=awembed-0.1.1-py3-none-any.whl
 awevolve==0.1.0 --hash=sha256:20de8360ae5a7bd58afa99c837d1b275076044b1f662a14307a0a1fa6998a4a5  # file=awevolve-0.1.0-py3-none-any.whl
 awfind==0.2.1 --hash=sha256:565bc8242c10c4cf3c6b076b92803f9310d1f0bc5a40dc834b58521bbb3381b4  # file=awfind-0.2.1-py3-none-any.whl
@@ -134,6 +134,7 @@ httpx==0.28.1 --hash=sha256:d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d
 httpx-sse==0.4.3 --hash=sha256:0ac1c9fe3c0afad2e0ebb25a934a59f4c7823b60792691f779fad2c5568830fc  # file=httpx_sse-0.4.3-py3-none-any.whl
 huggingface-hub==1.33.0 --hash=sha256:04e434b06e100eddbce9a6e817d72693a7884b10a79bd67ab48080d5c07eb899  # file=huggingface_hub-1.33.0-py3-none-any.whl
 idna==3.20 --hash=sha256:ab7ae7122974553370f0bdb919e1a960b2cd1bc1ef0276416d896db81c14582c  # file=idna-3.20-py3-none-any.whl
+jeepney==0.9.0 --hash=sha256:97e5714520c16fc0a45695e5365a2e11b81ea79bba796e26f9f1d178cb182683  # file=jeepney-0.9.0-py3-none-any.whl
 jinja2==3.1.6 --hash=sha256:85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67  # file=jinja2-3.1.6-py3-none-any.whl
 jsonschema==4.26.0 --hash=sha256:d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce  # file=jsonschema-4.26.0-py3-none-any.whl
 jsonschema-specifications==2025.9.1 --hash=sha256:98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe  # file=jsonschema_specifications-2025.9.1-py3-none-any.whl

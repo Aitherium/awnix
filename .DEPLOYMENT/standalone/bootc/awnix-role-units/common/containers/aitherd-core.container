@@ -7,7 +7,7 @@ Wants=aither-secrets.service
 
 [Container]
 ContainerName=aitherd-core
-Image=ghcr.io/aitherium/aitherd-core:latest
+Image=ghcr.io/aitherium/aitherd-core@sha256:d9294d61bf2ea016236e7dad8524edab54f7abe67563791c876f7c22aefdf13d
 Exec=aitherd core --roles=directory,security_core,strata,genesis,microscheduler,portal_gateway,mail_core,strata_mesh_repl --config=/run/aither/aitherd.resolved.json --secrets-sock=/run/aither-secrets/vault.sock --bind-host=0.0.0.0 --state-file=/run/aitherd-core/state.json
 Environment=MALLOC_ARENA_MAX=2
 Environment=AITHER_MULTI_APP=1

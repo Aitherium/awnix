@@ -294,8 +294,16 @@ RUN set -eu; \
         > /usr/lib/awnix/release.env && \
     systemctl enable awnix-update.timer && \
     systemctl is-enabled aitherd-broker.socket aitherd-console-tls-init.service \
-        aitherd-host.service aitherd-agent.service >/dev/null && \
+        aitherd-host.service aitherd-agent-key-init.service aitherd-agent.service >/dev/null && \
     systemctl --global is-enabled aitherd-user.service >/dev/null && \
+    ! systemctl --global is-enabled awsh-agent.service >/dev/null 2>&1 && \
+    test -f /usr/lib/systemd/system/awnix-rpc.service && \
+    ! systemctl is-enabled awnix-rpc.service >/dev/null 2>&1 && \
+    test -s /usr/lib/systemd/system/aither-ai.slice && \
+    test -s /usr/lib/systemd/user/aither-ai.slice && \
+    test -s /usr/lib/modules-load.d/wireguard.conf && \
+    /usr/bin/aitherd --help >/dev/null && \
+    python3 -c "import adk.aitherd, jeepney" && \
     test -s /usr/share/aither/aitherd.lock.json && \
     bootc container lint
 

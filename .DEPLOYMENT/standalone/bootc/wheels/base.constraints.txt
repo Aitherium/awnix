@@ -8,7 +8,7 @@ anyio==4.15.1
 attrs==26.1.0
 awbrain==0.1.0
 awbrowse==0.1.0
-awdk==4.2.10
+awdk==4.2.11
 awgit==1.12.0
 awgraph==1.4.12
 awm==0.3.1
@@ -39,6 +39,7 @@ httptools==0.8.0
 httpx==0.28.1
 httpx-sse==0.4.3
 idna==3.20
+jeepney==0.9.0
 jinja2==3.1.6
 jsonschema==4.26.0
 jsonschema-specifications==2025.9.1

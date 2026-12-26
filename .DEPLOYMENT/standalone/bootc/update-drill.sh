@@ -126,7 +126,10 @@ EOF
 cat > "$WORK/n/awnix-drill.service" <<'EOF'
 [Unit]
 Description=awnix update drill
-After=network-online.target multi-user.target
+# Never add multi-user.target to After= when WantedBy=multi-user.target: a target is
+# implicitly After= every unit it Wants, creating an ordering cycle systemd may break
+# by deleting this start job (same invariant as awnix-proof-step1.service).
+After=network-online.target greenboot-healthcheck.service
 Wants=network-online.target
 [Service]
 Type=oneshot
@@ -135,9 +138,10 @@ ExecStart=/usr/libexec/awnix-update-drill.sh
 [Install]
 WantedBy=multi-user.target
 EOF
-# awnix-setup.service is the INTERACTIVE first-boot prompt on tty1; headless it waits
-# forever, multi-user.target is never reached and the drill unit never starts (run
-# 36417109665: eight 15-min boots, no DRILL line). The drill image masks it.
+# awnix-setup.service (tty1 prompt) and awnix-enroll.service (15-min RFC 8628 device-code
+# polling with TimeoutStartSec=1200 when internet is reachable via QEMU SLIRP) both block
+# headless boots indefinitely (run 36417109665 & run 51867422928: eight 15-min boots,
+# zero DRILL lines). Mask them and kdump.service in the drill image.
 cat > "$WORK/n/Containerfile" <<EOF
 FROM $BASE
 COPY awnix-update /usr/libexec/awnix/awnix-update
@@ -156,6 +160,8 @@ RUN sed -i 's/\r\$//' /usr/libexec/awnix/awnix-update \
     && mkdir -p /usr/share/awnix-drill && echo n > /usr/share/awnix-drill/generation \
     && systemctl enable awnix-update-drill.service \
     && (systemctl mask awnix-setup.service || true) \
+    && (systemctl mask awnix-enroll.service || true) \
+    && (systemctl mask kdump.service || true) \
     && (systemctl mask bootc-fetch-apply-updates.timer || true) \
     && mkdir -p /usr/lib/bootc/kargs.d \
     && printf 'kargs = ["console=ttyS0,115200n8"]\n' > /usr/lib/bootc/kargs.d/10-serial.toml \

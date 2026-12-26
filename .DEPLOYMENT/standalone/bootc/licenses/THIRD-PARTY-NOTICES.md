@@ -53,6 +53,20 @@ An editorial diagram system for coding agents: 41 layout grammars (architecture,
 
 > The deletion rule, one accent on 1-2 focal nodes, and a 4px grid as a non-negotiable are what make a machine-drawn diagram stop looking machine-drawn. Those, and the discipline of verifying geometry instead of trusting it, are Cathryn Lavery's.
 
+### eSpeak NG / phonemizer.js
+
+- **Upstream**: https://github.com/espeak-ng/espeak-ng
+- **Licence**: GPL-3.0-or-later AND Apache-2.0
+- **Version pinned**: 1.2.1
+- **Pinned at**: `AitherOS/apps/AitherVeil/package.json`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+- **Licence text ships at**: `public/workers/espeak-ng-phonemizer.LICENSE.txt`
+
+Open-source speech phonemizer (eSpeak NG compiled via Emscripten and packaged by xenova/phonemizer.js). Loaded at runtime as a separate module by the in-browser Aither voice worker with its licence and NOTICE beside it.
+
+> eSpeak NG and Xenova's phonemizer.js make offline in-browser voice synthesis possible without shipping a server round-trip.
+
 ### GobboNet
 
 - **Upstream**: https://github.com/ElodineOfficial/GobboNet
@@ -115,6 +129,17 @@ A CPU-only browser engine in Rust speaking CDP. It is the default engine behind 
 
 > Obscura is why AitherBrowser can render the web on a machine with no GPU to spare. We consume the release binary unmodified and have changed nothing about it.
 
+### ONNX Runtime Web (onnxruntime-web)
+
+- **Upstream**: https://github.com/microsoft/onnxruntime
+- **Licence**: MIT
+- **Version pinned**: 1.31.1
+- **Pinned at**: `AitherOS/apps/AitherVeil/package.json`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Cross-platform WebAssembly and WebGPU inference runtime powering in-browser voice synthesis and code-search embedding workers.
+
 ### PyTorch
 
 - **Upstream**: https://github.com/pytorch/pytorch
@@ -137,6 +162,33 @@ The training and inference substrate for everything we fine-tune.
 The codebase intelligence engine behind the `repowise_*` tools and awgraph -- dependency graph, git history, auto-docs and architectural decisions over a repo this size, which is what makes code navigation here a query rather than a grep sweep.
 
 > Repowise is why "who calls this" is a query here instead of a grep sweep across a tree this size. Thanks to Raghav Chamadiya and contributors.
+
+### Transformers.js (transformers-js)
+
+- **Upstream**: https://github.com/huggingface/transformers.js
+- **Licence**: Apache-2.0
+- **Version pinned**: 3.8.1
+- **Pinned at**: `AitherOS/apps/AitherVeil/package.json`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+JavaScript/WebGPU ML runtime for running ONNX transformers and micro-embedders directly inside browser workers.
+
+> Transformers.js turned the browser tab into a first-class ML runtime for local embeddings and client-side inference.
+
+### pithings/unkernel
+
+- **Upstream**: https://github.com/pithings/unkernel
+- **Licence**: MIT AND GPL-2.0-only
+- **Version pinned**: 0.2.0-261127-3b71fa5
+- **Pinned at**: `AitherOS/apps/AitherVeil/package.json`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+- **Licence text ships at**: `public/unkernel/LICENSE`
+
+A real Linux 7.x kernel compiled to WebAssembly that boots to a shell in under 100 ms inside a browser tab with an in-memory 9p filesystem. Loaded dynamically at runtime from /unkernel/web.mjs (never statically bundled) to power AitherOS's browser Linux sandbox (linux_exec and Terminal linux mode) alongside awzeal WebGPU/WebCPU inference.
+
+> pithings/unkernel proved a real Linux kernel can boot inside a browser tab in ~65 ms without a server. We ship its release artifacts unmodified with both licences beside them and never bundle the GPL kernel into our app.
 
 ### vLLM
 
@@ -163,6 +215,19 @@ A quantization layer over vLLM for distributed inference.
 
 > TurboQuant is what makes the quantized serving path on this fleet practical.
 
+### wllama
+
+- **Upstream**: https://github.com/ngxson/wllama
+- **Licence**: MIT
+- **Version pinned**: 3.13.0
+- **Pinned at**: `AitherOS/apps/AitherVeil/package.json`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+WebAssembly binding for llama.cpp in the browser. Shipped verbatim as public/workers/wllama.wasm for the CPU fallback lane alongside awzeal WebGPU/WebCPU workers.
+
+> wllama gave browsers a rock-solid, zero-install WASM llama.cpp runtime that works even on devices without WebGPU.
+
 ## Integrated
 
 We pin and run these but ship nobody else a copy. Credit here is courtesy rather than obligation, which is exactly why it needs writing down.
@@ -180,6 +245,47 @@ Unity asset extractor. Darkmatter Link's `games import` downloads the pinned off
 
 > AssetRipper is why a Unity game's meshes, textures and audio can be studied at all without the original project.
 
+### autossh (jnovack/autossh)
+
+- **Upstream**: https://github.com/jnovack/docker-autossh
+- **Licence**: UNKNOWN — Upstream autossh uses a custom permissive BSD-like licence without an SPDX tag in GitHub API; image run internally only.
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Persistent SSH tunnel watchdog container.
+
+### Bluesky Personal Data Server (PDS)
+
+- **Upstream**: https://github.com/bluesky-social/pds
+- **Licence**: UNKNOWN — GitHub API reports NOASSERTION (dual-licence packaging); run internally as self-hosted ATProto PDS without redistribution.
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Self-hosted AT Protocol Personal Data Server for sovereign social identity.
+
+### cAdvisor
+
+- **Upstream**: https://github.com/google/cadvisor
+- **Licence**: Apache-2.0
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Container resource usage and performance metrics collector.
+
+### Chatterbox-Turbo (Resemble AI)
+
+- **Upstream**: https://github.com/resemble-ai/chatterbox
+- **Licence**: MIT
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Open-source neural voice cloning and expressive text-to-speech model. Powers Aither's primary voice (chatterbox:aither) via AitherVoice and aither-voicecloner.service across live broadcasts and Iris explainer films.
+
+> Chatterbox-Turbo gave Aither a real, expressive, locally-hosted voice without sending a single audio frame to a cloud TTS API.
+
 ### cloudflared
 
 - **Upstream**: https://github.com/cloudflare/cloudflared
@@ -189,6 +295,57 @@ Unity asset extractor. Darkmatter Link's `games import` downloads the pinned off
 - **Intake verdict**: ADOPT
 
 The tunnel connector every public hostname rides.
+
+### DeepSeek (V3 / V4-Flash)
+
+- **Upstream**: https://github.com/deepseek-ai/DeepSeek-V3
+- **Licence**: MIT
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Open-weight MoE reasoning and coding models powering our DGX Spark and pooled local inference lanes.
+
+> DeepSeek proved frontier-class sparse MoE reasoning can be open-weight and self-hosted on a single desk machine.
+
+### dnsmasq (4km3/dnsmasq)
+
+- **Upstream**: https://thekelleys.org.uk/dnsmasq/doc.html
+- **Licence**: GPL-2.0
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Lightweight DNS forwarder used for internal fleet name resolution.
+
+### Docker CLI (Moby)
+
+- **Upstream**: https://github.com/moby/moby
+- **Licence**: Apache-2.0
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Official Docker CLI container used for guarded network and container maintenance jobs.
+
+### Docker Official Image (docker.io/library/docker)
+
+- **Upstream**: https://github.com/moby/moby
+- **Licence**: Apache-2.0
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Docker CLI image referenced via fully-qualified docker.io/library/docker in compose.
+
+### Tecnativa Docker Socket Proxy
+
+- **Upstream**: https://github.com/Tecnativa/docker-socket-proxy
+- **Licence**: Apache-2.0
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Security-hardened HAProxy wrapper limiting container API access to explicitly allowed endpoints.
 
 ### Docling
 
@@ -201,6 +358,16 @@ The tunnel connector every public hostname rides.
 IBM's document converter (PDF, DOCX, PPTX, XLSX, HTML -> Markdown/JSON). Declared as the awdk `docs` extra so `adk ingest` converts document files instead of skipping them; the model-free native PDF pipeline is used, so the extra pulls no torch.
 
 > Docling is the reason a PDF dropped into `adk ingest` is text and not a silent skip. Thanks to the Docling contributors.
+
+### Faster-Whisper Server / Speaches
+
+- **Upstream**: https://github.com/speaches-ai/speaches
+- **Licence**: MIT
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+OpenAI-compatible local speech-to-text and audio inference server.
 
 ### FreeLLMAPI
 
@@ -215,6 +382,16 @@ Self-hosted proxy that puts many providers' free tiers behind one OpenAI-compati
 
 > Thanks to Tashfeen Ahmed for FreeLLMAPI, which gives awdk users a free non-local route on their own provider accounts.
 
+### Self-Hosted GitHub Actions Runner Image
+
+- **Upstream**: https://github.com/myoung34/docker-github-actions-runner
+- **Licence**: GPL-3.0
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Containerized self-hosted GitHub Actions runner image for local CI jobs.
+
 ### Git for Global Law (corpus + MCP server)
 
 - **Upstream**: https://github.com/wizzense/global-law
@@ -225,6 +402,26 @@ Self-hosted proxy that puts many providers' free tiers behind one OpenAI-compati
 - **Intake verdict**: ADOPT
 
 The statutes of ~200 jurisdictions as one dated git history, with a stdlib read-only MCP server. Cloned --recurse-submodules to E:/aither-data/global-law, mounted read-only into aither-mcpgateway; lib/agents/packs/global_law runs the corpus's own tools/mcp_server.py over stdio as the law_* tools.
+
+### Grafana OSS
+
+- **Upstream**: https://github.com/grafana/grafana
+- **Licence**: AGPL-3.0
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Observability dashboards for fleet metrics, GPU utilization, and logs.
+
+### Grafana Loki & Promtail
+
+- **Upstream**: https://github.com/grafana/loki
+- **Licence**: AGPL-3.0
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Horizontally-scalable log aggregation system and log shipping agent.
 
 ### Grounding DINO
 
@@ -263,6 +460,19 @@ Pre-send compression of tool outputs, logs and RAG chunks. The fleet runs the re
 
 > headroom is the ~46% the fleet measured off every JSON-shaped tool result before it reaches a model. Thanks to Headroom Labs.
 
+### Headscale
+
+- **Upstream**: https://github.com/juanfont/headscale
+- **Licence**: BSD-3-Clause
+- **Version pinned**: 0.23.0
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Open-source, self-hosted implementation of the Tailscale control server. Powers AitherMesh's private WireGuard overlay across desktops, GPUs, DGX Spark, phones, and tablets.
+
+> Headscale lets AitherMesh run a sovereign, zero-third-party WireGuard control plane across every machine we own.
+
 ### Tencent Hunyuan3D 2.1
 
 - **Upstream**: https://huggingface.co/tencent/Hunyuan3D-2.1
@@ -295,6 +505,26 @@ An 8B sparse mixture-of-experts language model (about 1B parameters active per t
 
 The CUDA llama-server image the pool lane runs.
 
+### MediaMTX
+
+- **Upstream**: https://github.com/bluenviron/mediamtx
+- **Licence**: MIT
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Zero-dependency RTSP/WebRTC/HLS media server for live video streams.
+
+### MinIO & MinIO Client (mc)
+
+- **Upstream**: https://github.com/minio/minio
+- **Licence**: AGPL-3.0
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Local S3-compatible object storage and CLI backing AitherOS artifact and media storage.
+
 ### nginx
 
 - **Upstream**: https://github.com/nginx/nginx
@@ -305,6 +535,16 @@ The CUDA llama-server image the pool lane runs.
 - **Intake verdict**: ADOPT
 
 The static server several compose sidecars pull.
+
+### NVIDIA GPU Exporter
+
+- **Upstream**: https://github.com/utkuozdemir/nvidia_gpu_exporter
+- **Licence**: MIT
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Prometheus exporter surfacing nvidia-smi VRAM, temperature, and utilization metrics.
 
 ### Playwright
 
@@ -326,6 +566,60 @@ The browser automation library behind AitherBrowser's session lane and the e2e c
 - **Intake verdict**: ADOPT
 
 The authoritative session and directory store.
+
+### PrismML Bonsai (1-bit & 2-bit Models)
+
+- **Upstream**: https://huggingface.co/prism-ml
+- **Licence**: Apache-2.0
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Ultra-low-bit quantized language models (Bonsai-1.7B Q1_0, Ternary-Bonsai-2-4B PTQ1_0, Ternary-Bonsai-2.5-27B PQ2_0) that run across AitherOS's local GPUs, DGX Spark, and in-browser WebGPU/WebCPU workers.
+
+> PrismML's 1-bit and ternary Bonsai models made 4B-to-27B local and in-browser reasoning practical on everyday consumer hardware.
+
+### Project NOMAD (Crosstalk Solutions)
+
+- **Upstream**: https://github.com/Crosstalk-Solutions/project-nomad
+- **Licence**: Apache-2.0
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Offline-first sovereign survival and knowledge server. AitherOS ships the nomad v0.1.0 adk tool pack to connect Aither agents to local NOMAD instances and offline knowledge vaults.
+
+> Project NOMAD is building the offline-first knowledge appliance the world actually needs; pairing it with minimal-TCB edge inference is a natural fit.
+
+### Prometheus
+
+- **Upstream**: https://github.com/prometheus/prometheus
+- **Licence**: Apache-2.0
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Time-series metrics scraper and alerting engine for fleet observability.
+
+### Qdrant
+
+- **Upstream**: https://github.com/qdrant/qdrant
+- **Licence**: Apache-2.0
+- **Version pinned**: latest
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+High-performance Rust vector similarity search engine backing AitherOS semantic memory and retrieval indexes.
+
+### Qwen3 (Alibaba Qwen)
+
+- **Upstream**: https://huggingface.co/Qwen/Qwen3-0.6B
+- **Licence**: Apache-2.0
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Open-weight transformer family (including Qwen3-0.6B) used as the reference verification and benchmark model across awzeal CPU, GPU, WebCPU, and unkernel WASM targets.
+
+> Qwen's Apache-2.0 weights gave the open-source ecosystem clean, reproducible reference models from 0.6B up to frontier scale.
 
 ### REA (Reverse Engineer Anything)
 
@@ -371,6 +665,16 @@ The AssetVision detect backend (COCO, RF-DETR-M via transformers).
 
 Box-prompted masks; AssetVision's default segmenter (with Grounding DINO boxes) while SAM 3 awaits Meta's approval.
 
+### sandbox-mcp
+
+- **Upstream**: https://github.com/shanselman/sandbox-mcp
+- **Licence**: MIT
+- **Version pinned**: 1.2.0
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Portable Windows Sandbox CLI (sbx) driven by awdk/adk/desktop/sandbox.py via SHA-256-verified upstream releases for isolated desktop execution.
+
 ### Scrapling
 
 - **Upstream**: https://github.com/D4Vinci/Scrapling
@@ -393,9 +697,81 @@ Adaptive scraping framework with TLS-impersonating and stealth-browser fetchers.
 
 The AssetVision classify backend (zero-shot taxonomy + material tags).
 
+### socat (alpine/socat)
+
+- **Upstream**: http://www.dest-unreach.org/socat/
+- **Licence**: GPL-2.0
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Multipurpose relay for TCP/Unix socket forwarding across container bridges.
+
+### STTP Gateway
+
+- **Upstream**: https://github.com/keryxlabs/sttp-gateway
+- **Licence**: UNKNOWN — Upstream GitHub repository returned 404 on 2026-11-28; compose image pinned internally only.
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Telemetry gateway container pinned in compose.
+
+### Tailscale
+
+- **Upstream**: https://github.com/tailscale/tailscale
+- **Licence**: BSD-3-Clause
+- **Version pinned**: latest
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+WireGuard-based mesh VPN client paired with our self-hosted Headscale control plane for NAT traversal and peer-to-peer node routing.
+
+### Three.js
+
+- **Upstream**: https://github.com/mrdoob/three.js
+- **Licence**: MIT
+- **Version pinned**: 0.187.0
+- **Pinned at**: `AitherOS/apps/AitherVeil/package.json`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+WebGL/WebGPU 3D rendering library powering Aither's live 3D VRoid stage and spatial visualizers in AitherVeil.
+
+### @pixiv/three-vrm
+
+- **Upstream**: https://github.com/pixiv/three-vrm
+- **Licence**: MIT
+- **Version pinned**: 3.5.5
+- **Pinned at**: `AitherOS/apps/AitherVeil/package.json`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+VRM avatar loader, blendshape lip-sync, and VRMA animation runtime for Three.js powering Aither's live 3D broadcast avatar.
+
+### Ubuntu Container Base Image
+
+- **Upstream**: https://hub.docker.com/_/ubuntu
+- **Licence**: UNKNOWN — Aggregate Linux distribution image containing packages under multiple OSI licences (GPL/MIT/Apache/BSD); used as an internal container base only.
+- **Pinned at**: `.DEPLOYMENT/compose/docker-compose.aitheros.yml`
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADOPT
+
+Official Ubuntu Linux base image used by utility containers in compose.
+
 ## Evaluated
 
 Read, forked or formally taken through intake, and they left no trace in the build. Listed because a named absence can be chased and a silent one is rediscovered from zero.
+
+### Agent Substrate (CNCF Sandbox)
+
+- **Upstream**: https://github.com/agent-substrate/substrate
+- **Licence**: Apache-2.0
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: REFERENCE
+
+CNCF Sandbox zero-trust Kubernetes runtime multiplexing gVisor and Kata/Cloud Hypervisor actors onto warm worker pods with PostgreSQL actor state, Envoy request parking, and Rust Envoy egress policy modules. Evaluated for design patterns (request parking, hard-linked asset cache, Nydus streaming); rejected as a local runtime to preserve AitherOS's zero-K8s local-first architecture.
 
 ### caveman
 
@@ -417,6 +793,15 @@ Terse-output skill for coding agents plus a BSL-licensed compression engine. The
 A streaming-MoE inference framework (SSD expert offload + Recover-LoRA + a trained "prerouter" that predicts expert routing one step ahead). The Python framework is MLX/Apple-Silicon only; since 2026-09-30 the repo also carries Windows and Android engines on pinned mainline llama.cpp that read GGUF. No wasm, no WebGPU. Two 4-bit releases, Edge0-8B-A1B (Ling 3.0 tiny hybrid) and Edge0-35B-A3B (Qwen3.6-35B-A3B).
 
 > Edge0 is why this intake happened at all, and its `backends/` facade is the reason there is something to contribute back: it reserves a peer backend slot selected by `EDGE0_BACKEND` and says outright that a new backend implementing the same surface "can reuse all of the framework code". Our fork targets exactly that seam. The idea we are taking — a sparse MoE so an in-browser model's quality and download size stop moving together — is theirs, and we say so.
+
+### Env-RL (GKE Labs)
+
+- **Upstream**: https://github.com/gke-labs/env-rl
+- **Licence**: Apache-2.0
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADAPT
+
+Open-source alpha Go/Python RL rollout and evaluation orchestration stack over CNCF Agent Substrate with Harbor/NeMo-Gym/OpenHands/E2B providers and Qwen3.5 GRPO/veRL blueprints. No Env-RL code is vendored; its transport-vs-exit error contract and bounded request_id payload-fingerprint idempotency are queued to adapt onto awdk, and its Harbor provider is referenced as an optional external GKE burst backend alongside adk.harbor_adapter.
 
 ### Fabric
 
@@ -458,6 +843,29 @@ HTML/CSS + GSAP -> deterministic MP4, with agent skills as the authoring surface
 - **Intake verdict**: REFERENCE
 
 Roboflow's inference server (model zoo + workflows). NOT deployed: its image carries the enterprise directories and AGPL YOLO weights. The asset vision lane loads the two models it needs (RF-DETR, SAM 3) directly through transformers instead.
+
+### LatentPort (arXiv:2609.25053)
+
+- **Upstream**: https://arxiv.org/abs/2609.25053
+- **Licence**: UNKNOWN — Academic research paper (arXiv:2609.25053 by Simon P. Villani); no upstream code vendored, design inspiration only.
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: REFERENCE
+
+Research paper by Simon P. Villani introducing low-rank cross-model KV-cache projection between different transformer architectures. Surfaced via Agentic Underground (PrattleNot) and inspired AitherOS's residual bridge experiments and Bonsai-2-4B to Bonsai-2.5-27B hybrid state handoff.
+
+> Credit to Simon P. Villani for LatentPort and to Agentic Underground (PrattleNot) for bringing it into the open-weight conversation. Cross-model state handoff changes how small and large local models collaborate.
+
+### Marionette / Puppetmaster
+
+- **Upstream**: https://github.com/professorpalmer/marionette
+- **Licence**: MIT
+- **Modified**: no — redistributed unchanged.
+- **Our fork**: https://github.com/wizzense/marionette
+- **Intake verdict**: REFERENCE
+
+Agentic harness and durable-state architecture. No code is copied; its shell-command danger taxonomy and deterministic intent-scoring contract informed AitherOS/config/sandbox_rules.yaml and aither_intent.py.
+
+> Marionette's explicit danger taxonomy and deterministic local-oracle scoring shaped how AitherOS guards shell execution without LLM-as-judge.
 
 ### mem0
 
@@ -667,6 +1075,17 @@ NVIDIA's LAN inference router (Go services + Electron): mDNS node discovery keye
 
 Refusal removal for language models as a loadable KV-cache graft: no weight edits and no refusal-direction projection, a small cache artifact is swapped in at runtime ("pills") and unloaded to restore the base model byte-identically. transformers/PyTorch checkpoints (its scoreboard is Qwen3-4B-Instruct).
 
+### PhoneBorg
+
+- **Upstream**: https://github.com/dzaczek/phoneborg
+- **Licence**: Apache-2.0
+- **Modified**: no — redistributed unchanged.
+- **Intake verdict**: ADAPT
+
+Open-source Go proof-of-concept turning old Android phones and Android TV boxes into a distributed llama.cpp inference cluster via zero-touch ADB provisioning. No PhoneBorg code is copied; its zero-touch USB/network ADB onboarding pattern inspired AitherOS's `adk devices add --adb` lane for enrolling spare Android devices with RAM-fitted Bonsai models.
+
+> Credit to dzaczek (@Roomuald_Otter) for PhoneBorg — zero-touch ADB provisioning showed how turning a drawer phone into a local AI node can take ten seconds instead of an afternoon of Termux setup.
+
 ### SAM 3D Objects
 
 - **Upstream**: https://github.com/facebookresearch/sam-3d-objects
@@ -711,6 +1130,18 @@ Hot-topic aggregator over ~35 (mostly Chinese) platforms with keyword rules, pus
 - **Intake verdict**: REFERENCE
 
 Multi-framework model serving. Free (BSD-3-Clause); evaluated as an alternative serving front end and not adopted for the same reason as Dynamo.
+
+### ZealOS
+
+- **Upstream**: https://github.com/Zeal-Operating-System/ZealOS
+- **Licence**: Unlicense
+- **Modified**: no — redistributed unchanged.
+- **Our fork**: https://github.com/wizzense/ZealOS
+- **Intake verdict**: REFERENCE
+
+A modernized, public-domain 64-bit successor to TempleOS built around a single-address-space, minimal-TCB, ring-0-only operating system design. Zero ZealOS code is vendored or copied into AitherOS; its radical simplicity and zero-bloat philosophy directly inspired awzeal's zero-libc inference binary and minimal-TCB sovereign edge architecture.
+
+> ZealOS (and TempleOS before it) showed what happens when you strip away fifty years of accidental OS complexity. That minimal-TCB ethos directly shaped awzeal's 17 KB zero-libc runtime and our sovereign-edge direction.
 
 ## Evaluated and declined
 

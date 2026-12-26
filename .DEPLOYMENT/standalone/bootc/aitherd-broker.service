@@ -1,5 +1,5 @@
 [Unit]
-Description=AitherOS privileged host broker (32-verb literal allowlist, AF_UNIX listener)
+Description=AitherOS privileged host broker (34-verb literal allowlist, AF_UNIX listener)
 Documentation=man:aitherd(8)
 Requires=aitherd-broker.socket
 After=aitherd-broker.socket
