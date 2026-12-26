@@ -46,7 +46,6 @@ The interpreter every service in this platform runs on.
 - **Version pinned**: 2.6.33
 - **Pinned at**: `AitherOS/lib/media/diagram_design/VENDORED.sha256.json`
 - **Modified**: no — redistributed unchanged.
-- **Our fork**: https://github.com/wizzense/diagram-design
 - **Intake verdict**: ADOPT
 
 An editorial diagram system for coding agents: 41 layout grammars (architecture, sequence, sankey, wardley, gantt...), a semantic colour role table, a taste checklist, stdlib Mermaid/draw.io/Excalidraw extractors and an output self-check. Vendored byte-identical (pinned by sha256) under lib/media/diagram_design/vendor and driven by lib/media/editorial_diagram.py, which reskins to AitherDesign and gates model output with the upstream self-check.
@@ -69,7 +68,6 @@ The upstream of the GobboNet fork we vendor, modify and serve.
 - **Licence**: MIT
 - **Pinned at**: `awskills/skills/i-have-adhd.md`
 - **Modified**: yes — we carry local changes to this project, and most licences ask that this be stated.
-- **Our fork**: https://github.com/wizzense/i-have-adhd
 - **Intake verdict**: ADAPT
 
 A coding-agent skill that shapes output for a reader with ADHD (next action first, numbered steps, lists capped at five, one closing next step). Its ten rules and pre-send check are adapted, with the MIT notice carried inline, into the public awskills skill i-have-adhd (vendored into the awdk Claude plugin), the plugin's aither output style, and awknowledge law 30, which extends them from chat replies to inbox cards, terminal home screens and status lines.
@@ -107,7 +105,6 @@ The runtime behind every frontend build and the awkit surfaces.
 - **Version pinned**: 0.2.1
 - **Pinned at**: `awnix/Containerfile`
 - **Modified**: no — redistributed unchanged.
-- **Our fork**: https://github.com/wizzense/obscura
 - **Intake verdict**: ADAPT
 - **Licence text ships at**: `/usr/share/licenses/obscura/LICENSE`
 
@@ -131,7 +128,6 @@ The training and inference substrate for everything we fine-tune.
 - **Licence**: AGPL-3.0-only
 - **Version pinned**: >=0.31.0
 - **Pinned at**: `AitherOS/requirements.txt`
-- **Our fork**: https://github.com/wizzense/repowise
 - **Intake verdict**: ADOPT
 
 The codebase intelligence engine behind the `repowise_*` tools and awgraph -- dependency graph, git history, auto-docs and architectural decisions over a repo this size, which is what makes code navigation here a query rather than a grep sweep.
@@ -145,7 +141,6 @@ The codebase intelligence engine behind the `repowise_*` tools and awgraph -- de
 - **Version pinned**: 0.7.3
 - **Pinned at**: `AitherOS/Dockerfile.Services`
 - **Modified**: no — redistributed unchanged.
-- **Our fork**: https://github.com/wizzense/vllm
 
 The inference server behind most of the GPU fleet.
 
@@ -157,7 +152,6 @@ The inference server behind most of the GPU fleet.
 - **Licence**: Apache-2.0
 - **Pinned at**: `docker/Dockerfile.vllm-tq`
 - **Modified**: no — redistributed unchanged.
-- **Our fork**: https://github.com/wizzense/vllm-turboquant
 
 A quantization layer over vLLM for distributed inference.
 
@@ -217,14 +211,14 @@ Self-hosted proxy that puts many providers' free tiers behind one OpenAI-compati
 
 ### Git for Global Law (corpus + MCP server)
 
-- **Upstream**: https://github.com/wizzense/global-law
+- **Upstream**: https://github.com/lexifina/global-law
 - **Licence**: CC0-1.0
 - **Version pinned**: 47a4f1a36ff92d20cd4f573143b89cf54ad58f44
 - **Pinned at**: `.RESEARCH/INTAKE/global-law/DOSSIER.md`
 - **Modified**: no — redistributed unchanged.
 - **Intake verdict**: ADOPT
 
-The statutes of ~200 jurisdictions as one dated git history, with a stdlib read-only MCP server. Cloned --recurse-submodules to E:/aither-data/global-law, mounted read-only into aither-mcpgateway; lib/agents/packs/global_law runs the corpus's own tools/mcp_server.py over stdio as the law_* tools.
+The statutes of ~200 jurisdictions as one dated git history, with a stdlib read-only MCP server. Cloned --recurse-submodules to <data-dir>/global-law, mounted read-only into aither-mcpgateway; lib/agents/packs/global_law runs the corpus's own tools/mcp_server.py over stdio as the law_* tools.
 
 ### Grounding DINO
 
@@ -256,7 +250,6 @@ Recursive harness refinement (propose, probe and compose edits to an agent's sys
 - **Version pinned**: 0.25.0
 - **Pinned at**: `docker/Dockerfile.Headroom`
 - **Modified**: no — redistributed unchanged.
-- **Our fork**: https://github.com/wizzense/headroom
 - **Intake verdict**: REFERENCE
 
 Pre-send compression of tool outputs, logs and RAG chunks. The fleet runs the real `headroom-ai` package inside the locally built sidecar image (`aitheros-headroom`, no workflow publishes it) and awdk mirrors the sidecar contract in `adk/compression.py`. Registered late: it is pip-pinned, so the compose FROM-scan never saw it.
@@ -434,7 +427,6 @@ A library of 256 prompt "patterns" (`<name>/system.md`) and a CLI to pipe input 
 - **Upstream**: https://github.com/NousResearch/hermes-agent
 - **Licence**: MIT
 - **Modified**: no — redistributed unchanged.
-- **Our fork**: https://github.com/wizzense/hermes-agent
 - **Intake verdict**: ADAPT
 
 Nous Research's self-improving agent (skills created from experience, agentskills.io SKILL.md standard). We have a migration bridge into AitherOS and `aither install hermes`; the one adaptation is SKILL.md import/export on awdk's SkillStore so skills move both ways.
@@ -454,7 +446,6 @@ HTML/CSS + GSAP -> deterministic MP4, with agent skills as the authoring surface
 
 - **Upstream**: https://github.com/roboflow/inference
 - **Licence**: Apache-2.0 AND LicenseRef-Roboflow-Enterprise
-- **Our fork**: https://github.com/wizzense/inference
 - **Intake verdict**: REFERENCE
 
 Roboflow's inference server (model zoo + workflows). NOT deployed: its image carries the enterprise directories and AGPL YOLO weights. The asset vision lane loads the two models it needs (RF-DETR, SAM 3) directly through transformers instead.
@@ -638,7 +629,6 @@ Spec-driven development for coding agents: a change = proposal + delta specs (AD
 - **Upstream**: https://github.com/VectifyAI/PageIndex
 - **Licence**: MIT
 - **Modified**: no — redistributed unchanged.
-- **Our fork**: https://github.com/wizzense/PageIndex
 - **Intake verdict**: ADAPT
 
 Vectorless, reasoning-based RAG: a heading/TOC tree with per-node LLM summaries, retrieved by tree descent. awdk's `adk/graph_rag/page_index.py` reimplements the idea on `adk.llm.LLMRouter`; upstream's hard pins (litellm, PyPDF2, pypdfium2) make it undependable directly.
@@ -650,7 +640,6 @@ Vectorless, reasoning-based RAG: a heading/TOC tree with per-node LLM summaries,
 - **Upstream**: https://github.com/NVIDIA/Personal-AI-Router
 - **Licence**: Apache-2.0
 - **Modified**: no — redistributed unchanged.
-- **Our fork**: https://github.com/wizzense/Personal-AI-Router
 - **Intake verdict**: ADAPT
 
 NVIDIA's LAN inference router (Go services + Electron): mDNS node discovery keyed by UUID, EAP-NOOB PIN pairing into pinned-cert mTLS, Ollama/OpenAI-compatible proxies that build an ordered failover list per request (model-inventory gate, then pending + smoothed GPU pressure, then stable id) with process-local reservations. The scheduler/reservation shape is reimplemented in awrouter's failover.py; the LM Studio probe joins awdk's enrollment ladder. No code copied.
@@ -662,7 +651,6 @@ NVIDIA's LAN inference router (Go services + Electron): mDNS node discovery keye
 - **Upstream**: https://github.com/lordx64/phantom-kv
 - **Licence**: MIT
 - **Modified**: no — redistributed unchanged.
-- **Our fork**: https://github.com/wizzense/phantom-kv
 - **Intake verdict**: REFERENCE
 
 Refusal removal for language models as a loadable KV-cache graft: no weight edits and no refusal-direction projection, a small cache artifact is swapped in at runtime ("pills") and unloaded to restore the base model byte-identically. transformers/PyTorch checkpoints (its scoreboard is Qwen3-4B-Instruct).

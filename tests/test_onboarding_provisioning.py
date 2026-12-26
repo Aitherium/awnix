@@ -482,9 +482,13 @@ class TestDocsWindowsContainersWorkflows(unittest.TestCase):
         self.assertNotIn("reading needs no account", readme)
         self.assertIn("GitHub Issues", readme)
 
-        # AWSH-04
+        # AWSH-04 / T3-CLI-02
         self.assertNotIn("aither bonsai start", readme)
         self.assertIn("awsh --base-url <url>", readme)
+        docs_html = (REPO_ROOT / "docs" / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn("aither bonsai", docs_html)
+        self.assertNotIn("adk serve", docs_html)
+        self.assertIn("adk bonsai-local", docs_html)
 
         # M-07 (<script> removed + License honesty matching root LICENSE MITNC-1.0)
         self.assertNotIn('<script src="aither-constellation.js"></script>', readme)
@@ -654,8 +658,6 @@ class TestZeroOwnerInfrastructureLeaks(unittest.TestCase):
 
     ALLOWLIST_FILES = {
         "tests/test_onboarding_provisioning.py",
-        ".DEPLOYMENT/standalone/bootc/licenses/THIRD-PARTY-NOTICES.md",
-        ".DEPLOYMENT/standalone/bootc/awdk-overlay/adk/data/catalogue.json",
     }
 
     FORBIDDEN_PATTERNS = [

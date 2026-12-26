@@ -16185,8 +16185,8 @@ def _register_commands(sub):
                          help="Cloud API for reasoning (effort 7+) — hybrid mode")
     setup_p.add_argument("--reasoning-model", default="",
                          help="Specific model for reasoning backend")
-    setup_p.add_argument("--dgx-spark", metavar="URL",
-                         help="DGX Spark / remote vLLM URL (e.g. http://198.51.100.10:8000)")
+    setup_p.add_argument("--remote-vllm", dest="remote_vllm", metavar="URL",
+                         help="Remote vLLM server URL (e.g. http://198.51.100.10:8000)")
     setup_p.add_argument("--stack", choices=["minimal", "core", "full", "headless", "gpu", "agents"],
                          help="Also deploy AitherOS services via AitherZero")
     setup_p.add_argument("--dry-run", action="store_true",
@@ -16841,7 +16841,7 @@ def _register_commands(sub):
 
     relay_prov_p = relay_sub.add_parser(
         "provision", help="Enroll a fleet agent so it may DM humans (binds nick -> your owner identity)")
-    relay_prov_p.add_argument("nick", help="Agent nick to enroll (e.g. optiplex-agent)")
+    relay_prov_p.add_argument("nick", help="Agent nick to enroll (e.g. worker-agent)")
     relay_prov_p.add_argument("--local", action="store_true",
                               help="Use the local mesh ACTA/portal-gateway "
                                    "(https://127.0.0.1:8206)")

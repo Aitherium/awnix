@@ -146,7 +146,7 @@ pool_health after
 PREG=0; pool_regressed || PREG=1
 
 python3 - "$L/client.json" "$OUT" "$MODEL_ID" "$SHA" "${NM%%|*}" "${HWM:-}" "$LOAD_BEFORE" "$LOAD_AFTER" "$CRC" "$PREG" "$RUNS" <<'PY'
-import json, platform, sys
+import json, os, platform, sys
 cj, out, mid, sha, nm, hwm, lb, la, crc, preg, runs = sys.argv[1:12]
 try:
     c = json.load(open(cj))
@@ -156,7 +156,7 @@ lb = [float(x) for x in lb.split()]
 clean = bool(lb) and all(x < 1.0 for x in lb)
 eg = c.get("egress") or {}
 doc = {
-    "schema": 1, "target": "dgx-spark-gb10-arm64-cpu", "model_id": mid, "model_sha256": sha,
+    "schema": 1, "target": os.environ.get("AWNIX_LADDER_TARGET") or f"{platform.machine()}-cpu", "model_id": mid, "model_sha256": sha,
     "arch": platform.machine(), "network_mode": nm, "threads": 8, "ngl": 0, "runs_requested": int(runs),
     "egress": eg, "egress_all_failed": bool(eg) and all(str(v).startswith("FAILED") for v in eg.values()),
     "props": c.get("props"), "server_ready_after_s": c.get("server_ready_after_s"),
