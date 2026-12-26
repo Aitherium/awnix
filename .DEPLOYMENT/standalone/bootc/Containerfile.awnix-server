@@ -1,0 +1,141 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# awnix-server — FAIRIES Server OS (Enterprise Control Plane + Compute/Cluster)
+#
+# Canonical 4-Edition OS Family:
+#   - HomeOS   : Families (Hearth companion OS)
+#   - AitherOS : Developers (workstation/pro coding & agent OS)
+#   - UprizeOS : Enterprise Workstation OS (WorkOS parity + sovereign aw* bricks)
+#   - FAIRIES  : Server OS (this image — control plane + GPU/compute cluster OS)
+#
+# Build: podman build -t awnix-server:latest -f Containerfile.awnix-server .
+#        (requires awnix-ai-full:latest; chain base -> full -> ai-full -> server)
+# Licence: Apache-2.0 AND BUSL-1.1. The base it builds on installs awdk and
+# @aitherium/awsh, both BUSL-1.1; the texts ship in /usr/share/licenses/awnix/
+# (check_awnix_variants.py AWV012/AWV013).
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# Layers the FAIRIES Server OS control plane & compute/cluster runtime onto
+# awnix-ai-full (which already carries the full aw* brick set, awdk, awsh,
+# awembed, and PrismML llama.cpp):
+#   - Production AitherVeil Server Console (:3000)
+#   - AitherGenesis control-plane orchestrator (:8001)
+#   - AitherIdentity + RBAC (SecurityCore :8115 — WorkOS-parity IdP/SCIM/Admin Portal/FGA)
+#   - AitherSecrets vault (:8111)
+#   - ModelForge training/registry service (:8242)
+#   - awzeal-core / awzeal-3fs tiered KV inference cluster (:8098)
+#   - awboot PXE / iPXE / UEFI HTTP bare-metal cluster provisioning
+#   - awshare signed artifact hub & sovereign trust chain (awiam/awdit/awseal/awshare)
+#
+# Quadlet unit files for containerized control-plane services are rendered at
+# deploy time into /etc/containers/systemd (matching Containerfile.aitheros-fleet),
+# while the declarative posture manifest, PXE host unit, and state directories
+# are baked into the immutable bootc image.
+FROM localhost/awnix-ai-full:latest
+
+# ── Server OS host packages (PXE/TFTP, firewalling, cluster utilities) ────────
+# Keep weak deps off so the bootc image stays lean and deterministic.
+RUN dnf install -y --setopt=install_weak_deps=False \
+        dnsmasq \
+        tftp-server \
+        nftables \
+        jq \
+        socat \
+        rsync \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf
+
+# ── Enable rootful podman socket & prepare deploy-time quadlet / state dirs ───
+# Service quadlets (aitheros-veil, aitheros-genesis, aitheros-security-core,
+# aitheros-secrets, aither-modelforge, aither-awzeal) are generated at deploy
+# time from fairies-server-posture.yaml into /etc/containers/systemd.
+RUN systemctl enable podman.socket || true \
+    && mkdir -p \
+        /etc/containers/systemd \
+        /etc/aither/server.d \
+        /usr/share/awnix/postures \
+        /var/lib/aither/awshare \
+        /var/lib/aither/identity \
+        /var/lib/aither/secrets \
+        /var/lib/aither/modelforge \
+        /var/lib/awboot \
+        /var/lib/awzeal/3fs \
+        /var/log/aither/audit \
+    && chmod 0755 \
+        /etc/containers/systemd \
+        /etc/aither/server.d \
+        /usr/share/awnix/postures \
+        /var/lib/aither/awshare \
+        /var/lib/aither/modelforge \
+        /var/lib/awboot \
+        /var/lib/awzeal/3fs \
+    && chmod 0750 \
+        /var/lib/aither/identity \
+        /var/lib/aither/secrets \
+        /var/log/aither/audit
+
+# ── Bake declarative FAIRIES Server OS posture manifest ───────────────────────
+COPY --chown=root:root fairies-server-posture.yaml /etc/aither/fairies-server-posture.yaml
+COPY --chown=root:root fairies-server-posture.yaml /usr/share/awnix/postures/fairies-server-posture.yaml
+RUN sed -i 's/\r$//' /etc/aither/fairies-server-posture.yaml /usr/share/awnix/postures/fairies-server-posture.yaml \
+    && chmod 0644 /etc/aither/fairies-server-posture.yaml /usr/share/awnix/postures/fairies-server-posture.yaml \
+    && python3.11 -c "import yaml; d = yaml.safe_load(open('/etc/aither/fairies-server-posture.yaml')); assert d.get('edition') == 'fairies', d"
+
+# ── Bake awboot PXE / iPXE / UEFI HTTP bare-metal provisioning unit ───────────
+# ConditionPathExists=/etc/aither/pxe-server.env keeps PXE dormant until an
+# operator or cluster seed activates bare-metal provisioning on this server.
+COPY --chown=root:root aither-pxe-server.service /usr/lib/systemd/system/aither-pxe-server.service
+RUN sed -i 's/\r$//' /usr/lib/systemd/system/aither-pxe-server.service \
+    && chmod 0644 /usr/lib/systemd/system/aither-pxe-server.service \
+    && systemctl enable aither-pxe-server.service \
+    && test "$(systemctl is-enabled aither-pxe-server.service)" = enabled
+
+# ── Server OS environment defaults ────────────────────────────────────────────
+ENV AITHER_EDITION=fairies \
+    AITHER_OS_ROLE=server-os \
+    AITHER_SERVER_POSTURE=/etc/aither/fairies-server-posture.yaml \
+    AITHER_VEIL_PORT=3000 \
+    AITHER_GENESIS_PORT=8001 \
+    AITHER_IDENTITY_PORT=8115 \
+    AITHER_SECRETS_PORT=8111 \
+    AITHER_MODELFORGE_PORT=8242 \
+    AITHER_AWZEAL_PORT=8098 \
+    AITHER_AWSHARE_HUB=/var/lib/aither/awshare \
+    AWZEAL_3FS_ROOT=/var/lib/awzeal/3fs
+
+# ── Assert inherited sovereign trust chain & agent runtime ────────────────────
+# Prove rather than assume: every sovereign brick required by the FAIRIES
+# Server OS trust chain (awiam, awdit, awseal, awshare, awbac) and runtime
+# (adk, awsh) must resolve and import cleanly in the final layer.
+# NO HEREDOC: podman/buildah does not support BuildKit heredoc syntax.
+RUN set -eu; \
+    command -v aither >/dev/null \
+    && command -v awsh >/dev/null \
+    && command -v adk >/dev/null \
+    && command -v dnsmasq >/dev/null \
+    && command -v nft >/dev/null \
+    && python3.11 -c "import adk, awiam, awdit, awseal, awshare, awbac; print('AWNIX_SERVER_TRUST_CHAIN_OK')" \
+    && echo AWNIX_SERVER_STAGED_OK
+
+# ── Refresh baked component inventory for `awnix component list` ──────────────
+RUN /usr/libexec/awnix/awnix-baked-inventory --variant awnix-server \
+        --out /usr/share/awnix/components.d/baked.yaml
+
+# Canonical FAIRIES Server OS control-plane & compute ports:
+#   3000 : AitherVeil Server Console
+#   8001 : AitherGenesis orchestrator
+#   8088 : awboot UEFI HTTP / iPXE boot artifacts
+#   8098 : awzeal-core / awzeal-3fs inference cluster
+#   8111 : AitherSecrets vault
+#   8115 : AitherIdentity + RBAC (SecurityCore / WorkOS parity)
+#   8242 : ModelForge model registry & MoLoRA training
+EXPOSE 3000 8001 8088 8098 8111 8115 8242
+
+LABEL com.aitheros.layer="awnix-server" \
+      com.aitheros.base="awnix-ai-full" \
+      com.aitheros.edition="fairies" \
+      com.aitheros.role="server-os" \
+      com.aitheros.posture="/etc/aither/fairies-server-posture.yaml" \
+      com.aitheros.description="FAIRIES Server OS: enterprise control plane (AitherVeil, AitherGenesis, AitherIdentity WorkOS-parity IdP/SCIM/RBAC, AitherSecrets) + GPU/compute cluster OS (ModelForge, awzeal-core/3fs, awboot PXE, awshare hub)" \
+      org.opencontainers.image.title="FAIRIES Server OS (awnix-server)" \
+      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1" \
+      com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, each licensed by Aitherium, LLC with the Additional Use Grant that you may not use the Licensed Work for a Commercial Hosted Service. The Apache-2.0 text and both BUSL-1.1 texts ship in /usr/share/licenses/awnix/."
