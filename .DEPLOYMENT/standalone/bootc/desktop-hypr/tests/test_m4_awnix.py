@@ -20,6 +20,15 @@ HYPR = HERE.parent
 BOOTC = HYPR.parent
 
 
+def _no_bytecode_env(base: dict[str, str]) -> dict[str, str]:
+    env = dict(base)
+    env.setdefault("PYTHONDONTWRITEBYTECODE", os.environ.get("PYTHONDONTWRITEBYTECODE", "1"))
+    pycache_prefix = os.environ.get("PYTHONPYCACHEPREFIX")
+    if pycache_prefix:
+        env.setdefault("PYTHONPYCACHEPREFIX", pycache_prefix)
+    return env
+
+
 class TestM4Deliverables(unittest.TestCase):
     def test_01_lf_only_and_shebang_all_m4_files(self) -> None:
         exec_scripts = [
@@ -54,7 +63,12 @@ class TestM4Deliverables(unittest.TestCase):
             spec = importlib.util.spec_from_file_location("awnix_model_select", BOOTC / "awnix-model-select.py")
             assert spec and spec.loader
             ms = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(ms)
+            prev_dont_write = sys.dont_write_bytecode
+            sys.dont_write_bytecode = True
+            try:
+                spec.loader.exec_module(ms)
+            finally:
+                sys.dont_write_bytecode = prev_dont_write
             cfg = ms._mini_yaml((BOOTC / "awnix-models.yaml").read_text(encoding="utf-8"))
             self.assertIn("bonsai2.5-27b", cfg["models"])
             self.assertIn("bonsai2.5-27b-pq2", cfg["models"])
@@ -98,13 +112,13 @@ class TestM4Deliverables(unittest.TestCase):
 
             r1 = subprocess.run(
                 ["sh", str(serve)],
-                env={
+                env=_no_bytecode_env({
                     "HOME": str(home),
                     "PATH": f"{bindir}:/usr/bin:/bin",
                     "AWNIX_AWZEAL_BIN": str(stub_zeal),
                     "AWNIX_LLAMA_SERVER": str(stub_llama),
                     "AWNIX_MODEL_PORT": "10000",
-                },
+                }),
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(r1.returncode, 0, r1.stderr)
@@ -121,13 +135,13 @@ class TestM4Deliverables(unittest.TestCase):
             nvsmi.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
             r2 = subprocess.run(
                 ["sh", str(serve)],
-                env={
+                env=_no_bytecode_env({
                     "HOME": str(home),
                     "PATH": f"{bindir}:/usr/bin:/bin",
                     "AWNIX_AWZEAL_BIN": str(stub_zeal),
                     "AWNIX_LLAMA_SERVER": str(stub_llama),
                     "AWNIX_MODEL_PORT": "10000",
-                },
+                }),
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(r2.returncode, 0, r2.stderr)
@@ -142,7 +156,7 @@ class TestM4Deliverables(unittest.TestCase):
         voice_ctl = HYPR / "libexec" / "awnix-voice-ctl"
         self.assertNotIn("firefox", voice_sh.read_text(encoding="utf-8").lower())
 
-        env = dict(os.environ)
+        env = _no_bytecode_env(dict(os.environ))
         env.pop("AITHER_API_KEY", None)
         with tempfile.TemporaryDirectory(prefix="m4-voice-") as td:
             env["HOME"] = td
@@ -195,14 +209,14 @@ class TestM4Deliverables(unittest.TestCase):
                 tp = Path(td)
                 img = tp / "px.png"
                 img.write_bytes(png)
-                env = {
+                env = _no_bytecode_env({
                     "HOME": str(tp),
                     "XDG_RUNTIME_DIR": str(tp),
                     "XDG_STATE_HOME": str(tp),
                     "AWVISION_URL": f"http://127.0.0.1:{srv.server_address[1]}",
                     "AWNIX_VISION_NO_AWVISION": "1",
                     "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                }
+                })
                 r_ask = subprocess.run(["sh", str(vision_sh), "ask", str(img), "What is here?"], env=env, capture_output=True, text=True, check=False)
                 self.assertEqual(r_ask.returncode, 0, r_ask.stderr)
                 self.assertIn("A single test pixel", r_ask.stdout)
@@ -313,7 +327,7 @@ class TestM4Deliverables(unittest.TestCase):
                 )
             r_nopil = subprocess.run(
                 [sys.executable, "-B", "-s", "-c", probe_code],
-                env={"HOME": str(tp), "PATH": "/usr/bin:/bin"},
+                env=_no_bytecode_env({"HOME": str(tp), "PATH": "/usr/bin:/bin"}),
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(r_nopil.returncode, 0, f"python3.11 -s probe failed: {r_nopil.stderr}")
@@ -338,12 +352,12 @@ class TestM4Deliverables(unittest.TestCase):
             srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
-                env = {
+                env = _no_bytecode_env({
                     "HOME": str(tp),
                     "AWNIX_BIO_CONFIG": str(tp / "bio.json"),
                     "AWNIX_BIO_FACE_REF": str(tp / "face.png"),
                     "AWNIX_VISION_URL": f"http://127.0.0.1:{srv.server_address[1]}",
-                }
+                })
                 r_en = subprocess.run([sys.executable, "-s", str(bio), "enroll", "--passphrase", "open aither desktop", "--frame", str(sub_png), "--no-fprintd", "--json"], env=env, capture_output=True, text=True, check=False)
                 self.assertEqual(r_en.returncode, 0, r_en.stderr)
                 r_rev = subprocess.run([sys.executable, "-s", str(bio), "verify", "--passphrase", "desktop aither open", "--frame", str(sub_png), "--no-unlock", "--json"], env=env, capture_output=True, text=True, check=False)
@@ -379,7 +393,7 @@ class TestM4Deliverables(unittest.TestCase):
             )
             (bindir / "wpctl").chmod(0o755)
 
-            env = {
+            env = _no_bytecode_env({
                 "HOME": str(tp),
                 "XDG_RUNTIME_DIR": str(tp),
                 "PATH": f"{bindir}:/usr/bin:/bin",
@@ -387,7 +401,7 @@ class TestM4Deliverables(unittest.TestCase):
                 "AWNIX_VOICE_USER_CONFIG": str(tp / "usr" / "voice.json"),
                 "AWNIX_VOICE_SYSTEM_CLIPS_DIR": str(tp / "sys_clips"),
                 "AWNIX_VOICE_USER_CLIPS_DIR": str(tp / "usr_clips"),
-            }
+            })
 
             # 1. USB mic must NOT be clobbered
             r_usb = subprocess.run(["sh", str(voice_sh), "ensure-mic"], env=env, capture_output=True, text=True, check=False)
@@ -507,14 +521,14 @@ class TestM4Deliverables(unittest.TestCase):
                 encoding="utf-8",
             )
             (bindir / "grim").chmod(0o755)
-            env = {
+            env = _no_bytecode_env({
                 "HOME": str(tp),
                 "XDG_RUNTIME_DIR": str(tp),
                 "XDG_STATE_HOME": str(tp),
                 "PATH": f"{bindir}:/usr/bin:/bin",
                 "AWNIX_VISION_NO_AWVISION": "1",
                 "AWVISION_URL": "http://127.0.0.1:1",
-            }
+            })
             for flag in ("--source", "--every", "--prompt"):
                 r_bad = subprocess.run(["sh", str(vision_sh), "watch-start", flag], env=env, capture_output=True, text=True, timeout=3, check=False)
                 self.assertEqual(r_bad.returncode, 2, f"Expected exit 2 for {flag}")
@@ -562,7 +576,7 @@ class TestM4Deliverables(unittest.TestCase):
                 mesh_json.write_text(json.dumps({"peers": [{"name": "spark-mesh", "host": "127.0.0.1", "port": peer_port, "role": "mesh-spark-deepseek"}]}), encoding="utf-8")
                 sf = tp / "active-posture.json"
                 rf = tp / "router-posture.env"
-                env = {
+                env = _no_bytecode_env({
                     "HOME": str(tp),
                     "PATH": "/usr/bin:/bin",
                     "AWPOOL_STATE_FILE": str(sf),
@@ -570,7 +584,7 @@ class TestM4Deliverables(unittest.TestCase):
                     "AWPOOL_POSTURES_FILE": str(tp / "none.json"),
                     "AWNIX_MESH_STATUS_FILE": str(mesh_json),
                     "AWNIX_POSTURE_NO_LAN": "1",
-                }
+                })
 
                 # 1. Dynamic mesh_peers must be probed and appear online in endpoints
                 t0 = time.monotonic()
@@ -643,14 +657,14 @@ class TestM4Deliverables(unittest.TestCase):
             src_png.write_bytes(png)
             (bindir / "grim").write_text(f"#!/bin/sh\ncp {str(src_png)!r} \"$1\"\n", encoding="utf-8")
             (bindir / "grim").chmod(0o755)
-            vis_env = {
+            vis_env = _no_bytecode_env({
                 "HOME": str(tp),
                 "XDG_RUNTIME_DIR": str(tp),
                 "XDG_STATE_HOME": str(tp),
                 "PATH": f"{bindir}:/usr/bin:/bin",
                 "AWNIX_VISION_NO_AWVISION": "1",
                 "AWVISION_URL": "http://127.0.0.1:1",
-            }
+            })
             r_ws = subprocess.run(["sh", str(vision_sh), "watch-start", "--source", "screen", "--every", "0.2"], env=vis_env, capture_output=True, text=True, check=False)
             self.assertEqual(r_ws.returncode, 0, r_ws.stderr)
             pid_file = tp / "awnix-vision" / "watch.pid"
@@ -723,7 +737,7 @@ class TestM4Deliverables(unittest.TestCase):
             srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ClonerH)
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
-                v_env = {
+                v_env = _no_bytecode_env({
                     "HOME": str(tp),
                     "XDG_RUNTIME_DIR": str(tp),
                     "PATH": f"{HYPR / 'bin'}:{bindir}:/usr/bin:/bin",
@@ -733,7 +747,7 @@ class TestM4Deliverables(unittest.TestCase):
                     "AWNIX_VOICE_USER_CLIPS_DIR": str(tp / "usr_clips"),
                     "AWVOICE_CLONER_URL": f"http://127.0.0.1:{srv.server_address[1]}",
                     "AITHER_VOICE_URL": "http://127.0.0.1:1",
-                }
+                })
                 for cname in ("hero.wav", "other.wav"):
                     r_up = subprocess.run([sys.executable, str(voice_ctl), "upload-clip", "--name", cname, "--file", str(wav_src), "--user", "--json"], env=v_env, capture_output=True, text=True, check=False)
                     self.assertEqual(r_up.returncode, 0, r_up.stderr)
@@ -831,14 +845,14 @@ class TestM4Deliverables(unittest.TestCase):
 
             vlm_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockVlm)
             threading.Thread(target=vlm_srv.serve_forever, daemon=True).start()
-            vis_env = {
+            vis_env = _no_bytecode_env({
                 "HOME": str(tp),
                 "XDG_RUNTIME_DIR": str(tp),
                 "XDG_STATE_HOME": str(tp),
                 "PATH": f"{bindir}:/usr/bin:/bin",
                 "AWNIX_VISION_NO_AWVISION": "1",
                 "AWVISION_URL": f"http://127.0.0.1:{vlm_srv.server_address[1]}/v1",
-            }
+            })
             vdir = tp / "awnix-vision"
             vdir.mkdir(parents=True, exist_ok=True)
             pid_file = vdir / "watch.pid"
@@ -925,7 +939,7 @@ class TestM4Deliverables(unittest.TestCase):
             sys_shared.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt sys")
             usr_shared.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt usr")
 
-            v_env = {
+            v_env = _no_bytecode_env({
                 "HOME": str(tp),
                 "XDG_RUNTIME_DIR": str(tp),
                 "PATH": f"{HYPR / 'bin'}:{bindir}:/usr/bin:/bin",
@@ -933,7 +947,7 @@ class TestM4Deliverables(unittest.TestCase):
                 "AWNIX_VOICE_USER_CONFIG": str(tp / "usr" / "voice.json"),
                 "AWNIX_VOICE_SYSTEM_CLIPS_DIR": str(sys_clips),
                 "AWNIX_VOICE_USER_CLIPS_DIR": str(usr_clips),
-            }
+            })
             r_vo = subprocess.run([sys.executable, str(voice_ctl), "voices", "--json"], env=v_env, capture_output=True, text=True, check=False)
             self.assertEqual(r_vo.returncode, 0, r_vo.stderr)
             shared_entries = [v for v in json.loads(r_vo.stdout)["voices"] if v["id"] == "custom:shared"]
@@ -1037,11 +1051,11 @@ class TestM5DesktopUXF62F65(unittest.TestCase):
             ext_dir = tp / ".local" / "share" / "awconnect"
             ext_dir.mkdir(parents=True)
             (ext_dir / "manifest.json").write_text('{"manifest_version":3}', encoding="utf-8")
-            env = {
+            env = _no_bytecode_env({
                 "HOME": str(tp),
                 "PATH": f"{bindir}:/usr/bin:/bin",
                 "AWNIX_AWCONNECT_DIR": str(ext_dir),
-            }
+            })
             r1 = subprocess.run(
                 ["sh", str(browser_sh), "https://example.org"],
                 env=env,
@@ -1059,10 +1073,10 @@ class TestM5DesktopUXF62F65(unittest.TestCase):
             self.assertIn(f"--load-extension={ext_dir}", argv1)
 
             (ext_dir / "manifest.json").unlink()
-            env_no_override = {
+            env_no_override = _no_bytecode_env({
                 "HOME": str(tp),
                 "PATH": f"{bindir}:/usr/bin:/bin",
-            }
+            })
             r2 = subprocess.run(
                 ["sh", str(browser_sh), "https://example.org"],
                 env=env_no_override,
