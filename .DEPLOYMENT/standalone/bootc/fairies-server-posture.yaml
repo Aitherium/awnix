@@ -244,3 +244,32 @@ trust_chain:
       role: capability-grants
       purpose: >-
         Scoped capability permits gating privileged operator and agent actions.
+
+# Canonical 4-Domain Ownership Defaults (Owner Directive)
+domain_ownership:
+  default_ai_inference_tier: fairies
+  fairies:
+    owns: "ALL LLM, AI, inference, model serving, training, QAT/GKD, LoRA forging, benchmarking, and mesh GPU compute (default for AI/LLM/inference)"
+  uprizeos:
+    owns: "Enterprise services and apps (WorkOS parity SSO/SCIM/RBAC/Audit/Vault, Company Brain, Auto-Ontology, LyraWiki, Nexus, Strata, SOC)"
+  aitheros:
+    owns: "Developer services and apps, awdk (adk), awsh, coding harnesses, ForgeIDE, CodeGraph, awdive, and aw* developer bricks"
+  homeos:
+    owns: "Personal services and apps, families (Hearth companion, household devices, personal vault, smart-home automations, kid-safe apps)"
+
+# FAIRIES VRAM-Tiered Mesh Training & Sharded Eval Scheduler
+mesh_training_scheduler:
+  module: AitherOS/lib/training/fairies_mesh_scheduler.py
+  owner_tier: fairies
+  cli: "adk fairies {domains|catalog|plan|shard-bench|status}"
+  domains_endpoint: "/api/fairies/domains"
+  api_prefix: "/api/fairies/mesh"
+  api_aliases:
+    - "/api/forge/mesh"
+  default_cloud_spend_usd: 0.0
+  b2_spend_gate_required_for_cloud: true
+  lanes:
+    - edge_12gb
+    - workstation_32gb
+    - supernode_128gb
+    - hpc_pool_192gb_plus
