@@ -60,6 +60,7 @@ except Exception:
     _cog = None
 
 _DEFAULT_MODE = _a2a_mesh.DEFAULT_MODE if _a2a_mesh is not None else "hybrid"
+_VALID_MODES = tuple(_a2a_mesh.VALID_MODES) if _a2a_mesh is not None else ("hybrid", "local_5070", "a2a_mesh")
 
 ROOM_IMAGE_DIR = Path("/tmp/awnix-room-images")
 ROOM_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
@@ -1341,7 +1342,12 @@ class LiveVoiceRoom:
             }
 
     def set_mode(self, mode: str) -> str:
-        norm = _a2a_mesh.normalize_mode(mode)
+        if _a2a_mesh is not None:
+            norm = _a2a_mesh.normalize_mode(mode)
+        else:
+            norm = (mode or "").strip().lower()
+            if norm not in _VALID_MODES:
+                raise ValueError(f"invalid mode {mode!r}; valid modes: {', '.join(_VALID_MODES)}")
         with self.lock:
             self.routing_mode = norm
         _TELEM_CACHE["ts"] = 0.0
@@ -5346,6 +5352,14 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             self._send_html(200, HTML_PAGE)
             return
         if p in ("/brain", "/tasks"):
+            if _cog is None:
+                self._send(
+                    503,
+                    b"<!doctype html><html><body><h1>503 Service Unavailable</h1>"
+                    b"<p>cognitive_console module not installed</p></body></html>",
+                    "text/html; charset=utf-8",
+                )
+                return
             self._send_html(200, _cog.BRAIN_HTML)
             return
         if p == "/chat":
@@ -5363,9 +5377,15 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             self._json(200, _aeon_get_state())
             return
         if p == "/api/cognitive/state":
+            if _cog is None:
+                self._json(503, {"ok": False, "error": "cognitive_console module not installed"})
+                return
             self._json(200, _cog.build_cognitive_state(ROOM, _a2a_mesh, LLM_PORT))
             return
         if p == "/api/tasks":
+            if _cog is None:
+                self._json(503, {"ok": False, "error": "cognitive_console module not installed"})
+                return
             self._json(200, _cog.build_tasks_snapshot(ROOM, _a2a_mesh, HOST_5090, HOST_SPARK))
             return
         if p == "/decisions":
@@ -5432,6 +5452,9 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "decisions": _fetch_all_open_decisions()})
             return
         if p in ("/.well-known/agent-card.json", "/.well-known/agent.json"):
+            if _a2a_mesh is None:
+                self._json(503, {"ok": False, "error": "a2a_mesh module not installed"})
+                return
             host_hdr = self.headers.get("Host") or f"{HOST}:{PORT}"
             with ROOM.lock:
                 cur_mode = ROOM.routing_mode
@@ -5592,16 +5615,25 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if p == "/api/cognitive/event":
+            if _cog is None:
+                self._json(503, {"ok": False, "error": "cognitive_console module not installed"})
+                return
             _cog.SPINE.record_event(data if isinstance(data, dict) else {})
             self._json(200, {"ok": True})
             return
 
         if p == "/api/cognitive/curate":
+            if _cog is None:
+                self._json(503, {"ok": False, "error": "cognitive_console module not installed"})
+                return
             res = _cog.curate_context(ROOM, _a2a_mesh, data if isinstance(data, dict) else {}, LLM_PORT)
             self._json(200 if res.get("ok") else 400, res)
             return
 
         if p == "/api/tasks/action":
+            if _cog is None:
+                self._json(503, {"ok": False, "error": "cognitive_console module not installed"})
+                return
             res = _cog.run_task_action(data if isinstance(data, dict) else {})
             self._json(200 if res.get("ok") else 400, res)
             return
@@ -5714,6 +5746,9 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if p == "/a2a":
+            if _a2a_mesh is None:
+                self._json(503, {"ok": False, "error": "a2a_mesh module not installed"})
+                return
             code, resp = _a2a_mesh.handle_a2a_rpc(data, ROOM.handle_a2a_message)
             self._json(code, resp)
             return
@@ -5723,7 +5758,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             try:
                 mode = ROOM.set_mode(str(data.get("mode") or ""))
             except ValueError as exc:
-                self._json(400, {"ok": False, "error": str(exc), "valid_modes": list(_a2a_mesh.VALID_MODES)})
+                self._json(400, {"ok": False, "error": str(exc), "valid_modes": list(_VALID_MODES)})
                 return
             snap = ROOM.snapshot()
             snap["ok"] = True

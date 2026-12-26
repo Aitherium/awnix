@@ -2175,13 +2175,89 @@ class TestT5C903Rc1GoldenLocalDaemonHardening(unittest.TestCase):
                 self.assertEqual(st, 200)
                 spirits_payload = json.loads(raw.decode("utf-8"))
                 self.assertIn("spirits", spirits_payload)
+
+                # R7-REV60-01: All 12 voice_room-dependent endpoints must return clean HTTP responses (never RemoteDisconnected / AttributeError)
+                pub_headers = {"Host": f"127.0.0.1:{port}"}
+                auth_headers = {"Host": f"127.0.0.1:{port}", "Authorization": f"Bearer {tok}"}
+                post_headers = {**auth_headers, "Content-Type": "application/json"}
+
+                # Public cognitive HTML endpoints -> 503
+                for html_path in ("/brain", "/tasks"):
+                    st, _, raw = self._raw_http(port, "GET", html_path, pub_headers)
+                    self.assertEqual(st, 503, f"GET {html_path} expected 503, got {st}")
+                    self.assertIn(b"cognitive_console module not installed", raw)
+
+                # Public A2A agent-card endpoints -> 503 JSON
+                for card_path in ("/.well-known/agent-card.json", "/.well-known/agent.json"):
+                    st, _, raw = self._raw_http(port, "GET", card_path, pub_headers)
+                    self.assertEqual(st, 503, f"GET {card_path} expected 503, got {st}")
+                    body = json.loads(raw.decode("utf-8"))
+                    self.assertFalse(body.get("ok"))
+                    self.assertIn("a2a_mesh", body.get("error", ""))
+
+                # Authenticated cognitive GET endpoints -> 503 JSON
+                for cog_get in ("/api/cognitive/state", "/api/tasks"):
+                    st, _, raw = self._raw_http(port, "GET", cog_get, auth_headers)
+                    self.assertEqual(st, 503, f"GET {cog_get} expected 503, got {st}")
+                    body = json.loads(raw.decode("utf-8"))
+                    self.assertFalse(body.get("ok"))
+                    self.assertIn("cognitive_console", body.get("error", ""))
+
+                # Authenticated cognitive POST endpoints -> 503 JSON
+                for cog_post in ("/api/cognitive/event", "/api/cognitive/curate", "/api/tasks/action"):
+                    st, _, raw = self._raw_http(port, "POST", cog_post, post_headers, b"{}")
+                    self.assertEqual(st, 503, f"POST {cog_post} expected 503, got {st}")
+                    body = json.loads(raw.decode("utf-8"))
+                    self.assertFalse(body.get("ok"))
+                    self.assertIn("cognitive_console", body.get("error", ""))
+
+                # Authenticated POST /a2a -> 503 JSON
+                st, _, raw = self._raw_http(port, "POST", "/a2a", post_headers, b"{}")
+                self.assertEqual(st, 503, f"POST /a2a expected 503, got {st}")
+                body = json.loads(raw.decode("utf-8"))
+                self.assertFalse(body.get("ok"))
+                self.assertIn("a2a_mesh", body.get("error", ""))
+
+                # Authenticated POST /api/room/mode (valid -> 200, invalid -> 400 with valid_modes)
+                st, _, raw = self._raw_http(
+                    port, "POST", "/api/room/mode", post_headers, json.dumps({"mode": "local_5070"}).encode("utf-8")
+                )
+                self.assertEqual(st, 200)
+                body = json.loads(raw.decode("utf-8"))
+                self.assertTrue(body.get("ok"))
+                self.assertEqual(body.get("mode"), "local_5070")
+
+                st, _, raw = self._raw_http(
+                    port, "POST", "/api/room/mode", post_headers, json.dumps({"mode": "invalid_mode"}).encode("utf-8")
+                )
+                self.assertEqual(st, 400)
+                body = json.loads(raw.decode("utf-8"))
+                self.assertFalse(body.get("ok"))
+                self.assertIn("hybrid", body.get("valid_modes", []))
+
+                # Authenticated POST /api/room/config with mode (valid -> 200, invalid -> 400)
+                st, _, raw = self._raw_http(
+                    port, "POST", "/api/room/config", post_headers, json.dumps({"mode": "hybrid"}).encode("utf-8")
+                )
+                self.assertEqual(st, 200)
+                body = json.loads(raw.decode("utf-8"))
+                self.assertEqual(body.get("mode"), "hybrid")
+
+                st, _, raw = self._raw_http(
+                    port, "POST", "/api/room/config", post_headers, json.dumps({"mode": "invalid_mode"}).encode("utf-8")
+                )
+                self.assertEqual(st, 400)
+                body = json.loads(raw.decode("utf-8"))
+                self.assertFalse(body.get("ok"))
             finally:
                 proc.terminate()
                 try:
-                    proc.wait(timeout=5)
+                    _, stderr_text = proc.communicate(timeout=5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-                    proc.wait(timeout=5)
+                    _, stderr_text = proc.communicate(timeout=5)
+            self.assertNotIn("AttributeError", stderr_text)
+            self.assertNotIn("Traceback", stderr_text)
 
 
 if __name__ == "__main__":
