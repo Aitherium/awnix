@@ -162,6 +162,9 @@ RUN sed -i 's/\r\$//' /usr/libexec/awnix/awnix-update \
     && (systemctl mask awnix-setup.service || true) \
     && (systemctl mask awnix-enroll.service || true) \
     && (systemctl mask kdump.service || true) \
+    && (systemctl mask awpack-sync.service || true) \
+    && (systemctl mask awpack-sync.timer || true) \
+    && (systemctl mask awpack-sync-wake.service || true) \
     && (systemctl mask bootc-fetch-apply-updates.timer || true) \
     && mkdir -p /usr/lib/bootc/kargs.d \
     && printf 'kargs = ["console=ttyS0,115200n8"]\n' > /usr/lib/bootc/kargs.d/10-serial.toml \

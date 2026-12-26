@@ -95,6 +95,11 @@ read_kv() {  # read_kv <file> <key>  -> value of the LAST assignment, or nothing
 load_awpack_policy() {
     # Overlay /etc/aither/awpack.yaml + ~/.config/aither/awpack.yaml (schema_version=1).
     # Absent files keep legacy /etc/awnix/update.conf semantics untouched.
+    # Precedence:
+    #   CHANNEL:    awpack default_channel < /etc/awnix/update.conf CHANNEL < awpack subscriptions.overrides[os].channel
+    #   AUTO_APPLY: awpack default auto_apply=stage does not clobber explicit AUTO_APPLY in update.conf;
+    #               notify/manual/apply and explicit OS-image overrides apply as site policy.
+    local conf_ch="${1:-}" conf_aa="${2:-}"
     AWPACK_OS_SUBSCRIBED=1; AWPACK_OS_HELD=0; AWPACK_NOTIFY_ONLY=0; AWPACK_MANUAL_ONLY=0; AWPACK_POLICY_SOURCE=""
     [ -r "$AWPACK_CONF" ] || [ -r "$AWPACK_USER_CONF" ] || return 0
     [ -n "$PY" ] || return 0
@@ -103,21 +108,16 @@ load_awpack_policy() {
         local r; r=$(image_repo)
         os_pkg="${r##*/}"
     fi
-    local line key val
+    local def_ch="" ov_ch="" def_aa="" ov_aa="" eff_aa="" key val
     while IFS='=' read -r key val; do
         case "$key" in
-            SUBSCRIBED) AWPACK_OS_SUBSCRIBED="$val" ;;
-            HELD)       AWPACK_OS_HELD="$val" ;;
-            CHANNEL)    [ -n "$val" ] && CHANNEL="$val" ;;
-            AUTO_APPLY)
-                case "$val" in
-                    apply)  AUTO_APPLY=1; AWPACK_NOTIFY_ONLY=0; AWPACK_MANUAL_ONLY=0 ;;
-                    stage)  AUTO_APPLY=0; AWPACK_NOTIFY_ONLY=0; AWPACK_MANUAL_ONLY=0 ;;
-                    notify) AUTO_APPLY=0; AWPACK_NOTIFY_ONLY=1; AWPACK_MANUAL_ONLY=0 ;;
-                    manual) AUTO_APPLY=0; AWPACK_NOTIFY_ONLY=0; AWPACK_MANUAL_ONLY=1 ;;
-                esac
-                ;;
-            SOURCE)     AWPACK_POLICY_SOURCE="$val" ;;
+            SUBSCRIBED)          AWPACK_OS_SUBSCRIBED="$val" ;;
+            HELD)                AWPACK_OS_HELD="$val" ;;
+            DEFAULT_CHANNEL)     def_ch="$val" ;;
+            OVERRIDE_CHANNEL)    ov_ch="$val" ;;
+            DEFAULT_AUTO_APPLY)  def_aa="$val" ;;
+            OVERRIDE_AUTO_APPLY) ov_aa="$val" ;;
+            SOURCE)              AWPACK_POLICY_SOURCE="$val" ;;
         esac
     done < <("$PY" - "$AWPACK_CONF" "$AWPACK_USER_CONF" "$os_pkg" <<'PYEOF'
 import json, os, sys
@@ -176,30 +176,50 @@ def matches(selectors):
 subscribed = matches(inc) and not matches(exc)
 held = any(k in holds for k in (os_pkg, "kind:os-image") if k)
 
-eff_ch = str(cfg.get("default_channel") or "")
-eff_aa = str(cfg.get("auto_apply") or "")
+def_ch = str(cfg.get("default_channel") or "")
+def_aa = str(cfg.get("auto_apply") or "")
+ov_ch = ""
+ov_aa = ""
 for sel in ("kind:os-image", os_pkg):
     if sel and isinstance(ov.get(sel), dict):
         if ov[sel].get("channel"):
-            eff_ch = str(ov[sel]["channel"])
+            ov_ch = str(ov[sel]["channel"])
         if ov[sel].get("auto_apply"):
-            eff_aa = str(ov[sel]["auto_apply"])
+            ov_aa = str(ov[sel]["auto_apply"])
 
 print(f"SUBSCRIBED={1 if subscribed else 0}")
 print(f"HELD={1 if held else 0}")
-print(f"CHANNEL={eff_ch}")
-print(f"AUTO_APPLY={eff_aa}")
+print(f"DEFAULT_CHANNEL={def_ch}")
+print(f"OVERRIDE_CHANNEL={ov_ch}")
+print(f"DEFAULT_AUTO_APPLY={def_aa}")
+print(f"OVERRIDE_AUTO_APPLY={ov_aa}")
 print(f"SOURCE={','.join(sources)}")
 PYEOF
     )
+    if [ -n "$ov_ch" ]; then
+        CHANNEL="$ov_ch"
+    elif [ -z "$conf_ch" ] && [ -n "$def_ch" ]; then
+        CHANNEL="$def_ch"
+    fi
+    eff_aa="${ov_aa:-$def_aa}"
+    case "$eff_aa" in
+        apply)  AUTO_APPLY=1; AWPACK_NOTIFY_ONLY=0; AWPACK_MANUAL_ONLY=0 ;;
+        stage)
+            if [ -n "$ov_aa" ] || [ -z "$conf_aa" ]; then AUTO_APPLY=0; fi
+            AWPACK_NOTIFY_ONLY=0; AWPACK_MANUAL_ONLY=0 ;;
+        notify) AUTO_APPLY=0; AWPACK_NOTIFY_ONLY=1; AWPACK_MANUAL_ONLY=0 ;;
+        manual) AUTO_APPLY=0; AWPACK_NOTIFY_ONLY=0; AWPACK_MANUAL_ONLY=1 ;;
+    esac
 }
 
 load_conf() {
-    local v
-    v=$(read_kv "$CONF" CHANNEL); [ -n "$v" ] && CHANNEL=$v
-    v=$(read_kv "$CONF" AUTO_APPLY); [ -n "$v" ] && AUTO_APPLY=$v
+    local conf_ch conf_aa
+    CHANNEL=stable
+    AUTO_APPLY=0
+    conf_ch=$(read_kv "$CONF" CHANNEL); [ -n "$conf_ch" ] && CHANNEL=$conf_ch
+    conf_aa=$(read_kv "$CONF" AUTO_APPLY); [ -n "$conf_aa" ] && AUTO_APPLY=$conf_aa
     case "$AUTO_APPLY" in 1|yes|true|on) AUTO_APPLY=1 ;; *) AUTO_APPLY=0 ;; esac
-    load_awpack_policy
+    load_awpack_policy "$conf_ch" "$conf_aa"
 }
 
 set_conf() {  # set_conf <KEY> <VALUE> -- rewrite one key, keep every other line
@@ -964,6 +984,22 @@ AWY
 AWY
     cmd_check >/dev/null 2>&1; t "awpack.yaml hold skips staging" "$?" "0"
     t "  hold records awpack-held" "$(field reason)" "awpack-held"
+    # 19. Explicit update.conf CHANNEL / AUTO_APPLY beat awpack.yaml default_channel / default auto_apply=stage,
+    #     while explicit subscriptions.overrides["kind:os-image"].channel still wins.
+    cat > "$AWPACK_CONF" <<'AWY'
+{"schema_version":1,"profile":"awnix-default","default_channel":"stable","auto_apply":"stage","subscriptions":{"include":["*"],"exclude":[],"overrides":{}},"holds":{}}
+AWY
+    cmd_channel beta >/dev/null 2>&1
+    cmd_auto_apply on >/dev/null 2>&1
+    load_conf
+    t "update.conf CHANNEL=beta beats awpack default_channel=stable" "$CHANNEL" "beta"
+    t "update.conf AUTO_APPLY=1 beats awpack default auto_apply=stage" "$AUTO_APPLY" "1"
+    cat > "$AWPACK_CONF" <<'AWY'
+{"schema_version":1,"profile":"site-pinned","default_channel":"stable","auto_apply":"stage","subscriptions":{"include":["*"],"exclude":[],"overrides":{"kind:os-image":{"channel":"canary","auto_apply":"stage"}}},"holds":{}}
+AWY
+    load_conf
+    t "awpack kind:os-image override channel wins over update.conf" "$CHANNEL" "canary"
+    t "awpack kind:os-image override auto_apply=stage wins over update.conf" "$AUTO_APPLY" "0"
     rm -f "$AWPACK_CONF" "$AWPACK_USER_CONF"
 
     rm -rf "$tmp"
