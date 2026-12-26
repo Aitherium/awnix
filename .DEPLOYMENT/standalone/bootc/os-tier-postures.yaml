@@ -13,7 +13,7 @@ version: 1
 schema_version: "awnix.os_tier_postures.v1"
 awsettings_key: "os.tier"
 awseal_pubkey: "0805de8b51c7dc0af15c695d04076b775b4e6abe8e41e2ade4da667c0be7571c"
-ladder: [homeos, aitheros, upriseos, fairies]
+ladder: [homeos, aitheros, uprizeos, fairies]
 
 tiers:
   homeos:
@@ -59,7 +59,7 @@ tiers:
       flags: ["--host", "127.0.0.1", "--port", "8199", "--max-ctx", "32768", "--n-slots", "2", "--interactive-slots", "1", "--kv-quant", "tq2", "--model-id", "aitherbits-4b-omni"]
     aithermesh:
       escalation_target: aitheros
-      allowed_targets: [aitheros, upriseos, fairies]
+      allowed_targets: [aitheros, uprizeos, fairies]
       transport: aithermesh
       fail_closed_privacy: true
       requires_b2_spend_gate: false
@@ -107,18 +107,18 @@ tiers:
       max_dynamic_loras: 16
       flags: ["--host", "127.0.0.1", "--port", "8126", "--max-ctx", "262144", "--n-slots", "8", "--interactive-slots", "2", "--kv-quant", "tq2", "--model-id", "aitherzeal-35b-v3-omni"]
     aithermesh:
-      escalation_target: upriseos
-      allowed_targets: [upriseos, fairies]
+      escalation_target: uprizeos
+      allowed_targets: [uprizeos, fairies]
       transport: aithermesh
       fail_closed_privacy: true
       requires_b2_spend_gate: false
     services: [aither-awzeal-35b, aitheros-microscheduler, adk-harness, aither-modelforge]
 
-  upriseos:
-    id: upriseos
+  uprizeos:
+    id: uprizeos
     rank: 3
-    display_name: "UpriseOS"
-    aliases: [uprizeos, UpRizeOS, UpriseOS, enterprise, corporate, beadspace, tier3]
+    display_name: "UprizeOS"
+    aliases: [upriseos, UpRizeOS, UpriseOS, enterprise, corporate, beadspace, tier3]
     deployment_class: enterprise-corporate
     hardware:
       min_vram_gb: 64
@@ -166,7 +166,7 @@ tiers:
   fairies:
     id: fairies
     rank: 4
-    display_name: "Fairies"
+    display_name: "FAIRIES"
     aliases: [fairies-os, fairies.space, hpc, awnix-hpc, cluster, autonomous-compute, tier4]
     deployment_class: hpc-autonomous-compute
     hardware:

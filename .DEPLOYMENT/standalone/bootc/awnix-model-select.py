@@ -52,13 +52,13 @@ _OS_TIER_ALIASES = {
     "pro": "aitheros",
     "awdesk": "aitheros",
     "tier2": "aitheros",
-    "upriseos": "upriseos",
-    "uprizeos": "upriseos",
-    "uprise": "upriseos",
-    "uprize": "upriseos",
-    "enterprise": "upriseos",
-    "corporate": "upriseos",
-    "tier3": "upriseos",
+    "uprizeos": "uprizeos",
+    "upriseos": "uprizeos",
+    "uprize": "uprizeos",
+    "uprise": "uprizeos",
+    "enterprise": "uprizeos",
+    "corporate": "uprizeos",
+    "tier3": "uprizeos",
     "fairies": "fairies",
     "fairies-os": "fairies",
     "fairies.space": "fairies",
@@ -587,12 +587,12 @@ def vision_plan(cfg: dict) -> dict:
 
 
 def normalize_os_tier(raw: str) -> str:
-    """Resolve a 4-tier OS identifier or alias (e.g. UpRizeOS -> upriseos)."""
+    """Resolve a 4-tier OS identifier or alias (e.g. upriseos -> uprizeos)."""
     key = str(raw or "").strip().lower()
     canon = _OS_TIER_ALIASES.get(key)
     if canon is None:
         raise Dead(
-            f"unknown OS tier {raw!r}; expected one of: homeos, aitheros, upriseos, fairies"
+            f"unknown OS tier {raw!r}; expected one of: homeos, aitheros, uprizeos, fairies"
         )
     return canon
 
@@ -631,6 +631,8 @@ def os_tier_posture(tier: str, *, postures_path: Path | None = None) -> dict:
     doc, source_path = load_os_tier_postures(postures_path)
     raw_tiers = doc.get("tiers") or {}
     entry = raw_tiers.get(canon)
+    if not isinstance(entry, dict) and canon == "uprizeos":
+        entry = raw_tiers.get("upriseos")
     if not isinstance(entry, dict):
         raise Dead(f"tier {canon!r} missing from {source_path}")
     awseal_cfg = dict(entry.get("awseal") or {})
@@ -640,7 +642,7 @@ def os_tier_posture(tier: str, *, postures_path: Path | None = None) -> dict:
         "schema_version": str(doc.get("schema_version") or "awnix.os_tier_postures.v1"),
         "source_path": str(source_path),
         "awsettings_key": str(doc.get("awsettings_key") or "os.tier"),
-        "ladder": list(doc.get("ladder") or ["homeos", "aitheros", "upriseos", "fairies"]),
+        "ladder": list(doc.get("ladder") or ["homeos", "aitheros", "uprizeos", "fairies"]),
         "id": canon,
         "rank": entry.get("rank"),
         "display_name": entry.get("display_name") or canon,
@@ -838,8 +840,8 @@ def self_test() -> int:
             p_doc == p_mini,
             "os-tier-postures.yaml parses identically under PyYAML and _mini_yaml",
         )
-        up = os_tier_posture("UpRizeOS", postures_path=postures_file)
-        chk(up["id"] == "upriseos", "UpRizeOS alias normalizes to upriseos")
+        up = os_tier_posture("upriseos", postures_path=postures_file)
+        chk(up["id"] == "uprizeos", "upriseos legacy alias normalizes to uprizeos")
         fp = os_tier_posture("fairies", postures_path=postures_file)
         chk(
             fp["omni_bundle"].get("base_model_id") == "AitherGale-422B",
@@ -880,7 +882,7 @@ def main() -> int:
     ap.add_argument(
         "--os-tier",
         default=None,
-        help="resolve declarative bootc posture for an OS tier (homeos|aitheros|upriseos|fairies)",
+        help="resolve declarative bootc posture for an OS tier (homeos|aitheros|uprizeos|fairies)",
     )
     ap.add_argument(
         "--postures-file",

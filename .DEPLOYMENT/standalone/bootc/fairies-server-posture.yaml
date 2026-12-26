@@ -7,7 +7,9 @@ schema: aitherspec/v1
 kind: server-posture
 edition: fairies
 image: awnix-server
+registry_image: ghcr.io/aitherium/awnix-server
 base_image: awnix-ai-full
+ci_workflow: .github/workflows/build-awnix-fleet.yml
 role: server-os
 title: "FAIRIES Server OS (Enterprise Control Plane + GPU/Compute Cluster OS)"
 
@@ -31,8 +33,8 @@ editions:
     codename: AitherOS
     audience: Developers
     summary: >-
-      Developer workstation OS with coding harnesses, full aw* brick toolkit,
-      awdk/awsh agent runtime, Studio, and Media Forge.
+      Local-first developer workstation OS with coding harnesses, full aw*
+      brick toolkit, awdk/awsh agent runtime, Studio, and Media Forge.
     entrypoints:
       cli: "awsh"
       web: "https://aitherium.io"
@@ -46,10 +48,11 @@ editions:
     audience: "Enterprise Workstation OS"
     summary: >-
       Managed enterprise workstation OS with full WorkOS parity (SSO, SCIM
-      Directory Sync, Domain Verification, Admin Portal, Audit Log Streams,
-      FGA) backed by local sovereign bricks (awiam, awdit, awseal, awshare,
-      awbac, awpermit) bridged to FAIRIES Server OS via awnix-uprize-desktop,
-      plus spatial 3D BeadSpace and Living Globe.
+      Directory Sync, Domain Verification, Admin Portal, Vault, Audit Log
+      Streams, AuthKit, Radar, RBAC/FGA) backed by local sovereign bricks
+      (awiam, awdit, awseal, awshare, awbac, awpermit) bridged to FAIRIES
+      Server OS via awnix-uprize-desktop, plus spatial 3D BeadSpace and
+      Living Globe.
     entrypoints:
       web: "https://uprize.aitherium.com"
       local_bridge: "http://127.0.0.1:47940/api/workos"
