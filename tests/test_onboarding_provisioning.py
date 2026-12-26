@@ -893,6 +893,139 @@ class TestZeroOwnerInfrastructureLeaks(unittest.TestCase):
                 )
 
 
+class TestTier5VoiceRemoteTls(unittest.TestCase):
+    """T5-C7-04 (+ siblings): strict remote TLS verification in awnix-voice-remote, listen.py, and execd.py."""
+
+    @staticmethod
+    def _load_script(name: str, path: Path):
+        import importlib.machinery
+        import importlib.util
+
+        prev_dwb = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            loader = importlib.machinery.SourceFileLoader(name, str(path))
+            spec = importlib.util.spec_from_loader(name, loader)
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+        finally:
+            sys.dont_write_bytecode = prev_dwb
+
+    def test_t5_c7_04_voice_remote_ssl_ctx_and_http_callers_enforce_strict_remote_tls(self):
+        import io
+        import os
+        import ssl
+        import urllib.request
+        from unittest import mock
+
+        vr_path = BOOTC_DIR / "desktop-hypr" / "bin" / "awnix-voice-remote"
+        vr = self._load_script("awnix_voice_remote_t5_test", vr_path)
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AITHER_CA_BUNDLE", None)
+            os.environ.pop("SSL_CERT_FILE", None)
+
+            # Remote, spoofed, and IPv4-mapped IPv6 URLs MUST enforce CERT_REQUIRED + check_hostname
+            for bad_url in (
+                "https://remote-peer.attacker.example/api/status",
+                "https://stt.attacker.example/v1/audio/transcriptions",
+                "https://localhost.attacker.example/api/status",
+                "https://127.0.0.1.nip.io/api/status",
+                "https://[::ffff:127.0.0.1]:9448/api/status",
+                "https://[::ffff:100.64.0.10]:9448/api/status",
+            ):
+                ctx = vr._ssl_ctx_for_url(bad_url)
+                self.assertIsInstance(ctx, ssl.SSLContext, bad_url)
+                self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED, bad_url)
+                self.assertTrue(ctx.check_hostname, bad_url)
+
+            # Plain HTTP returns None
+            self.assertIsNone(vr._ssl_ctx_for_url("http://127.0.0.1:9448/api/status"))
+
+            # Genuine loopback, RFC1918 LAN, and CGNAT 100.64.0.0/10 relax for self-signed SAN certs
+            for local_url in (
+                "https://127.0.0.1:9448/api/status",
+                "https://localhost:9448/api/status",
+                "https://[::1]:9448/api/status",
+                "https://100.64.0.10:9448/api/status",
+                "https://192.168.10.20:9448/api/status",
+                "https://10.0.0.5:9448/api/status",
+            ):
+                ctx_local = vr._ssl_ctx_for_url(local_url)
+                self.assertIsInstance(ctx_local, ssl.SSLContext, local_url)
+                self.assertEqual(ctx_local.verify_mode, ssl.CERT_NONE, local_url)
+                self.assertFalse(ctx_local.check_hostname, local_url)
+
+            # Verify _http_json and _transcribe_via_http pass strict CERT_REQUIRED contexts on remote URLs
+            class _FakeResp(io.BytesIO):
+                status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            captured = []
+
+            def _fake_urlopen(req, timeout=None, context=None):
+                captured.append((req.full_url, context))
+                return _FakeResp(b'{"text": "hello", "ok": true}')
+
+            with mock.patch.object(urllib.request, "urlopen", side_effect=_fake_urlopen):
+                code, data = vr._http_json(
+                    "https://remote-peer.attacker.example/api/status",
+                    headers={"Authorization": "Bearer secret"},
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(data.get("ok"))
+
+                with tempfile.TemporaryDirectory() as td:
+                    wav = Path(td) / "a.wav"
+                    wav.write_bytes(b"RIFF0000WAVE")
+                    txt = vr._transcribe_via_http(wav, "https://stt.attacker.example/v1/audio/transcriptions")
+                    self.assertEqual(txt, "hello")
+
+            self.assertEqual(len(captured), 2)
+            for url, ctx in captured:
+                self.assertIsInstance(ctx, ssl.SSLContext, url)
+                self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED, url)
+                self.assertTrue(ctx.check_hostname, url)
+
+    def test_t5_c7_04_siblings_listen_and_execd_enforce_strict_remote_tls(self):
+        import ssl
+
+        listen_mod = self._load_script(
+            "awvoice_listen_t5_test",
+            BOOTC_DIR / "awvoice-overlay" / "listen.py",
+        )
+        for bad_url in (
+            "https://stt.attacker.example/voice/transcribe",
+            "https://localhost.attacker.example/events",
+            "https://[::ffff:127.0.0.1]:8084/voice/transcribe",
+        ):
+            ctx = listen_mod._ssl_ctx(bad_url)
+            self.assertIsInstance(ctx, ssl.SSLContext, bad_url)
+            self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED, bad_url)
+            self.assertTrue(ctx.check_hostname, bad_url)
+        self.assertEqual(listen_mod._ssl_ctx("https://127.0.0.1:8084/voice/transcribe").verify_mode, ssl.CERT_NONE)
+        self.assertEqual(listen_mod._ssl_ctx("https://100.64.0.10:8084/voice/transcribe").verify_mode, ssl.CERT_NONE)
+
+        # Syntax check all modified awnix Python scripts
+        for script in (
+            BOOTC_DIR / "desktop-hypr" / "bin" / "awnix-voice-remote",
+            BOOTC_DIR / "awvoice-overlay" / "listen.py",
+            BOOTC_DIR / "desktop-hypr" / "rc1-golden" / "executive" / "execd.py",
+            BOOTC_DIR / "desktop-hypr" / "rc1-golden" / "bin" / "awnix-console-ui",
+            BOOTC_DIR / "desktop-hypr" / "rc1-golden" / "bin" / "awnix-contextd",
+            BOOTC_DIR / "desktop-hypr" / "rc1-golden" / "bin" / "awnix-mission-control-server",
+        ):
+            compile(script.read_text(encoding="utf-8"), str(script), "exec")
+
+
 if __name__ == "__main__":
     unittest.main()
+
 

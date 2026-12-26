@@ -23,6 +23,7 @@ import concurrent.futures
 import hmac
 import http.server
 import io
+import ipaddress
 import json
 import math
 import os
@@ -3766,10 +3767,42 @@ _KIDS_DRAW_STYLES: Dict[str, str] = {
 }
 
 
-def _kids_draw_ssl_ctx() -> ssl.SSLContext:
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+_KIDS_DRAW_LOCAL_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+)
+
+
+def _kids_draw_ssl_ctx(url: str = "") -> Optional[ssl.SSLContext]:
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return ssl.create_default_context()
+    if url and parsed.scheme.lower() != "https":
+        return None
+    aither_ca = (os.environ.get("AITHER_CA_BUNDLE") or "").strip()
+    if aither_ca and os.path.isfile(aither_ca):
+        return ssl.create_default_context(cafile=aither_ca)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    relax = host in ("127.0.0.1", "localhost", "::1", "aitheros-iris")
+    if not relax and host:
+        try:
+            ip = ipaddress.ip_address(host)
+            if isinstance(ip, ipaddress.IPv4Address) and any(ip in net for net in _KIDS_DRAW_LOCAL_NETS):
+                relax = True
+        except ValueError:
+            pass
+    ssl_cert_file = (os.environ.get("SSL_CERT_FILE") or "").strip()
+    ctx = (
+        ssl.create_default_context(cafile=ssl_cert_file)
+        if ssl_cert_file and os.path.isfile(ssl_cert_file)
+        else ssl.create_default_context()
+    )
+    if relax:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
     return ctx
 
 
@@ -3809,7 +3842,7 @@ _KIDS_DRAW_STATUS_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
 def _kids_draw_probe_url(url: str, timeout: float = 0.7) -> bool:
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "awnix-kids-draw/1.0"})
-        ctx = _kids_draw_ssl_ctx() if url.startswith("https://") else None
+        ctx = _kids_draw_ssl_ctx(url)
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
             return 200 <= int(r.status) < 500
     except urllib.error.HTTPError as e:
@@ -3898,7 +3931,7 @@ def _kids_draw_extract_b64(obj: Any, base_url: str = "") -> Optional[str]:
     if rel_url and base_url:
         full = rel_url if rel_url.startswith("http") else f"{base_url.rstrip('/')}/{rel_url.lstrip('/')}"
         try:
-            ctx = _kids_draw_ssl_ctx() if full.startswith("https://") else None
+            ctx = _kids_draw_ssl_ctx(full)
             with urllib.request.urlopen(full, timeout=15.0, context=ctx) as r:
                 raw = r.read()
                 if raw:
@@ -3953,7 +3986,7 @@ def _kids_draw_call_iris(image_b64: str, prompt: str, style_key: str, strength: 
     ]
 
     for base in _kids_draw_iris_candidates():
-        ctx = _kids_draw_ssl_ctx() if base.startswith("https://") else None
+        ctx = _kids_draw_ssl_ctx(base)
         for ep, payload in endpoints:
             url = f"{base}{ep}"
             try:

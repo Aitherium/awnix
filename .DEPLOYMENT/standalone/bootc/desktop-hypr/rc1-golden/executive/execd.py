@@ -26,6 +26,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:
@@ -231,8 +232,16 @@ def _http_json(
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     ctx = None
-    if insecure_local_tls and url.startswith("https://127.0.0.1"):
-        ctx = ssl._create_unverified_context()
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        parsed = None
+    if parsed and parsed.scheme.lower() == "https":
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if insecure_local_tls and host in ("127.0.0.1", "localhost", "::1"):
+            ctx = ssl._create_unverified_context()
+        else:
+            ctx = ssl.create_default_context()
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
             raw = resp.read().decode("utf-8", errors="replace").strip()

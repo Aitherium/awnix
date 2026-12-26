@@ -28,6 +28,7 @@ a microphone and without the fleet.
 from __future__ import annotations
 
 import io
+import ipaddress
 import json
 import os
 import ssl
@@ -35,6 +36,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import wave
@@ -176,8 +178,44 @@ def capture(seconds: float = DEFAULT_SECONDS, sample_rate: int = SAMPLE_RATE,
 
 # ── words ───────────────────────────────────────────────────────────────────
 
-def _ssl_ctx() -> ssl.SSLContext:
-    return ssl._create_unverified_context()  # loopback to the fleet's own cert
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_LOCAL_SELF_SIGNED_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+)
+
+
+def _ssl_ctx(url: str = "") -> ssl.SSLContext | None:
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return ssl.create_default_context()
+    if url and parsed.scheme.lower() != "https":
+        return None
+    aither_ca = (os.environ.get("AITHER_CA_BUNDLE") or "").strip()
+    if aither_ca and os.path.isfile(aither_ca):
+        return ssl.create_default_context(cafile=aither_ca)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    relax = host in _LOOPBACK_HOSTS
+    if not relax and host:
+        try:
+            ip = ipaddress.ip_address(host)
+            if isinstance(ip, ipaddress.IPv4Address) and any(ip in net for net in _LOCAL_SELF_SIGNED_NETS):
+                relax = True
+        except ValueError:
+            pass
+    ssl_cert_file = (os.environ.get("SSL_CERT_FILE") or "").strip()
+    ctx = (
+        ssl.create_default_context(cafile=ssl_cert_file)
+        if ssl_cert_file and os.path.isfile(ssl_cert_file)
+        else ssl.create_default_context()
+    )
+    if relax:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
 
 
 def transcribe(wav: bytes, base_url: str = DEFAULT_VOICE_URL, timeout: float = 60.0) -> str:
@@ -193,11 +231,12 @@ def transcribe(wav: bytes, base_url: str = DEFAULT_VOICE_URL, timeout: float = 6
         "Content-Type: audio/wav\r\n\r\n" % boundary
     ).encode("utf-8")
     body = head + wav + ("\r\n--%s--\r\n" % boundary).encode("utf-8")
+    target_url = base_url.rstrip("/") + "/voice/transcribe"
     req = urllib.request.Request(
-        base_url.rstrip("/") + "/voice/transcribe", data=body, method="POST",
+        target_url, data=body, method="POST",
         headers={"Content-Type": "multipart/form-data; boundary=%s" % boundary},
     )
-    with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx()) as resp:
+    with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx(target_url)) as resp:
         payload = json.loads(resp.read().decode("utf-8", "replace"))
     if not isinstance(payload, dict):
         return ""
@@ -258,11 +297,12 @@ def publish(event: dict, harness_url: str = DEFAULT_HARNESS_URL, timeout: float 
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
+    events_url = harness_url.rstrip("/") + "/events"
     req = urllib.request.Request(
-        harness_url.rstrip("/") + "/events", data=json.dumps(event).encode("utf-8"),
+        events_url, data=json.dumps(event).encode("utf-8"),
         headers=headers, method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx()) as resp:
+    with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx(events_url)) as resp:
         return int(json.loads(resp.read()).get("seq") or 0)
 
 

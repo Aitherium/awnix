@@ -31,6 +31,7 @@ import base64
 import html
 import hmac
 import io
+import ipaddress
 import json
 import os
 import re
@@ -59,10 +60,54 @@ KEY_FILE = CONFIG_DIR / "voice-remote.key"
 PEERS_FILE = CONFIG_DIR / "voice-peers.json"
 
 
-def _unverified_ssl_ctx() -> ssl.SSLContext:
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_LOCAL_SELF_SIGNED_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+)
+
+
+def _ssl_ctx_for_url(url: str) -> ssl.SSLContext | None:
+    """Return an SSLContext suited to *url* (None for non-HTTPS).
+
+    Honors ``AITHER_CA_BUNDLE`` / ``SSL_CERT_FILE`` when set. Relaxes TLS
+    verification ONLY for strictly parsed loopback, RFC1918 private LAN IPv4,
+    or Tailscale/AitherMesh CGNAT IPv4 (100.64.0.0/10) endpoints that serve
+    auto-generated SAN certs. Rejects IPv4-mapped IPv6 and enforces strict
+    ``CERT_REQUIRED`` + ``check_hostname=True`` for all remote/public hosts.
+    """
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return ssl.create_default_context()
+    if parsed.scheme.lower() != "https":
+        return None
+    aither_ca = (os.environ.get("AITHER_CA_BUNDLE") or "").strip()
+    if aither_ca and os.path.isfile(aither_ca):
+        return ssl.create_default_context(cafile=aither_ca)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    relax = host in _LOOPBACK_HOSTS
+    if not relax and host:
+        try:
+            ip = ipaddress.ip_address(host)
+            if (
+                isinstance(ip, ipaddress.IPv4Address)
+                and any(ip in net for net in _LOCAL_SELF_SIGNED_NETS)
+            ):
+                relax = True
+        except ValueError:
+            pass
+    ssl_cert_file = (os.environ.get("SSL_CERT_FILE") or "").strip()
+    ctx = (
+        ssl.create_default_context(cafile=ssl_cert_file)
+        if ssl_cert_file and os.path.isfile(ssl_cert_file)
+        else ssl.create_default_context()
+    )
+    if relax:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
     return ctx
 
 
@@ -320,7 +365,7 @@ def _http_json(
     if data is not None:
         req_hdrs.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, data=data, headers=req_hdrs, method=method)
-    ctx = _unverified_ssl_ctx() if url.startswith("https://") else None
+    ctx = _ssl_ctx_for_url(url)
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
@@ -416,7 +461,7 @@ def _transcribe_via_http(wav_path: Path, stt_url: str) -> str:
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         method="POST",
     )
-    ctx = _unverified_ssl_ctx() if stt_url.startswith("https://") else None
+    ctx = _ssl_ctx_for_url(stt_url)
     with urllib.request.urlopen(req, timeout=30, context=ctx) as resp:
         d = json.loads(resp.read().decode("utf-8"))
     return str(d.get("text") or "").strip()
