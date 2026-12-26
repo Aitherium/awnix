@@ -2,23 +2,30 @@
 # awnix install -- put awnix on THIS machine, verified, in one command.
 #
 #   curl -fsSL https://raw.githubusercontent.com/Aitherium/awnix/main/install.sh \
-#     | sudo sh -s -- --disk /dev/nvme0n1 --yes
+#     | sudo sh -s -- --disk /dev/sdX --yes
 #
-#   ... --token <enrollment-token>     also join this box to your AetherMesh
+#   ... --token <enrollment-token>     echo this token in the post-boot mesh join command
 #   ... --dry-run                      show every step, touch nothing
 #   ... --sha256 <hex>                 expect THIS digest (for an image other than the pinned one)
+#   ... --allow-nonremovable-iso       override the removable/USB guard for x86_64 installer ISOs
+#   ... --self-test                    run pure self-checks without touching any disk
 #
 # WHAT IT DOES, in order and with nothing hidden:
 #   1. reads this machine's architecture (aarch64 or x86_64) and refuses anything else
-#   2. downloads the image for that architecture from its release
-#   3. verifies the gzip integrity AND the sha256 against the digest this script carries,
+#   2. downloads the image for that architecture from its release:
+#      - aarch64: bootable raw OS disk image (awnix-aarch64.raw.gz)
+#      - x86_64:  bootable Anaconda installer ISO (awnix-x86_64.iso) for a removable USB stick
+#   3. verifies the gzip integrity (arm64) AND the sha256 against the digest this script carries,
 #      after checking that digest against the one the release publishes (when reachable)
 #   4. writes it to the disk you NAME with dd, and syncs
-#   5. prints the two things left for you: reboot, then `awnix mesh join <token>`
+#   5. prints the next steps: boot the USB installer (x86_64) or reboot into the disk (arm64),
+#      then run `awnix mesh join <token>`
 #
 # WHAT IT REFUSES, deliberately:
 #   - no --disk, or a disk that is the running root, or a whole-disk name that does not
 #     look like a block device: it stops. It never guesses a target.
+#   - writing the x86_64 Anaconda installer ISO to an internal non-removable SSD unless
+#     --allow-nonremovable-iso is passed: it stops.
 #   - no --yes: it stops after step 3 having written nothing.
 #   - a sha256 that does not match: it stops with the bytes discarded.
 #   - a release whose published digest disagrees with the one pinned here: it stops.
@@ -31,7 +38,7 @@ set -eu
 
 REL_BASE="${AWNIX_ARM64_BASE:-https://github.com/Aitherium/awnix/releases/download/awnix-arm64-2026.11.18}"
 X86_BASE="${AWNIX_X86_BASE:-https://artifact.aitherium.com}"
-X86_SUMS="${AWNIX_X86_SUMS:-https://github.com/Aitherium/awnix/releases/download/awnix-iso-2026.11.22/SHA256SUMS}"
+X86_SUMS="${AWNIX_X86_SUMS:-https://github.com/Aitherium/awnix/releases/download/awnix-iso-2026.12.25/SHA256SUMS}"
 # The assembled image each release published (manifest / SHA256SUMS of those tags).
 # The base ISO served at artifact.aitherium.com/awnix-x86_64.iso is PROXIED live from
 # this release's parts, so this pin must move WITH the awrtifact spec pin
@@ -39,23 +46,115 @@ X86_SUMS="${AWNIX_X86_SUMS:-https://github.com/Aitherium/awnix/releases/download
 # either lags the newest awnix-iso-<date> release; a mismatch here makes this script
 # refuse ("the release now publishes X but this script pins Y") -- loudly, by design.
 ARM64_SHA256="4acdf336945018a32e82c8bbd179a4737970e2898bd484dda09fe096e5ed4e15"
-X86_SHA256="9c6c1a37feb196184cd2c8f18fe03a6f4caa3fe335609d35a70000c9c1f010a6"
-DISK=""; YES=0; DRY=0; TOKEN=""; WANT_SHA=""
+X86_SHA256="c1bee46aacc9d7f9e88612797ac7e366518af56006dba8c05cce7dde36ccf51b"
+DISK=""; YES=0; DRY=0; TOKEN=""; WANT_SHA=""; ALLOW_NONREMOVABLE_ISO=0; SELF_TEST=0
 
 say() { printf '%s\n' "awnix-install: $*" >&2; }
 die() { printf '%s\n' "awnix-install: REFUSED: $*" >&2; exit 1; }
 
+usage() {
+  cat <<'USAGE'
+awnix install -- flash a verified awnix image to a target disk or USB stick.
+
+  curl -fsSL https://raw.githubusercontent.com/Aitherium/awnix/main/install.sh \
+    | sudo sh -s -- --disk /dev/sdX --yes
+
+Options:
+  --disk DEV                 target whole-disk block device (never guessed)
+  --yes                      confirm erasing DEV (without --yes, stops after verify)
+  --dry-run                  show every step, touch nothing
+  --sha256 HEX               expect THIS 64-char sha256 (for an image other than the pin)
+  --token TOKEN              echo TOKEN in the post-boot `awnix mesh join` reminder
+                             (not written into the verified image)
+  --allow-nonremovable-iso   allow flashing the x86_64 installer ISO to a non-removable disk
+  --self-test                run pure unit checks of safety guards and exit
+  -h, --help                 show this help text
+
+Image behavior by architecture:
+  aarch64 / arm64  writes the bootable raw OS disk image (awnix-aarch64.raw.gz)
+  x86_64 / amd64   writes the bootable Anaconda installer ISO (awnix-x86_64.iso)
+                   to a removable USB stick; refuses internal non-removable SSDs
+                   unless --allow-nonremovable-iso is explicitly passed.
+USAGE
+}
+
+whole_disk_ok() {
+  printf '%s' "$1" | grep -Eq '^/dev/(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+)$'
+}
+
+iso_target_ok() {
+  _img="$1"; _rm="$2"; _tran="$3"; _allow="$4"
+  if [ "${_img##*.}" = iso ] && [ "$_allow" != 1 ] && [ "$_rm" != 1 ] && [ "$_tran" != usb ]; then
+    return 1
+  fi
+  return 0
+}
+
+dry_run_write_cmd() {
+  _img="$1"; _disk="$2"
+  if [ "${_img##*.}" = gz ]; then
+    printf 'gunzip -c %s | dd of=%s bs=16M conv=fsync status=none\n' "$_img" "$_disk"
+  else
+    printf 'dd if=%s of=%s bs=16M conv=fsync status=none\n' "$_img" "$_disk"
+  fi
+}
+
+self_test() {
+  _checks=0
+  for _d in /dev/sda /dev/sdaa /dev/vda /dev/xvda /dev/nvme0n1 /dev/nvme10n12 /dev/mmcblk0 /dev/mmcblk10; do
+    whole_disk_ok "$_d" || die "self-test: whole_disk_ok rejected valid whole disk $_d"
+    _checks=$((_checks + 1))
+  done
+  for _d in /dev/sda1 /dev/nvme0n1p1 /dev/xvda1 /dev/mmcblk0p1 /dev/loop0 /tmp/fake; do
+    if whole_disk_ok "$_d"; then
+      die "self-test: whole_disk_ok accepted non-whole-disk $_d"
+    fi
+    _checks=$((_checks + 1))
+  done
+  if iso_target_ok "awnix-x86_64.iso" 0 nvme 0; then
+    die "self-test: iso_target_ok accepted internal non-removable NVMe for .iso"
+  fi
+  _checks=$((_checks + 1))
+  iso_target_ok "awnix-x86_64.iso" 1 usb 0 || die "self-test: iso_target_ok rejected removable USB for .iso"
+  _checks=$((_checks + 1))
+  iso_target_ok "awnix-x86_64.iso" 0 usb 0 || die "self-test: iso_target_ok rejected USB transport for .iso"
+  _checks=$((_checks + 1))
+  iso_target_ok "awnix-x86_64.iso" 0 nvme 1 || die "self-test: iso_target_ok rejected --allow-nonremovable-iso override"
+  _checks=$((_checks + 1))
+  iso_target_ok "awnix-aarch64.raw.gz" 0 nvme 0 || die "self-test: iso_target_ok rejected internal NVMe for .raw.gz"
+  _checks=$((_checks + 1))
+  _iso_cmd="$(dry_run_write_cmd "awnix-x86_64.iso" "/dev/sdb")"
+  case "$_iso_cmd" in
+    *gunzip*) die "self-test: dry_run_write_cmd used gunzip for .iso: $_iso_cmd" ;;
+    "dd if=awnix-x86_64.iso of=/dev/sdb "*) _checks=$((_checks + 1)) ;;
+    *) die "self-test: unexpected dry_run_write_cmd for .iso: $_iso_cmd" ;;
+  esac
+  _gz_cmd="$(dry_run_write_cmd "awnix-aarch64.raw.gz" "/dev/nvme0n1")"
+  case "$_gz_cmd" in
+    "gunzip -c awnix-aarch64.raw.gz | dd of=/dev/nvme0n1 "*) _checks=$((_checks + 1)) ;;
+    *) die "self-test: unexpected dry_run_write_cmd for .raw.gz: $_gz_cmd" ;;
+  esac
+  printf 'awnix-install: self-test OK (%d checks)\n' "$_checks"
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --disk)    DISK="${2:-}"; shift 2 ;;
-    --token)   TOKEN="${2:-}"; shift 2 ;;
+    --disk)    [ $# -ge 2 ] || die "--disk requires a value"; DISK="$2"; shift 2 ;;
+    --token)   [ $# -ge 2 ] || die "--token requires a value"; TOKEN="$2"; shift 2 ;;
+    --sha256)  [ $# -ge 2 ] || die "--sha256 requires a value"; WANT_SHA="$2"; shift 2 ;;
     --yes)     YES=1; shift ;;
     --dry-run) DRY=1; shift ;;
-    --sha256)  WANT_SHA="${2:-}"; shift 2 ;;
-    -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
+    --allow-nonremovable-iso) ALLOW_NONREMOVABLE_ISO=1; shift ;;
+    --self-test) SELF_TEST=1; shift ;;
+    -h|--help) usage; exit 0 ;;
     *) die "unknown argument '$1' (try --help)" ;;
   esac
 done
+
+if [ "$SELF_TEST" = 1 ]; then
+  self_test
+  exit 0
+fi
 
 # ── 1. architecture ────────────────────────────────────────────────────────────────
 ARCH="$(uname -m)"
@@ -80,7 +179,7 @@ published_sha() {
     arm64)  curl -fsSL --max-time 30 "$BASE/$IMAGE.manifest.json" 2>/dev/null \
               | sed -n 's/^  "sha256": "\([0-9a-f]\{64\}\)".*/\1/p' | head -n 1 ;;
     x86_64) curl -fsSL --max-time 30 "$X86_SUMS" 2>/dev/null \
-              | awk '$2 !~ /\.part[0-9]+$/ { print $1; exit }' ;;
+              | awk '$2 !~ /\.part([0-9]+)?$/ { print $1; exit }' ;;
   esac
 }
 
@@ -91,17 +190,24 @@ ROOTDEV="$(findmnt -no SOURCE / 2>/dev/null || true)"
 case "$ROOTDEV" in
   "$DISK"*) die "'$DISK' carries the running ROOT filesystem ($ROOTDEV) -- refusing to erase the machine I am running on" ;;
 esac
-case "$DISK" in
-  /dev/sd[a-z]|/dev/nvme[0-9]n[0-9]|/dev/vd[a-z]|/dev/mmcblk[0-9]) : ;;
-  *) die "'$DISK' does not look like a whole disk (e.g. /dev/nvme0n1, /dev/sda). Partitions like /dev/nvme0n1p1 are refused on purpose" ;;
-esac
+whole_disk_ok "$DISK" || die "'$DISK' does not look like a whole disk (e.g. /dev/sdb, /dev/nvme0n1). Partitions like /dev/nvme0n1p1 are refused on purpose"
+if [ "${IMAGE##*.}" = iso ]; then
+  RM="$(lsblk -dnro RM "$DISK" 2>/dev/null | head -n 1 | tr -d '[:space:]')"
+  TRAN="$(lsblk -dnro TRAN "$DISK" 2>/dev/null | head -n 1 | tr -d '[:space:]')"
+  if ! iso_target_ok "$IMAGE" "${RM:-0}" "${TRAN:-none}" "$ALLOW_NONREMOVABLE_ISO"; then
+    die "'$DISK' is not removable/USB (RM=${RM:-0}, TRAN=${TRAN:-none}). $IMAGE is an interactive Anaconda installer ISO, not a raw OS disk image -- flashing it onto an internal SSD boots the installer instead of an installed OS (and Anaconda cannot install onto the disk it booted from). Use a removable USB stick (e.g. --disk /dev/sdX) or write-awnix-usb.sh, then boot from USB to install onto your SSD (pass --allow-nonremovable-iso to override)."
+  fi
+fi
 SIZE_GB="$(lsblk -bdno SIZE "$DISK" 2>/dev/null | awk '{printf "%d", $1/1000/1000/1000}')"
 [ "${SIZE_GB:-0}" -ge 12 ] || die "'$DISK' is ${SIZE_GB:-?} GB; awnix needs at least 12 GB"
 say "target disk: $DISK (${SIZE_GB} GB) -- EVERYTHING ON IT WILL BE ERASED"
 
 # ── 3. fetch + verify ─────────────────────────────────────────────────────────────
-WORK="${TMPDIR:-/tmp}/awnix-install.$$"
-mkdir -p "$WORK"; trap 'rm -rf "$WORK"' EXIT
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/awnix-install.XXXXXX")"
+chmod 700 "$WORK"
+trap 'rm -rf "$WORK"' EXIT
+trap 'rm -rf "$WORK"; exit 130' INT
+trap 'rm -rf "$WORK"; exit 143' TERM
 if [ "$ARCH" = arm64 ]; then
   : > "$WORK/$IMAGE"
   for p in $PARTS; do
@@ -144,7 +250,7 @@ if [ "$YES" != 1 ]; then
   exit 0
 fi
 if [ "$DRY" = 1 ]; then
-  say "(dry run) would now run: gunzip -c $IMAGE | dd of=$DISK bs=16M conv=fsync"
+  say "(dry run) would now run: $(dry_run_write_cmd "$IMAGE" "$DISK")"
   exit 0
 fi
 say "writing $IMAGE to $DISK -- this is the irreversible step"
@@ -159,10 +265,16 @@ say "written and synced"
 # ── 5. what is left for you ───────────────────────────────────────────────────────
 say ""
 say "done. Next, in this order:"
-say "  1. reboot into the SSD you just wrote"
-say "  2. once it boots, join it to your mesh:"
+if [ "${IMAGE##*.}" = iso ]; then
+  say "  1. boot the target machine from this USB installer stick and install awnix onto its internal disk"
+  say "  2. once the installed system boots, join it to your mesh:"
+else
+  say "  1. reboot into the disk you just wrote"
+  say "  2. once it boots, join it to your mesh:"
+fi
 if [ -n "$TOKEN" ]; then
   say "       awnix mesh join $TOKEN"
+  say "     (note: --token was not written into the verified image; run this command on first boot)"
 else
   say "       awnix mesh join <enrollment-token>     (portal -> Connect a device)"
 fi

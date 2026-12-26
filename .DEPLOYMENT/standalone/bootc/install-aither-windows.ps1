@@ -52,6 +52,7 @@ param(
     [string]$Name = 'awnix',
     [string]$InstallDir = '',
     [string]$ReleaseRepo = 'Aitherium/awnix',
+    [string]$FallbackRepo = 'Aitherium/windowsgoodbye',
     [string]$ManifestUrl = '',
     [string]$ScriptUrl = 'https://raw.githubusercontent.com/Aitherium/awnix/main/.DEPLOYMENT/standalone/bootc/install-aither-windows.ps1',
     [string]$StartUrl = '',
@@ -65,6 +66,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { Write-Verbose 'TLS 1.2 already on' }
 $ProgressPreference = 'Continue'
 if ($WhatIfPreference) { $DryRun = $true }
 if (-not $InstallDir) {
@@ -248,6 +250,57 @@ function Select-WslRelease {
     return $best
 }
 
+function ConvertFrom-WindowsGoodbyeRelease {
+    <# Fallback adapter: Aitherium/windowsgoodbye latest release + SHA256SUMS ->
+       @{ Manifest; BaseUrl; Tag } matching Test-RootfsManifest, or $null when incomplete. #>
+    param($Release, [string]$SumsText, [string]$Repo)
+    if (-not $Release -or -not $SumsText -or -not $Repo) { return $null }
+    $tag = "$($Release.tag_name)"
+    if (-not $tag) { return $null }
+    $hashes = @{}
+    foreach ($ln in (($SumsText -replace "`r", '') -split "`n")) {
+        if ($ln -match '^\s*([0-9a-fA-F]{64})\s+\*?(\S+)\s*$') {
+            $hashes[$Matches[2]] = $Matches[1].ToLower()
+        }
+    }
+    $rawParts = @($Release.assets | Where-Object { "$($_.name)" -match '^awnix-rootfs\.tar\.gz\.part(\d+)$' } | Sort-Object {
+        if ("$($_.name)" -match '\.part(\d+)$') { [int]$Matches[1] } else { [int]::MaxValue }
+    })
+    if ($rawParts.Count -lt 1) { return $null }
+    $parts = @()
+    [int64]$total = 0
+    foreach ($a in $rawParts) {
+        $an = "$($a.name)"
+        $sz = [int64]$a.size
+        if ($sz -le 0 -or -not $hashes.ContainsKey($an)) { return $null }
+        $parts += [pscustomobject]@{ name = $an; size = $sz; sha256 = $hashes[$an] }
+        $total += $sz
+    }
+    $wholeSha = ''
+    if ($hashes.ContainsKey('awnix-rootfs.tar.gz')) {
+        $wholeSha = $hashes['awnix-rootfs.tar.gz']
+    } elseif ($parts.Count -eq 1) {
+        $wholeSha = $parts[0].sha256
+    } else {
+        return $null
+    }
+    $manifest = [pscustomobject]@{
+        schema = 1
+        kind = 'awnix-wsl-rootfs'
+        layer = 'base'
+        tag = $tag
+        name = 'awnix-rootfs.tar.gz'
+        total = $total
+        sha256 = $wholeSha
+        parts = $parts
+    }
+    return @{
+        Manifest = $manifest
+        BaseUrl = "https://github.com/$Repo/releases/download/$tag/"
+        Tag = $tag
+    }
+}
+
 function Merge-IniKey {
     <# Set [Section] Key=Value, keeping every other line. Idempotent. (Same rules as
        install-awnix-wsl.ps1, which carries its own self-test of them.) #>
@@ -284,9 +337,34 @@ function ConvertFrom-LinkEvent {
     return $o
 }
 
+function ConvertFrom-HttpText {
+    <# Invoke-WebRequest -UseBasicParsing returns [byte[]] for application/octet-stream (such as
+       GitHub release SHA256SUMS assets); decode UTF-8 bytes instead of space-joining decimal ints. #>
+    param([object]$Content)
+    if ($null -eq $Content) { return '' }
+    if ($Content -is [byte[]]) { return [Text.Encoding]::UTF8.GetString($Content) }
+    return "$Content"
+}
+
 function Get-ResumeCommand {
-    param([string]$ScriptPath, [string]$Edition)
-    return ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}" -Resume -Edition {1}' -f $ScriptPath, $Edition)
+    param(
+        [string]$ScriptPath,
+        [string]$Edition,
+        [string]$Name = '',
+        [string]$InstallDir = '',
+        [string]$ReleaseRepo = '',
+        [string]$FallbackRepo = '',
+        [string]$ManifestUrl = '',
+        [switch]$NoBrowser
+    )
+    $cmd = ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}" -Resume -Edition {1}' -f $ScriptPath, $Edition)
+    if ($Name) { $cmd += (' -Name "{0}"' -f $Name) }
+    if ($InstallDir) { $cmd += (' -InstallDir "{0}"' -f $InstallDir) }
+    if ($ReleaseRepo) { $cmd += (' -ReleaseRepo "{0}"' -f $ReleaseRepo) }
+    if ($FallbackRepo) { $cmd += (' -FallbackRepo "{0}"' -f $FallbackRepo) }
+    if ($ManifestUrl) { $cmd += (' -ManifestUrl "{0}"' -f $ManifestUrl) }
+    if ($NoBrowser) { $cmd += ' -NoBrowser' }
+    return $cmd
 }
 
 # ===== output =================================================================
@@ -463,10 +541,24 @@ function Get-WslState {
 
 function Register-Resume {
     $self = Join-Path $InstallDir 'install-aither-windows.ps1'
-    $cmd = Get-ResumeCommand -ScriptPath $self -Edition $Edition
+    $resumeArgs = @{ ScriptPath = $self; Edition = $Edition }
+    if ($Name -and $Name -ne 'awnix') { $resumeArgs.Name = $Name }
+    if ($InstallDir) { $resumeArgs.InstallDir = $InstallDir }
+    if ($ReleaseRepo -and $ReleaseRepo -ne 'Aitherium/awnix') { $resumeArgs.ReleaseRepo = $ReleaseRepo }
+    if ($FallbackRepo -and $FallbackRepo -ne 'Aitherium/windowsgoodbye') { $resumeArgs.FallbackRepo = $FallbackRepo }
+    if ($ManifestUrl) { $resumeArgs.ManifestUrl = $ManifestUrl }
+    if ($NoBrowser) { $resumeArgs.NoBrowser = $true }
+    $cmd = Get-ResumeCommand @resumeArgs
     if ($DryRun) { Say "[dry-run] would continue after the restart with: $cmd"; return }
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     if ($PSCommandPath -and ((Resolve-Path -LiteralPath $PSCommandPath).Path -ne $self)) {
         Copy-Item -LiteralPath $PSCommandPath -Destination $self -Force
+    } elseif (-not (Test-Path -LiteralPath $self)) {
+        $oldProg = $ProgressPreference
+        try {
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -Uri $ScriptUrl -OutFile $self -UseBasicParsing -Headers @{ 'User-Agent' = $script:UA }
+        } finally { $ProgressPreference = $oldProg }
     }
     New-Item -Path $script:RunOnceKey -Force | Out-Null
     Set-ItemProperty -Path $script:RunOnceKey -Name $script:RunOnceName -Value $cmd
@@ -559,11 +651,32 @@ function Resolve-RootfsManifest {
         Stop-Install 'This computer could not reach the Aither download server: check that the internet works (open any website), then run the same command again.'
     }
     $pick = Select-WslRelease -Releases $rel -Edition $Edition -Repo $ReleaseRepo
-    if (-not $pick) {
-        Stop-Install "The Aither download for Windows ('$Edition') has not been published yet: please try again tomorrow, or tell the person who sent you this command."
+    if ($pick) {
+        $m = Get-JsonFromUrl $pick.ManifestUrl
+        return @{ Manifest = $m; BaseUrl = $pick.BaseUrl; Tag = $pick.Tag }
     }
-    $m = Get-JsonFromUrl $pick.ManifestUrl
-    return @{ Manifest = $m; BaseUrl = $pick.BaseUrl; Tag = $pick.Tag }
+    if ($Edition -eq 'base' -and $FallbackRepo) {
+        try {
+            $fbRel = Get-JsonFromUrl "https://api.github.com/repos/$FallbackRepo/releases/latest"
+            $sumsAsset = @($fbRel.assets) | Where-Object { $_.name -eq 'SHA256SUMS' } | Select-Object -First 1
+            if ($sumsAsset) {
+                $oldProg = $ProgressPreference
+                try {
+                    $ProgressPreference = 'SilentlyContinue'
+                    $sumsResp = Invoke-WebRequest -Uri "$($sumsAsset.browser_download_url)" -UseBasicParsing -TimeoutSec 30 -Headers @{ 'User-Agent' = $script:UA }
+                } finally { $ProgressPreference = $oldProg }
+                $sumsText = ConvertFrom-HttpText $sumsResp.Content
+                $fb = ConvertFrom-WindowsGoodbyeRelease -Release $fbRel -SumsText $sumsText -Repo $FallbackRepo
+                if ($fb) {
+                    Say "Using verified base rootfs release $($fb.Tag) from $FallbackRepo."
+                    return $fb
+                }
+            }
+        } catch {
+            Write-Verbose "fallback release check failed: $($_.Exception.Message)"
+        }
+    }
+    Stop-Install "The Aither download for Windows ('$Edition') has not been published yet: please try again tomorrow, or tell the person who sent you this command."
 }
 
 function Get-HttpResponse {
@@ -889,6 +1002,28 @@ function Invoke-SelfTest {
     Ck 'another edition is never picked for base' ((Select-WslRelease $rels 'full' 'Aitherium/awnix').ManifestUrl -eq 'u5')
     Ck 'no release = null, not a guess' ($null -eq (Select-WslRelease $rels 'ai-full' 'Aitherium/awnix'))
 
+    $fbOneRel = [pscustomobject]@{ tag_name = 'rootfs-20261118-2247'; assets = @([pscustomobject]@{ name = 'awnix-rootfs.tar.gz.part00'; size = 120MB }) }
+    $fbOneSums = ('a' * 64) + "  awnix-rootfs.tar.gz.part00`n"
+    $fbOne = ConvertFrom-WindowsGoodbyeRelease -Release $fbOneRel -SumsText $fbOneSums -Repo 'Aitherium/windowsgoodbye'
+    Ck 'windowsgoodbye single-part fallback builds valid manifest' ($null -ne $fbOne -and $null -eq (Test-RootfsManifest $fbOne.Manifest) -and $fbOne.Manifest.sha256 -eq ('a' * 64))
+    $fbOneBytes = [Text.Encoding]::UTF8.GetBytes($fbOneSums)
+    Ck 'http octet-stream byte[] decodes to UTF-8 text' ((ConvertFrom-HttpText $fbOneBytes) -eq $fbOneSums)
+    Ck 'http string content passes through unchanged' ((ConvertFrom-HttpText 'ok') -eq 'ok')
+    $fbFromBytes = ConvertFrom-WindowsGoodbyeRelease -Release $fbOneRel -SumsText (ConvertFrom-HttpText $fbOneBytes) -Repo 'Aitherium/windowsgoodbye'
+    Ck 'windowsgoodbye fallback decodes UTF-8 byte[] SHA256SUMS' ($null -ne $fbFromBytes -and $fbFromBytes.Manifest.sha256 -eq ('a' * 64))
+
+    $fbMultiRel = [pscustomobject]@{ tag_name = 'rootfs-20261225-0100'; assets = @(
+        [pscustomobject]@{ name = 'awnix-rootfs.tar.gz.part10'; size = 40MB },
+        [pscustomobject]@{ name = 'awnix-rootfs.tar.gz.part2'; size = 80MB }
+    ) }
+    $fbMultiSums = ('f' * 64) + "  awnix-rootfs.tar.gz`n" + ('b' * 64) + "  awnix-rootfs.tar.gz.part2`n" + ('c' * 64) + "  awnix-rootfs.tar.gz.part10`n"
+    $fbMulti = ConvertFrom-WindowsGoodbyeRelease -Release $fbMultiRel -SumsText $fbMultiSums -Repo 'Aitherium/windowsgoodbye'
+    Ck 'windowsgoodbye multi-part fallback sorts part2 before part10' ($null -ne $fbMulti -and $null -eq (Test-RootfsManifest $fbMulti.Manifest) -and $fbMulti.Manifest.parts[0].name -eq 'awnix-rootfs.tar.gz.part2' -and $fbMulti.Manifest.parts[1].name -eq 'awnix-rootfs.tar.gz.part10')
+    $fbNoWhole = ConvertFrom-WindowsGoodbyeRelease -Release $fbMultiRel -SumsText (('b' * 64) + "  awnix-rootfs.tar.gz.part2`n" + ('c' * 64) + "  awnix-rootfs.tar.gz.part10`n") -Repo 'Aitherium/windowsgoodbye'
+    Ck 'windowsgoodbye multi-part without whole hash is refused' ($null -eq $fbNoWhole)
+    $fbMissing = ConvertFrom-WindowsGoodbyeRelease -Release $fbOneRel -SumsText (('a' * 64) + "  other-file`n") -Repo 'Aitherium/windowsgoodbye'
+    Ck 'windowsgoodbye fallback without matching part hash is refused' ($null -eq $fbMissing)
+
     $t = Merge-IniKey '' 'boot' 'systemd' 'true'
     Ck 'wsl.conf boot section added' ($t -eq "[boot]`nsystemd=true")
     $t2 = Merge-IniKey "[boot]`nsystemd=false`n# keep" 'boot' 'systemd' 'true'
@@ -898,7 +1033,7 @@ function Invoke-SelfTest {
     Ck 'link code event parses' ((ConvertFrom-LinkEvent '{"event": "code", "user_code": "AB-12", "verification_uri": "https://x"}').user_code -eq 'AB-12')
     Ck 'link noise is ignored' ($null -eq (ConvertFrom-LinkEvent 'Warning: something'))
     Ck 'broken json is ignored' ($null -eq (ConvertFrom-LinkEvent '{"event": '))
-    Ck 'resume command reruns this file with -Resume' ((Get-ResumeCommand 'C:\Users\m\AppData\Local\Aither\install-aither-windows.ps1' 'base') -eq 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Users\m\AppData\Local\Aither\install-aither-windows.ps1" -Resume -Edition base')
+    Ck 'resume command reruns this file with -Resume' ((Get-ResumeCommand 'C:\Users\<u>\AppData\Local\Aither\install-aither-windows.ps1' 'base') -eq 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Users\<u>\AppData\Local\Aither\install-aither-windows.ps1" -Resume -Edition base')
 
     $src = $null
     if ($PSCommandPath) { $src = [IO.File]::ReadAllBytes($PSCommandPath) }
@@ -914,25 +1049,32 @@ function Invoke-SelfTest {
 if ($SelfTest) { exit (Invoke-SelfTest) }
 if ($env:AITHER_INSTALL_LIBRARY_ONLY -eq '1') { return }   # dot-sourced by the Pester tests
 
-try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { Write-Verbose 'TLS 1.2 already on' }
-
 # Started by `irm | iex`: there is no file to come back to after the restart, so fetch
 # this script to a file once and run THAT, in this same window.
 if (-not $PSCommandPath) {
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     $self = Join-Path $InstallDir 'install-aither-windows.ps1'
-    try { Invoke-WebRequest -Uri $ScriptUrl -OutFile $self -UseBasicParsing -Headers @{ 'User-Agent' = $script:UA } }
+    try {
+        $oldProg = $ProgressPreference
+        try {
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -Uri $ScriptUrl -OutFile $self -UseBasicParsing -Headers @{ 'User-Agent' = $script:UA }
+        } finally { $ProgressPreference = $oldProg }
+    }
     catch {
         Write-Host '  Aither could not finish installing.' -ForegroundColor Yellow
         Write-Host '  This computer could not reach the Aither download server: check that the internet works (open any website), then run the same command again.' -ForegroundColor Yellow
-        return
+        exit 1
     }
-    $fw = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $self, '-Edition', $Edition, '-Name', $Name, '-InstallDir', $InstallDir, '-StartUrl', $StartUrl)
+    $fw = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $self, '-Edition', $Edition, '-Name', $Name, '-InstallDir', $InstallDir, '-ReleaseRepo', $ReleaseRepo, '-FallbackRepo', $FallbackRepo, '-ScriptUrl', $ScriptUrl, '-StartUrl', $StartUrl)
+    if ($ManifestUrl) { $fw += @('-ManifestUrl', $ManifestUrl) }
+    if ($DownloadOnly) { $fw += '-DownloadOnly' }
+    if ($Resume) { $fw += '-Resume' }
     if ($DryRun) { $fw += '-DryRun' }
     if ($NoBrowser) { $fw += '-NoBrowser' }
     if ($SimulateWsl) { $fw += @('-SimulateWsl', $SimulateWsl) }
     & powershell.exe @fw
-    return
+    exit $LASTEXITCODE
 }
 
 $script:NoPause = $DryRun

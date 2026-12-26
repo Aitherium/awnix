@@ -183,7 +183,7 @@ ENV AITHER_WM_FAST_URL=http://127.0.0.1:8126 \
 LABEL com.aitheros.layer="awnix-full" \
       com.aitheros.base="awnix" \
       com.aitheros.description="awnix + every aw* package (27)" \
-      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1" \
+      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1 AND LicenseRef-MITNC-1.0" \
       com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, each licensed by Aitherium, LLC with the Additional Use Grant that you may not use the Licensed Work for a Commercial Hosted Service. The Apache-2.0 text and both BUSL-1.1 texts ship in /usr/share/licenses/awnix/."
 
 # PowerShell 7 comes from the BASE (Containerfile.awnix) -- owner decision:
@@ -198,14 +198,24 @@ LABEL com.aitheros.layer="awnix-full" \
 # not hardcoded to llama-server's one-model assumption. Upstream on its own
 # cannot start in this image.
 #
-# sync-gobbonet-fork.yml keeps that fork current with the vendored tree; without
-# it this clone would pin the image to whatever the fork last happened to hold.
-ARG GOBBONET_REF=main
-RUN git clone --depth 1 --branch "${GOBBONET_REF}" \
-        https://github.com/wizzense/GobboNet.git /opt/gobbonet \
-    && rm -rf /opt/gobbonet/.git \
-    && test -f /opt/gobbonet/chat.html \
-    && test -d /opt/gobbonet/js
+# Optional GobboNet UI bake: pass --build-arg GOBBONET_REPO=<git-url> (e.g. an
+# org-owned GobboNet fork mirror once published under Aitherium/) to bake the UI
+# into /opt/gobbonet at the pinned commit below. Default empty keeps public
+# awnix-full builds free of personal GitHub account dependencies.
+ARG GOBBONET_REPO=""
+ARG GOBBONET_REF=2e94be43f0bf627d97c8448e99c49e96be9eb83a
+RUN if [ -n "${GOBBONET_REPO:-}" ]; then \
+        mkdir -p /opt/gobbonet \
+        && git -C /opt/gobbonet init -q \
+        && git -C /opt/gobbonet remote add origin "${GOBBONET_REPO}" \
+        && git -C /opt/gobbonet fetch --depth 1 origin "${GOBBONET_REF}" \
+        && git -C /opt/gobbonet checkout -q FETCH_HEAD \
+        && rm -rf /opt/gobbonet/.git \
+        && test -f /opt/gobbonet/chat.html \
+        && test -d /opt/gobbonet/js; \
+    else \
+        echo "gobbonet: skipped (pass --build-arg GOBBONET_REPO=<git-url> to bake /opt/gobbonet)"; \
+    fi
 
 # Assert it can actually START, not merely that files landed. A tree that copied
 # and a server that runs are different facts, and the difference only shows up
@@ -239,6 +249,10 @@ RUN git clone --depth 1 --branch "${GOBBONET_REF}" \
 # assertion exists to end. 60 x 3s keeps the failure signal (a server that
 # NEVER starts) while not timing out a server that merely started slowly.
 RUN set -eu; \
+    if [ -z "${GOBBONET_REPO:-}" ]; then \
+        echo "gobbonet: startup check skipped (GOBBONET_REPO not set)"; \
+        exit 0; \
+    fi; \
     adk gobbonet --ui /opt/gobbonet --port 8080 --no-open >/tmp/gobbonet.log 2>&1 & \
     ok=0; \
     for i in $(seq 1 60); do \

@@ -320,7 +320,12 @@ def inline_html(text: str) -> str:
 
 
 def roff_escape(text: str) -> str:
-    return text.replace("\\", "\\e")
+    return (
+        text.replace("\\", "\\e")
+        .replace("\u2014", "\\(em")
+        .replace("\u2013", "\\(en")
+        .replace("\u00b7", "\\(pc")
+    )
 
 
 def roff_line(text: str) -> str:

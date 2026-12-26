@@ -155,11 +155,12 @@ def detect_wsl() -> bool:
 #: "usermod: UID '999' already exists". The fleet host has no person to set up; its
 #: accounts belong to running containers. Every wizard entry refuses there.
 FORCE_ENV = "AITHER_SETUP_FORCE"
-#: Same order as lib/core/fleet_distro.py rung 1, then its default (rung 3). This script
-#: carries no AitherOS tree, so it cannot import the resolver.
+FLEET_HOST_ENV = "AITHER_FLEET_HOST"
+#: Same order as lib/core/fleet_distro.py rung 1. Do NOT default to "awnix": every external
+#: Windows WSL2 installer names the user's fresh distro "awnix". Real fleet hosts carry
+#: FLEET_MARKERS, aitheros-* quadlets, AITHER_FLEET_HOST=1, or an explicit fleet-distro env.
 FLEET_DISTRO_ENVS = ("AITHER_FLEET_DISTRO", "AITHER_WSL_DISTRO", "FLEET_DISTRO",
                      "AWDESK_FLEET_DISTRO")
-FLEET_DISTRO_DEFAULT = "awnix"
 #: Files only a fleet host carries: the cutover config (the workflows' own fleet test)
 #: and the data-attach script baked ONLY by Containerfile.aitheros-fleet-wsl.
 FLEET_MARKERS = ("/etc/aither/awnix-migration.env",
@@ -169,15 +170,15 @@ FLEET_QUADLET_DIR = "/etc/containers/systemd"
 
 
 def fleet_distro_name(env: Any) -> str:
-    """The fleet's WSL distro name: first non-empty override, else ``awnix``."""
+    """Explicit fleet WSL distro name override from env, or '' when unset."""
     for k in FLEET_DISTRO_ENVS:
         v = str(env.get(k) or "").strip()
         if v:
             return v
-    return FLEET_DISTRO_DEFAULT
+    return ""
 
 
-def fleet_host_reason(host: "Host") -> str:
+def fleet_host_reason(host: Host) -> str:
     """Why this machine is the live fleet host ('' = it is not).
 
     Args:
@@ -186,10 +187,16 @@ def fleet_host_reason(host: "Host") -> str:
         One human-readable reason, or '' when no fleet signal is present.
     """
     env = host.env
+    if str(env.get(FLEET_HOST_ENV) or "").strip().lower() in ("1", "true", "yes"):
+        return f"{FLEET_HOST_ENV} is set"
     wsl_name = str(env.get("WSL_DISTRO_NAME") or "").strip()
-    fleet = fleet_distro_name(env)
-    if wsl_name and wsl_name.lower() == fleet.lower():
-        return f"WSL distro {wsl_name!r} is the fleet distro"
+    if wsl_name:
+        for k in FLEET_DISTRO_ENVS:
+            fleet = str(env.get(k) or "").strip()
+            if fleet:
+                if wsl_name.lower() == fleet.lower():
+                    return f"WSL distro {wsl_name!r} matches {k}={fleet!r}"
+                break
     for m in FLEET_MARKERS:
         if host.p(m).exists():
             return f"{m} exists (fleet host)"
@@ -1691,6 +1698,12 @@ def self_test() -> int:
             chk(False, f"bad seed refused: {bad}")
         except SetupError:
             chk(True, f"bad seed refused: {sorted(bad['user'])}")
+    chk(fleet_host_reason(Host(Path("/nonexistent-aither-selftest"), is_wsl=True,
+                               env={"WSL_DISTRO_NAME": "awnix"})) == "",
+        "fresh external WSL distro named awnix is not refused")
+    chk(bool(fleet_host_reason(Host(Path("/nonexistent-aither-selftest"), is_wsl=True,
+                                    env={"AITHER_FLEET_HOST": "1"}))),
+        "AITHER_FLEET_HOST=1 refuses setup")
     say(f"\nSELF-TEST: {'PASS' if not fails else 'FAIL'}")
     return 0 if not fails else 1
 

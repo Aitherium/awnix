@@ -96,7 +96,25 @@ layers:
       - awnode
       - awnet
       - awtunnel
-    git: []
+      - awask
+      - awdecide
+      - awdit
+      - awfind
+      - awfocus
+      - awkno
+      - awrtifact
+      - awstorage
+      - awtoll
+    git:
+      - name: awpermit
+        repo: https://github.com/Aitherium/awpermit.git
+        ref: 255d780b339ce987cb68748b4ee5d504b94925de
+      - name: awmine
+        repo: https://github.com/Aitherium/awmine.git
+        ref: 06e4d088edce0cc789dcbef2951ea16ff04439a2
+      - name: awflow
+        repo: https://github.com/Aitherium/awflow.git
+        ref: 99f15677a1a5dad486484a3f7cd5531c983ce5d6
 
   # The public repo's Containerfile (sync-awnix.yml builds it). sync_awnix_public.py
   # copies public.lock.txt / public.constraints.txt next to it.
@@ -125,6 +143,8 @@ layers:
       - awresearch
       - awkno
       - awbrain
+      - awrise
+      - awpredict
     git: []
 
   full:
@@ -183,7 +203,10 @@ layers:
       - awreason
       - awrecurse
       - awrepl
-    git: []
+    git:
+      - name: awpack
+        repo: https://github.com/Aitherium/awpack.git
+        ref: c6a193ad7141dbb7d7e17eeb62775f84522849d9
 
   # The GargBot backend's requirements.txt lives in the private garg repo and is
   # staged into the build context as .gargbot-backend/ (see Containerfile.garg-

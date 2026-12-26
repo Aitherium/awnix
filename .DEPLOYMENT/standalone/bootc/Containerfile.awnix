@@ -849,10 +849,11 @@ RUN . /usr/lib/os-release \
         'HOME_URL="https://github.com/Aitherium/awnix"' \
         'DOCUMENTATION_URL="https://github.com/Aitherium/awnix"' \
         'BUG_REPORT_URL="https://github.com/Aitherium/awnix/issues"' \
-        'AWNIX_BUILT_ON="${PRETTY_NAME}"' \
+        "AWNIX_BUILT_ON=\"${PRETTY_NAME}\"" \
         > /usr/lib/os-release.new \
     && mv /usr/lib/os-release.new /usr/lib/os-release \
-    && grep -q '^NAME="awnix"$' /usr/lib/os-release
+    && grep -q '^NAME="awnix"$' /usr/lib/os-release \
+    && ! grep -q '\${PRETTY_NAME}' /usr/lib/os-release
 
 # ─── awspec: the spec resolver + renderer every awnix image carries ─────────────
 # One engine for every descendant (runner, runner-ai, the appliances, the fleet host):
@@ -968,7 +969,7 @@ RUN set -eu; \
 # does not carry the text saying so is not something a user can comply with. Each is
 # a byte copy of its repo source (AWV013): awnix/LICENSE, awdk/LICENSE and
 # .PRODUCTS/.AITHERSHELL/cli/LICENSE (the text the published @aitherium/awsh carries).
-COPY licenses/LICENSE.Apache-2.0 licenses/LICENSE.BUSL-1.1.awdk licenses/LICENSE.BUSL-1.1.awsh /usr/share/licenses/awnix/
+COPY licenses/LICENSE.Apache-2.0 licenses/LICENSE.MITNC-1.0 licenses/LICENSE.BUSL-1.1.awdk licenses/LICENSE.BUSL-1.1.awsh /usr/share/licenses/awnix/
 COPY licenses/THIRD-PARTY-NOTICES.md gen-image-notices.sh /tmp/notices/
 RUN sed -i 's/\r$//' /tmp/notices/gen-image-notices.sh \
     && sh /tmp/notices/gen-image-notices.sh --notices /tmp/notices/THIRD-PARTY-NOTICES.md \
@@ -977,5 +978,5 @@ RUN sed -i 's/\r$//' /tmp/notices/gen-image-notices.sh \
 
 LABEL com.aitheros.layer="awnix-base" \
       com.aitheros.description="awnix — immutable Linux + the 30 aw* tools, no services/agent/account" \
-      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1" \
+      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1 AND LicenseRef-MITNC-1.0" \
       com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, each licensed by Aitherium, LLC with the Additional Use Grant that you may not use the Licensed Work for a Commercial Hosted Service. The Apache-2.0 text and both BUSL-1.1 texts ship in /usr/share/licenses/awnix/."

@@ -207,5 +207,5 @@ RUN sed -i 's/\r$//' /usr/libexec/awnix/awnix-awdk /usr/lib/awdk/awdk.env \
 
 LABEL com.aitheros.layer="awnix-runner-ai" \
       com.aitheros.description="awnix-runner + PrismML llama.cpp binary (Bonsai-capable, model fetched at first boot)" \
-      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1" \
+      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1 AND LicenseRef-MITNC-1.0" \
       com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, each licensed by Aitherium, LLC with the Additional Use Grant that you may not use the Licensed Work for a Commercial Hosted Service. The Apache-2.0 text and both BUSL-1.1 texts ship in /usr/share/licenses/awnix/."

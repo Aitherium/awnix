@@ -595,7 +595,7 @@ def self_test(profile: str = "awnix") -> int:
                     ],
                     "endpoints": [
                         {
-                            "host": "192.168.1.112",
+                            "host": "192.0.2.112",
                             "port": 8095,
                             "role": "dgx-spark-bonsai",
                             "online": True,
@@ -603,7 +603,7 @@ def self_test(profile: str = "awnix") -> int:
                             "models": ["bonsai-27b"],
                         },
                         {
-                            "host": "192.168.1.112",
+                            "host": "192.0.2.112",
                             "port": 8114,
                             "role": "dgx-spark-deepseek",
                             "online": False,

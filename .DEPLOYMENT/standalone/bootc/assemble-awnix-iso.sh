@@ -42,8 +42,8 @@ dead() { echo "assemble-awnix-iso: $*" >&2; exit 2; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --dir)        DIR="${2:-}"; shift 2 ;;
-    --out)        OUT="${2:-}"; shift 2 ;;
+    --dir)        [ $# -ge 2 ] || die "--dir requires a value"; DIR="$2"; shift 2 ;;
+    --out)        [ $# -ge 2 ] || die "--out requires a value"; OUT="$2"; shift 2 ;;
     --keep-parts) KEEP=1; shift ;;
     --self-test)  SELFTEST=1; shift ;;
     -h|--help)    sed -n '2,28p' "$0"; exit 0 ;;
@@ -51,11 +51,14 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# Numeric sort on the part index, never a bare glob. `sort -t. -k3,3n` keys on the number
-# between the last two dots, so part 10 lands after part 9 rather than after part 1.
+# Numeric sort on the part index (penultimate dot-delimited field), independent of dots
+# in $DIR or the filename stem, so part 100 lands after part 20 even when DIR="." or
+# contains dots like /tmp/release.2026.
 list_parts() {
   find "$1" -maxdepth 1 -type f -name '*.iso.*.part' 2>/dev/null \
-    | sort -t. -k3,3n
+    | awk -F. '{ print $(NF-1) "\t" $0 }' \
+    | sort -n -k1,1 \
+    | cut -f2-
 }
 
 # "name size sha256" per part, from awnix-iso.json. Our own writer emits one object per
@@ -124,6 +127,31 @@ if [ "$SELFTEST" = "1" ]; then
   chk "$(bad_parts "$T" "$T/awnix-iso.json" "$ST" | head -1)" "m.iso.00.part (missing)" "a missing part is named"
   rm -f "$T"/m.iso.*.part "$T/awnix-iso.json"
 
+  # Dotted directory path AND relative "." with 3-digit part numbers (.100.part).
+  D="$T/dir.with.dots.v1.2"
+  mkdir -p "$D"
+  for idx in 100 20 10 02 01 00; do
+    printf '%s' "$idx" > "$D/awnix-x86_64.iso.${idx}.part"
+  done
+  got_dot="$(list_parts "$D" | xargs -n1 basename | tr '\n' ' ')"
+  chk "$got_dot" \
+      "awnix-x86_64.iso.00.part awnix-x86_64.iso.01.part awnix-x86_64.iso.02.part awnix-x86_64.iso.10.part awnix-x86_64.iso.20.part awnix-x86_64.iso.100.part " \
+      "dotted directory sorts 00..100 numerically"
+  got_rel="$( (cd "$D" && list_parts ".") | xargs -n1 basename | tr '\n' ' ')"
+  chk "$got_rel" \
+      "awnix-x86_64.iso.00.part awnix-x86_64.iso.01.part awnix-x86_64.iso.02.part awnix-x86_64.iso.10.part awnix-x86_64.iso.20.part awnix-x86_64.iso.100.part " \
+      "relative '.' directory sorts 00..100 numerically"
+  TEST_PARTS=()
+  while IFS= read -r _p; do
+    [ -n "$_p" ] && TEST_PARTS+=("$_p")
+  done < <(list_parts "$D")
+  chk "${#TEST_PARTS[@]}" "6" "Bash 3.2-safe read loop collects all 6 parts"
+
+  # Uppercase CRLF SHA256SUMS (Windows Get-FileHash / certutil) must normalize to lowercase.
+  printf '%s  install.iso\r\n' "$(printf '%s' "$real" | tr '[:lower:]' '[:upper:]')" > "$T/SHA256SUMS.upper"
+  got_upper="$(tr -d '\r' < "$T/SHA256SUMS.upper" | awk '/\.iso$/ {print $1; exit}' | tr '[:upper:]' '[:lower:]')"
+  chk "$got_upper" "$real" "uppercase CRLF SHA256SUMS normalizes to lowercase"
+
   # No parts at all must not read as success.
   E="$(mktemp -d)"
   chk "$(list_parts "$E" | wc -l | tr -d ' ')" "0" "an empty directory yields no parts"
@@ -135,7 +163,10 @@ fi
 # ── assemble ────────────────────────────────────────────────────────────────────────
 [ -d "$DIR" ] || dead "not a directory: $DIR"
 
-mapfile -t PARTS < <(list_parts "$DIR")
+PARTS=()
+while IFS= read -r _p; do
+  [ -n "$_p" ] && PARTS+=("$_p")
+done < <(list_parts "$DIR")
 if [ "${#PARTS[@]}" -eq 0 ]; then
   die "no *.iso.*.part files in '$DIR'.
      Download every part AND the SHA256SUMS file from the release, put them in one
@@ -184,7 +215,7 @@ fi
 
 # The recorded name is the builder's internal one (install.iso); match on the DIGEST
 # column rather than the filename, which differs from the published part names.
-WANT="$(awk '/\.iso$/ {print $1; exit}' "$SUMS")"
+WANT="$(tr -d '\r' < "$SUMS" | awk '/\.iso$/ {print $1; exit}' | tr '[:upper:]' '[:lower:]')"
 [ -n "$WANT" ] || { rm -f "$TMP"; dead "SHA256SUMS has no .iso line -- cannot verify"; }
 
 GOT="$($ST "$TMP" | cut -d' ' -f1)"

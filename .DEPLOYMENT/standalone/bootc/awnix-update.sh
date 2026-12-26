@@ -541,7 +541,9 @@ cmd_check() {
             *"manifest unknown"*|*MANIFEST_UNKNOWN*|*"not found"*|*404*)
                 # Nothing has been promoted to this channel yet. Not this box's failure and
                 # not a reason to follow an unproven tag: keep running, look again later.
-                record channel-unpublished "nothing is published to $repo:$CHANNEL yet -- this box keeps what it runs and checks again later"
+                hint=""
+                [ "$CHANNEL" = "stable" ] && hint=" (to follow pre-release builds: awnix update channel beta)"
+                record channel-unpublished "nothing is published to $repo:$CHANNEL yet -- this box keeps what it runs and checks again later$hint"
                 return 2 ;;
         esac
         record error "could not resolve $repo:$CHANNEL: $(printf '%s' "$err" | tail -1)"; return 1

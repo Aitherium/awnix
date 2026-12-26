@@ -17,12 +17,21 @@ _aither_setup_offer() {
     [ -x /usr/bin/aither-setup ] || return 0
     # The LIVE fleet host is never set up here (2026-11-09: a root `wsl` into the fleet
     # distro ran the wizard, which tried to renumber the fleet's service accounts).
-    # Same signals as aither-setup's own guard: distro name, fleet marker files, quadlets.
+    # Same signals as aither-setup's own guard: AITHER_FLEET_HOST=1, explicit fleet
+    # distro env override, fleet marker files, or aitheros-* quadlets (never bare "awnix").
     if [ "${AITHER_SETUP_FORCE:-}" != 1 ]; then
         _aither_fleet=""
-        _aither_name=${AITHER_FLEET_DISTRO:-${AITHER_WSL_DISTRO:-${FLEET_DISTRO:-${AWDESK_FLEET_DISTRO:-awnix}}}}
-        if [ -n "${WSL_DISTRO_NAME:-}" ] && [ "$WSL_DISTRO_NAME" = "$_aither_name" ]; then
-            _aither_fleet="WSL distro $WSL_DISTRO_NAME is the fleet distro"
+        _aither_name=${AITHER_FLEET_DISTRO:-${AITHER_WSL_DISTRO:-${FLEET_DISTRO:-${AWDESK_FLEET_DISTRO:-}}}}
+        case "${AITHER_FLEET_HOST:-}" in
+            1 | [tT][rR][uU][eE] | [yY][eE][sS])
+                _aither_fleet="AITHER_FLEET_HOST=${AITHER_FLEET_HOST}" ;;
+        esac
+        if [ -n "$_aither_fleet" ]; then
+            :
+        elif [ -n "${WSL_DISTRO_NAME:-}" ] && [ -n "$_aither_name" ] &&
+            [ "$(printf '%s' "$WSL_DISTRO_NAME" | tr '[:upper:]' '[:lower:]')" = \
+              "$(printf '%s' "$_aither_name" | tr '[:upper:]' '[:lower:]')" ]; then
+            _aither_fleet="WSL distro $WSL_DISTRO_NAME matches explicit fleet distro $_aither_name"
         elif [ -e /etc/aither/awnix-migration.env ] ||
             [ -e /usr/libexec/aither/aither-attach-fleet-data.sh ]; then
             _aither_fleet="fleet marker file present"

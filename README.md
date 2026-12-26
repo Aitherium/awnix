@@ -4,7 +4,7 @@
 
 **[Docs](https://aitherium.github.io/awnix/)**  ·  [Source](https://github.com/Aitherium/awnix)  ·  `podman build -t awnix:latest -f Containerfile .`  ·  [The Aither World](https://aitherium.github.io/)
 
-> **The Aither World** is an operating system for agents — a Linux you can hand to one, the runtimes it works in, and the tools it works with. **awnix** is one of its 72 bricks — each installs on its own, runs offline, and needs no account. 6 more are in development and 23 are planned.
+> **The Aither World** is an operating system for agents — a Linux you can hand to one, the runtimes it works in, and the tools it works with. **awnix** is one of its 92 public bricks — each installs on its own, runs offline, and needs no account. 4 more are planned.
 >
 > **Start here:** Boot one throwaway box and try to make a change you cannot reproduce.
 
@@ -27,7 +27,7 @@ There are two images, and they are not the same box:
 
 | | built from | what it is |
 |---|---|---|
-| **the minimal source build** | `awnix/Containerfile` (the command above) | the reference base: 21 `aw` tools, a locked `awnix` service account, loopback-only Cockpit, and a firewall that opens only key-only SSH and DHCPv6-client |
+| **the minimal source build** | `awnix/Containerfile` (the command above) | the reference base: 22 `aw` tools, a locked `awnix` service account, loopback-only Cockpit, and a firewall that opens only key-only SSH and DHCPv6-client |
 | **the released server ISOs** | the bootc Containerfiles in `.DEPLOYMENT/standalone/bootc/` (base: `Containerfile.awnix`) | its own build, carrying the administrator plane: first-boot setup, an admin account **you** name, `man awnix`, the `:9443` web console, `awnix update` / `awnix component`, and greenboot auto-rollback |
 
 Claims below say which image they are about. A sentence that is true of one is not
@@ -52,9 +52,9 @@ gzipped raw disk image. Pick one, download it in one piece, check it, boot it.
 Each file is the newest published build of its variant, stitched from the parts of the
 matching [GitHub release](https://github.com/Aitherium/awnix/releases), which also
 carries the split parts, an assemble script (or `awrtifact` manifest for `aarch64`), and
-checksums. As of 2026-11-26 the latest published tags are:
+checksums. As of 2026-12-25 the latest published tags are:
 
-- **2026.11.22** (`awnix-iso-2026.11.22`, `awnix-iso-ai-2026.11.22`, `awnix-iso-full-2026.11.22`, `awnix-iso-ai-full-2026.11.22`) for the four `x86_64` server ISOs
+- **2026.12.25** (`awnix-iso-2026.12.25`, `awnix-iso-ai-2026.12.25`) for the base and AI `x86_64` server ISOs, and **2026.12.13** (`awnix-iso-full-2026.12.13`, `awnix-iso-ai-full-2026.12.13`) for the full `x86_64` server ISOs
 - **2026.09.27** (`awnix-iso-desktop-open-2026.09.27`) for `awnix-desktop-open` (`x86_64`)
 - **2026.11.18** (`awnix-arm64-2026.11.18`) for the base `aarch64` raw disk (`awnix-aarch64.raw.gz`)
 
@@ -62,7 +62,7 @@ checksums. As of 2026-11-26 the latest published tags are:
 curl -LO https://artifact.aitherium.com/awnix-ai-full-x86_64.iso
 sha256sum awnix-ai-full-x86_64.iso
 # compare that hash to the SHA256SUMS entry on the matching release page
-# (awnix-iso-ai-full-2026.11.22). The checksum line names the release's INTERNAL
+# (awnix-iso-ai-full-2026.12.13). The checksum line names the release's INTERNAL
 # file -- `install.iso` on new builds, `awnix-x86_64.iso` on older ones -- NOT the
 # served awnix-ai-full-x86_64.iso filename. Same bytes, different name: compare
 # the HASH. (There is no single artifact-root SHA256SUMS; per-variant checksums
@@ -70,14 +70,15 @@ sha256sum awnix-ai-full-x86_64.iso
 # top-level `sha256` in awnix-aarch64.raw.gz.manifest.json on awnix-arm64-2026.11.18.)
 ```
 
-For verified bare-metal disk flashing on either `x86_64` or `aarch64`, `install.sh`
-downloads the matching base image, verifies its sha256 against the pinned release digest,
-and writes only the whole disk you explicitly name (`--dry-run` shows every step without
-writing):
+For verified flashing on Linux, `install.sh` downloads the matching base image, verifies its
+sha256 against the pinned release digest, and writes only the whole disk you explicitly name:
+on `x86_64`, it flashes the bootable Anaconda installer ISO to a removable USB stick (refusing
+internal non-removable SSDs unless `--allow-nonremovable-iso` is passed); on `aarch64`, it
+flashes the bootable raw OS disk image directly (`--dry-run` shows every step without writing):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Aitherium/awnix/main/install.sh \
-  | sudo sh -s -- --disk /dev/nvme0n1 --dry-run
+  | sudo sh -s -- --disk /dev/sdX --dry-run
 ```
 
 ### ARM64 (`aarch64`) GPU & desktop layers (workflow-built)
@@ -174,7 +175,7 @@ the box, and **bootc** atomic updates with a real rollback.
 **The minimal source build** (`podman build -t awnix:latest -f Containerfile .`,
 i.e. `awnix/Containerfile`) adds:
 
-- **the twenty-one `aw` tools**, preinstalled and importable — the full install set is
+- **the 22 `aw` tools**, preinstalled and importable — the full install set is
   in `awnix/Containerfile`; the table below names the eight the base leans on
 - an unprivileged `awnix` account, **locked**, with NOPASSWD sudo and key-only SSH
 - **Cockpit** on `127.0.0.1:9090` only — reachable through an SSH tunnel, not from
@@ -215,11 +216,13 @@ command-not-found on a machine whose whole pitch is that tooling.
 ## Getting an agent onto it
 
 Neither image needs `pip install` to run an agent: the `awdk` runtime (the `adk`
-CLI) and the `awsh` shell are already on both, with the bundled `aither` identity and
-its packs — including the free **`aither-core` base agent pack**, "the sovereign
-orchestrator". Neither runs an unconfigured workload for you: the minimal source build
-enables `awdk-daemon.service` (`/usr/local/bin/adk up`), which stays inert until you
-configure a backend, and no local model answers until you start or point it at one.
+CLI) and the `@aitherium/awsh` shell (BUSL-1.1) are already on both, with the bundled `aither`
+identity and its packs — including the free **`aither-core` base agent pack**, "the sovereign
+orchestrator". (If you want the standalone MIT Python `awsh-tui` v4.6.7 terminal UI on any
+machine, install it with `curl -fsSL https://a30.sh/awsh | sh`.) Neither runs an unconfigured
+workload for you: the minimal source build enables `awdk-daemon.service` (`/usr/local/bin/adk up`),
+which stays inert until you configure a backend, and no local model answers until you start or
+point it at one.
 
 ```sh
 adk pack list                  # packs bundled in the wheel (aither-core, arc-brainpack, ...)
@@ -392,6 +395,7 @@ See `man awnix-component`.
 
 ## Community
 
+Explore ecosystem quickstarts, packs, and MCP modules at [openaw.org](https://openaw.org/).
 Questions, ideas and show-and-tell go on the project boards at
 https://app.aitherium.com/forum (the `awnix` board is this project's; reading needs no account).
 Bugs go to [GitHub issues](https://github.com/Aitherium/awnix/issues).
@@ -447,7 +451,7 @@ Each installs on its own, works offline, and needs no account.
 | [aitherkvcache](https://github.com/Aitherium/aitherkvcache) | a vendor's quantisation defaults | sub-byte KV cache kernels you can benchmark yourself |
 | [awrtifact](https://github.com/Aitherium/awrtifact) | a hand-rolled split script and a hand-edited worker manifest | byte-verified parts in a release, served with Range + CORS, sizes asserted by a live gate |
 | [AitherZero](https://github.com/Aitherium/AitherZero) | a pile of scripts nobody has numbered | numbered, discoverable automation with declarative playbooks |
-| [AitherConnect](https://github.com/Aitherium/AitherConnect) | what a page tells your browser to do | a federated search and desktop bridge you host |
+| [awcopilot](https://github.com/Aitherium/awcopilot) | what a page tells your browser to do | a federated search and desktop bridge you host |
 | [awreason](https://github.com/Aitherium/awreason) | a confident paragraph | the phases it went through, and every tool call it made to get there |
 | [awrecurse](https://github.com/Aitherium/awrecurse) | that everything you pasted in was actually read | which slices it opened, and what it concluded from each |
 | [awprism](https://github.com/Aitherium/awprism) | the first explanation that fits | the ranked alternatives, and the observation that separates them |
@@ -526,7 +530,7 @@ Every repository here is public. Each publishes an `aither-manifest.json` beside
 | [aitherkvcache](https://github.com/Aitherium/aitherkvcache) | Near-optimal KV cache quantization for LLM inference — sub-byte compression | [docs](https://aitherium.github.io/aitherkvcache/) |
 | [awrtifact](https://github.com/Aitherium/awrtifact) | Deliberately chunk artifacts into GitHub release assets — the productized aitherkvcache mirror lane | [docs](https://aitherium.github.io/awrtifact/) |
 | [AitherZero](https://github.com/Aitherium/AitherZero) | PowerShell 7+ automation framework — numbered, self-describing scripts | [docs](https://aitherium.github.io/AitherZero/) |
-| [AitherConnect](https://github.com/Aitherium/AitherConnect) | Browser extension — federated AI search, page context, and the Living OS overlay | [docs](https://aitherium.github.io/AitherConnect/) |
+| [awcopilot](https://github.com/Aitherium/awcopilot) | Browser extension — federated AI search, page context, and the Living OS overlay | [docs](https://aitherium.github.io/awcopilot/) |
 | [awreason](https://github.com/Aitherium/awreason) | A portable reasoning client — sessions, phases, thoughts, and the chain that produced the answer | [docs](https://aitherium.github.io/awreason/) |
 | [awrecurse](https://github.com/Aitherium/awrecurse) | Answer a question over a context far larger than the window — recursively, with the trace kept | [docs](https://aitherium.github.io/awrecurse/) |
 | [awprism](https://github.com/Aitherium/awprism) | Turn a failure into ranked hypotheses — and say what would confirm each one | [docs](https://aitherium.github.io/awprism/) |

@@ -102,27 +102,27 @@ RUN pip3 install --no-cache-dir --disable-pip-version-check setuptools wheel
 # named 'awm'` — the pip log names `aither-world-model`, never awm, so nothing
 # in the output points at the cause.
 RUN pip3 install --no-cache-dir \
-        git+https://github.com/Aitherium/awdk \
-        git+https://github.com/Aitherium/awgit \
-        git+https://github.com/Aitherium/awgraph \
-        git+https://github.com/Aitherium/awrelay \
-        git+https://github.com/Aitherium/awshare \
-        git+https://github.com/Aitherium/awseal \
+        git+https://github.com/Aitherium/awdk.git@e7a2e89448832a2f6f05fc0c21bc30c8e5c400ac \
+        git+https://github.com/Aitherium/awgit.git@ef1b2b50b89ae2340c0d1f8a32afb36b55795dd0 \
+        git+https://github.com/Aitherium/awgraph.git@e7f345058a473232701b19956c58a570d9af38bf \
+        git+https://github.com/Aitherium/awrelay.git@b3cb41eea1e8ef414f017f8f560201a2d92dfd81 \
+        git+https://github.com/Aitherium/awshare.git@3ffa2ed2fc64e33912d36ebe252db2f0343568c5 \
+        git+https://github.com/Aitherium/awseal.git@e6e284cdd07abf60b19646b42106af347f1b1f64 \
         awm \
-        git+https://github.com/Aitherium/awrecover \
-        git+https://github.com/Aitherium/awbrowse \
-        git+https://github.com/Aitherium/awfind \
-        git+https://github.com/Aitherium/awnest \
-        git+https://github.com/Aitherium/awnboard \
-        git+https://github.com/Aitherium/awmail \
-        git+https://github.com/Aitherium/awreason \
-        git+https://github.com/Aitherium/awrecurse \
-        git+https://github.com/Aitherium/awprism \
-        git+https://github.com/Aitherium/awrepl \
-        git+https://github.com/Aitherium/awresearch \
-        git+https://github.com/Aitherium/awkno \
-        git+https://github.com/Aitherium/awbrain \
-        git+https://github.com/Aitherium/awrise \
+        git+https://github.com/Aitherium/awrecover.git@c78fadefbe29dfa43056a580ca6960e5911a9c6a \
+        git+https://github.com/Aitherium/awbrowse.git@7e25bdea1e3131c486ce4a68166682000969fdbe \
+        git+https://github.com/Aitherium/awfind.git@e3bbf312777d91de7b41733315dc20256397c86c \
+        git+https://github.com/Aitherium/awnest.git@3341ebced099c060b12dd2ecc7ce5251423b6070 \
+        git+https://github.com/Aitherium/awnboard.git@80d6d0f7844dc0397587ec9068a17a4f62e12bde \
+        git+https://github.com/Aitherium/awmail.git@1e155c765dd08c76fec77d2ae58737dfdf6a540f \
+        git+https://github.com/Aitherium/awreason.git@42a368621cbdd5d4180c81b20ecce46fe4fdcf95 \
+        git+https://github.com/Aitherium/awrecurse.git@e7c051ef2a8b07bc9f883e0d6858df8d32a79ffc \
+        git+https://github.com/Aitherium/awprism.git@5dc0bd831d40c96f7cc7e4fe095295dd247ec840 \
+        git+https://github.com/Aitherium/awrepl.git@e1b5d29cf544108e7e34d988345bbf0f73106d24 \
+        git+https://github.com/Aitherium/awresearch.git@d4458a4a558a28ba87100c5efd4bda1bd500ac59 \
+        git+https://github.com/Aitherium/awkno.git@253753122d727d96dc30f736ae55dbc77c57a8be \
+        git+https://github.com/Aitherium/awbrain.git@7b529814b203daa2fb77de08ec717b9adfa555eb \
+        git+https://github.com/Aitherium/awrise.git@3ec33acf77a50df462f9aa8540bf2f5f2e4134be \
         awpredict==0.3.0
 
 # ── Node 20, NOT the default ───────────────────────────────────────────────
@@ -345,11 +345,12 @@ RUN cd /tmp && \
     echo "obscura: ${OBSCURA_VERSION} installed, sha256-verified, executes, licence shipped"
 
 # ── Licence texts ──────────────────────────────────────────────────────────
-# The image is labelled Apache-2.0 AND BUSL-1.1: the OS tree and most aw* bricks
-# are Apache-2.0, and awdk and @aitherium/awsh (installed above) are BUSL-1.1,
-# Licensor Aitherium, LLC, each with its own text. The texts ship with it; each is a
-# byte copy of its repo source (check_awnix_variants.py AWV013).
-COPY LICENSE /usr/share/licenses/awnix/LICENSE.Apache-2.0
+# The image is labelled Apache-2.0 AND BUSL-1.1 AND LicenseRef-MITNC-1.0: the OS tree
+# and aw* bricks are LicenseRef-MITNC-1.0, awpatch/awzeal-microsec/obscura are Apache-2.0,
+# and awdk and @aitherium/awsh (installed above) are BUSL-1.1, Licensor Aitherium, LLC,
+# each with its own text. The texts ship with it; each is a byte copy of its repo source
+# (check_awnix_variants.py AWV013).
+COPY LICENSE /usr/share/licenses/awnix/LICENSE.MITNC-1.0
 COPY licenses/LICENSE.BUSL-1.1.awdk /usr/share/licenses/awnix/LICENSE.BUSL-1.1.awdk
 COPY licenses/LICENSE.BUSL-1.1.awsh /usr/share/licenses/awnix/LICENSE.BUSL-1.1.awsh
 
@@ -442,6 +443,6 @@ RUN (firewall-offline-cmd --new-zone=awnix 2>/dev/null || true) && \
 
 LABEL org.opencontainers.image.title="awnix" \
       org.opencontainers.image.description="Bootable immutable Linux base for containerised services" \
-      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1" \
-      com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, each licensed by Aitherium, LLC with the Additional Use Grant that you may not use the Licensed Work for a Commercial Hosted Service. The Apache-2.0 text and both BUSL-1.1 texts ship in /usr/share/licenses/awnix/." \
+      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1 AND LicenseRef-MITNC-1.0" \
+      com.aitheros.licence-note="Apache-2.0 and LicenseRef-MITNC-1.0 (MIT + NO CLAUDE License) aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, each licensed by Aitherium, LLC with the Additional Use Grant that you may not use the Licensed Work for a Commercial Hosted Service. The MITNC-1.0 text and both BUSL-1.1 texts ship in /usr/share/licenses/awnix/." \
       awnix.layer="base"

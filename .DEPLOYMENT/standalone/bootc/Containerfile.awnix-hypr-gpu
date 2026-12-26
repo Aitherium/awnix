@@ -309,4 +309,4 @@ RUN set -eu; \
 
 LABEL com.aitheros.layer="awnix-hypr-gpu" \
       com.aitheros.description="awnix Hyprland desktop + NVIDIA open kmods (GB10/SBSA) + CDI + Wi-Fi 7 (mt7925e) + Tailscale" \
-      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1"
+      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1 AND LicenseRef-MITNC-1.0"
