@@ -59,6 +59,8 @@ except Exception:
     _a2a_mesh = None
     _cog = None
 
+_DEFAULT_MODE = _a2a_mesh.DEFAULT_MODE if _a2a_mesh is not None else "hybrid"
+
 ROOM_IMAGE_DIR = Path("/tmp/awnix-room-images")
 ROOM_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -757,7 +759,7 @@ def _call_smart_brain(
     sys_prompt: str,
     user_prompt: str,
     local_model_id: str,
-    mode: str = _a2a_mesh.DEFAULT_MODE,
+    mode: str = _DEFAULT_MODE,
     raw_prompt: str = "",
     max_tokens: int = 160,
     prefer_a2a: bool = False,
@@ -1145,7 +1147,7 @@ class PlatformBrainBridge:
 _PLATFORM_BRAIN = PlatformBrainBridge()
 
 
-def _run_room_tool(cmd: str, arg: str = "", mode: str = _a2a_mesh.DEFAULT_MODE) -> tuple[str, str]:
+def _run_room_tool(cmd: str, arg: str = "", mode: str = _DEFAULT_MODE) -> tuple[str, str]:
     """Execute a live room tool. Returns (text_output, optional_image_url)."""
     cmd_low = (cmd or "").strip().lower()
     if cmd_low == "discover":
@@ -1235,7 +1237,7 @@ class LiveVoiceRoom:
         ]
         self.next_id = 2
         self.active_spirits: List[str] = [s["id"] for s in SPIRITS]
-        self.routing_mode: str = _a2a_mesh.DEFAULT_MODE  # "local_5070" | "a2a_mesh"
+        self.routing_mode: str = _DEFAULT_MODE  # "local_5070" | "a2a_mesh"
         self.mic_enabled: bool = False
         self.tts_enabled: bool = True
         self.phase: str = "idle"  # idle | listening | hearing | transcribing | thinking | speaking

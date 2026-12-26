@@ -2095,6 +2095,94 @@ class TestT5C903Rc1GoldenLocalDaemonHardening(unittest.TestCase):
                 srv.server_close()
                 th.join(timeout=5)
 
+    def test_r7_c15_02_mission_control_boots_without_voice_room_and_enforces_security(self):
+        """R7-C15-02: awnix-mission-control-server must boot cleanly without voice_room installed or mocked."""
+        import os
+        import socket
+        import time
+
+        script = BOOTC_DIR / "desktop-hypr" / "rc1-golden" / "bin" / "awnix-mission-control-server"
+        base_dir = "/var/tmp" if Path("/var/tmp").is_dir() else None
+        with tempfile.TemporaryDirectory(dir=base_dir) as td:
+            fresh_home = Path(td) / "fresh_home"
+            fresh_home.mkdir()
+            tok_file = Path(td) / "mc.token"
+            tok = "r7c1502_test_token_1234567890"
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(fresh_home),
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "AWNIX_MC_PORT": str(port),
+                "AWNIX_MC_TOKEN": tok,
+                "AWNIX_MC_TOKEN_FILE": str(tok_file),
+            }
+            proc = subprocess.Popen(
+                [sys.executable, "-B", str(script)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 8.0
+                health_ok = False
+                last_err = None
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        out, err = proc.communicate(timeout=2)
+                        self.fail(
+                            f"awnix-mission-control-server crashed without voice_room (rc={proc.returncode}): "
+                            f"stdout={out!r} stderr={err!r}"
+                        )
+                    try:
+                        st, _, raw = self._raw_http(port, "GET", "/health", {"Host": f"127.0.0.1:{port}"})
+                        if st == 200:
+                            payload = json.loads(raw.decode("utf-8"))
+                            self.assertTrue(payload.get("ok"))
+                            self.assertEqual(payload.get("mode"), "hybrid")
+                            health_ok = True
+                            break
+                    except Exception as exc:
+                        last_err = exc
+                        time.sleep(0.1)
+                self.assertTrue(health_ok, f"Server did not become healthy within 8s (last_err={last_err!r})")
+
+                # Unauthenticated protected API -> 401
+                st, _, _ = self._raw_http(port, "GET", "/api/spirits", {"Host": f"127.0.0.1:{port}"})
+                self.assertEqual(st, 401)
+
+                # Spoofed Host even with valid token -> 403
+                st, _, _ = self._raw_http(
+                    port,
+                    "GET",
+                    "/api/spirits",
+                    {"Host": f"attacker.evil:{port}", "Authorization": f"Bearer {tok}"},
+                )
+                self.assertEqual(st, 403)
+
+                # Authenticated loopback request -> 200
+                st, _, raw = self._raw_http(
+                    port,
+                    "GET",
+                    "/api/spirits",
+                    {"Host": f"127.0.0.1:{port}", "Authorization": f"Bearer {tok}"},
+                )
+                self.assertEqual(st, 200)
+                spirits_payload = json.loads(raw.decode("utf-8"))
+                self.assertIn("spirits", spirits_payload)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()
