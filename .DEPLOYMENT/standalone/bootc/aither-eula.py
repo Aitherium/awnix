@@ -65,7 +65,12 @@ VERBS = ("show", "status", "options", "accept", "gate", "release", "hash")
 
 #: Variants that MUST carry a licence document. A proprietary variant whose manifest or
 #: text is missing fails closed (exit 2) instead of reading as "not required".
-PROPRIETARY_VARIANTS = frozenset({"garg-appliance", "aitheros", "aitheros-cloud"})
+PROPRIETARY_VARIANTS = frozenset({
+    "garg-appliance",
+    "garg-hypr-gpu",
+    "aitheros",
+    "aitheros-cloud",
+})
 
 VIA_CHANNELS = ("tty", "web", "seed", "answers", "cli")
 UNATTRIBUTED = "unattributed"

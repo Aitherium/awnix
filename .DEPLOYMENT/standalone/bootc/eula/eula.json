@@ -7,7 +7,8 @@
       "title": "GargBot Appliance End User Licence Agreement",
       "version": "0.1.0-draft",
       "variants": [
-        "garg-appliance"
+        "garg-appliance",
+        "garg-hypr-gpu"
       ],
       "file": "garg/EULA.txt",
       "sha256": "b4a81029d3d8c5e91274be89c08047228b50e5ce9913449e173b1eadd05ebf13",
