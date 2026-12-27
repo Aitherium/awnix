@@ -377,6 +377,66 @@ models:
     opt_in: true
     note: "Loyal 6GB (Apache-2.0, Qwen 3.8 27B ternary TQ1_0 + explicit-post Hadamard, 5.79 GiB VRAM via awzeal lossless repack)."
 
+  superintelligence-1-q8:
+    source: huggingface_hub
+    path: "plasmova/Superintelligence-1-GGUF/resolve/main/Superintelligence-1-Q8_0.gguf"
+    file: "Superintelligence-1-Q8_0.gguf"
+    size_mb: 74
+    size_bytes: 78340896
+    sha256: "9d826d3e620ebff1f0a158f1ba787153ff40a552f8b5ff2a5f4c1ea3acd310b8"
+    quant: Q8_0
+    requires: awzeal
+    runtime: awzeal-superintelligence
+    min_vram_mb: 256
+    min_ram_mb: 512
+    min_disk_mb: 128
+    roles: [edge, chat, reflex]
+    supports_tools: false
+    supports_vision: false
+    supports_thinking: true
+    opt_in: true
+    note: "Superintelligence-1 72.9M Q8_0 (Apache-2.0, AitherCore-Nano Tier 0 edge-reasoning GGUF, 74.7 MiB, native awzeal-superintelligence CPU AVX2/FMA)."
+
+  superintelligence-1-q4:
+    source: huggingface_hub
+    path: "plasmova/Superintelligence-1-GGUF/resolve/main/Superintelligence-1-Q4_K_M.gguf"
+    file: "Superintelligence-1-Q4_K_M.gguf"
+    size_mb: 48
+    size_bytes: 50818080
+    sha256: "27dda5fd5c33a48975f37e8c9f767d706c5dbfe7fce4405491afe414f7da0bc2"
+    quant: Q4_K_M
+    requires: awzeal
+    runtime: awzeal-superintelligence
+    min_vram_mb: 192
+    min_ram_mb: 384
+    min_disk_mb: 96
+    roles: [edge, chat, reflex]
+    supports_tools: false
+    supports_vision: false
+    supports_thinking: true
+    opt_in: true
+    note: "Superintelligence-1 72.9M Q4_K_M (Apache-2.0, AitherCore-Nano Tier 0 ultra-light edge-reasoning GGUF, 48.5 MiB, native awzeal-superintelligence)."
+
+  superintelligence-1-f16:
+    source: huggingface_hub
+    path: "plasmova/Superintelligence-1-GGUF/resolve/main/Superintelligence-1-F16.gguf"
+    file: "Superintelligence-1-F16.gguf"
+    size_mb: 139
+    size_bytes: 146640864
+    sha256: "4bba4a78d2a5f2b76885d59e2ec03f0112ff4e4163e7ab0b3fe292a4584a41b1"
+    quant: F16
+    requires: awzeal
+    runtime: awzeal-superintelligence
+    min_vram_mb: 384
+    min_ram_mb: 768
+    min_disk_mb: 256
+    roles: [edge, chat, reflex]
+    supports_tools: false
+    supports_vision: false
+    supports_thinking: true
+    opt_in: true
+    note: "Superintelligence-1 72.9M F16 (Apache-2.0, AitherCore-Nano Tier 0 full-precision reference GGUF, 139.8 MiB, native awzeal-superintelligence)."
+
   aitherzeal-35b-v2-128e:
     source: aitherkvcache
     release: "aitherzeal-35b-v2-128e-ptq1-mote"

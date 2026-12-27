@@ -719,9 +719,15 @@ def self_test() -> int:
         "loyal-6gb",
         "orchestrator",
         "qwen38-27b",
+        "superintelligence-1-f16",
+        "superintelligence-1-q4",
+        "superintelligence-1-q8",
     ]
-    chk(sorted(optin) == expected_optin,
-        f"all 12 fleet/sovereign/cartridge models are present and marked opt-in (got {sorted(optin)})")
+    chk(
+        sorted(optin) == expected_optin,
+        "all 15 fleet/sovereign/cartridge models are present and marked opt-in "
+        f"(got {sorted(optin)})",
+    )
 
     # Plans.
     az = plan(cfg, "aitherzeal-35b-v2")
@@ -800,6 +806,11 @@ def self_test() -> int:
     chk(loyal_cp == loyal_mini and loyal_cp["size_bytes"] == 6163839520
         and loyal_cp["runtime"] == "awzeal-bonsai" and loyal_cp["min_vram_mb"] == 6000,
         "loyal-6gb cartridge_plan matches under PyYAML and _mini_yaml")
+    si_cp = cartridge_plan(cfg, "superintelligence-1-q8")
+    si_mini = cartridge_plan(_mini, "superintelligence-1-q8")
+    chk(si_cp == si_mini and si_cp["size_bytes"] == 78340896
+        and si_cp["runtime"] == "awzeal-superintelligence" and si_cp["min_vram_mb"] == 256,
+        "superintelligence-1-q8 cartridge_plan matches under PyYAML and _mini_yaml")
     az_body = cartridge_plan(cfg, "aitherzeal-35b-v2-body")
     chk(az_body["runtime"] == "awzeal-qwen4-v2"
         and set(az_body["attachments"]) == {"ple", "vision", "drafter"}
