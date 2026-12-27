@@ -10,7 +10,7 @@
 #   out_of_scope  iso:true variants these docs do not cover yet, each with a debt id
 version: 1
 
-variants: [awnix, awnix-ai, awnix-full, awnix-ai-full, awnix-ai-offline, awnix-hypr-gpu, gobbonet-appliance, garg-appliance, aitheros, aitheros-cloud, awnix-hypr]
+variants: [awnix, awnix-ai, awnix-full, awnix-ai-full, awnix-ai-offline, awnix-hypr-gpu, gobbonet-appliance, garg-appliance, garg-hypr-gpu, aitheros, aitheros-cloud, awnix-hypr]
 
 public: [awnix, awnix-ai, awnix-full, awnix-ai-full, awnix-ai-offline, awnix-hypr-gpu]
 
@@ -40,6 +40,7 @@ man:
   - man/awnix-component.8.md
   - man/awnix-console.8.md
   - man/awnix-endpoints.8.md
+  - man/awnix-wayland.8.md
   - man/awnix-setup.8.md
   - man/awnix-seed.json.5.md
   - man/awnix-offline-update.8.md

@@ -108,8 +108,11 @@ STT_URL = (
 DESK_BASE = os.environ.get("AWDESK_URL", "http://127.0.0.1:47931").rstrip("/")
 DESK_DECISIONS_URL = f"{DESK_BASE}/decisions"
 CLONER_URL = os.environ.get("AWVOICE_CLONER_URL", "http://127.0.0.1:8768").rstrip("/")
-MESH_CLONER_URLS: Tuple[str, ...] = tuple(
-    u.strip().rstrip("/") for u in os.environ.get("AWVOICE_MESH_CLONER_URLS", "").split(",") if u.strip()
+MESH_CLONER_URLS: Tuple[str, ...] = (
+    "https://100.64.0.2:8768",
+    "http://100.64.0.2:8768",
+    "https://100.64.0.2:8084",
+    "http://100.64.0.1:8768",
 )
 HARNESS_PORTS = (8362, 10001, 10002)
 TOKEN_FILE = Path.home() / ".aither/harness_token"
@@ -826,7 +829,7 @@ _INTERNAL_PW_NODE_PREFIXES = ("echo-cancel", "aither_echo_cancel", "pw-record", 
 _DICTATE_LAST_ACTIVE_MONO: float = 0.0
 _DICTATE_COOLDOWN_S: float = 4.0
 RELAY_API_BASE = os.environ.get("AITHER_RELAY_API_URL", "https://app.aitherium.com/api/relay").rstrip("/")
-MIRROR_CONTEXT_URL = os.environ.get("AITHER_MIRROR_CONTEXT_URL", "").strip()
+MIRROR_CONTEXT_URL = os.environ.get("AITHER_MIRROR_CONTEXT_URL", "http://100.64.0.2:8209/context")
 CONTEXTD_URL = os.environ.get("AWNIX_CONTEXTD_URL", "http://127.0.0.1:9447/context")
 CONTEXTD_BASE = CONTEXTD_URL.rsplit("/", 1)[0] if "/context" in CONTEXTD_URL else CONTEXTD_URL.rstrip("/")
 VISION_LOOK_URL = f"{CONTEXTD_BASE}/vision/look"
@@ -1500,7 +1503,7 @@ def _fetch_active_session_context(timeout: float = 1.2) -> str:
     except Exception:
         pass
 
-    # 2b. Live AitherMesh mirror context (configured via AITHER_MIRROR_CONTEXT_URL)
+    # 2b. Live AitherMesh Antigravity mirror context (http://100.64.0.2:8206/context, <30ms!)
     if not relay_turns and MIRROR_CONTEXT_URL:
         try:
             with urllib.request.urlopen(MIRROR_CONTEXT_URL, timeout=min(0.8, timeout)) as mr:
@@ -1697,7 +1700,7 @@ def _ask_aither_agent(
             retry_msg = (
                 "ANTI-LAZY STOP-GATE: You answered without calling any tool and claimed lack of visibility/memory. "
                 "You HAVE live shell_exec, aither_find_tools, aither_call, and web_search. "
-                f"Call a tool RIGHT NOW to verify live state for the user's request: {user_text}"
+                f"Call a tool RIGHT NOW to verify live state for David's request: {user_text}"
             )
             res2 = _post(retry_msg)
             if isinstance(res2, dict) and str(res2.get("response") or "").strip():
@@ -4604,15 +4607,15 @@ def _fallback_human_card_summary(card: Dict[str, Any], include_options: bool = T
             choice_q = f"Say {spoken_opts[0]} to proceed."
         else:
             choice_q = "Pick an option on the card."
-        return clean_for_speech(f"Heads up — {s}. {choice_q}", max_chars=240)
+        return clean_for_speech(f"Hey David — {s}. {choice_q}", max_chars=240)
     if include_options and len(opts) == 1:
         o1 = _humanize_option_label(opts[0])
         o1_key = str(opts[0].get("key") or "").strip().lower()
         o1_cons = str(opts[0].get("consequence") or "").strip().lower()
         if o1_key in ("ack", "dismiss", "ok", "noted") or "closes this card" in o1_cons:
-            return clean_for_speech(f"Heads up — {s}. Say {o1} to dismiss.", max_chars=240)
-        return clean_for_speech(f"Heads up — {s}. Say {o1} to go ahead.", max_chars=240)
-    return clean_for_speech(f"Heads up — {s}.", max_chars=180)
+            return clean_for_speech(f"Hey David — {s}. Say {o1} to dismiss.", max_chars=240)
+        return clean_for_speech(f"Hey David — {s}. Say {o1} to go ahead.", max_chars=240)
+    return clean_for_speech(f"Hey David — {s}.", max_chars=180)
 
 
 def _summarize_card_with_llm(card: Dict[str, Any], include_options: bool = True) -> Optional[str]:
@@ -4638,7 +4641,7 @@ def _summarize_card_with_llm(card: Dict[str, Any], include_options: bool = True)
         user_blob += "Choices:\n" + "\n".join(opt_lines)
 
     sys_prompt = (
-        "You are Aither speaking aloud to the user through their desktop fairy. "
+        "You are Aither speaking aloud to David through his desktop fairy. "
         "Summarize this decision card into 1 or 2 short, natural, conversational spoken sentences (under 48 words total). "
         "Explain the real-world point plainly, end by asking the simple choice in everyday English, and ALWAYS finish your final sentence completely. "
         "NEVER read filenames, .py extensions, file paths, drive letters, timestamps, mtime, issue numbers, hashes, "
@@ -5168,7 +5171,7 @@ def _converse_with_card(transcript: str, card: Dict[str, Any], history: List[Dic
     }
     recalled = _awm_recall_snippet(f"{card_ctx['title']} {transcript}")
 
-    # Direct fast-path: if the user explicitly asks to investigate/check/fix/diagnose something,
+    # Direct fast-path: if David explicitly asks to investigate/check/fix/diagnose something,
     # send straight to persistent :10001/chat so Aither runs live tools instead of reading the card back.
     low = transcript.strip().lower()
     explicit_investigate = bool(_ACTION_OR_DIAG_RE.search(transcript)) and (
@@ -5185,19 +5188,19 @@ def _converse_with_card(transcript: str, card: Dict[str, Any], history: List[Dic
             return {"intent": "discuss", "reply": agent_res["reply"], "tool_calls": agent_res.get("tool_calls", [])}
 
     sys_prompt = (
-        "You are Aither (Prime Spirit of AitherOS), a direct, sharp desktop voice companion.\n"
+        "You are Aither (Prime Spirit of AitherOS), David's direct, sharp desktop voice companion.\n"
         "Voice rules: NEVER use corporate filler ('I'm here and ready to help', 'Could you clarify'). NEVER claim 'I don't have a memory of past conversations' — use the conversation history and recalled memory below.\n"
-        "Sight rule: NEVER claim you see the user, their face, their hands, or them nodding unless a fresh [VISUAL & SCREEN CONTEXT] block below actually reports it. If the user asks whether you can see them or anything visual, return intent='investigate' (NEVER 'ignore').\n"
+        "Sight rule: NEVER claim you see David, his face, his hands, or him nodding unless a fresh [VISUAL & SCREEN CONTEXT] block below actually reports it. If David asks whether you can see him or anything visual, return intent='investigate' (NEVER 'ignore').\n"
         "The mic is open-mic and may overhear unrelated calls or dictation to another app — return intent='ignore' ONLY for unrelated background speech not directed at you.\n"
         "Respond ONLY with a single JSON object (no markdown fences):\n"
         '{"intent":"ignore|discuss|investigate|steer|answer|open_chat","reply":"1-2 complete, punchy spoken sentences — never cut off mid-sentence","choice_key":"optional option key when intent=answer","note":"optional steer instruction when intent=steer"}\n'
         "Rules:\n"
         "- intent='ignore': unrelated background speech, phone/Zoom calls, or dictation directed at another app.\n"
-        "- intent='investigate': the user asks you to check, look, inspect, diagnose, search, or fix something live (triggers full tool/vision agent).\n"
-        "- intent='discuss': the user is asking about this card/issue, pushing back, or continuing our thread. Give concrete facts from the card and recalled memory.\n"
-        "- intent='steer': the user gives a directive or rejects closing (e.g. 'investigate', 'dig in', 'fix it', 'don't close'). Put their directive in `note`, confirm in `reply` you are keeping the card open and relaying it.\n"
-        "- intent='answer': the user unambiguously picks one of the card's options. Set `choice_key` to the exact option `key`.\n"
-        "- intent='open_chat': the user asks to move to chat / type about this."
+        "- intent='investigate': David asks you to check, look, inspect, diagnose, search, or fix something live (triggers full tool/vision agent).\n"
+        "- intent='discuss': David is asking about this card/issue, pushing back, or continuing our thread. Give concrete facts from the card and recalled memory.\n"
+        "- intent='steer': David gives a directive or rejects closing (e.g. 'investigate', 'dig in', 'fix it', 'don't close'). Put his directive in `note`, confirm in `reply` you are keeping the card open and relaying it.\n"
+        "- intent='answer': David unambiguously picks one of the card's options. Set `choice_key` to the exact option `key`.\n"
+        "- intent='open_chat': David asks to move to chat / type about this."
     )
     ctx_block = f"ACTIVE CARD:\n{json.dumps(card_ctx, ensure_ascii=False)}"
     vis_snip = _fetch_vision_context_snippet(timeout=0.45)
@@ -5211,10 +5214,10 @@ def _converse_with_card(transcript: str, card: Dict[str, Any], history: List[Dic
     ]
     for turn in history[-8:]:
         if turn.get("user"):
-            msgs.append({"role": "user", "content": f"User said: {turn['user']}"})
+            msgs.append({"role": "user", "content": f"David said: {turn['user']}"})
         if turn.get("assistant"):
             msgs.append({"role": "assistant", "content": json.dumps({"intent": "discuss", "reply": turn["assistant"]})})
-    msgs.append({"role": "user", "content": f"User just said aloud: {transcript}"})
+    msgs.append({"role": "user", "content": f"David just said aloud: {transcript}"})
 
     payload = json.dumps({
         "model": _resolve_local_llm_model(),
@@ -5924,11 +5927,11 @@ def _self_test() -> int:
     prov = _extract_card_provenance({
         "id": "d-media1",
         "title": "aitheros-mediaforge unhealthy after 3 retries",
-        "source": {"service": "aitheros-watch", "host": "WORKSTATION-TEST"},
+        "source": {"service": "aitheros-watch", "host": "DESKTOP-EG38V5F"},
         "facts": ["3 restarts failed", "port 8200 refused"],
         "options": [{"key": "dispatch", "label": "Dispatch fix agent", "recommended": True}],
     })
-    assert prov["source"] == "aitheros-watch" and prov["host"] == "WORKSTATION-TEST", f"bad prov: {prov}"
+    assert prov["source"] == "aitheros-watch" and prov["host"] == "DESKTOP-EG38V5F", f"bad prov: {prov}"
     assert prov["card_id"] == "d-media1" and len(prov["options"]) == 1 and len(prov["facts"]) == 2
     assert _should_persist_bubble({**prov, "text": "The media service is still unhealthy."}) is True
     assert _should_persist_bubble({"text": "Do you want me to dispatch a fix agent?"}) is True
@@ -6720,7 +6723,7 @@ def main(argv: List[str]) -> int:
     if "--read-now" in argv:
         cards = _fetch_open_cards()
         if not cards:
-            speak_as_fairy("All clear — no decisions waiting on you right now.", agent="aither", force=True, meta={"kind": "status", "source": "decisions-inbox", "host": NODE_ID})
+            speak_as_fairy("All clear David — no decisions waiting on you right now.", agent="aither", force=True, meta={"kind": "status", "source": "decisions-inbox", "host": NODE_ID})
             return 0
         top = cards[0]
         extra = f" Plus {len(cards) - 1} more waiting." if len(cards) > 1 else ""

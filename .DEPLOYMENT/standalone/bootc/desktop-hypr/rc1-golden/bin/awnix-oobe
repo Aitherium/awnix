@@ -100,14 +100,14 @@ def _read_json(path: Path) -> Dict[str, Any]:
 
 
 def detect_tenant_brand(desktop_cfg_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Detect Aitherium Dark Glass vs configured customer tenant branding."""
+    """Detect Aitherium Dark Glass vs customer tenant (e.g. tnt_garg GargBot Slate + Gold)."""
     d = _read_json(desktop_cfg_path or DESKTOP_CFG_PATH)
     tenant = str(d.get("tenant") or "").strip().lower()
     brand = str(d.get("brand") or "").strip()
-    is_garg = brand.lower().startswith("garg") or (tenant.startswith("tnt_") and tenant != "tnt_aitherium" and "garg" in tenant)
+    is_garg = tenant.startswith("tnt_garg") or brand.lower().startswith("garg")
     if is_garg:
         return {
-            "tenant": tenant or "default",
+            "tenant": tenant or "tnt_garg",
             "brand": brand or "GargBot OS",
             "agent_name": "GargBot",
             "tagline": "Sovereign AI Workstation · Powered by AitherZeal",
@@ -1609,7 +1609,7 @@ def _self_test() -> int:
     import tempfile
     with tempfile.TemporaryDirectory(prefix="awnix-oobe-test-") as td:
         d = Path(td)
-        (d / "desktop.json").write_text(json.dumps({"tenant": "tnt_customer", "brand": "GargBot"}), encoding="utf-8")
+        (d / "desktop.json").write_text(json.dumps({"tenant": "tnt_garg", "brand": "GargBot"}), encoding="utf-8")
         gb = detect_tenant_brand(d / "desktop.json")
         assert gb["is_garg"] is True and gb["accent"] == "#F4B740"
         assert should_run_oobe(d / "oobe-state.json") is True
@@ -1620,11 +1620,11 @@ def _self_test() -> int:
             "active_profile": "portal",
             "profiles": {
                 "local": {"access_token": "ignored-local"},
-                "portal": {"access_token": "tok_live_123", "user": {"email": "alice@example.com", "username": "alice"}},
+                "portal": {"access_token": "tok_live_123", "user": {"email": "david@aitherium.com", "username": "david"}},
             },
         }), encoding="utf-8")
         sso = read_sso_status(auth_p)
-        assert sso["signed_in"] is True and sso["email"] == "alice@example.com"
+        assert sso["signed_in"] is True and sso["email"] == "david@aitherium.com"
 
         res = apply_adaptation_profile(
             display_name="Jason Morse",

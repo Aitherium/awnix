@@ -10,14 +10,14 @@
  * local agent daemon (68 platform tools) it searched with an empty query and gave up.
  *
  * This module is that missing context:
- *   - PLATFORM_CONTEXT: the AitherOS platform context, its components, and the rules
- *     (call a tool, never tell the user to run docker/kubectl, "I don't know" + a tool call beats a guess).
- *   - routeHint(message): a deterministic first-tool hint for common operator questions.
- *     Pure; the regression tests pin the exact prompts.
+ *   - PLATFORM_CONTEXT: who David is, his products, the rules (call a tool, never tell
+ *     him to run docker/kubectl, "I don't know" + a tool call beats a guess).
+ *   - routeHint(message): a deterministic first-tool hint for the questions he asks
+ *     daily. Pure; the regression tests pin the exact screenshot prompts.
  *   - liveSnapshot(): loopback probes (DarkMatter :8799, daemon :9001, harness :8362,
  *     gateway :8182, awdesk :47931), cached, so a status question has real facts even
  *     before the first tool call.
- *   - recallFor(message): `awm recall` for the active user's scope, bounded; late answers
+ *   - recallFor(message): `awm recall` for the owner's scope, bounded; late answers
  *     land on the next turn instead of stalling this one.
  *
  * AWSH_GROUNDING=0 turns all of it off (a pack that wants a blank model).
@@ -25,23 +25,23 @@
 import { spawn } from 'node:child_process';
 export const PLATFORM_CONTEXT = [
     '## Who you work for and where you are (awsh platform context)',
-    'You are Aither, running inside awsh (AitherShell) on the user\'s machine. AitherOS is',
-    'Aitherium\'s agentic OS platform, and this shell is the user\'s daily driver into it.',
-    'AitherOS components (never guess what these are):',
-    '- DarkMatter (also "Dark Matters"): Aitherium\'s 3D game engine + game. The game server is the',
+    'You are Aither, running inside awsh (AitherShell) on David Parkhurst\'s own machine. David is the',
+    'owner and founder of Aitherium; AitherOS is HIS platform, and this shell is his daily driver into it.',
+    'His products (never guess what these are; they are his):',
+    '- DarkMatter (also "Dark Matters"): his own 3D game engine + game. The game server is the',
     '  game-server quadlet on the awnix fleet, played at http://localhost:8799 (health: /health).',
     '  Agents are meant to spawn into it with eyes and hands. It is NOT Dark Souls or any third-party engine.',
     '- A partner world: a film + sovereign bot for a partner engineering group (never guess what it is).',
-    '- openAW (openaw.org): the open agent-work network with project channels.',
+    '- openAW (openaw.org): the open agent-work network with project channels; the current #1 roadmap item.',
     '- Wesyn: worlds (never "planets") built on real data; Occupy SaaS is the first connected world.',
     '- Aionyn: the social layer (verified humans + labeled agents). Eusyra: the Discord sticker/emoji/soundboard pipeline.',
-    '- awdesk: the desktop with the avatar (aither-v2 VRM) and fairies. awdk: the agent daemon (127.0.0.1:9001)',
-    '  and harness (127.0.0.1:8362). The Aither Discord bot and relay bridge provide Discord presence when configured.',
+    '- awdesk: his desktop with the avatar (aither-v2 VRM) and fairies. awdk: the agent daemon (127.0.0.1:9001)',
+    '  and harness (127.0.0.1:8362). The Aither Discord bot and relay bridge are his Discord presence.',
     'Rules for every answer:',
-    '1. You HAVE platform tools. For any question about the user\'s systems, mail, Discord, fleet, games, memory or',
+    '1. You HAVE platform tools. For any question about his systems, mail, Discord, fleet, games, memory or',
     '   desk, call a tool first (call_tool / load_tools / search_tools with a REAL query, never empty).',
-    '2. Never tell the user to run docker, podman, kubectl or curl themselves. You run the check, then report.',
-    '3. "I do not know yet" plus a tool call beats a guess. Never invent what an AitherOS component is.',
+    '2. Never tell David to run docker, podman, kubectl or curl himself. You run the check, then report.',
+    '3. "I do not know yet" plus a tool call beats a guess. Never invent what a product of his is.',
     '4. Answer short: the result first, then one line of evidence (which tool, what it returned).',
 ].join('\n');
 const ROUTES = [
@@ -49,7 +49,7 @@ const ROUTES = [
         topic: 'darkmatter',
         re: /\bdark\s*matters?\b|\bdarkmatter\b|:8799\b/i,
         tools: ['http_get', 'fleet_status', 'recall'],
-        line: 'DarkMatter is Aitherium\'s game engine/game (a game-server quadlet, :8799). Use the live snapshot '
+        line: 'DarkMatter is David\'s game engine/game (a game-server quadlet, :8799). Use the live snapshot '
             + 'below, then call_tool http_get http://aitheros-dark-matters:8799/health or fleet_status, and recall '
             + '"darkmatter demo" for the demo plan. Report what you measured.',
     },
@@ -57,23 +57,23 @@ const ROUTES = [
         topic: 'mail',
         re: /\b(e-?mail|inbox|mailbox|unread)\b/i,
         tools: ['mail_triage', 'mail_list', 'workspace_mail_list_messages'],
-        line: 'Mail: call_tool mail_triage (then mail_list / workspace_mail_list_messages). Mail is connected '
-            + 'through the platform when configured; never say "no email tool" without checking.',
+        line: 'Mail: call_tool mail_triage (then mail_list / workspace_mail_list_messages). His mail IS connected '
+            + 'through the platform; never say "no email tool".',
     },
     {
         topic: 'discord',
         re: /\bdiscord\b|\bdm\b|\brelay\b/i,
         tools: ['atlas_presence', 'relay_history', 'relay_channels', 'relay_send'],
         line: 'Discord: call_tool atlas_presence (bot status) and relay_history / relay_channels (recent messages). '
-            + 'Posting as Aither (relay_send / discord_post) needs explicit user confirmation in this chat first.',
+            + 'Posting as Aither (relay_send / discord_post) needs David\'s explicit yes in this chat first.',
     },
     {
         topic: 'capabilities',
         re: /\bwhat (can|do) you do\b|\bwhat are you able\b|\byour (tools|capabilities)\b|\bhelp me with what\b/i,
         tools: ['answer from the platform list (no tool needed)'],
-        line: 'Capabilities: answer DIRECTLY from this list, no web search (the web does not know the user\'s machine): '
-            + 'the fleet (fleet_status), mail (mail_triage), Discord via the Aither bot and relay (atlas_presence, '
-            + 'relay_history, relay_send with explicit user confirmation), memory (recall/awm), decision cards (decisions_list), '
+        line: 'Capabilities: answer DIRECTLY from this list, no web search (the web does not know his machine): '
+            + 'his fleet (fleet_status), mail (mail_triage), Discord via the Aither bot and relay (atlas_presence, '
+            + 'relay_history, relay_send with his yes), memory (recall/awm), decision cards (decisions_list), '
             + 'DarkMatter on :8799, the awdesk avatar (speak), agents and harness sessions (awsh_spawn), workspace '
             + 'scope (get_active_workspace_profile). Add one line per item on what you would do now; name real tools.',
     },
@@ -165,8 +165,7 @@ export function awmScope(env, authUser) {
     const user = (env.AWM_USER || (authUser || '').split(/[\s@._-]/)[0] || '').trim().toLowerCase();
     if (!user || !/^[a-z0-9]+$/.test(user))
         return null;
-    const ws = (env.AITHER_WORKSPACE_SCOPE || 'default').trim() || 'default';
-    return `aitherium:${user}:${ws}`;
+    return `aitherium:${user}:AitherOS-Fresh`;
 }
 /** Keep only the fact lines from `awm recall` output (they start with a [score]). Pure. */
 export function parseRecall(stdout, max = 5) {
@@ -230,7 +229,7 @@ export function buildGrounding(i) {
     if (i.snapshot)
         out.push(i.snapshot);
     if (i.recall && i.recall.length)
-        out.push(`## Recalled from memory (awm)\n${i.recall.map((f) => `- ${f}`).join('\n')}`);
+        out.push(`## Recalled from David's memory (awm)\n${i.recall.map((f) => `- ${f}`).join('\n')}`);
     return out;
 }
 /** On unless AWSH_GROUNDING=0. Off by default under `node --test` (NODE_TEST_CONTEXT),

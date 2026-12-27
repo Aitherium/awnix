@@ -28,7 +28,7 @@
         "tray"
     ],
     "custom/menu": {
-        "exec": "python3 -c \"import json,os; p=os.path.expanduser('~/.config/awnix/desktop.json'); d=json.load(open(p)) if os.path.isfile(p) else {}; b=str(d.get('brand') or 'aitheros').strip(); t=str(d.get('tenant') or '').strip(); cls='tenant' if t not in ('','default','tnt_aitherium') else 'aither'; print(json.dumps({'text':f'◈ {b}','class':cls,'tooltip':f'{b} Launcher (Super+Space) · Right-click: Radial (Alt+Space)'}))\" 2>/dev/null || echo '{\"text\":\"◈ aitheros\",\"class\":\"aither\",\"tooltip\":\"Aitherium Launcher\"}'",
+        "exec": "python3 -c \"import json,os; p=os.path.expanduser('~/.config/awnix/desktop.json'); d=json.load(open(p)) if os.path.isfile(p) else {}; b=str(d.get('brand') or 'aitheros').strip(); cls='garg' if str(d.get('tenant') or '').startswith('tnt_garg') else 'aither'; print(json.dumps({'text':f'◈ {b}','class':cls,'tooltip':f'{b} Launcher (Super+Space) · Right-click: Radial (Alt+Space)'}))\" 2>/dev/null || echo '{\"text\":\"◈ aitheros\",\"class\":\"aither\",\"tooltip\":\"Aitherium Launcher\"}'",
         "return-type": "json",
         "interval": 60,
         "on-click": "awnix-palette",

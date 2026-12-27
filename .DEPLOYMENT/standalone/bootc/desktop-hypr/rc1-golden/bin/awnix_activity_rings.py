@@ -11,7 +11,7 @@ Design invariants:
   - Offline-first: rich defaults + cached ShadowBroker/WorldModel + local RAG/habits + quick tasks
   - Telescoping N-ring depth: diving past Ring 2 slides the selected node into the center orb
     with a breadcrumb trail, capping visual geometry at 3 rings so nothing clips on one screen
-  - Multi-tenant hygiene: configured customer tenants automatically strip internal
+  - Multi-tenant hygiene: customer tenants (e.g. tnt_garg / GargBot) automatically strip internal
     game/RPG items (Dark Matters, Saga)
   - Portable `~` paths only — zero hardcoded user home directories
 """
@@ -86,7 +86,7 @@ def is_uprize_host(home: Optional[Path] = None) -> bool:
 
 
 def is_customer_tenant(home: Optional[Path] = None) -> bool:
-    """True when host is configured for a non-platform customer tenant."""
+    """True when host is configured for a non-platform customer tenant (e.g. tnt_garg)."""
     h = home or Path.home()
     for rel, brand_keys, tenant_keys in (
         (".config/awnix/desktop.json", ("brand",), ("tenant", "tenant_id")),

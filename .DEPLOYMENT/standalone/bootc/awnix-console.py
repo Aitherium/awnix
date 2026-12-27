@@ -595,17 +595,17 @@ def self_test(profile: str = "awnix") -> int:
                     ],
                     "endpoints": [
                         {
-                            "host": "198.51.100.12",
+                            "host": "192.0.2.112",
                             "port": 8095,
-                            "role": "remote-node-bonsai",
+                            "role": "dgx-spark-bonsai",
                             "online": True,
                             "protected": False,
                             "models": ["bonsai-27b"],
                         },
                         {
-                            "host": "198.51.100.12",
+                            "host": "192.0.2.112",
                             "port": 8114,
-                            "role": "remote-node-deepseek",
+                            "role": "dgx-spark-deepseek",
                             "online": False,
                             "protected": False,
                             "models": [],
@@ -631,9 +631,9 @@ def self_test(profile: str = "awnix") -> int:
               and body["scroll"]["mode"] == "traditional"
               and body["posture"]["current"] == "fleet-multi"
               and "NVIDIA GeForce RTX 5070 [0000:c2:00.0]" in node_names
-              and "remote-node-bonsai" in node_names
+              and "dgx-spark-bonsai" in node_names
               and "atlas-5090" in node_names
-              and "remote-node-deepseek" not in node_names, (st, body))
+              and "dgx-spark-deepseek" not in node_names, (st, body))
         st, _, _ = h.request("POST", "/api/desktop/settings",
                              {"section": "timezone", "timezone": "../etc/passwd"})
         check("desktop settings refuses path-traversal timezone (422)", st == 422, st)

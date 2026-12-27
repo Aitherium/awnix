@@ -10,14 +10,14 @@
  * local agent daemon (68 platform tools) it searched with an empty query and gave up.
  *
  * This module is that missing context:
- *   - PLATFORM_CONTEXT: the AitherOS platform context, its components, and the rules
- *     (call a tool, never tell the user to run docker/kubectl, "I don't know" + a tool call beats a guess).
- *   - routeHint(message): a deterministic first-tool hint for common operator questions.
- *     Pure; the regression tests pin the exact prompts.
+ *   - PLATFORM_CONTEXT: who David is, his products, the rules (call a tool, never tell
+ *     him to run docker/kubectl, "I don't know" + a tool call beats a guess).
+ *   - routeHint(message): a deterministic first-tool hint for the questions he asks
+ *     daily. Pure; the regression tests pin the exact screenshot prompts.
  *   - liveSnapshot(): loopback probes (DarkMatter :8799, daemon :9001, harness :8362,
  *     gateway :8182, awdesk :47931), cached, so a status question has real facts even
  *     before the first tool call.
- *   - recallFor(message): `awm recall` for the active user's scope, bounded; late answers
+ *   - recallFor(message): `awm recall` for the owner's scope, bounded; late answers
  *     land on the next turn instead of stalling this one.
  *
  * AWSH_GROUNDING=0 turns all of it off (a pack that wants a blank model).

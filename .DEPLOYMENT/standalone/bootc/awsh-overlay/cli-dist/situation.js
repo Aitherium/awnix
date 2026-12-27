@@ -230,8 +230,8 @@ export function selfTest() {
     const failures = [];
     const fixed = new Date(2026, 7, 23, 6, 11, 5); // Sunday 2026-08-23 06:11:05 local
     const base = {
-        now: fixed, cwd: 'C:\\Users\\alice', shellName: 'PowerShell 7 (pwsh)', env: {},
-        platform: 'win32', release: '10.0.26200', hostname: 'BOX', username: 'alice',
+        now: fixed, cwd: 'C:\\Users\\wzns', shellName: 'PowerShell 7 (pwsh)', env: {},
+        platform: 'win32', release: '10.0.26200', hostname: 'BOX', username: 'wzns',
         gitBranch: 'feat/x',
     };
     const out = renderSituation(base);
@@ -241,7 +241,7 @@ export function selfTest() {
         failures.push('local time not rendered from the supplied clock');
     if (!out.includes(fixed.toISOString()))
         failures.push('utc line missing');
-    if (!out.includes('cwd: C:\\Users\\alice'))
+    if (!out.includes('cwd: C:\\Users\\wzns'))
         failures.push('cwd missing');
     if (!out.includes('git branch: feat/x'))
         failures.push('git branch missing');

@@ -3,9 +3,8 @@
 #
 # Build: podman build -t awnix-full:latest -f Containerfile.awnix-full .
 #        (requires awnix-base:latest)
-# Licence: LicenseRef-MITNC-1.0 AND BUSL-1.1 AND MIT AND Apache-2.0. awnix OS
-# configs are MITNC-1.0, awdk is BUSL-1.1, and @aitherium/awsh / awsh-tui 4.6.7
-# are MIT; the licence texts ship in /usr/share/licenses/awnix/
+# Licence: Apache-2.0 AND BUSL-1.1. The base it builds on installs awdk and
+# @aitherium/awsh, both BUSL-1.1; the texts ship in /usr/share/licenses/awnix/
 # (check_awnix_variants.py AWV012/AWV013).
 # ═══════════════════════════════════════════════════════════════════════════════
 #
@@ -52,9 +51,15 @@ RUN python3.11 -m pip install --no-cache-dir \
 # import assert below would pass -- there IS a module -- so nothing downstream can
 # tell the difference. That is dependency confusion arriving through a fix.
 #
-# Ours ships as PyPI `awsh-tui==4.6.7` (MIT) plus the thin npm launcher
-# `@aitherium/awsh@4.6.7` (MIT), installed in the node layer below so `awsh`,
-# `aither`, `aither-tui`, and `aither-shell` execute completely offline.
+# Ours ships on npm as @aitherium/awsh, installed in the node layer below.
+#
+# It was @aitherium/shell-cli@1.16.1 until 2026-10-03: the older name of the same
+# shell, declaring only aither/aither-shell and shipping NO licence text, so an image
+# carrying it could not carry the BUSL-1.1 text it is under (D-2742,
+# check_awnix_variants.py AWV013). @aitherium/awsh@1.19.0 (published 2026-09-30) is
+# its successor: the same aither/aither-shell bins (both -> dist/main.js) plus
+# `awsh`, the same engines (node >=18), and its own package/LICENSE, which this
+# image ships (.PRODUCTS/.AITHERSHELL/cli/LICENSE, staged as LICENSE.BUSL-1.1.awsh).
 
 # ── node, for the one aw* tool that is not a Python package ───────────────
 # nodejs is NOT in the base and this is the only thing that needs it, so it goes
@@ -93,15 +98,16 @@ RUN sed -i 's/\r$//' /usr/libexec/aither/awnix-node.sh /etc/systemd/system/aithe
     && sh /usr/libexec/aither/awnix-node.sh install \
     && node -e 'if (+process.versions.node.split(".")[0] < 20) { console.error("node " + process.version + " < 20"); process.exit(1) }' \
     && systemctl enable aither-node-check.service \
-    && python3.11 -m pip install --no-cache-dir --prefix=/usr "awsh-tui==4.6.7" \
-    && rm -f /usr/local/bin/aither /usr/local/bin/aither-shell /usr/local/bin/aither-tui /usr/local/bin/awsh \
-    && npm install -g @aitherium/awsh@4.6.7 \
-    && ln -sfn /usr/bin/awsh /usr/local/bin/aither-shell \
+    && rm -f /usr/local/bin/aither /usr/local/bin/aither-shell /usr/local/bin/awsh \
+    && npm install -g @aitherium/awsh@1.19.0 \
     && dnf clean all \
     && rm -rf /var/cache/dnf
-# Assert the COMMANDS resolve and launcher executes offline, not that npm exited 0.
-RUN command -v aither && command -v aither-tui && command -v aither-shell && command -v awsh \
-    && awsh --launcher-version \
+# Assert the COMMANDS resolve, not that npm exited 0. A global npm install
+# creates the shim regardless, so `npm i -g` succeeds and the command can still
+# be missing or unrunnable -- and the difference only shows up on the user's
+# machine, at the moment they reach for the thing they installed this variant to
+# get. All three declared bins are checked.
+RUN command -v aither && command -v aither-shell && command -v awsh \
     || (echo "@aitherium/awsh installed but its commands do not resolve" >&2; exit 1)
 
 # WHY awdk IS HERE, and why its absence was invisible.
@@ -177,8 +183,8 @@ ENV AITHER_WM_FAST_URL=http://127.0.0.1:8126 \
 LABEL com.aitheros.layer="awnix-full" \
       com.aitheros.base="awnix" \
       com.aitheros.description="awnix + every aw* package (27)" \
-      org.opencontainers.image.licenses="LicenseRef-MITNC-1.0 AND BUSL-1.1 AND MIT AND Apache-2.0" \
-      com.aitheros.licence-note="awnix OS configs are MITNC-1.0 (LICENSE.MITNC-1.0); awdk is BUSL-1.1 (Aitherium, LLC Additional Use Grant: no Commercial Hosted Service); @aitherium/awsh and awsh-tui 4.6.7 are MIT; Apache-2.0 aw* packages and microsec components carry Apache-2.0. Licence texts ship in /usr/share/licenses/awnix/."
+      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1 AND LicenseRef-MITNC-1.0" \
+      com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, each licensed by Aitherium, LLC with the Additional Use Grant that you may not use the Licensed Work for a Commercial Hosted Service. The Apache-2.0 text and both BUSL-1.1 texts ship in /usr/share/licenses/awnix/."
 
 # PowerShell 7 comes from the BASE (Containerfile.awnix) -- owner decision:
 # pwsh 7 by default everywhere. It was briefly installed here instead, which
@@ -192,22 +198,24 @@ LABEL com.aitheros.layer="awnix-full" \
 # not hardcoded to llama-server's one-model assumption. Upstream on its own
 # cannot start in this image.
 #
-# Optional GobboNet web UI bundle. No personal GitHub repository is cloned by
-# default (Aitherium/gawbbonet is the Python CLI package without chat.html).
-# Pass --build-arg GOBBONET_REPO=<git-url> (e.g. an Aitherium org mirror of the
-# GobboNet web UI) to bundle /opt/gobbonet and verify `adk gobbonet` at build time.
-ARG GOBBONET_REPO=
-ARG GOBBONET_REF=main
-RUN set -eu; \
-    if [ -z "${GOBBONET_REPO:-}" ]; then \
-        echo 'gobbonet: skipped (pass --build-arg GOBBONET_REPO=<git-url> to bundle optional web UI)'; \
-        exit 0; \
-    fi; \
-    git clone --depth 1 --branch "${GOBBONET_REF}" \
-        "${GOBBONET_REPO}" /opt/gobbonet \
-    && rm -rf /opt/gobbonet/.git \
-    && test -f /opt/gobbonet/chat.html \
-    && test -d /opt/gobbonet/js
+# Optional GobboNet UI bake: pass --build-arg GOBBONET_REPO=<git-url> (e.g. an
+# org-owned GobboNet fork mirror once published under Aitherium/) to bake the UI
+# into /opt/gobbonet at the pinned commit below. Default empty keeps public
+# awnix-full builds free of personal GitHub account dependencies.
+ARG GOBBONET_REPO=""
+ARG GOBBONET_REF=2e94be43f0bf627d97c8448e99c49e96be9eb83a
+RUN if [ -n "${GOBBONET_REPO:-}" ]; then \
+        mkdir -p /opt/gobbonet \
+        && git -C /opt/gobbonet init -q \
+        && git -C /opt/gobbonet remote add origin "${GOBBONET_REPO}" \
+        && git -C /opt/gobbonet fetch --depth 1 origin "${GOBBONET_REF}" \
+        && git -C /opt/gobbonet checkout -q FETCH_HEAD \
+        && rm -rf /opt/gobbonet/.git \
+        && test -f /opt/gobbonet/chat.html \
+        && test -d /opt/gobbonet/js; \
+    else \
+        echo "gobbonet: skipped (pass --build-arg GOBBONET_REPO=<git-url> to bake /opt/gobbonet)"; \
+    fi
 
 # Assert it can actually START, not merely that files landed. A tree that copied
 # and a server that runs are different facts, and the difference only shows up
@@ -242,7 +250,7 @@ RUN set -eu; \
 # NEVER starts) while not timing out a server that merely started slowly.
 RUN set -eu; \
     if [ -z "${GOBBONET_REPO:-}" ]; then \
-        echo 'gobbonet: UI not bundled (GOBBONET_REPO unset); skipping adk gobbonet smoke'; \
+        echo "gobbonet: startup check skipped (GOBBONET_REPO not set)"; \
         exit 0; \
     fi; \
     adk gobbonet --ui /opt/gobbonet --port 8080 --no-open >/tmp/gobbonet.log 2>&1 & \
@@ -260,3 +268,11 @@ RUN set -eu; \
     curl -sf -o /dev/null http://127.0.0.1:8080/js/24-boot.js || { \
         echo 'chat.html served but its scripts did not — a blank page for the user'; exit 1; }; \
     echo 'gobbonet: serves chat.html and its assets'
+# ═══════════════════════════════════════════════════════════════════════════════
+# awnix-full — every aw* package there is
+#
+# Build: podman build -t awnix-full:latest -f Containerfile.awnix-full .
+#        (requires awnix-base:latest)
+# Licence: Apache-2.0 AND BUSL-1.1. The base it builds on installs awdk and
+# @aitherium/awsh, both BUSL-1.1; the texts ship in /usr/share/licenses/awnix/
+# (check_awnix_variants.py AWV012/AWV013).

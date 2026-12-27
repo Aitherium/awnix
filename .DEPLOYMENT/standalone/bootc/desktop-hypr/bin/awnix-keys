@@ -2,7 +2,6 @@
 """awnix-keys -- see /usr/lib/awnix-desktop/awnix_desktop/keys.py."""
 import sys
 
-sys.dont_write_bytecode = True
 sys.path.insert(0, "/usr/lib/awnix-desktop")
 from awnix_desktop.keys import main  # noqa: E402
 

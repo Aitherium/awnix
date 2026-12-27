@@ -138,7 +138,11 @@
     "localhost/awnix-layer-base:latest": "Containerfile.awnix-layer-base",
     "localhost/awnix-layer-gpu-nvidia:latest": "Containerfile.awnix-layer-gpu-nvidia",
     "localhost/awnix-layer-desktop:latest": "Containerfile.awnix-layer-desktop",
-    "localhost/awnix-layer-airgap:latest": "Containerfile.awnix-layer-airgap"
+    "localhost/awnix-layer-airgap:latest": "Containerfile.awnix-layer-airgap",
+    "localhost/awnix-desktop-open:latest": "Containerfile.awnix-desktop-open",
+    "localhost/awnix-hypr:latest": "Containerfile.awnix-hypr",
+    "localhost/awnix-hypr-gpu:latest": "Containerfile.awnix-hypr-gpu",
+    "localhost/garg-hypr-gpu:latest": "Containerfile.garg-hypr-gpu"
   },
   "variants": {
     "awnix": {
@@ -582,6 +586,37 @@
         },
         "awdesk": {
           "delivery": "image-private"
+        },
+        "living_desktop": {
+          "delivery": "link"
+        },
+        "aol": {
+          "delivery": "link"
+        },
+        "veil": {
+          "delivery": "link"
+        },
+        "gargbot_ui": {
+          "delivery": "baked",
+          "url": "https://<host>:8900"
+        }
+      }
+    },
+    "garg-hypr-gpu": {
+      "console": {
+        "bind": "0.0.0.0",
+        "profile": "garg",
+        "brand": "GargBot"
+      },
+      "surfaces": {
+        "console": {
+          "delivery": "baked"
+        },
+        "awsh": {
+          "delivery": "baked"
+        },
+        "awdesk": {
+          "delivery": "absent"
         },
         "living_desktop": {
           "delivery": "link"

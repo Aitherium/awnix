@@ -37,7 +37,7 @@ def test_validate_seed_rejects_malformed_types_without_crashing():
         )
 
     # Non-str hostname (e.g. int 12345 or list)
-    for bad_host in (12345, ["node0"], {"name": "node0"}):
+    for bad_host in (12345, ["awnix0"], {"name": "awnix0"}):
         seed = {**base, "hostname": bad_host}
         errs = core.validate_seed(seed)
         assert any("hostname" in e for e in errs), (

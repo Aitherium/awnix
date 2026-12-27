@@ -44,3 +44,8 @@ awnix-pip.conf text eol=lf
 awnix-pip-airgap.conf text eol=lf
 wheels/*.txt text eol=lf
 wheels/*.yaml text eol=lf
+# Headless quiet-console sysctl, awnix wayland switch verb, and garg-hypr-gpu desktop appliance.
+99-awnix-quiet-console.conf text eol=lf
+awnix-wayland.py text eol=lf
+Containerfile.garg-hypr-gpu text eol=lf
+docs/man/awnix-wayland.8.md text eol=lf

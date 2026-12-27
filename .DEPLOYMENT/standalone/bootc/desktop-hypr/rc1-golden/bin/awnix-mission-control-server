@@ -23,7 +23,6 @@ import concurrent.futures
 import hmac
 import http.server
 import io
-import ipaddress
 import json
 import math
 import os
@@ -59,214 +58,11 @@ except Exception:
     _a2a_mesh = None
     _cog = None
 
-_DEFAULT_MODE = _a2a_mesh.DEFAULT_MODE if _a2a_mesh is not None else "hybrid"
-_VALID_MODES = tuple(_a2a_mesh.VALID_MODES) if _a2a_mesh is not None else ("hybrid", "local_5070", "a2a_mesh")
-
 ROOM_IMAGE_DIR = Path("/tmp/awnix-room-images")
 ROOM_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("AWNIX_MC_PORT", "9446"))
-MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
-_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,252}$")
-_EXTENSION_ID_RE = re.compile(r"^[a-p]{32}$")
-
-
-def _mc_token_path() -> Path:
-    custom = (os.environ.get("AWNIX_MC_TOKEN_FILE") or "").strip()
-    if custom:
-        return Path(custom).expanduser()
-    return Path.home() / ".aither" / "mission-control.token"
-
-
-def _init_session_token(*, force_new: bool = False) -> str:
-    tpath = _mc_token_path()
-    explicit = (os.environ.get("AWNIX_MC_TOKEN") or "").strip()
-    if explicit:
-        if (os.environ.get("AWNIX_MC_TOKEN_FILE") or "").strip() or force_new:
-            tpath.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                os.chmod(tpath.parent, 0o700)
-            except OSError:
-                pass
-            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(str(tpath), flags, 0o600)
-            try:
-                os.write(fd, (explicit + "\n").encode("utf-8"))
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            try:
-                os.chmod(tpath, 0o600)
-            except OSError:
-                pass
-        return explicit
-    tpath.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(tpath.parent, 0o700)
-    except OSError:
-        pass
-    if not force_new and tpath.exists() and not tpath.is_symlink() and tpath.is_file():
-        try:
-            existing = tpath.read_text(encoding="utf-8").strip()
-            if len(existing) >= 16:
-                try:
-                    os.chmod(tpath, 0o600)
-                except OSError:
-                    pass
-                return existing
-        except OSError:
-            pass
-    tok = secrets.token_urlsafe(32)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(tpath), flags, 0o600)
-    try:
-        os.write(fd, (tok + "\n").encode("utf-8"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    try:
-        os.chmod(tpath, 0o600)
-    except OSError:
-        pass
-    return tok
-
-
-SESSION_TOKEN: str = _init_session_token()
-
-
-def _trusted_explicit_origins() -> set:
-    raw = (os.environ.get("AWNIX_TRUSTED_ORIGINS") or "").strip()
-    out = set()
-    for part in raw.split(","):
-        o = part.strip().rstrip("/")
-        if not o or o == "*" or "*" in o:
-            continue
-        u = urllib.parse.urlparse(o)
-        if u.scheme in ("http", "https") and u.hostname and not u.path and not u.query and not u.fragment:
-            out.add(o)
-        elif u.scheme == "chrome-extension" and u.hostname and _EXTENSION_ID_RE.fullmatch(u.hostname.lower()) and not u.path:
-            out.add(f"chrome-extension://{u.hostname.lower()}")
-    return out
-
-
-def _is_loopback_hostname(hostname: str) -> bool:
-    h = (hostname or "").strip().lower()
-    if not h:
-        return False
-    if h == "localhost":
-        return True
-    try:
-        ip = ipaddress.ip_address(h)
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-            return False
-        return ip.is_loopback
-    except ValueError:
-        return False
-
-
-def _is_valid_loopback_host(host_header: Optional[str], expected_port: Optional[int] = None) -> bool:
-    if not host_header:
-        return False
-    h = host_header.strip()
-    if not h or any(c in h for c in " \t\r\n/@\\"):
-        return False
-    port_num: Optional[int] = None
-    if h.startswith("["):
-        end = h.find("]")
-        if end < 0:
-            return False
-        host_part = h[1:end]
-        rest = h[end + 1 :]
-        if rest:
-            if not rest.startswith(":"):
-                return False
-            try:
-                port_num = int(rest[1:])
-            except ValueError:
-                return False
-    else:
-        if h.count(":") == 1:
-            host_part, port_str = h.split(":", 1)
-            try:
-                port_num = int(port_str)
-            except ValueError:
-                return False
-        elif ":" in h:
-            return False
-        else:
-            host_part = h
-    if not _is_loopback_hostname(host_part):
-        return False
-    if port_num is not None and not (1 <= port_num <= 65535):
-        return False
-    if expected_port is not None and port_num is not None and port_num != expected_port:
-        return False
-    return True
-
-
-def _is_valid_origin(origin_header: Optional[str], expected_port: Optional[int] = None) -> bool:
-    if not origin_header:
-        return True
-    o = origin_header.strip()
-    if not o or o.lower() == "null" or any(c in o for c in " \t\r\n"):
-        return False
-    if o.rstrip("/") in _trusted_explicit_origins():
-        return True
-    try:
-        u = urllib.parse.urlparse(o)
-        orig_port = u.port
-    except ValueError:
-        return False
-    if u.params or u.query or u.fragment or u.path not in ("", "/"):
-        return False
-    if u.scheme == "http":
-        if not _is_loopback_hostname(u.hostname or ""):
-            return False
-        effective_port = orig_port if orig_port is not None else 80
-        if expected_port is not None and effective_port != expected_port:
-            return False
-        return True
-    return False
-
-
-def _inject_token_bootstrap(html_doc: str, token: str) -> str:
-    if not token or "__AWNIX_MC_TOKEN_BOOTSTRAPPED__" in html_doc:
-        return html_doc
-    tok_js = json.dumps(token)
-    script = (
-        "<script>(function(){"
-        "if(window.__AWNIX_MC_TOKEN_BOOTSTRAPPED__)return;"
-        "window.__AWNIX_MC_TOKEN_BOOTSTRAPPED__=true;"
-        f"const _t={tok_js};"
-        "const _of=window.fetch;"
-        "if(typeof _of!=='function')return;"
-        "window.fetch=function(input,init){"
-        "try{"
-        "const raw=(typeof input==='string')?input:(input&&typeof input.url==='string'?input.url:'');"
-        "const u=new URL(raw,window.location.origin);"
-        "if(u.origin===window.location.origin&&(u.pathname.startsWith('/api/')||u.pathname==='/a2a')){"
-        "const opts=Object.assign({},init||{});"
-        "const h=new Headers(opts.headers||(typeof Request!=='undefined'&&input instanceof Request?input.headers:undefined));"
-        "if(!h.has('Authorization')&&!h.has('X-Aither-Local-Token')&&!h.has('X-Awnix-Token'))h.set('Authorization','Bearer '+_t);"
-        "opts.headers=h;"
-        "return _of.call(this,input,opts);"
-        "}"
-        "}catch(_e){}"
-        "return _of.call(this,input,init);"
-        "};"
-        "})();</script>"
-    )
-    low = html_doc.lower()
-    idx = low.find("</head>")
-    if idx >= 0:
-        return html_doc[:idx] + script + html_doc[idx:]
-    idx = low.find("</body>")
-    if idx >= 0:
-        return html_doc[:idx] + script + html_doc[idx:]
-    return script + html_doc
-
-
 LLM_PORT = os.environ.get("AWNIX_MODEL_PORT", "10000")
 LLM_URL = f"http://127.0.0.1:{LLM_PORT}/v1/chat/completions"
 AGENT_CHAT_URL = os.environ.get(
@@ -323,7 +119,7 @@ def _call_awdk_agent_room(
     if not tok:
         return None
     prompt = (
-        f"[Command Center on {socket.gethostname()} | {now_str} | Speaking as {sp['name']} ({sp['role']}) — "
+        f"[Command Center on awnix0 | {now_str} | Speaking as {sp['name']} ({sp['role']}) — "
         f"answer concisely in 1-3 spoken sentences grounded in live tool output, zero markdown.]\n"
         f"{raw_text}"
     )
@@ -351,7 +147,7 @@ def _call_awdk_agent_room(
             retry = (
                 "ANTI-LAZY STOP-GATE: You answered without calling any tool and claimed lack of visibility/memory. "
                 "You HAVE live shell_exec, aither_find_tools, aither_call, and web_search. "
-                f"Call a live tool RIGHT NOW to verify real state for the user's request: {raw_text}"
+                f"Call a live tool RIGHT NOW to verify real state for David's request: {raw_text}"
             )
             res2 = _post(retry)
             if isinstance(res2, dict) and str(res2.get("response") or "").strip():
@@ -369,7 +165,7 @@ def _call_awdk_agent_room(
         return {
             "reply": reply,
             "tag": tag,
-            "node_id": f"{socket.gethostname()}-awdk",
+            "node_id": "awnix0-awdk",
             "model": str(res.get("model") or "Ternary-Bonsai-2.5-27B-PTQ1_0"),
             "tool_calls": tools,
             "latency_ms": latency_ms,
@@ -378,25 +174,16 @@ def _call_awdk_agent_room(
     except Exception as exc:
         print(f"[awnix-mission-control] :10001/chat fallback to :10000 ({exc})", flush=True)
         return None
-HOST_5090 = os.environ.get("AWNIX_5090_HOST", "").strip()
-HOST_SPARK = os.environ.get("AWNIX_SPARK_HOST", "").strip()
-SPARK_LLM_URL = os.environ.get(
-    "AWNIX_SPARK_LLM_URL",
-    f"http://{HOST_SPARK}:8124/v1/chat/completions" if HOST_SPARK else "",
-)
+HOST_5090 = os.environ.get("AWNIX_5090_HOST", "desktop-wsl")
+HOST_SPARK = os.environ.get("AWNIX_SPARK_HOST", "dgx-spark")
+SPARK_LLM_URL = os.environ.get("AWNIX_SPARK_LLM_URL", f"http://{HOST_SPARK}:8124/v1/chat/completions")
 SPARK_MODEL = os.environ.get("AWNIX_SPARK_MODEL", "deepseek-v4-flash")
-IMAGE_GEN_URL = os.environ.get(
-    "AWNIX_IMAGE_GEN_URL",
-    f"http://{HOST_5090}:8098/v1/images/generations" if HOST_5090 else "",
-)
+IMAGE_GEN_URL = os.environ.get("AWNIX_IMAGE_GEN_URL", f"http://{HOST_5090}:8098/v1/images/generations")
 STT_PORT = os.environ.get("AWNIX_STT_PORT", "10004")
 STT_URL = f"http://127.0.0.1:{STT_PORT}/v1/audio/transcriptions"
 TTS_URL = f"http://127.0.0.1:{STT_PORT}/v1/audio/speech"
 LOCAL_CLONER_URL = os.environ.get("AWVOICE_CLONER_URL", "http://127.0.0.1:8768").rstrip("/")
-CHATTERBOX_TTS_URL = os.environ.get(
-    "AWNIX_CHATTERBOX_TTS_URL",
-    f"http://{HOST_5090}:8098/v1/audio/speech" if HOST_5090 else "",
-)
+CHATTERBOX_TTS_URL = os.environ.get("AWNIX_CHATTERBOX_TTS_URL", f"http://{HOST_5090}:8098/v1/audio/speech")
 
 
 def _read_local_cloner_secret() -> str:
@@ -446,49 +233,49 @@ SPIRITS: List[Dict[str, Any]] = [
         "id": "aither", "name": "Aither", "role": "Orchestrator", "color": "#00E5FF", "speed": 1.02,
         "aliases": ["aither"],
         "keywords": ["plan", "summary", "status", "overview", "coordinate", "time", "fleet"],
-        "sys": "You are Aither, Prime Spirit & Orchestrator in a live voice room with the user and the team. Speak naturally, warmly, and concisely in 1-2 spoken sentences (no markdown, no bullet lists).",
+        "sys": "You are Aither, Prime Spirit & Orchestrator in a live voice room with David and the team. Speak naturally, warmly, and concisely in 1-2 spoken sentences (no markdown, no bullet lists).",
     },
     {
         "id": "atlas", "name": "Atlas", "role": "Ops & Infra", "color": "#F59E0B", "speed": 0.96,
         "aliases": ["atlas"],
         "keywords": ["gpu", "vram", "systemd", "docker", "podman", "mesh", "tailscale", "deploy", "server", "infra", "fleet", "network"],
-        "sys": "You are Atlas, Ops & Infrastructure lead in a live voice room with the user and the team. Speak naturally in 1-2 crisp spoken sentences focused on systems, hardware, and execution (no markdown).",
+        "sys": "You are Atlas, Ops & Infrastructure lead in a live voice room with David and the team. Speak naturally in 1-2 crisp spoken sentences focused on systems, hardware, and execution (no markdown).",
     },
     {
         "id": "demiurge", "name": "Demiurge", "role": "Code & Arch", "color": "#8B5CF6", "speed": 0.94,
         "aliases": ["demiurge", "demi"],
         "keywords": ["code", "bug", "python", "rust", "cuda", "api", "build", "compile", "refactor", "architecture", "test", "script", "fix"],
-        "sys": "You are Demiurge, Code & Systems Architect in a live voice room with the user and the team. Speak naturally in 1-2 sharp spoken sentences focused on implementation and engineering tradeoffs (no markdown).",
+        "sys": "You are Demiurge, Code & Systems Architect in a live voice room with David and the team. Speak naturally in 1-2 sharp spoken sentences focused on implementation and engineering tradeoffs (no markdown).",
     },
     {
         "id": "lyra", "name": "Lyra", "role": "Research", "color": "#38BDF8", "speed": 1.00,
         "aliases": ["lyra"],
         "keywords": ["research", "paper", "benchmark", "source", "verify", "data", "fact", "compare", "study"],
-        "sys": "You are Lyra, Research & Evidence lead in a live voice room with the user and the team. Speak naturally in 1-2 crisp spoken sentences focused on evidence, facts, and verification (no markdown).",
+        "sys": "You are Lyra, Research & Evidence lead in a live voice room with David and the team. Speak naturally in 1-2 crisp spoken sentences focused on evidence, facts, and verification (no markdown).",
     },
     {
         "id": "iris", "name": "Iris", "role": "Visual & Media", "color": "#EC4899", "speed": 1.05,
         "aliases": ["iris"],
         "keywords": ["design", "ui", "ux", "image", "video", "clip", "screenshot", "visual", "color", "animation", "render", "art"],
-        "sys": "You are Iris, Visual Artisan & UX/Media Director in a live voice room with the user and the team. Speak naturally in 1-2 vivid spoken sentences focused on design, feel, and media (no markdown).",
+        "sys": "You are Iris, Visual Artisan & UX/Media Director in a live voice room with David and the team. Speak naturally in 1-2 vivid spoken sentences focused on design, feel, and media (no markdown).",
     },
     {
         "id": "vera", "name": "Vera", "role": "Specs & Docs", "color": "#4ADE80", "speed": 0.99,
         "aliases": ["vera"],
         "keywords": ["spec", "doc", "docs", "contract", "edge case", "write", "checklist", "requirement"],
-        "sys": "You are Vera, Specs & Documentation lead in a live voice room with the user and the team. Speak naturally in 1-2 clear spoken sentences focused on specs and edge cases (no markdown).",
+        "sys": "You are Vera, Specs & Documentation lead in a live voice room with David and the team. Speak naturally in 1-2 clear spoken sentences focused on specs and edge cases (no markdown).",
     },
     {
         "id": "saga", "name": "Saga", "role": "Story & Vision", "color": "#FACC15", "speed": 1.03,
         "aliases": ["saga"],
         "keywords": ["story", "world", "narrative", "vision", "product", "brand", "name", "concept"],
-        "sys": "You are Saga, Storyteller & Visionary in a live voice room with the user and the team. Speak naturally in 1-2 inspiring spoken sentences focused on narrative and user journey (no markdown).",
+        "sys": "You are Saga, Storyteller & Visionary in a live voice room with David and the team. Speak naturally in 1-2 inspiring spoken sentences focused on narrative and user journey (no markdown).",
     },
     {
         "id": "hera", "name": "Hera", "role": "Launch & Comms", "color": "#FB7185", "speed": 1.06,
         "aliases": ["hera"],
         "keywords": ["launch", "announce", "post", "market", "growth", "news", "headline", "social", "pitch", "grant"],
-        "sys": "You are Hera, Broadcast & Launch lead in a live voice room with the user and the team. Speak naturally in 1-2 punchy spoken sentences focused on messaging and momentum (no markdown).",
+        "sys": "You are Hera, Broadcast & Launch lead in a live voice room with David and the team. Speak naturally in 1-2 punchy spoken sentences focused on messaging and momentum (no markdown).",
     },
 ]
 SPIRIT_BY_ID = {s["id"]: s for s in SPIRITS}
@@ -630,7 +417,7 @@ _TELEM_CACHE = {"ts": 0.0, "text": "", "remote": True}
 
 
 def _live_hardware_stats() -> Dict[str, Any]:
-    """Return live local host VRAM and system RAM metrics for the A2A Agent Card."""
+    """Return live awnix0 VRAM and system RAM metrics for the A2A Agent Card."""
     hw: Dict[str, Any] = {"host": socket.gethostname()}
     try:
         meminfo = Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines()
@@ -677,14 +464,14 @@ def _live_fleet_snapshot(include_remote: bool = True) -> str:
     if now - _TELEM_CACHE["ts"] < 5.0 and _TELEM_CACHE["text"] and _TELEM_CACHE.get("remote") == include_remote:
         return _TELEM_CACHE["text"]
     parts = []
-    # Local host RAM & battery
+    # Local awnix0 RAM & battery
     try:
         mem_gb = 0.0
         for line in Path("/proc/meminfo").read_text().splitlines():
             if line.startswith("MemAvailable:"):
                 mem_gb = int(line.split()[1]) / 1048576.0
                 break
-        parts.append(f"local free RAM={mem_gb:.1f}GiB")
+        parts.append(f"awnix0 free RAM={mem_gb:.1f}GiB")
     except Exception:
         pass
     try:
@@ -699,33 +486,33 @@ def _live_fleet_snapshot(include_remote: bool = True) -> str:
             text=True, timeout=1.5, stderr=subprocess.DEVNULL
         ).strip()
         if gpu:
-            parts.append(f"local GPU=({gpu})")
+            parts.append(f"awnix0 GPU=({gpu})")
     except Exception:
         pass
-    if include_remote and HOST_5090:
-        # Live remote GPU :8098 health
+    if include_remote:
+        # Live 5090 :8098 health
         try:
             with urllib.request.urlopen(f"http://{HOST_5090}:8098/health", timeout=1.0) as r:
                 h5090 = json.loads(r.read().decode("utf-8", "ignore"))
             c = h5090.get("compute") or {}
             parts.append(
-                f"remote_gpu(:8098)=OK model={h5090.get('model')} vram_free={c.get('vram_free_mb')}MB slots={c.get('slots_active')}/{c.get('slots_total')}"
+                f"RTX5090(:8098)=OK model={h5090.get('model')} vram_free={c.get('vram_free_mb')}MB slots={c.get('slots_active')}/{c.get('slots_total')}"
             )
         except Exception:
-            parts.append("remote_gpu(:8098)=unreachable")
+            parts.append("RTX5090(:8098)=unreachable")
     # Local :10000 & :10004
-    for lbl, url in (("local_llm(:10000)", "http://127.0.0.1:10000/health"), ("local_stt(:10004)", "http://127.0.0.1:10004/health")):
+    for lbl, url in (("awnix0_llm(:10000)", "http://127.0.0.1:10000/health"), ("awnix0_stt(:10004)", "http://127.0.0.1:10004/health")):
         try:
             with urllib.request.urlopen(url, timeout=0.6) as r:
                 parts.append(f"{lbl}=OK({r.status})")
         except Exception:
             parts.append(f"{lbl}=DOWN")
-    if include_remote and HOST_SPARK:
+    if include_remote:
         try:
             with urllib.request.urlopen(f"http://{HOST_SPARK}:8124/v1/models", timeout=0.9) as r:
-                parts.append("remote_spark(:8124)=OK")
+                parts.append("DGX_Spark(:8124 deepseek-v4-flash 284B)=OK")
         except Exception:
-            parts.append("remote_spark(:8124)=unreachable")
+            parts.append("DGX_Spark(:8124)=unreachable")
     try:
         aw = subprocess.check_output(["hyprctl", "activewindow"], text=True, timeout=0.8, stderr=subprocess.DEVNULL)
         for ln in aw.splitlines():
@@ -739,7 +526,7 @@ def _live_fleet_snapshot(include_remote: bool = True) -> str:
             ["systemctl", "--user", "--failed", "--no-legend", "--plain"],
             text=True, timeout=0.8, stderr=subprocess.DEVNULL
         ).strip().splitlines()
-        parts.append(f"local_failed_units={len(failed)}")
+        parts.append(f"awnix0_failed_units={len(failed)}")
     except Exception:
         pass
     try:
@@ -760,7 +547,7 @@ def _call_smart_brain(
     sys_prompt: str,
     user_prompt: str,
     local_model_id: str,
-    mode: str = _DEFAULT_MODE,
+    mode: str = _a2a_mesh.DEFAULT_MODE,
     raw_prompt: str = "",
     max_tokens: int = 160,
     prefer_a2a: bool = False,
@@ -1148,7 +935,7 @@ class PlatformBrainBridge:
 _PLATFORM_BRAIN = PlatformBrainBridge()
 
 
-def _run_room_tool(cmd: str, arg: str = "", mode: str = _DEFAULT_MODE) -> tuple[str, str]:
+def _run_room_tool(cmd: str, arg: str = "", mode: str = _a2a_mesh.DEFAULT_MODE) -> tuple[str, str]:
     """Execute a live room tool. Returns (text_output, optional_image_url)."""
     cmd_low = (cmd or "").strip().lower()
     if cmd_low == "discover":
@@ -1238,7 +1025,7 @@ class LiveVoiceRoom:
         ]
         self.next_id = 2
         self.active_spirits: List[str] = [s["id"] for s in SPIRITS]
-        self.routing_mode: str = _DEFAULT_MODE  # "local_5070" | "a2a_mesh"
+        self.routing_mode: str = _a2a_mesh.DEFAULT_MODE  # "local_5070" | "a2a_mesh"
         self.mic_enabled: bool = False
         self.tts_enabled: bool = True
         self.phase: str = "idle"  # idle | listening | hearing | transcribing | thinking | speaking
@@ -1342,12 +1129,7 @@ class LiveVoiceRoom:
             }
 
     def set_mode(self, mode: str) -> str:
-        if _a2a_mesh is not None:
-            norm = _a2a_mesh.normalize_mode(mode)
-        else:
-            norm = (mode or "").strip().lower()
-            if norm not in _VALID_MODES:
-                raise ValueError(f"invalid mode {mode!r}; valid modes: {', '.join(_VALID_MODES)}")
+        norm = _a2a_mesh.normalize_mode(mode)
         with self.lock:
             self.routing_mode = norm
         _TELEM_CACHE["ts"] = 0.0
@@ -1516,7 +1298,7 @@ class LiveVoiceRoom:
         voice_id = f"chatterbox:{spirit_id}"
         with self.lock:
             cur_mode = self.routing_mode
-        if CHATTERBOX_TTS_URL and cur_mode != "local_5070" and not _a2a_mesh.is_node_cooled_down("rtx5090"):
+        if cur_mode != "local_5070" and not _a2a_mesh.is_node_cooled_down("rtx5090"):
             try:
                 req = urllib.request.Request(
                     CHATTERBOX_TTS_URL,
@@ -1598,8 +1380,8 @@ class LiveVoiceRoom:
             disabled = set(_cog.SPINE.disabled_layers)
         peers_in_room = ", ".join(SPIRIT_BY_ID[i]["name"] for i in self.active_spirits if i in SPIRIT_BY_ID)
         parts = [
-            "AitherOS Live Multi-Agent Voice Room running on your local awnix workstation "
-            "and configured mesh peers.\n"
+            "AitherOS Live Multi-Agent Voice Room on David's real 3-node Blackwell fleet "
+            "(awnix0 RTX 5070 Laptop, desktop-wsl RTX 5090, dgx-spark GB10).\n"
             "STRICT GROUNDING LAW: ONLY report numbers, nodes, or statuses explicitly present in LIVE TELEMETRY below. "
             "NEVER invent racks, fake clusters, fake packet loss, fake alerts, or sci-fi roleplay. "
             "If everything in LIVE TELEMETRY is healthy and nothing is broken, say so plainly in 1-2 natural spoken sentences "
@@ -1647,10 +1429,10 @@ class LiveVoiceRoom:
                 f"Give ONLY your distinct {sp['role']} perspective in 1-2 crisp spoken sentences without repeating generic status."
             )
         else:
-            angle = "Respond concisely, naturally, and honestly to the user in 1-2 spoken sentences."
+            angle = "Respond concisely, naturally, and honestly to David in 1-2 spoken sentences."
         user_prompt = (
             f"Persona: {sp['sys']}\n"
-            f"Local time on {socket.gethostname()}: {now_str}.\n"
+            f"Local time on awnix0: {now_str}.\n"
             f"{angle}\n"
             f"Respond now as {sp['name']}:"
         )
@@ -1670,7 +1452,7 @@ class LiveVoiceRoom:
             if awdk_res and awdk_res.get("reply"):
                 _cog.SPINE.record_spirit_completion(
                     spirit_id=sp["id"],
-                    node_id=awdk_res.get("node_id") or f"{socket.gethostname()}-awdk",
+                    node_id=awdk_res.get("node_id") or "awnix0-awdk",
                     cached_tokens=0,
                     prompt_tokens=int(awdk_res.get("prompt_tokens") or 0),
                     latency_ms=int(awdk_res.get("latency_ms") or 0),
@@ -1855,7 +1637,7 @@ class LiveVoiceRoom:
             return
         norm = re.sub(r"[^a-z0-9\s]", "", text.lower()).strip()
         if source == "voice" and norm in STOP_PHRASES:
-            self.add_msg("user", os.environ.get("USER", "User"), "voice", "#94A3B8", text, "paused mic")
+            self.add_msg("user", "David", "voice", "#94A3B8", text, "paused mic")
             self.set_mic(False)
             self.add_msg("aither", "Aither", "Orchestrator", "#00E5FF", "Paused the room mic. Click Live Mic whenever you want to talk again.", "mic paused")
             return
@@ -1865,7 +1647,7 @@ class LiveVoiceRoom:
             with self.lock:
                 mode = self.routing_mode
             speakers, reason = self.route_speakers(text)
-            self.add_msg("user", os.environ.get("USER", "User"), source, "#E2E8F0", text, f"{mode} · {reason}")
+            self.add_msg("user", "David", source, "#E2E8F0", text, f"{mode} · {reason}")
 
             now_str = time.strftime("%A, %B %d, %Y at %I:%M %p %Z")
             model_id = _active_model_id()
@@ -2528,14 +2310,14 @@ document.getElementById("prompt").addEventListener("keydown", e => { if (e.key =
       pid = e.pointerId;
       bar.style.cursor = "grabbing";
       try { bar.setPointerCapture(pid); } catch {}
-      fetch("/api/win/drag_start", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}).catch(() => {});
+      fetch("/api/win/drag_start", {method:"POST", body:"{}"}).catch(() => {});
     });
     bar.addEventListener("pointermove", (e) => {
       if (!dragging) return;
       const now = performance.now();
       if (now - lastSend < 16) return;
       lastSend = now;
-      fetch("/api/win/drag_move", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}).catch(() => {});
+      fetch("/api/win/drag_move", {method:"POST", body:"{}"}).catch(() => {});
     });
     const endDrag = () => {
       if (!dragging) return;
@@ -2547,7 +2329,7 @@ document.getElementById("prompt").addEventListener("keydown", e => { if (e.key =
     bar.addEventListener("pointercancel", endDrag);
     bar.addEventListener("dblclick", (e) => {
       if (e.target.closest("button,input,select,a")) return;
-      fetch("/api/win/fullscreen", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}).catch(() => {});
+      fetch("/api/win/fullscreen", {method:"POST", body:"{}"}).catch(() => {});
     });
   })();
 
@@ -2745,7 +2527,7 @@ async function syncLayoutBtn() {
 async function toggleLayout() {
   toast("Switching desktop layout…");
   try {
-    const d = await fetch("/api/layout/toggle", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).then(r => r.json());
+    const d = await fetch("/api/layout/toggle", { method: "POST" }).then(r => r.json());
     if (d.ok) {
       toast(d.layout === "desktop" ? "Restored Full Desktop" : "Switched to Minimal Mode");
       syncLayoutBtn();
@@ -3104,7 +2886,7 @@ EXPEDITIONS_HTML = r"""<!doctype html>
       <div class="dot-glow"></div>
       <div>
         <div class="brand-title">AitherOS Expeditions</div>
-        <div class="brand-sub mono">Native Mission Inspector · Local Node</div>
+        <div class="brand-sub mono">Native Mission Inspector · awnix0</div>
       </div>
     </div>
     <span class="sp"></span>
@@ -3220,7 +3002,7 @@ EXPEDITIONS_HTML = r"""<!doctype html>
         </div>
         <div class="meta-row mono">
           <span>ID: ${esc(String(exp.id || state.selectedId).slice(0, 12))}</span>
-          <span>OWNER: ${esc(exp.owner || "local")}</span>
+          <span>OWNER: ${esc(exp.owner || "david")}</span>
           ${exp.created_at ? `<span>CREATED: ${esc(String(exp.created_at).slice(0, 16).replace("T", " "))}</span>` : ""}
           ${exp.repo_url ? `<span>REPO: ${esc(exp.repo_url)}</span>` : ""}
         </div>
@@ -3292,7 +3074,7 @@ EXPEDITIONS_HTML = r"""<!doctype html>
         b.disabled = true;
         const r = await apiJson(`/api/expeditions/${encodeURIComponent(state.selectedId)}/gate`, {
           method: "POST",
-          body: JSON.stringify({ gate_id: b.dataset.approve, approved: true, note: "Approved from local desktop" }),
+          body: JSON.stringify({ gate_id: b.dataset.approve, approved: true, note: "Approved from awnix0 desktop" }),
         });
         toast(r && r.ok ? "Gate approved" : ((r && r.error) || "Approve failed"));
         await refreshAll();
@@ -3303,7 +3085,7 @@ EXPEDITIONS_HTML = r"""<!doctype html>
         b.disabled = true;
         const r = await apiJson(`/api/expeditions/${encodeURIComponent(state.selectedId)}/gate`, {
           method: "POST",
-          body: JSON.stringify({ gate_id: b.dataset.reject, approved: false, note: "Rejected from local desktop" }),
+          body: JSON.stringify({ gate_id: b.dataset.reject, approved: false, note: "Rejected from awnix0 desktop" }),
         });
         toast(r && r.ok ? "Gate rejected" : ((r && r.error) || "Reject failed"));
         await refreshAll();
@@ -3626,7 +3408,7 @@ def _dm_send_message(peer: str, text: str) -> Dict[str, Any]:
         if not is_agent and peer and not any(p.get("id") == peer for p in people):
             people.append({"id": peer, "name": peer, "role": "Person · Relay DM", "kind": "person", "color": "#E2E8F0"})
         arr = threads.setdefault(peer, [])
-        arr.append({"sender": "user", "name": os.environ.get("USER", "User"), "text": text, "ts": ts, "meta": ""})
+        arr.append({"sender": "david", "name": "David", "text": text, "ts": ts, "meta": ""})
         _dm_save(st)
 
     if is_agent:
@@ -3810,7 +3592,7 @@ async function loadDm(){
   document.getElementById("cur-role").textContent = p.role || "";
   const box = document.getElementById("msgs");
   box.innerHTML = (d.messages||[]).length ? d.messages.map(m =>
-    `<div class="msg ${(m.sender==='user'||m.sender==='me')?'me':''}">
+    `<div class="msg ${m.sender==='david'?'me':''}">
       <div class="mhead mono"><strong>${esc(m.name)}</strong><span>${esc(m.ts||'')}</span>${m.meta?`<span>· ${esc(m.meta)}</span>`:''}</div>
       <div class="mbody">${esc(m.text)}</div>
     </div>`
@@ -3975,42 +3757,10 @@ _KIDS_DRAW_STYLES: Dict[str, str] = {
 }
 
 
-_KIDS_DRAW_LOCAL_NETS = (
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("100.64.0.0/10"),
-)
-
-
-def _kids_draw_ssl_ctx(url: str = "") -> Optional[ssl.SSLContext]:
-    try:
-        parsed = urllib.parse.urlparse(url)
-    except ValueError:
-        return ssl.create_default_context()
-    if url and parsed.scheme.lower() != "https":
-        return None
-    aither_ca = (os.environ.get("AITHER_CA_BUNDLE") or "").strip()
-    if aither_ca and os.path.isfile(aither_ca):
-        return ssl.create_default_context(cafile=aither_ca)
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    relax = host in ("127.0.0.1", "localhost", "::1", "aitheros-iris")
-    if not relax and host:
-        try:
-            ip = ipaddress.ip_address(host)
-            if isinstance(ip, ipaddress.IPv4Address) and any(ip in net for net in _KIDS_DRAW_LOCAL_NETS):
-                relax = True
-        except ValueError:
-            pass
-    ssl_cert_file = (os.environ.get("SSL_CERT_FILE") or "").strip()
-    ctx = (
-        ssl.create_default_context(cafile=ssl_cert_file)
-        if ssl_cert_file and os.path.isfile(ssl_cert_file)
-        else ssl.create_default_context()
-    )
-    if relax:
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+def _kids_draw_ssl_ctx() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
     return ctx
 
 
@@ -4022,6 +3772,7 @@ def _kids_draw_iris_candidates() -> List[str]:
         "http://aitheros-iris:8786",
         "https://127.0.0.1:8786",
         "http://127.0.0.1:8786",
+        "https://100.64.0.2:8786",
     ]
     out: List[str] = []
     for u in cands:
@@ -4036,6 +3787,7 @@ def _kids_draw_comfy_candidates() -> List[str]:
         env_url,
         "http://127.0.0.1:8188",
         "http://aitheros-comfyui:8188",
+        "http://100.64.0.2:8188",
     ]
     out: List[str] = []
     for u in cands:
@@ -4050,7 +3802,7 @@ _KIDS_DRAW_STATUS_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
 def _kids_draw_probe_url(url: str, timeout: float = 0.7) -> bool:
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "awnix-kids-draw/1.0"})
-        ctx = _kids_draw_ssl_ctx(url)
+        ctx = _kids_draw_ssl_ctx() if url.startswith("https://") else None
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
             return 200 <= int(r.status) < 500
     except urllib.error.HTTPError as e:
@@ -4139,7 +3891,7 @@ def _kids_draw_extract_b64(obj: Any, base_url: str = "") -> Optional[str]:
     if rel_url and base_url:
         full = rel_url if rel_url.startswith("http") else f"{base_url.rstrip('/')}/{rel_url.lstrip('/')}"
         try:
-            ctx = _kids_draw_ssl_ctx(full)
+            ctx = _kids_draw_ssl_ctx() if full.startswith("https://") else None
             with urllib.request.urlopen(full, timeout=15.0, context=ctx) as r:
                 raw = r.read()
                 if raw:
@@ -4194,7 +3946,7 @@ def _kids_draw_call_iris(image_b64: str, prompt: str, style_key: str, strength: 
     ]
 
     for base in _kids_draw_iris_candidates():
-        ctx = _kids_draw_ssl_ctx(base)
+        ctx = _kids_draw_ssl_ctx() if base.startswith("https://") else None
         for ep, payload in endpoints:
             url = f"{base}{ep}"
             try:
@@ -4413,7 +4165,7 @@ def _kids_draw_read_local_image(raw_path: str) -> Tuple[Optional[bytes], str]:
         target = Path(p_str).expanduser().resolve()
         home_root = Path.home().resolve()
         tmp_root = Path("/tmp").resolve()
-        in_allowed = target.is_relative_to(home_root) or target.is_relative_to(tmp_root)
+        in_allowed = str(target).startswith(str(home_root)) or str(target).startswith(str(tmp_root))
         ext = target.suffix.lower()
         mime_map = {
             ".png": "image/png",
@@ -5210,34 +4962,8 @@ def _copilot_session_response(
 
 
 class MCHandler(http.server.BaseHTTPRequestHandler):
-    _PUBLIC_GET_EXACT = frozenset({
-        "/",
-        "/index.html",
-        "/health",
-        "/brain",
-        "/tasks",
-        "/chat",
-        "/aeon",
-        "/decisions",
-        "/expeditions",
-        "/calendar",
-        "/draw",
-        "/api/copilot-session",
-        "/.well-known/agent-card.json",
-        "/.well-known/agent.json",
-    })
-
     def log_message(self, fmt: str, *args: Any) -> None:
         pass
-
-    def _server_port(self) -> Optional[int]:
-        try:
-            addr = getattr(self.server, "server_address", None)
-            if isinstance(addr, tuple) and len(addr) >= 2 and isinstance(addr[1], int):
-                return addr[1]
-        except Exception:
-            pass
-        return PORT
 
     def _send(
         self,
@@ -5250,20 +4976,11 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        if ctype.lower().startswith("text/html"):
-            self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
-
-    def _send_html(self, code: int, html_doc: str, extra_headers: Optional[Dict[str, str]] = None) -> None:
-        doc = _inject_token_bootstrap(html_doc, SESSION_TOKEN)
-        self._send(code, doc.encode("utf-8"), "text/html; charset=utf-8", extra_headers=extra_headers)
 
     def _json(
         self,
@@ -5273,100 +4990,19 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
     ) -> None:
         self._send(code, json.dumps(obj).encode("utf-8"), "application/json", extra_headers=extra_headers)
 
-    def _has_valid_auth(self) -> bool:
-        auth = (self.headers.get("Authorization") or "").strip()
-        if auth.lower().startswith("bearer "):
-            provided = auth[7:].strip()
-            if provided and hmac.compare_digest(provided, SESSION_TOKEN):
-                return True
-        for hdr_name in ("X-Aither-Local-Token", "X-Awnix-Token"):
-            x_tok = (self.headers.get(hdr_name) or "").strip()
-            if x_tok and hmac.compare_digest(x_tok, SESSION_TOKEN):
-                return True
-        return False
-
-    def _check_request_security(self, *, require_auth: bool = True, reject_cors_simple_ct: bool = False) -> bool:
-        srv_port = self._server_port()
-        if not _is_valid_loopback_host(self.headers.get("Host"), expected_port=srv_port):
-            self._json(403, {"ok": False, "error": "forbidden host header"})
-            return False
-        origin = (self.headers.get("Origin") or "").strip()
-        if origin and not _is_valid_origin(origin, expected_port=srv_port):
-            self._json(403, {"ok": False, "error": "cross-origin request blocked"})
-            return False
-        if reject_cors_simple_ct:
-            raw_ct = (self.headers.get("Content-Type") or "").strip()
-            ct = raw_ct.split(";", 1)[0].strip().lower() if raw_ct else ""
-            if ct in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data"):
-                self._json(415, {"ok": False, "error": "Content-Type must be application/json"})
-                return False
-        if require_auth and not self._has_valid_auth():
-            self._json(
-                401,
-                {"ok": False, "error": "unauthorized: valid Authorization Bearer token required"},
-                extra_headers={"WWW-Authenticate": "Bearer"},
-            )
-            return False
-        return True
-
-    def _read_json_post_body(self) -> Optional[Dict[str, Any]]:
-        raw_ct = (self.headers.get("Content-Type") or "").strip()
-        ct = raw_ct.split(";", 1)[0].strip().lower() if raw_ct else ""
-        if ct != "application/json":
-            self._json(415, {"ok": False, "error": "Content-Type must be application/json"})
-            return None
-        try:
-            n = int(self.headers.get("Content-Length", "0") or "0")
-        except ValueError:
-            self._json(400, {"ok": False, "error": "invalid Content-Length"})
-            return None
-        if n < 0:
-            self._json(400, {"ok": False, "error": "invalid Content-Length"})
-            return None
-        if n > MAX_JSON_BODY_BYTES:
-            self._json(413, {"ok": False, "error": "request body too large"})
-            return None
-        if n == 0:
-            return {}
-        try:
-            data = json.loads(self.rfile.read(n).decode("utf-8"))
-        except Exception:
-            self._json(400, {"ok": False, "error": "Invalid JSON body"})
-            return None
-        if not isinstance(data, dict):
-            self._json(400, {"ok": False, "error": "JSON body must be an object"})
-            return None
-        return data
-
-    def do_OPTIONS(self) -> None:
-        if not self._check_request_security(require_auth=False):
-            return
-        self._send(204, b"", "text/plain")
-
     def do_GET(self) -> None:
         p = urllib.parse.urlparse(self.path).path
-        is_public = p in self._PUBLIC_GET_EXACT or p == "/copilot" or p.startswith("/copilot/")
-        if not self._check_request_security(require_auth=not is_public):
-            return
         if p in ("/", "/index.html"):
-            self._send_html(200, HTML_PAGE)
+            self._send(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
             return
         if p in ("/brain", "/tasks"):
-            if _cog is None:
-                self._send(
-                    503,
-                    b"<!doctype html><html><body><h1>503 Service Unavailable</h1>"
-                    b"<p>cognitive_console module not installed</p></body></html>",
-                    "text/html; charset=utf-8",
-                )
-                return
-            self._send_html(200, _cog.BRAIN_HTML)
+            self._send(200, _cog.BRAIN_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
         if p == "/chat":
-            self._send_html(200, AITHERCHAT_DM_HTML)
+            self._send(200, AITHERCHAT_DM_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
         if p == "/aeon":
-            self._send_html(200, AEON_OPS_HTML)
+            self._send(200, AEON_OPS_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
         if p == "/api/dm/state":
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -5377,28 +5013,22 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             self._json(200, _aeon_get_state())
             return
         if p == "/api/cognitive/state":
-            if _cog is None:
-                self._json(503, {"ok": False, "error": "cognitive_console module not installed"})
-                return
             self._json(200, _cog.build_cognitive_state(ROOM, _a2a_mesh, LLM_PORT))
             return
         if p == "/api/tasks":
-            if _cog is None:
-                self._json(503, {"ok": False, "error": "cognitive_console module not installed"})
-                return
             self._json(200, _cog.build_tasks_snapshot(ROOM, _a2a_mesh, HOST_5090, HOST_SPARK))
             return
         if p == "/decisions":
-            self._send_html(200, DECISIONS_HTML)
+            self._send(200, DECISIONS_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
         if p == "/expeditions":
-            self._send_html(200, EXPEDITIONS_HTML)
+            self._send(200, EXPEDITIONS_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
         if p == "/calendar":
-            self._send_html(200, CALENDAR_HTML)
+            self._send(200, CALENDAR_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
         if p == "/draw":
-            self._send_html(200, KIDS_DRAW_HTML)
+            self._send(200, KIDS_DRAW_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
         if p == "/api/draw/status":
             self._json(200, _kids_draw_status())
@@ -5417,9 +5047,8 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             return
         if p.startswith("/api/draw/image/"):
             fname = os.path.basename(urllib.parse.unquote(p[len("/api/draw/image/"):]))
-            draw_root = _KIDS_DRAW_DIR.resolve()
             target = (_KIDS_DRAW_DIR / fname).resolve()
-            if fname.endswith(".png") and target.is_relative_to(draw_root) and target.is_file():
+            if fname.endswith(".png") and str(target).startswith(str(_KIDS_DRAW_DIR.resolve())) and target.is_file():
                 self._send(200, target.read_bytes(), "image/png")
             else:
                 self._send(404, b"Not found", "text/plain")
@@ -5437,7 +5066,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             rel = p[len("/copilot"):].lstrip("/") or "sidepanel.html"
             root = (Path.home() / ".local" / "share" / "awconnect-awnix").resolve()
             target = (root / rel).resolve()
-            if not target.is_relative_to(root) or not target.is_file():
+            if not str(target).startswith(str(root)) or not target.is_file():
                 self._send(404, b"Not Found", "text/plain; charset=utf-8")
                 return
             ctype, _ = mimetypes.guess_type(str(target))
@@ -5452,9 +5081,6 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "decisions": _fetch_all_open_decisions()})
             return
         if p in ("/.well-known/agent-card.json", "/.well-known/agent.json"):
-            if _a2a_mesh is None:
-                self._json(503, {"ok": False, "error": "a2a_mesh module not installed"})
-                return
             host_hdr = self.headers.get("Host") or f"{HOST}:{PORT}"
             with ROOM.lock:
                 cur_mode = ROOM.routing_mode
@@ -5582,12 +5208,9 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         self._send(404, b"Not found", "text/plain")
 
     def do_POST(self) -> None:
-        if not self._check_request_security(require_auth=True, reject_cors_simple_ct=True):
-            return
         p = urllib.parse.urlparse(self.path).path
-        data = self._read_json_post_body()
-        if data is None:
-            return
+        n = int(self.headers.get("Content-Length", "0"))
+        data = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
 
         if p in ("/api/win/drag_start", "/api/win/drag_move", "/api/win/fullscreen"):
             env = _hypr_env()
@@ -5615,25 +5238,16 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if p == "/api/cognitive/event":
-            if _cog is None:
-                self._json(503, {"ok": False, "error": "cognitive_console module not installed"})
-                return
             _cog.SPINE.record_event(data if isinstance(data, dict) else {})
             self._json(200, {"ok": True})
             return
 
         if p == "/api/cognitive/curate":
-            if _cog is None:
-                self._json(503, {"ok": False, "error": "cognitive_console module not installed"})
-                return
             res = _cog.curate_context(ROOM, _a2a_mesh, data if isinstance(data, dict) else {}, LLM_PORT)
             self._json(200 if res.get("ok") else 400, res)
             return
 
         if p == "/api/tasks/action":
-            if _cog is None:
-                self._json(503, {"ok": False, "error": "cognitive_console module not installed"})
-                return
             res = _cog.run_task_action(data if isinstance(data, dict) else {})
             self._json(200 if res.get("ok") else 400, res)
             return
@@ -5745,9 +5359,6 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if p == "/a2a":
-            if _a2a_mesh is None:
-                self._json(503, {"ok": False, "error": "a2a_mesh module not installed"})
-                return
             code, resp = _a2a_mesh.handle_a2a_rpc(data, ROOM.handle_a2a_message)
             self._json(code, resp)
             return
@@ -5757,7 +5368,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             try:
                 mode = ROOM.set_mode(str(data.get("mode") or ""))
             except ValueError as exc:
-                self._json(400, {"ok": False, "error": str(exc), "valid_modes": list(_VALID_MODES)})
+                self._json(400, {"ok": False, "error": str(exc), "valid_modes": list(_a2a_mesh.VALID_MODES)})
                 return
             snap = ROOM.snapshot()
             snap["ok"] = True
@@ -5816,16 +5427,9 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
 
         if p == "/api/action":
             act = str(data.get("action") or "")
-            addr = str(data.get("addr") or "").strip()
+            addr = str(data.get("addr") or "")
             if act == "focus" and addr:
-                if not re.fullmatch(r"0x[0-9a-fA-F]{1,16}", addr):
-                    self._json(400, {"ok": False, "error": "invalid window address"})
-                    return
-                try:
-                    ws = int(data.get("ws") or 0)
-                except (TypeError, ValueError):
-                    self._json(400, {"ok": False, "error": "invalid workspace id"})
-                    return
+                ws = int(data.get("ws") or 0)
                 if ws > 0:
                     _spawn(["hyprctl", "--batch", f"dispatch workspace {ws} ; dispatch focuswindow address:{addr} ; dispatch alterzorder top,address:{addr}"])
                 else:
@@ -5833,31 +5437,25 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 self._json(200, {"ok": True})
                 return
             if act == "close" and addr:
-                if not re.fullmatch(r"0x[0-9a-fA-F]{1,16}", addr):
-                    self._json(400, {"ok": False, "error": "invalid window address"})
-                    return
                 _spawn(["hyprctl", "dispatch", "closewindow", f"address:{addr}"])
                 self._json(200, {"ok": True})
                 return
             if act == "launch":
-                url = str(data.get("url") or "").strip()
-                parsed_url = urllib.parse.urlparse(url)
-                if not url or parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
-                    self._json(400, {"ok": False, "error": "launch url must be http or https"})
-                    return
-                _spawn(["awnix-open-app", url, "aitherchat"])
+                url = str(data.get("url") or "")
+                if url:
+                    _spawn(["awnix-open-app", url, "aitherchat"])
                 self._json(200, {"ok": True})
                 return
             if act == "cmd":
-                self._json(403, {"ok": False, "error": "arbitrary cmd execution is disabled; use allowlisted action preset"})
+                cmd = str(data.get("cmd") or "")
+                if cmd:
+                    _spawn(["hyprctl", "dispatch", "exec", cmd])
+                self._json(200, {"ok": True})
                 return
             if act == "ssh":
-                host = str(data.get("host") or "").strip()
-                if not host or host.startswith("-") or not _SSH_HOST_RE.fullmatch(host):
-                    self._json(400, {"ok": False, "error": "invalid ssh host"})
-                    return
+                host = str(data.get("host") or "")
                 label = str(data.get("label") or host)
-                _spawn(["foot", "--title", f"SSH {label}", "-e", "ssh", "--", host])
+                _spawn(["foot", "--title", f"SSH {label}", "-e", "ssh", host])
                 self._json(200, {"ok": True})
                 return
 

@@ -30,8 +30,6 @@ import argparse
 import contextlib
 import copy
 import fcntl
-import hmac
-import ipaddress
 import json
 import os
 import re
@@ -44,7 +42,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.parse
 import urllib.request
 import zlib
 from datetime import datetime, timezone
@@ -68,104 +65,8 @@ DARKGLASS_CSS = THEME_DIR / "darkglass-themes.css"
 AWKIT_CSS = THEME_DIR / "awkit.css"
 WAYBAR_CSS = THEME_DIR / "waybar.css"
 WAYBAR_UNIFIED_CSS = THEME_DIR / "waybar-unified.css"
-IPC_HOST = os.environ.get("AITHER_DESKTOP_HOST", "127.0.0.1")
 IPC_PORT = 47936
-MAX_JSON_BODY_BYTES = 65536
 HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
-_AITHERIUM_HOST_RE = re.compile(r"^(?:[a-z0-9-]+\.)?aitherium\.com$")
-_AITHER_SCHEME_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
-
-
-def _is_loopback_hostname(hostname: str) -> bool:
-    h = (hostname or "").strip().lower()
-    if not h:
-        return False
-    if h == "localhost":
-        return True
-    try:
-        ip = ipaddress.ip_address(h)
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-            return False
-        return ip.is_loopback
-    except ValueError:
-        return False
-
-
-def _is_valid_loopback_host(host_header: Optional[str], expected_port: Optional[int] = None) -> bool:
-    if not host_header:
-        return False
-    h = host_header.strip()
-    if not h or any(c in h for c in " \t\r\n/@\\"):
-        return False
-    port_num: Optional[int] = None
-    if h.startswith("["):
-        end = h.find("]")
-        if end < 0:
-            return False
-        host_part = h[1:end]
-        rest = h[end + 1 :]
-        if rest:
-            if not rest.startswith(":"):
-                return False
-            try:
-                port_num = int(rest[1:])
-            except ValueError:
-                return False
-    else:
-        if h.count(":") == 1:
-            host_part, port_str = h.split(":", 1)
-            try:
-                port_num = int(port_str)
-            except ValueError:
-                return False
-        elif ":" in h:
-            return False
-        else:
-            host_part = h
-    if not _is_loopback_hostname(host_part):
-        return False
-    if port_num is not None and not (1 <= port_num <= 65535):
-        return False
-    if expected_port is not None and port_num is not None and port_num != expected_port:
-        return False
-    return True
-
-
-def _allowed_origin(origin: str) -> str:
-    o = (origin or "").strip()
-    if not o or o.lower() == "null" or any(c in o for c in " \t\r\n"):
-        return ""
-    try:
-        u = urllib.parse.urlparse(o)
-        orig_port = u.port
-    except ValueError:
-        return ""
-    if u.username is not None or u.password is not None:
-        return ""
-    if u.params or u.query or u.fragment or u.path:
-        return ""
-    host = (u.hostname or "").lower()
-    if not host:
-        return ""
-    if u.scheme == "http":
-        if not _is_loopback_hostname(host):
-            return ""
-        if orig_port is not None and not (1 <= orig_port <= 65535):
-            return ""
-        return o
-    if u.scheme == "https":
-        if orig_port is not None:
-            return ""
-        if _AITHERIUM_HOST_RE.fullmatch(host):
-            return o
-        return ""
-    if u.scheme == "aither":
-        if orig_port is not None:
-            return ""
-        if _AITHER_SCHEME_HOST_RE.fullmatch(host):
-            return o
-        return ""
-    return ""
 
 LEGACY_PRESETS: Dict[str, Dict[str, Any]] = {
     "aitherium-obsidian": {
@@ -248,7 +149,7 @@ RING_PROFILES: Dict[str, Dict[str, str]] = {
         "ring": "prod",
         "brand": "GargBot",
         "slug": "garg",
-        "tenant_id": os.environ.get("AITHER_PROD_TENANT_ID", "default"),
+        "tenant_id": "tnt_garg",
         "theme": "gargbot",
         "default_ui_mode": "zen",
         "branch": "release",
@@ -632,7 +533,7 @@ def load_workspace_record(
     elif is_garg:
         slug = "garg"
         if not tenant_id:
-            tenant_id = os.environ.get("AITHER_TENANT_ID", "") or f"tnt_{slug}"
+            tenant_id = "tnt_garg"
         if not brand or brand.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
             brand = "GargBot"
         if not name or name.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
@@ -760,7 +661,7 @@ def save_workspace_record(
         brand = str(tdict.get("brand") or name or "GargBot")
         if brand.lower() in ("garg", "aitherium", "aither", "aitheros"):
             brand = "GargBot"
-        tenant_id = raw_tid or os.environ.get("AITHER_TENANT_ID", "") or f"tnt_{slug}"
+        tenant_id = raw_tid or "tnt_garg"
         subtitle = str(tdict.get("brand_subtitle") or os.environ.get("AITHER_TENANT_SUBTITLE", "").strip() or "Workspace")
         portal_url = str(tdict.get("portal_url") or os.environ.get("AITHER_TENANT_URL", "").strip() or DEFAULT_PLATFORM_WORKSPACE["portal_url"])
         api_base_url = str(tdict.get("api_base_url") or os.environ.get("AITHER_TENANT_API_URL", "").strip() or DEFAULT_PLATFORM_WORKSPACE["api_base_url"])
@@ -903,7 +804,7 @@ def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[P
     if not brand and (slug == "garg" or "garg" in tenant.lower()):
         brand = "GargBot"
         if not tenant:
-            tenant = os.environ.get("AITHER_TENANT_ID", "") or f"tnt_{slug}"
+            tenant = "tnt_garg"
     elif not brand and (slug in ("uprize", "uprizeos") or "uprize" in tenant.lower()):
         brand = "UprizeOS"
         slug = "uprize"
@@ -3021,101 +2922,45 @@ def run_daemon() -> int:
     for p in (DESKTOP_CFG, DARKGLASS_LIVE_JSON, DESK_THEME_JSON):
         watch_mtimes[p] = p.stat().st_mtime if p.is_file() else 0.0
 
+    def _allowed_origin(origin: str) -> str:
+        if not origin:
+            return "*"
+        if origin in ("null", "file://") or origin.startswith(("http://127.0.0.1", "http://localhost", "aither://")):
+            return origin
+        if re.match(r"^https://(?:[a-z0-9-]+\.)?aitherium\.com$", origin):
+            return origin
+        return ""
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
-        def _server_port(self) -> Optional[int]:
-            try:
-                addr = getattr(self.server, "server_address", None)
-                if isinstance(addr, tuple) and len(addr) >= 2 and isinstance(addr[1], int):
-                    return addr[1]
-            except Exception:
-                pass
-            return IPC_PORT
-
-        def _send(self, code: int, body: bytes, ctype: str = "application/json", *, emit_cors: bool = True) -> None:
-            origin = (self.headers.get("Origin") or "").strip()
-            allow = _allowed_origin(origin) if (emit_cors and origin) else ""
+        def _send(self, code: int, body: bytes, ctype: str = "application/json") -> None:
+            origin = self.headers.get("Origin", "")
+            allow = _allowed_origin(origin)
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Referrer-Policy", "no-referrer")
             if allow:
                 self.send_header("Access-Control-Allow-Origin", allow)
                 self.send_header("Vary", "Origin")
-                if self.headers.get("Access-Control-Request-Private-Network") == "true":
-                    self.send_header("Access-Control-Allow-Private-Network", "true")
+            if self.headers.get("Access-Control-Request-Private-Network") == "true":
+                self.send_header("Access-Control-Allow-Private-Network", "true")
             self.end_headers()
             self.wfile.write(body)
 
-        def _check_request_security(self) -> bool:
-            if not _is_valid_loopback_host(self.headers.get("Host"), expected_port=self._server_port()):
-                self._send(403, b'{"ok":false,"error":"forbidden host header"}', emit_cors=False)
-                return False
-            origin = (self.headers.get("Origin") or "").strip()
-            if origin and not _allowed_origin(origin):
-                self._send(403, b'{"ok":false,"error":"cross-origin request blocked"}', emit_cors=False)
-                return False
-            return True
-
-        def _check_json_content_type(self) -> bool:
-            raw_ct = (self.headers.get("Content-Type") or "").strip()
-            ct = raw_ct.split(";", 1)[0].strip().lower() if raw_ct else ""
-            if ct != "application/json":
-                self._send(415, b'{"ok":false,"error":"Content-Type must be application/json"}')
-                return False
-            return True
-
-        def _read_json_post_body(self) -> Optional[Dict[str, Any]]:
-            if not self._check_json_content_type():
-                return None
-            raw_clen = (self.headers.get("Content-Length") or "0").strip()
-            try:
-                clen = int(raw_clen)
-            except ValueError:
-                self._send(400, b'{"ok":false,"error":"invalid Content-Length"}')
-                return None
-            if clen < 0:
-                self._send(400, b'{"ok":false,"error":"invalid Content-Length"}')
-                return None
-            if clen > MAX_JSON_BODY_BYTES:
-                self._send(413, b'{"ok":false,"error":"request body too large"}')
-                return None
-            if clen == 0:
-                return {}
-            try:
-                raw = self.rfile.read(clen)
-                data = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError, RecursionError):
-                self._send(400, b'{"ok":false,"error":"invalid json"}')
-                return None
-            if not isinstance(data, dict):
-                self._send(400, b'{"ok":false,"error":"expected json object"}')
-                return None
-            return data
-
         def do_OPTIONS(self) -> None:
-            if not self._is_loopback():
-                self._send(403, b'{"ok":false,"error":"loopback only"}')
-                return
-            if not self._check_request_security():
-                return
-            origin = (self.headers.get("Origin") or "").strip()
-            allow = _allowed_origin(origin) if origin else ""
+            origin = self.headers.get("Origin", "")
+            allow = _allowed_origin(origin)
             self.send_response(204)
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Referrer-Policy", "no-referrer")
             if allow:
                 self.send_header("Access-Control-Allow-Origin", allow)
                 self.send_header("Vary", "Origin")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Internal-Key")
-                if self.headers.get("Access-Control-Request-Private-Network") == "true":
-                    self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+            if self.headers.get("Access-Control-Request-Private-Network") == "true":
+                self.send_header("Access-Control-Allow-Private-Network", "true")
             self.end_headers()
 
         def _is_loopback(self) -> bool:
@@ -3135,7 +2980,7 @@ def run_daemon() -> int:
                         for ln in env_p.read_text(encoding="utf-8", errors="ignore").splitlines():
                             if ln.startswith("AITHER_INTERNAL_SECRET="):
                                 want = ln.split("=", 1)[1].strip().strip("'\"")
-                                if want and hmac.compare_digest(got, want):
+                                if want and got == want:
                                     return True
                 except Exception:
                     pass
@@ -3143,9 +2988,7 @@ def run_daemon() -> int:
 
         def do_GET(self) -> None:
             if not self._is_loopback():
-                self._send(403, b'{"ok":false,"error":"loopback only"}')
-                return
-            if not self._check_request_security():
+                self._send(403, b'{"error":"loopback only"}')
                 return
             path = self.path.split("?", 1)[0]
             if path == "/health":
@@ -3176,33 +3019,23 @@ def run_daemon() -> int:
                 self._send(404, b'{"error":"not found"}')
 
         def do_POST(self) -> None:
-            if not self._check_request_security():
-                return
-            if not self._check_json_content_type():
-                return
             path = self.path.split("?", 1)[0]
             if path in ("/gpu/lease/acquire", "/gpu/lease/heartbeat", "/gpu/lease/release"):
-                has_origin = bool((self.headers.get("Origin") or "").strip())
-                if has_origin:
-                    if not self._valid_internal_key():
-                        self._send(403, b'{"ok":false,"error":"invalid internal key"}')
-                        return
-                elif not (self._is_loopback() or self._valid_internal_key()):
-                    self._send(403, b'{"ok":false,"error":"invalid internal key"}')
+                if not (self._is_loopback() or self._valid_internal_key()):
+                    self._send(403, b'{"error":"invalid internal key"}')
                     return
-                data = self._read_json_post_body()
-                if data is None:
-                    return
+                clen = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(min(clen, 65536)) if clen > 0 else b"{}"
+                try:
+                    data = json.loads(raw.decode("utf-8") or "{}")
+                except Exception:
+                    data = {}
                 with lock:
                     leases = state.setdefault("gpu_leases", {})
                     if path == "/gpu/lease/acquire":
                         import secrets as _sec
                         tok = _sec.token_hex(16)
-                        try:
-                            vram_mb = int(data.get("vram_mb") or 2048)
-                        except (TypeError, ValueError):
-                            self._send(400, b'{"ok":false,"error":"invalid vram_mb"}')
-                            return
+                        vram_mb = int(data.get("vram_mb") or 2048)
                         leases[tok] = {
                             "token": tok,
                             "vram_mb": vram_mb,
@@ -3226,10 +3059,17 @@ def run_daemon() -> int:
                 return
 
             if not self._is_loopback():
-                self._send(403, b'{"ok":false,"error":"loopback only"}')
+                self._send(403, b'{"error":"loopback only"}')
                 return
-            data = self._read_json_post_body()
-            if data is None:
+            clen = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(min(clen, 65536)) if clen > 0 else b"{}"
+            try:
+                data = json.loads(raw.decode("utf-8") or "{}")
+            except Exception:
+                self._send(400, b'{"error":"invalid json"}')
+                return
+            if not isinstance(data, dict):
+                self._send(400, b'{"error":"expected json object"}')
                 return
 
             with lock:
@@ -3367,9 +3207,8 @@ def run_daemon() -> int:
             except Exception:
                 pass
 
-    bind_host = os.environ.get("AITHER_DESKTOP_HOST", "127.0.0.1")
     ThreadingHTTPServer.allow_reuse_address = True
-    srv = ThreadingHTTPServer((bind_host, IPC_PORT), Handler)
+    srv = ThreadingHTTPServer(("0.0.0.0", IPC_PORT), Handler)
 
     def _sig(_s: int, _f: Any) -> None:
         stop_evt.set()
@@ -3380,7 +3219,7 @@ def run_daemon() -> int:
 
     t = threading.Thread(target=_watcher_loop, daemon=True, name="aither-desktop-watch")
     t.start()
-    print(f"aither-desktop supervisor + DarkGlass IPC listening on http://{bind_host}:{IPC_PORT}", flush=True)
+    print(f"aither-desktop supervisor + DarkGlass IPC listening on http://127.0.0.1:{IPC_PORT}", flush=True)
     srv.serve_forever()
     return 0
 

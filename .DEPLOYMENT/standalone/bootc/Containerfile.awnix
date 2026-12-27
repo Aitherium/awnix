@@ -366,14 +366,13 @@ RUN python3.11 -m pip install --no-cache-dir \
         "git+https://github.com/Aitherium/awnet.git@c34fbcbf74f2718fbe124227c073ef224e268f99" \
         "git+https://github.com/Aitherium/awtunnel.git@be66e2576a58b4c9fda42e612a3c3fc6785521d9"
 
-# Pinned to 4.6.7 (MIT): install native awsh-tui==4.6.7 under /usr so @aitherium/awsh@4.6.7
-# runs completely offline without bootstrapping uv at runtime, plus aither-shell symlink.
-RUN python3.11 -m pip install --no-cache-dir --prefix=/usr "awsh-tui==4.6.7" \
-    && rm -f /usr/local/bin/aither /usr/local/bin/aither-shell /usr/local/bin/aither-tui /usr/local/bin/awsh \
-    && npm install -g @aitherium/awsh@4.6.7 \
-    && ln -sfn /usr/bin/awsh /usr/local/bin/aither-shell \
-    && command -v aither && command -v aither-tui && command -v aither-shell && command -v awsh \
-    && awsh --launcher-version
+# Pinned, same as awnix-full: the BUSL-1.1 text this image ships
+# (licenses/LICENSE.BUSL-1.1.awsh) is the one the 1.19.0 package carries, and an
+# unpinned install could ship a later release under a text nobody compared (D-2742).
+# `rm -f` the bins first so a re-run cannot die on npm EEXIST; assert all three resolve.
+RUN rm -f /usr/local/bin/aither /usr/local/bin/aither-shell /usr/local/bin/awsh \
+    && npm install -g @aitherium/awsh@1.19.0 \
+    && command -v aither && command -v aither-shell && command -v awsh
 
 # ── proof: every brick the base installs actually IMPORTS, and awdk can see them ────
 # A package can pip-install and FAIL TO IMPORT (a missing runtime dep, a namespace
@@ -515,6 +514,7 @@ COPY awnix-component.py /usr/libexec/awnix/awnix-component
 # the plane RUN below so it reflects the installs that already happened.
 COPY awnix-baked-inventory.py /usr/libexec/awnix/awnix-baked-inventory
 COPY awnix-endpoints.py /usr/libexec/awnix/awnix-endpoints
+COPY awnix-wayland.py /usr/libexec/awnix/awnix-wayland
 COPY awnix_console /usr/lib/awnix-console/awnix_console
 COPY awnix_setup /usr/lib/awnix-setup/awnix_setup
 
@@ -655,7 +655,7 @@ RUN set -eu; \
     chmod 0755 /usr/lib/NetworkManager/dispatcher.d/90-awpack-sync; \
     chmod 0644 /etc/aither/awpack.yaml /usr/share/awnix/awpack.default.yaml /usr/share/awnix/ota-wheels.txt; \
     for f in /usr/bin/aitheros /usr/libexec/awnix/awnix-console /usr/libexec/awnix/awnix-component \
-             /usr/libexec/awnix/awnix-endpoints /usr/bin/awnix-setup; do \
+             /usr/libexec/awnix/awnix-endpoints /usr/libexec/awnix/awnix-wayland /usr/bin/awnix-setup; do \
         head -1 "$f" | grep -qx '#!/usr/bin/python3.11' \
             || { echo "FATAL: $f does not start with #!/usr/bin/python3.11" >&2; exit 1; }; \
     done; \
@@ -676,10 +676,11 @@ RUN set -eu; \
     /usr/libexec/awnix/awpack-sync --self-test >/dev/null; \
     /usr/lib/NetworkManager/dispatcher.d/90-awpack-sync --self-test >/dev/null; \
     /usr/libexec/awnix/awnix-endpoints --self-test >/dev/null; \
+    /usr/libexec/awnix/awnix-wayland --self-test >/dev/null; \
     /usr/bin/awnix-setup --self-test >/dev/null; \
     /usr/bin/awnix-setup --validate-steps /usr/share/awnix-setup/steps.d; \
     verbs=$(awnix --list-verbs); \
-    for v in update component license setup console endpoints doctor role renewal \
+    for v in update component license setup console endpoints wayland doctor role renewal \
              offline-update mesh backup restore reset proof secureboot awsh ops-doctor; do \
         printf '%s\n' "$verbs" | grep -qx "$v" \
             || { echo "FATAL: awnix verb $v is not offered by the dispatcher" >&2; exit 1; }; \
@@ -899,6 +900,7 @@ COPY awnix-enroll.tmpfiles.conf /usr/lib/tmpfiles.d/awnix-enroll.conf
 COPY 95-aither-hs-lan /usr/lib/NetworkManager/dispatcher.d/95-aither-hs-lan
 COPY 96-aither-nic-stability /usr/lib/NetworkManager/dispatcher.d/96-aither-nic-stability
 COPY 99-aither-gb10-stability.conf /usr/lib/sysctl.d/99-aither-gb10-stability.conf
+COPY 99-awnix-quiet-console.conf /usr/lib/sysctl.d/99-awnix-quiet-console.conf
 COPY 10-aither-oom-protect.conf /usr/lib/systemd/system/sshd.service.d/10-aither-oom-protect.conf
 COPY 10-aither-oom-protect.conf /usr/lib/systemd/system/NetworkManager.service.d/10-aither-oom-protect.conf
 COPY 10-aither-oom-protect.conf /usr/lib/systemd/system/tailscaled.service.d/10-aither-oom-protect.conf
@@ -931,7 +933,8 @@ RUN set -eu; \
         /usr/lib/tmpfiles.d/awnix-enroll.conf \
         /usr/lib/NetworkManager/dispatcher.d/95-aither-hs-lan \
         /usr/lib/NetworkManager/dispatcher.d/96-aither-nic-stability \
-        /usr/lib/sysctl.d/99-aither-gb10-stability.conf; \
+        /usr/lib/sysctl.d/99-aither-gb10-stability.conf \
+        /usr/lib/sysctl.d/99-awnix-quiet-console.conf; \
     chmod 0755 /usr/libexec/awnix/awnix-enroll \
         /usr/libexec/awnix/aither-spark-selfheal \
         /usr/lib/NetworkManager/dispatcher.d/95-aither-hs-lan \
@@ -968,9 +971,9 @@ RUN set -eu; \
 # regenerates them in its own last layer.
 # The licence texts this image is labelled with. An image that restricts some use and
 # does not carry the text saying so is not something a user can comply with. Each is
-# a byte copy of its repo source (AWV013): awnix/LICENSE (MITNC-1.0), Apache-2.0, and
-# awdk/LICENSE (BUSL-1.1). @aitherium/awsh and awsh-tui 4.6.7 are MIT.
-COPY licenses/LICENSE.MITNC-1.0 licenses/LICENSE.Apache-2.0 licenses/LICENSE.BUSL-1.1.awdk /usr/share/licenses/awnix/
+# a byte copy of its repo source (AWV013): awnix/LICENSE, awdk/LICENSE and
+# .PRODUCTS/.AITHERSHELL/cli/LICENSE (the text the published @aitherium/awsh carries).
+COPY licenses/LICENSE.Apache-2.0 licenses/LICENSE.MITNC-1.0 licenses/LICENSE.BUSL-1.1.awdk licenses/LICENSE.BUSL-1.1.awsh /usr/share/licenses/awnix/
 COPY licenses/THIRD-PARTY-NOTICES.md gen-image-notices.sh /tmp/notices/
 RUN sed -i 's/\r$//' /tmp/notices/gen-image-notices.sh \
     && sh /tmp/notices/gen-image-notices.sh --notices /tmp/notices/THIRD-PARTY-NOTICES.md \
@@ -979,5 +982,5 @@ RUN sed -i 's/\r$//' /tmp/notices/gen-image-notices.sh \
 
 LABEL com.aitheros.layer="awnix-base" \
       com.aitheros.description="awnix — immutable Linux + the 30 aw* tools, no services/agent/account" \
-      org.opencontainers.image.licenses="LicenseRef-MITNC-1.0 AND BUSL-1.1 AND MIT AND Apache-2.0" \
-      com.aitheros.licence-note="awnix OS configs are MITNC-1.0 (LICENSE.MITNC-1.0); awdk is BUSL-1.1 (Aitherium, LLC Additional Use Grant: no Commercial Hosted Service); @aitherium/awsh and awsh-tui 4.6.7 are MIT; Apache-2.0 aw* packages and microsec components carry Apache-2.0. Licence texts ship in /usr/share/licenses/awnix/."
+      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1 AND LicenseRef-MITNC-1.0" \
+      com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, each licensed by Aitherium, LLC with the Additional Use Grant that you may not use the Licensed Work for a Commercial Hosted Service. The Apache-2.0 text and both BUSL-1.1 texts ship in /usr/share/licenses/awnix/."

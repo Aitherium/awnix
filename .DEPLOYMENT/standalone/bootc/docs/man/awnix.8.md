@@ -13,6 +13,7 @@ verb_sources:
   setup: awnix-setup.py
   console: awnix-console.py
   endpoints: awnix-endpoints.py
+  wayland: awnix-wayland.py
   doctor: awnix-doctor.sh
   role: awnix
   renewal: awnix-renewal.py
@@ -62,6 +63,9 @@ Every verb follows the same conventions: `--json` on status-like commands, `--se
 
 `endpoints`
 : show and probe every vendor endpoint this box dials. See awnix-endpoints(8).
+
+`wayland`
+: switch atomically between headless awnix and the Fedora 42 Hyprland Wayland + GPU desktop via `bootc switch`. See awnix-wayland(8).
 
 `doctor`
 : one report across every verb that is present; `--bundle` writes a support bundle.

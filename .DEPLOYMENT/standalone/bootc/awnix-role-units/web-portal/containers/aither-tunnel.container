@@ -130,7 +130,7 @@ Environment=AITHER_WG_PORT=51820
 Environment=AITHER_WG_SUBNET=10.66.0.0/24
 Environment=AITHER_VPN_ROOT=1
 Environment=DEV_WORKSPACE_IMAGE=ghcr.io/aitherium/aitheros-dev-workspace:latest
-Environment=DEV_WORKSPACE_NETWORK=aither-network
+Environment=DEV_WORKSPACE_NETWORK=aitheros-fresh_aither-network
 Environment=DOCKER_HOST=tcp://aitheros-docker-proxy-ro:2375
 Environment=AITHER_AWRUN_URL=http://host.containers.internal:8771
 EnvironmentFile=/etc/aither/aitheros-tunnel-service.env

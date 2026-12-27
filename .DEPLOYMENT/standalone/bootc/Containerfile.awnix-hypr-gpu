@@ -272,12 +272,17 @@ RUN mkdir -p /etc/environment.d /etc/profile.d /usr/local/bin && \
     chmod 0644 /etc/profile.d/99-awnix-tty-hint.sh
 
 # Bake v1.0.0 aw* bricks + GHCR update channel metadata (awnix-hypr-gpu)
+COPY awnix-wayland.py /usr/libexec/awnix/awnix-wayland
+COPY 99-awnix-quiet-console.conf /usr/lib/sysctl.d/99-awnix-quiet-console.conf
 COPY aither-ai.slice /usr/lib/systemd/system/aither-ai.slice
 COPY aither-ai.slice /usr/lib/systemd/user/aither-ai.slice
 COPY awnix-signers.conf /usr/share/awnix/signers.conf
 RUN set -eu; \
-    sed -i 's/\r$//' /usr/lib/systemd/system/aither-ai.slice /usr/lib/systemd/user/aither-ai.slice && \
-    chmod 0644 /usr/lib/systemd/system/aither-ai.slice /usr/lib/systemd/user/aither-ai.slice && \
+    sed -i 's/\r$//' /usr/libexec/awnix/awnix-wayland /usr/lib/sysctl.d/99-awnix-quiet-console.conf \
+        /usr/lib/systemd/system/aither-ai.slice /usr/lib/systemd/user/aither-ai.slice && \
+    chmod 0755 /usr/libexec/awnix/awnix-wayland && \
+    /usr/libexec/awnix/awnix-wayland --self-test >/dev/null && \
+    chmod 0644 /usr/lib/sysctl.d/99-awnix-quiet-console.conf /usr/lib/systemd/system/aither-ai.slice /usr/lib/systemd/user/aither-ai.slice && \
     python3 -m pip install --no-cache-dir \
         "git+https://github.com/Aitherium/awpack.git@v1.0.0" \
         "git+https://github.com/Aitherium/awrepl.git@v1.0.0" \

@@ -42,7 +42,6 @@ import os
 import queue
 import re
 import select
-import shlex
 import signal
 import socket
 import struct
@@ -1653,27 +1652,18 @@ def trigger_swipe(
                 _osd("→ Carry Window Next Desktop")
                 hypr_dispatch("movetoworkspace", "r+1")
             elif d == "U":
-                mesh_peer = os.environ.get("AWNIX_MESH_SEND_PEER", "").strip()
-                if not mesh_peer or not re.fullmatch(r"[A-Za-z0-9._-]+", mesh_peer):
-                    _osd("↗ Mesh Send (set AWNIX_MESH_SEND_PEER)")
-                    hypr_dispatch(
-                        "exec",
-                        "notify-send -a awnix 'Mesh Send' 'Set AWNIX_MESH_SEND_PEER to a valid peer hostname to enable Mesh Send'",
-                    )
-                else:
-                    q_peer = shlex.quote(mesh_peer)
-                    _osd(f"↗ Mesh Send → {mesh_peer}")
-                    hypr_dispatch(
-                        "exec",
-                        "bash -lc 'txt=$(wl-paste -n 2>/dev/null || true); "
-                        "if [ -n \"$txt\" ]; then "
-                        "  f=/tmp/awnix-mesh-send-$(date +%s).txt; printf \"%s\" \"$txt\" > \"$f\"; "
-                        f"  tailscale file cp \"$f\" {q_peer}: >/dev/null 2>&1 || true; "
-                        f"  notify-send -a awnix \"Mesh Send → {mesh_peer}\" \"${{txt:0:120}}\"; "
-                        "else "
-                        f"  {_bin('awnix-strata-files')}; "
-                        "fi'",
-                    )
+                _osd("↗ Mesh Send / Strata Files")
+                hypr_dispatch(
+                    "exec",
+                    "bash -lc 'txt=$(wl-paste -n 2>/dev/null || true); "
+                    "if [ -n \"$txt\" ]; then "
+                    "  f=/tmp/awnix-mesh-send-$(date +%s).txt; printf \"%s\" \"$txt\" > \"$f\"; "
+                    "  tailscale file cp \"$f\" desktop-wsl: >/dev/null 2>&1 || true; "
+                    "  notify-send -a awnix \"Mesh Send -> desktop-wsl\" \"${txt:0:120}\"; "
+                    "else "
+                    f"  {_bin('awnix-strata-files')}; "
+                    "fi'",
+                )
             elif d == "D":
                 if bool(cfg.get("super_3f_down_close", True)) and dy > 0 and dist >= 44.0:
                     _close_target_user_window()

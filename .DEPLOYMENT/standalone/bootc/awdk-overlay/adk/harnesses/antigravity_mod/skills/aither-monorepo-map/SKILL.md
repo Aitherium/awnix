@@ -36,7 +36,7 @@ Paths starting `awdk/` are from the repo root. Rows that name the deployment tre
 | `aw*` Bricks & Packages | `packages/aw*/` & `awdk/` | `awpool`, `awgit`, `awrise`, `awstorage`, `awvoice`, `adk`, etc. |
 | Bare-metal / `awnix` OS | the monorepo deployment tree, `standalone/bootc/` | `desktop-hypr/`, `awnix-models.yaml`, `awnix-setup`, `awnix-voice-remote` |
 | Compose & Runtime | the monorepo deployment tree, `compose/docker-compose.aitheros.yml` | Canonical fleet compose (root file is an include stub) |
-| Official Dev / Release Lanes | `dev/tools/` | `release_aither_android.py`, `sign_aither_apk.py`, `check_android_components.py`, `run_gates.py` |
+| Official Dev / Release Lanes | `dev/tools/` | `release_aither_android.py`, `sign_aither_apk.py`, `aither_secret.py`, `check_android_components.py`, `run_gates.py` |
 | Android & Platform Tests | `dev/tests/` | `test_android_*.py`, `test_release_aither_android.py` |
 
 ## 3. Golden Rule

@@ -896,7 +896,7 @@ $rows | ForEach-Object { [Console]::Out.WriteLine("PATH=" + $_) }`;
         // `config.authUser` comes from ~/.aither/auth.json; every request this CLI
         // makes carries ~/.aither/session-bearer (client.ts). Measured 2026-09-20 on
         // the owner's box those disagreed completely -- auth.json said `root` with no
-        // email and no tenant, the bearer resolved to the signed-in account / platform
+        // email and no tenant, the bearer resolved to david@aitherium.com / platform
         // -- so the one command whose entire job is "who am I" answered with the name
         // of nobody. The owner's report was exactly that: "identity doesnt feel
         // connected to my locally running awdesk + awsh + ...".

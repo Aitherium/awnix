@@ -32,7 +32,6 @@ import html
 import hmac
 import inspect
 import io
-import ipaddress
 import json
 import os
 import re
@@ -62,54 +61,10 @@ KEY_FILE = CONFIG_DIR / "voice-remote.key"
 PEERS_FILE = CONFIG_DIR / "voice-peers.json"
 
 
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-_LOCAL_SELF_SIGNED_NETS = (
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("100.64.0.0/10"),
-)
-
-
-def _ssl_ctx_for_url(url: str) -> ssl.SSLContext | None:
-    """Return an SSLContext suited to *url* (None for non-HTTPS).
-
-    Honors ``AITHER_CA_BUNDLE`` / ``SSL_CERT_FILE`` when set. Relaxes TLS
-    verification ONLY for strictly parsed loopback, RFC1918 private LAN IPv4,
-    or Tailscale/AitherMesh CGNAT IPv4 (100.64.0.0/10) endpoints that serve
-    auto-generated SAN certs. Rejects IPv4-mapped IPv6 and enforces strict
-    ``CERT_REQUIRED`` + ``check_hostname=True`` for all remote/public hosts.
-    """
-    try:
-        parsed = urllib.parse.urlparse(url)
-    except ValueError:
-        return ssl.create_default_context()
-    if parsed.scheme.lower() != "https":
-        return None
-    aither_ca = (os.environ.get("AITHER_CA_BUNDLE") or "").strip()
-    if aither_ca and os.path.isfile(aither_ca):
-        return ssl.create_default_context(cafile=aither_ca)
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    relax = host in _LOOPBACK_HOSTS
-    if not relax and host:
-        try:
-            ip = ipaddress.ip_address(host)
-            if (
-                isinstance(ip, ipaddress.IPv4Address)
-                and any(ip in net for net in _LOCAL_SELF_SIGNED_NETS)
-            ):
-                relax = True
-        except ValueError:
-            pass
-    ssl_cert_file = (os.environ.get("SSL_CERT_FILE") or "").strip()
-    ctx = (
-        ssl.create_default_context(cafile=ssl_cert_file)
-        if ssl_cert_file and os.path.isfile(ssl_cert_file)
-        else ssl.create_default_context()
-    )
-    if relax:
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+def _unverified_ssl_ctx() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
     return ctx
 
 
@@ -367,7 +322,7 @@ def _http_json(
     if data is not None:
         req_hdrs.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, data=data, headers=req_hdrs, method=method)
-    ctx = _ssl_ctx_for_url(url)
+    ctx = _unverified_ssl_ctx() if url.startswith("https://") else None
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
@@ -463,7 +418,7 @@ def _transcribe_via_http(wav_path: Path, stt_url: str) -> str:
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         method="POST",
     )
-    ctx = _ssl_ctx_for_url(stt_url)
+    ctx = _unverified_ssl_ctx() if stt_url.startswith("https://") else None
     with urllib.request.urlopen(req, timeout=30, context=ctx) as resp:
         d = json.loads(resp.read().decode("utf-8"))
     return str(d.get("text") or "").strip()
@@ -523,6 +478,7 @@ def _genesis_thread_candidates(genesis_url_override: str = "") -> list[str]:
     cands = [env_url, "https://127.0.0.1:8001"]
     if mesh_host:
         cands.append(f"https://{mesh_host}:8001")
+    cands.append("https://100.64.0.2:8001")
     return list(dict.fromkeys([u for u in cands if u]))
 
 
@@ -1105,7 +1061,7 @@ if (params.get("token")) { localStorage.setItem("awnix_vr_token", token); histor
 const hdrs = () => token ? { "Authorization": "Bearer " + token } : {};
 const pairEl = document.getElementById("pairLink");
 if (pairEl) pairEl.href = token ? ("/pair?token=" + encodeURIComponent(token)) : "/pair";
-const targets = ["auto", "remote-node", "pc"];
+const targets = ["auto", "dgx-spark", "pc"];
 let tidx = 0;
 const tbtn = document.getElementById("targetBtn");
 const worb = document.getElementById("worb");
@@ -1901,13 +1857,13 @@ def print_pair_qr(port: int) -> int:
 
 def self_test() -> int:
     tok = "test-token-1234567890"
-    # Spin up Peer B (simulating remote-node)
+    # Spin up Peer B (simulating dgx-spark)
     srv_b = ThreadingHTTPServer(
         ("127.0.0.1", 0),
         make_handler(
             tok,
             peers={},
-            self_id="remote-node",
+            self_id="dgx-spark",
             ask_fn=lambda p: f"SPARK_DID:{p}",
             synth_fn=lambda txt, _h: base64.b64encode(f"WAV:{txt}".encode()).decode("ascii"),
             posture_fn=lambda p: (p in ("fleet-multi", "heavy-moe"), f"APPLIED:{p}" if p in ("fleet-multi", "heavy-moe") else f"unknown:{p}"),
@@ -1917,9 +1873,9 @@ def self_test() -> int:
     port_b = srv_b.server_address[1]
     threading.Thread(target=srv_b.serve_forever, daemon=True).start()
 
-    # Spin up Peer A (simulating 5090 PC) knowing about remote-node
+    # Spin up Peer A (simulating 5090 PC) knowing about dgx-spark
     peers_a = {
-        "remote-node": {"id": "remote-node", "label": "DGX Spark", "url": f"http://127.0.0.1:{port_b}", "aliases": ["spark", "dgx"]},
+        "dgx-spark": {"id": "dgx-spark", "label": "DGX Spark", "url": f"http://127.0.0.1:{port_b}", "aliases": ["spark", "dgx"]},
     }
     srv_a = ThreadingHTTPServer(
         ("127.0.0.1", 0),
@@ -1940,7 +1896,7 @@ def self_test() -> int:
         code, _ = _http_json(f"http://127.0.0.1:{port_a}/api/status")
         assert code == 401, code
 
-        # 2. /api/peers reports BOTH pc (self) and remote-node (online)
+        # 2. /api/peers reports BOTH pc (self) and dgx-spark (online)
         code, pd = _http_json(f"http://127.0.0.1:{port_a}/api/peers", headers={"Authorization": f"Bearer {tok}"})
         assert code == 200 and len(pd["peers"]) == 2 and all(p["online"] for p in pd["peers"]), pd
 
@@ -1952,7 +1908,7 @@ def self_test() -> int:
             method="POST",
         )
         vr = json.loads(urllib.request.urlopen(req, timeout=5).read().decode())
-        assert vr["target"] == "remote-node", vr
+        assert vr["target"] == "dgx-spark", vr
         assert vr["reply"] == "SPARK_DID:switch to quiet posture", vr
         assert base64.b64decode(vr["audio_wav_b64"]) == b"WAV:SPARK_DID:switch to quiet posture"
 
@@ -1973,7 +1929,7 @@ def self_test() -> int:
 
         srv_strict = ThreadingHTTPServer(
             ("127.0.0.1", 0),
-            make_handler(tok, peers={}, self_id="remote-node", allow_loopback_pair=False),
+            make_handler(tok, peers={}, self_id="dgx-spark", allow_loopback_pair=False),
         )
         port_s = srv_strict.server_address[1]
         threading.Thread(target=srv_strict.serve_forever, daemon=True).start()
@@ -1992,12 +1948,12 @@ def self_test() -> int:
             out_html = Path(td) / "pair.html"
             rc = open_pair_page(
                 port_a, out_path=out_html, open_browser=False,
-                mesh_url="https://100.64.0.10:9448", lan_url="https://198.51.100.25:9448",
-                token_override=tok, node_override="remote-node",
+                mesh_url="https://100.64.0.38:9448", lan_url="https://192.168.1.125:9448",
+                token_override=tok, node_override="dgx-spark",
             )
             assert rc == 0 and out_html.is_file()
             body = out_html.read_text(encoding="utf-8")
-            assert "100.64.0.10:9448" in body and "198.51.100.25:9448" in body and "<svg" in body
+            assert "100.64.0.38:9448" in body and "192.168.1.125:9448" in body and "<svg" in body
 
         # 7. Native Android/Wear routes: /api/nodes, /api/chat, /api/posture
         code, nd = _http_json(f"http://127.0.0.1:{port_a}/api/nodes", headers={"Authorization": f"Bearer {tok}"})
@@ -2005,21 +1961,21 @@ def self_test() -> int:
         code, cd = _http_json(
             f"http://127.0.0.1:{port_a}/api/chat",
             method="POST",
-            payload={"text": "ping", "node": "remote-node", "speak": False},
+            payload={"text": "ping", "node": "dgx-spark", "speak": False},
             headers={"Authorization": f"Bearer {tok}"},
         )
-        assert code == 200 and cd["ok"] is True and cd["node"] == "remote-node" and cd["reply"] == "SPARK_DID:ping", cd
+        assert code == 200 and cd["ok"] is True and cd["node"] == "dgx-spark" and cd["reply"] == "SPARK_DID:ping", cd
         code, ps = _http_json(
             f"http://127.0.0.1:{port_a}/api/posture",
             method="POST",
-            payload={"posture": "heavy-moe", "node": "remote-node"},
+            payload={"posture": "heavy-moe", "node": "dgx-spark"},
             headers={"Authorization": f"Bearer {tok}"},
         )
-        assert code == 200 and ps["ok"] is True and ps["posture"] == "heavy-moe" and ps["node"] == "remote-node" and ps["message"] == "APPLIED:heavy-moe", ps
+        assert code == 200 and ps["ok"] is True and ps["posture"] == "heavy-moe" and ps["node"] == "dgx-spark" and ps["message"] == "APPLIED:heavy-moe", ps
         code_bad, ps_bad = _http_json(
             f"http://127.0.0.1:{port_a}/api/posture",
             method="POST",
-            payload={"posture": "nonexistent-mode", "node": "remote-node"},
+            payload={"posture": "nonexistent-mode", "node": "dgx-spark"},
             headers={"Authorization": f"Bearer {tok}"},
         )
         assert code_bad == 400 and ps_bad["ok"] is False, (code_bad, ps_bad)
@@ -2039,7 +1995,7 @@ def self_test() -> int:
                             {"role": "assistant", "content": "Deployment plan looks green on staging.", "agent_id": "aither", "origin_device": {"kind": "web", "label": "Veil"}},
                         ],
                         "errands": [
-                            {"id": "err-99", "status": "running", "label": "Scanning fleet health", "target_node": "gpu-node-01"},
+                            {"id": "err-99", "status": "running", "label": "Scanning fleet health", "target_node": "dgx-spark"},
                         ],
                     }).encode("utf-8")
                     self.send_response(200)
@@ -2116,7 +2072,7 @@ def self_test() -> int:
             for _q, ctx_str in mock_state["seen_contexts"]:
                 assert "[Recent continuous Aither thread across your devices (Veil/Phone/Mesh)]" in ctx_str, ctx_str
                 assert "Review the Q4 deployment plan" in ctx_str, ctx_str
-                assert "Scanning fleet health (running, gpu-node-01)" in ctx_str, ctx_str
+                assert "Scanning fleet health (running, dgx-spark)" in ctx_str, ctx_str
             # Give fire-and-forget mirror worker a brief moment to POST /conversation/append
             for _ in range(20):
                 if mock_state["appended"]:
@@ -2145,8 +2101,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--live-url", action="store_true", help="with `pair`: open running daemon https://127.0.0.1:<port>/pair directly")
     ap.add_argument("--no-open", action="store_true", help="with `pair`: write pairing page without opening browser")
     ap.add_argument("--out", default="", help="with `pair`: explicit output HTML path")
-    ap.add_argument("--mesh-url", default="", help="with `pair`: override AitherMesh hub URL (e.g. https://100.64.0.10:9448)")
-    ap.add_argument("--lan-url", default="", help="with `pair`: override LAN hub URL (e.g. https://198.51.100.25:9448)")
+    ap.add_argument("--mesh-url", default="", help="with `pair`: override AitherMesh hub URL (e.g. https://100.64.0.38:9448)")
+    ap.add_argument("--lan-url", default="", help="with `pair`: override LAN hub URL (e.g. https://192.168.1.125:9448)")
     ap.add_argument("--url", action="store_true", help="print base HTTPS URLs")
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args(argv)

@@ -42,7 +42,7 @@ Usage::
 
     python -m adk.pool_role --self-test
     python -m adk.pool_role --model deepseek-v4.1-flash-1017 --bind 192.168.1.50 \
-        --coordinator 198.51.100.10:8001 --json
+        --coordinator 192.168.1.121:8001 --json
     adk grid join --model deepseek-v4.1-flash-1017 --bind 100.64.0.7 --coordinator ...
 
 Admission comes first: ``adk grid join`` refuses to probe or plan until the node

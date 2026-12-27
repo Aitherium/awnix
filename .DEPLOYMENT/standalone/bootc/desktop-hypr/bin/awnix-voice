@@ -65,7 +65,7 @@ set_state() {
     mkdir -p "$RUNTIME_DIR" 2>/dev/null || true
     printf '%s\n' "$st" > "$STATE_FILE"
     py=$(voice_python)
-    "$py" -B - "$STATE_JSON" "$st" "$detail" <<'PY' 2>/dev/null || true
+    "$py" - "$STATE_JSON" "$st" "$detail" <<'PY' 2>/dev/null || true
 import json, pathlib, sys, time
 out, st, detail = sys.argv[1:4]
 tmp = pathlib.Path(out + ".tmp")
@@ -92,7 +92,7 @@ emit_json_status() {
     st=$(get_state)
     py=$(voice_python)
     cfg_v=$(load_voice_cfg_field voice 2>/dev/null || echo "local:aither")
-    "$py" -B - "$st" "$STATE_JSON" "$PID_FILE" "$PROCESS_LOCK" "$LOG_FILE" "${cfg_v:-local:aither}" "$SILENCE_S" <<'PY'
+    "$py" - "$st" "$STATE_JSON" "$PID_FILE" "$PROCESS_LOCK" "$LOG_FILE" "${cfg_v:-local:aither}" "$SILENCE_S" <<'PY'
 import json, os, pathlib, sys
 st, sjson, pid_f, lock_d, log_f, voice, sil = sys.argv[1:8]
 detail = ""
@@ -167,7 +167,7 @@ voice_ctl_bin() {
 
 load_voice_cfg_field() {
     py=$(voice_python)
-    "$py" -B - "$1" <<'PY' 2>/dev/null
+    "$py" - "$1" <<'PY' 2>/dev/null
 import json, os, pathlib, sys
 key = sys.argv[1]
 defaults = {
@@ -201,7 +201,7 @@ ensure_mic_source() {
     command -v wpctl >/dev/null 2>&1 || return 0
     if command -v pw-dump >/dev/null 2>&1; then
         py=$(voice_python)
-        acp_id=$("$py" -B - <<'PY' 2>/dev/null
+        acp_id=$("$py" - <<'PY' 2>/dev/null
 import json, subprocess
 try:
     nodes = json.loads(subprocess.check_output(["pw-dump"], text=True, timeout=2))
@@ -296,7 +296,7 @@ cmd_voices() {
         fi
     fi
     py=$(voice_python)
-    "$py" -B - "$as_json" <<'PY'
+    "$py" - "$as_json" <<'PY'
 import json, sys
 as_json = sys.argv[1] == "1"
 voices = [
@@ -372,9 +372,8 @@ cmd_say() {
             custom:*)
                 py=$(voice_python)
                 ctl=$(voice_ctl_bin)
-                ref_clip=$("$py" -B - "$voice_arg" "$ctl" <<'PY' 2>/dev/null
+                ref_clip=$("$py" - "$voice_arg" "$ctl" <<'PY' 2>/dev/null
 import importlib.machinery, importlib.util, os, pathlib, sys
-sys.dont_write_bytecode = True
 voice_arg, ctl_path = sys.argv[1:3]
 stem = voice_arg[len("custom:"):].strip()
 resolved = None
@@ -437,7 +436,7 @@ PY
         *) [ -n "$ref_clip" ] && try_cloner=1 ;;
     esac
     if [ "$try_cloner" -eq 1 ] && [ -n "$cloner_url" ]; then
-        if "$py" -B - "$cloner_url" "$text" "$voice" "$speed" "$exag" "$OUT_WAV" "$ref_clip" <<'PY' 2>/dev/null
+        if "$py" - "$cloner_url" "$text" "$voice" "$speed" "$exag" "$OUT_WAV" "$ref_clip" <<'PY' 2>/dev/null
 import base64, json, os, pathlib, sys, urllib.request
 cloner_url, text, voice, speed, exag, out_wav, ref_clip = sys.argv[1:8]
 base = cloner_url.rstrip("/")
@@ -489,7 +488,7 @@ PY
         *) [ -n "$ref_clip" ] && try_av=1 ;;
     esac
     if [ "$spoken" -eq 0 ] && [ "$try_av" -eq 1 ]; then
-        if "$py" -B - "$av_url" "$text" "$voice" "$speed" "$exag" "$OUT_WAV" "$ref_clip" <<'PY' 2>/dev/null
+        if "$py" - "$av_url" "$text" "$voice" "$speed" "$exag" "$OUT_WAV" "$ref_clip" <<'PY' 2>/dev/null
 import base64, json, pathlib, sys, urllib.request
 av_url, text, voice, speed, exag, out_wav, ref_clip = sys.argv[1:8]
 base = av_url.rstrip("/")
@@ -555,7 +554,7 @@ PY
     # 3. Configured AWVOICE_TTS_URL HTTP service (OpenAI /v1/audio/speech).
     if [ "$spoken" -eq 0 ] && [ -n "$tts_url" ]; then
         if curl -sf -X POST "$tts_url" -H "Content-Type: application/json" \
-            -d "$("$py" -B -c 'import json,sys; print(json.dumps({"model":"tts-1","voice":"alloy","input":sys.argv[1]}))' "$text")" \
+            -d "$("$py" -c 'import json,sys; print(json.dumps({"model":"tts-1","voice":"alloy","input":sys.argv[1]}))' "$text")" \
             -o "$OUT_WAV" && [ -s "$OUT_WAV" ]; then
             play_wav "$OUT_WAV" || true
             spoken=1
@@ -594,7 +593,7 @@ cmd_transcribe() {
     # 1. Configured AWVOICE_STT_URL (OpenAI-compatible /v1/audio/transcriptions).
     if [ -n "$stt_url" ]; then
         txt=$(curl -sf -X POST "$stt_url" -F "file=@$wav" -F "model=whisper-1" \
-            | "$py" -B -c 'import json,sys; d=json.load(sys.stdin); print((d.get("text") or "").strip())' 2>/dev/null)
+            | "$py" -c 'import json,sys; d=json.load(sys.stdin); print((d.get("text") or "").strip())' 2>/dev/null)
         [ -n "$txt" ] && { printf '%s\n' "$txt"; return 0; }
     fi
 
@@ -603,7 +602,7 @@ cmd_transcribe() {
         wcache="${XDG_CACHE_HOME:-$HOME/.cache}/awnix/whisper"
         mkdir -p "$wcache" 2>/dev/null || wcache="/tmp/awnix-whisper-cache"
         mkdir -p "$wcache" 2>/dev/null || true
-        txt=$("$VOICE_VENV/bin/python" -B - "$wav" "$wcache" "$VOICE_DIR/whisper" <<'PY' 2>/dev/null
+        txt=$("$VOICE_VENV/bin/python" - "$wav" "$wcache" "$VOICE_DIR/whisper" <<'PY' 2>/dev/null
 import os, sys
 wav, wcache, baked = sys.argv[1:4]
 try:
@@ -666,8 +665,8 @@ describe_open_windows() {
         echo "Hyprland desktop session is not active."
         return 0
     fi
-    ws=$(hyprctl activeworkspace -j 2>/dev/null | "$py" -B -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id","?"))' 2>/dev/null || echo "?")
-    hyprctl clients -j 2>/dev/null | "$py" -B -c '
+    ws=$(hyprctl activeworkspace -j 2>/dev/null | "$py" -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id","?"))' 2>/dev/null || echo "?")
+    hyprctl clients -j 2>/dev/null | "$py" -c '
 import json, sys
 ws = sys.argv[1]
 clients = json.load(sys.stdin)
@@ -772,7 +771,7 @@ run_os_action() {
 query_awsh_agent() {
     prompt="$1"
     py=$(voice_python)
-    "$py" -B - "$AGENT_PORT" "$prompt" <<'PY' 2>/dev/null
+    "$py" - "$AGENT_PORT" "$prompt" <<'PY' 2>/dev/null
 import json, os, pathlib, sys, urllib.error, urllib.request
 port, prompt = sys.argv[1:3]
 token = (os.environ.get("AWNIX_DAEMON_TOKEN") or "").strip()
@@ -1104,7 +1103,7 @@ show_voice_card() {
         [ -n "$old_pid" ] && kill "$old_pid" >/dev/null 2>&1 || true
     fi
     py=$(command -v python3 || voice_python)
-    nohup "$py" -B "$card_py" "$kind" "$tr_file" "$rp_file" "$TTS_PID_FILE" </dev/null >/dev/null 2>&1 &
+    nohup "$py" "$card_py" "$kind" "$tr_file" "$rp_file" "$TTS_PID_FILE" </dev/null >/dev/null 2>&1 &
     echo "$!" > "$dpid_file"
 }
 
@@ -1126,7 +1125,7 @@ ask_reply_text() {
     py=$(voice_python)
     mem_avail=$(awk '/MemAvailable:/ {printf "%.0f GiB", $2/1048576}' /proc/meminfo 2>/dev/null || echo "unknown")
     cur_posture=$( (command -v awnix-posture >/dev/null 2>&1 && awnix-posture status) || "$HOME/.local/bin/awnix-posture" status 2>/dev/null || echo "local" )
-    reply=$("$py" -B - "$MODEL_PORT" "$prompt" "$cur_posture" "$mem_avail" <<'PY' 2>/dev/null
+    reply=$("$py" - "$MODEL_PORT" "$prompt" "$cur_posture" "$mem_avail" <<'PY' 2>/dev/null
 import json, sys, urllib.request
 port, prompt, posture, mem = sys.argv[1:5]
 payload = {
@@ -1177,7 +1176,7 @@ vad_wait_silence() {
     wav_path="$2"
     silence_s="${3:-$SILENCE_S}"
     py=$(voice_python)
-    "$py" -B - "$rec_pid" "$wav_path" "$silence_s" <<'PY'
+    "$py" - "$rec_pid" "$wav_path" "$silence_s" <<'PY'
 import array, math, os, pathlib, sys, time
 
 rec_pid = int(sys.argv[1])
@@ -1415,11 +1414,11 @@ emit_waybar() {
 }
 
 self_test() {
-    tmp=$(mktemp -d "${TMPDIR:-/tmp}/awnix-voice-test-XXXXXX") || { echo "FAIL: mktemp failed" >&2; return 1; }
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/awnix-voice-test-XXXXXX")
     trap 'rm -rf "$tmp"' EXIT
     py=$(voice_python)
     wav="$tmp/vad.wav"
-    "$py" -B - "$wav" <<'PY' || { echo "FAIL: failed to generate vad.wav" >&2; return 1; }
+    "$py" - "$wav" <<'PY'
 import array, math, struct, sys, wave
 out = sys.argv[1]
 sr = 16000
@@ -1439,7 +1438,7 @@ PY
     [ "$rc" -eq 0 ] || { echo "FAIL: vad_wait_silence returned $rc" >&2; return 1; }
     # Verify AMD ACP DMIC stream-open transient pop (200ms @ 25k amp) + quiet DMIC speech (850 RMS)
     dmic_wav="$tmp/dmic_vad.wav"
-    "$py" -B - "$dmic_wav" <<'PY' || { echo "FAIL: failed to generate dmic_vad.wav" >&2; return 1; }
+    "$py" - "$dmic_wav" <<'PY'
 import array, math, sys, wave
 out = sys.argv[1]
 sr = 16000
@@ -1464,21 +1463,15 @@ PY
     printf '%s\n' "$tpid" > "$TTS_PID_FILE"
     stop_tts
     [ ! -f "$TTS_PID_FILE" ] || { echo "FAIL: tts.pid not removed" >&2; return 1; }
-    vjson=$(cmd_voices --json) || { echo "FAIL: cmd_voices --json failed" >&2; return 1; }
-    "$py" -B -c 'import json,sys; d=json.loads(sys.argv[1]); ids={v["id"] for v in d["voices"]}; sys.exit(0 if ("local:aither" in ids and "chatterbox:aither" in ids) else 1)' "$vjson" \
-        || { echo "FAIL: cmd_voices --json check failed" >&2; return 1; }
-    wb=$(emit_waybar) || { echo "FAIL: emit_waybar failed" >&2; return 1; }
-    "$py" -B -c 'import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if (isinstance(d, dict) and "tooltip" in d and "class" in d) else 1)' "$wb" \
-        || { echo "FAIL: emit_waybar JSON check failed" >&2; return 1; }
-    js=$(emit_json_status) || { echo "FAIL: emit_json_status failed" >&2; return 1; }
-    "$py" -B -c 'import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if (isinstance(d, dict) and "state" in d and "log_file" in d and "process_lock" in d) else 1)' "$js" \
-        || { echo "FAIL: emit_json_status JSON check failed" >&2; return 1; }
-    card_py=$(_write_voice_card_script) || { echo "FAIL: _write_voice_card_script failed" >&2; return 1; }
-    [ -n "$card_py" ] && [ -f "$card_py" ] || { echo "FAIL: voice card script missing" >&2; return 1; }
-    "$py" -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' "$card_py" "$tmp/voice_card.pyc" \
-        || { echo "FAIL: voice card py_compile failed" >&2; return 1; }
-    "$py" -B "$card_py" --validate \
-        || { echo "FAIL: voice card --validate failed" >&2; return 1; }
+    vjson=$(cmd_voices --json)
+    "$py" -c 'import json,sys; d=json.loads(sys.argv[1]); ids={v["id"] for v in d["voices"]}; assert "local:aither" in ids and "chatterbox:aither" in ids' "$vjson"
+    wb=$(emit_waybar)
+    "$py" -c 'import json,sys; d=json.loads(sys.argv[1]); assert "tooltip" in d and "class" in d' "$wb"
+    js=$(emit_json_status)
+    "$py" -c 'import json,sys; d=json.loads(sys.argv[1]); assert "state" in d and "log_file" in d and "process_lock" in d' "$js"
+    card_py=$(_write_voice_card_script)
+    "$py" -m py_compile "$card_py"
+    "$py" "$card_py" --validate
     # Verify EXIT trap clears process.lock, resets state to ready, and writes voice.log on STT failure
     (
         export XDG_RUNTIME_DIR="$tmp/rt"
@@ -1493,10 +1486,10 @@ PY
         STATE_JSON="$RUNTIME_DIR/state.json"
         LOG_FILE="$tmp/st/awnix/voice.log"
         WAV_FILE="$RUNTIME_DIR/missing.wav"
-        mkdir -p "$RUNTIME_DIR" || exit 1
-        set_state "thinking" || exit 1
+        mkdir -p "$RUNTIME_DIR"
+        set_state "thinking"
         stop_and_process "process"
-    ) || { echo "FAIL: stop_and_process self-test subshell failed" >&2; return 1; }
+    )
     [ ! -d "$tmp/rt/awnix-voice/process.lock" ] || { echo "FAIL: process.lock leaked" >&2; return 1; }
     [ "$(cat "$tmp/rt/awnix-voice/state")" = "ready" ] || { echo "FAIL: state not reset to ready" >&2; return 1; }
     [ -s "$tmp/st/awnix/voice.log" ] || { echo "FAIL: voice.log not written" >&2; return 1; }

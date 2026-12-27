@@ -29,7 +29,7 @@ nothing about how the PC boots changes, and removing it is one flag.
 In a normal (not admin) PowerShell window:
 
 ```powershell
-irm https://a30.run/goodbye | iex
+irm goodbyewindows.sh | iex
 ```
 
 What it does, in order, and nothing else:
@@ -49,7 +49,7 @@ It never writes a boot entry, changes boot order, reboots, installs a driver or 
 `irm ... | iex` cannot pass options. Download the script, read it, then run it with `-DryRun`:
 
 ```powershell
-irm https://raw.githubusercontent.com/Aitherium/windowsgoodbye/main/WindowsGoodbye.ps1 -OutFile WindowsGoodbye.ps1
+irm https://goodbyewindows.sh/WindowsGoodbye.ps1 -OutFile WindowsGoodbye.ps1
 powershell -ExecutionPolicy Bypass -File .\WindowsGoodbye.ps1 -DryRun
 ```
 

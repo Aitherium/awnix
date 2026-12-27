@@ -61,7 +61,7 @@ class DiscoveredSession:
 def _encode_cwd(cwd: str) -> str:
     """Encode a path for use as a directory name.
 
-    Replaces ':' and '\\' with '-', e.g., 'C:\\Projects\\app' -> 'C--Projects-app'.
+    Replaces ':' and '\\' with '-', e.g., 'C:\\AitherOS-Fresh' -> 'C--AitherOS-Fresh'.
     """
     if not cwd:
         return ""

@@ -240,7 +240,7 @@ def _split_home_line(base: Path) -> "tuple[Optional[str], list, list]":
     """Detect split AWRISE_HOME where the host clock ticks a DIFFERENT store.
 
     Measured in production: ``~/.aither/awrise/bin/run-due.cmd`` set
-    ``AWRISE_HOME=...\\awrise-alt`` while readers without ``AWRISE_HOME`` read
+    ``AWRISE_HOME=...\\awrise-wzns`` while readers without ``AWRISE_HOME`` read
     ``~/.aither/awrise`` -- making every dashboard claim the scheduler clock
     stopped ticking while the real clock ticked every 60s in the sibling home.
     """

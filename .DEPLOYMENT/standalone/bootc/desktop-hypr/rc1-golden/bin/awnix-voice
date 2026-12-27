@@ -483,6 +483,7 @@ PY
 
     # 1.0. Native 5090 awzeal TRT Chatterbox-Turbo / Kokoro (/v1/audio/speech) FIRST.
     awzeal_url="${AWNIX_AWZEAL_URL:-${AITHER_AWZEAL_AUDIO_URL:-$(load_voice_cfg_field awzeal_url)}}"
+    [ -n "$awzeal_url" ] || awzeal_url="http://100.64.0.2:8098"
     case "$(printf '%s' "$awzeal_url" | tr '[:upper:]' '[:lower:]')" in
         0|off|none|false|disabled) awzeal_url="" ;;
     esac
@@ -1453,7 +1454,7 @@ ask_reply_text() {
     [ -n "$bat_pct" ] && bat_info="${bat_pct}%" || bat_info="AC"
     act_win=$(hyprctl activewindow 2>/dev/null | awk -F": " "/title:/ {print \$2; exit}" | head -c 80)
     reply=$("$py" - "$MODEL_PORT" "$prompt" "$cur_posture" "$mem_avail" "$HISTORY_JSON" "$now_local" "$bat_info" "$act_win" <<'PY' 2>/dev/null
-import json, pathlib, re, socket, sys, time, urllib.request
+import json, pathlib, re, sys, time, urllib.request
 port, prompt, posture, mem, hist_file, now_local, bat_info, act_win = sys.argv[1:9]
 hp = pathlib.Path(hist_file)
 turns = []
@@ -1468,7 +1469,7 @@ msgs = [
     {
         "role": "system",
         "content": (
-            f"You are Aither (spelled A-I-T-H-E-R), the Prime Spirit running locally on {socket.gethostname()}. "
+            f"You are Aither (spelled A-I-T-H-E-R), the Prime Spirit running locally on awnix0 (David's laptop). "
             f"Live system state — Local time: {now_local}. Battery: {bat_info}. Free RAM: {mem}. Posture: {posture}. "
             + (f"Active window: {act_win}. " if act_win else "")
             + "You have direct access to the local clock and system state above — use them when asked. "
@@ -1531,7 +1532,7 @@ ask_voice_room_json() {
     bat_pct=$(cat /sys/class/power_supply/BAT*/capacity 2>/dev/null | head -n1)
     [ -n "$bat_pct" ] && bat_info="${bat_pct}%" || bat_info="AC"
     act_win=$(hyprctl activewindow 2>/dev/null | awk -F": " "/title:/ {print \$2; exit}" | head -c 80)
-    host_name=$(hostname -s 2>/dev/null || echo "awnix")
+    host_name=$(hostname -s 2>/dev/null || echo "awnix0")
     PYTHONPATH="$vr_lib${PYTHONPATH:+:$PYTHONPATH}" "$py" -c 'import sys; from voice_room.room import _cli; raise SystemExit(_cli(sys.argv[1:]))' \
         --prompt "$prompt" \
         --port "$MODEL_PORT" \
@@ -2075,7 +2076,7 @@ except Exception:
     tts_voice = None
 
 
-AWZEAL_URL = (os.environ.get("AWNIX_AWZEAL_URL") or os.environ.get("AITHER_AWZEAL_AUDIO_URL") or "").strip().rstrip("/")
+AWZEAL_URL = (os.environ.get("AWNIX_AWZEAL_URL") or os.environ.get("AITHER_AWZEAL_AUDIO_URL") or "http://100.64.0.2:8098").strip().rstrip("/")
 if AWZEAL_URL.lower() in ("0", "off", "none", "false", "disabled"):
     AWZEAL_URL = ""
 AWZEAL_COOLDOWN_S = float(os.environ.get("AWNIX_AWZEAL_COOLDOWN_S", "30.0"))

@@ -792,6 +792,23 @@ LAYERS: tuple[Layer, ...] = (
         verify_label="Bonsai baked in, qdrant + the tenant backend staged, aitherd units + "
                      "aliases active, and garg-firstboot enabled",
     ),
+    Layer(
+        name="garg-hypr-gpu",
+        tag="localhost/garg-hypr-gpu:latest",
+        containerfile="Containerfile.garg-hypr-gpu",
+        verify_cmd=(
+            "test -s /opt/bonsai/models/Ternary-Bonsai-2-2B-PTQ1_0.gguf "
+            "&& test -s /opt/bonsai/models/Ternary-Bonsai-2-4B-PTQ1_0.gguf "
+            "&& test -x /opt/qdrant/qdrant "
+            "&& test -d /opt/gargbot/backend/portal_kit_backend "
+            "&& test -s /usr/share/awnix/themes/gargbot.toml "
+            "&& grep -qx 'TENANT=garg' /etc/awnix/tenant.conf "
+            "&& systemctl is-enabled greetd.service sshd.service tailscaled.service "
+            "garg-firstboot.service garg-tls-proxy.service >/dev/null "
+            "&& echo GARG_HYPR_GPU_OK"),
+        verify_label="Fedora 42 Hyprland/Wayland + GPU desktop with baked Bonsai 2, "
+                     "qdrant, GargBot backend, and gargbot theme enabled",
+    ),
     # ── 3-layer composable bootc matrix (Phase 4 Track 4A) ──────────────────────
     Layer(
         name="layer-base",
@@ -1265,33 +1282,6 @@ def iso_floor_error(gb: float | None) -> str | None:
     return None
 
 
-#: Layers that rely on Anaconda user creation (iso/awnix-installer.toml) and
-#: ship no baked user account; building non-ISO disk media (qcow2/raw/vmdk)
-#: produces an unreachable machine stuck at tuigreet with zero users (H-11).
-ISO_ONLY_LAYERS = frozenset({"desktop-open"})
-
-
-def media_layer_error(iso_layer: str | None, iso_image: str, iso_type: str,
-                      iso_config: str | None = None) -> str | None:
-    """Refuse non-ISO media for ISO-only layers unless an explicit user-provisioning config is supplied."""
-    if iso_type == "iso":
-        return None
-    is_iso_only = (
-        iso_layer in ISO_ONLY_LAYERS
-        or any(f"awnix-{name}" in (iso_image or "") for name in ISO_ONLY_LAYERS)
-    )
-    cfg = (iso_config or "").strip()
-    if is_iso_only and not (cfg and cfg.lower() != "none"):
-        return (
-            f"REFUSED: layer 'desktop-open' ({iso_image}) ships greetd/tuigreet with "
-            f"no baked user account and cannot be built as --iso-type {iso_type} "
-            f"without a user-provisioning config (would boot to an unreachable login "
-            f"screen). Use --iso-type iso (Anaconda creates the user) or pass an "
-            f"explicit --iso-config with [[customizations.user]]."
-        )
-    return None
-
-
 def resolve_iso_image(iso_layer: str | None, iso_image: str) -> str:
     """`--iso-layer <name>` resolves a LAYERS entry to its image tag.
 
@@ -1336,7 +1326,8 @@ def resolve_published_ref(iso_layer: str | None, manifest: str | None = None,
     """
     from pathlib import Path
     if manifest is None:
-        manifest = str(_bootc_dir() / "awnix-variants.yaml")
+        manifest = str(Path(__file__).resolve().parents[3]
+                       / ".DEPLOYMENT" / "standalone" / "bootc" / "awnix-variants.yaml")
     path = Path(manifest)
     if not path.is_file():
         raise ValueError(f"awnix-variants.yaml not found at {path} -- cannot "
@@ -1568,13 +1559,6 @@ def main() -> int:
         print(floor_err, file=sys.stderr)
         return 2
 
-    if args.iso:
-        layer_err = media_layer_error(args.iso_layer, args.iso_image,
-                                      args.iso_type, args.iso_config)
-        if layer_err is not None:
-            print(layer_err, file=sys.stderr)
-            return 2
-
     # ── disk preflight (the ENOSPC guard) ──────────────────────────────────
     # Measured 2026-08-27: this tool started a build with the podman store at
     # 100%, the full layer died at `dnf install` with "At least 187MB more
@@ -1682,16 +1666,12 @@ def _resolve_arg(ref: str, text: str) -> str:
     return ref
 
 
-def _repo_root() -> Path:
+def _bootc_dir() -> Path:
     here = Path(__file__).resolve()
     for parent in here.parents:
         if (parent / ".git").exists():
-            return parent
-    return here.parents[1]
-
-
-def _bootc_dir() -> Path:
-    return _repo_root() / ".DEPLOYMENT" / "standalone" / "bootc"
+            return parent / ".DEPLOYMENT" / "standalone" / "bootc"
+    return here.parents[3] / ".DEPLOYMENT" / "standalone" / "bootc"
 
 
 #: Upstream bootc roots a layer may start from. fedora-bootc is here for ONE layer,
@@ -1703,14 +1683,7 @@ UPSTREAM_BOOTC_ROOTS = ("quay.io/centos-bootc/", "quay.io/fedora/fedora-bootc:")
 def _chain_is_unbroken() -> bool:
     """Each layer's parent is an upstream bootc root or the tag of an earlier layer."""
     seen: set[str] = set()
-    is_monorepo = (_repo_root() / "AitherOS").is_dir()
     for layer in LAYERS:
-        if not is_monorepo and not (_bootc_dir() / layer.containerfile).is_file():
-            # Public Aitherium/awnix intentionally omits monorepo-only Containerfiles
-            # (see build-and-publish-images.yml); record its tag so downstream public
-            # checks don't false-fail on an intentionally withheld intermediate.
-            seen.add(layer.tag)
-            continue
         # parent_of() honours the layer's own build_args (a `FROM ${BASE_IMAGE}` rebased
         # by --build-arg); _parent_of() reads only the Containerfile's ARG default. One
         # Containerfile built as two layers on two bases (gpu-nvidia: appliance-gpu on the
@@ -1742,7 +1715,7 @@ def _self_test() -> int:
             return True
         return False
 
-    bootc_dir_local = _bootc_dir()
+    bootc_dir_local = Path(__file__).resolve().parents[3] / ".DEPLOYMENT" / "standalone" / "bootc"
     check("the ISO script --iso shells actually exists on disk",
           (bootc_dir_local / ISO_SCRIPT).is_file())
 
@@ -1799,9 +1772,8 @@ def _self_test() -> int:
     # would bless, or blesses one the media step refuses. Parse the workflow
     # the same way the script is parsed, so all three copies must move
     # together or this arm names the straggler.
-    _wf = _repo_root() / ".github" / "workflows" / "build-awnix-iso.yml"
-    if not _wf.is_file():
-        _wf = _repo_root() / ".github" / "workflows" / "build-iso.yml"
+    _wf = (Path(__file__).resolve().parents[3] / ".github" / "workflows"
+           / "build-awnix-iso.yml")
     _wfloor = None
     if _wf.is_file():
         # Match the COMPARISON, not any `-ge N`: the workflow also carries
@@ -1819,26 +1791,6 @@ def _self_test() -> int:
     check("the workflow preflight's floor matches the tool's "
           f"(workflow {_wfloor} vs tool {ISO_FLOOR_GB})",
           _wfloor is not None and float(_wfloor) == ISO_FLOOR_GB)
-
-    # H-11: desktop-open ships greetd/tuigreet with no baked user account, so
-    # seedless non-ISO media (qcow2/raw) would boot to an unreachable login screen.
-    check("H-11: desktop-open + iso is accepted",
-          media_layer_error("desktop-open", "localhost/awnix-desktop-open:latest", "iso") is None)
-    check("H-11: desktop-open + qcow2 without config is REFUSED",
-          media_layer_error("desktop-open", "localhost/awnix-desktop-open:latest", "qcow2") is not None)
-    check("H-11: desktop-open + raw without config is REFUSED",
-          media_layer_error("desktop-open", "localhost/awnix-desktop-open:latest", "raw") is not None)
-    check("H-11: base + qcow2 is accepted",
-          media_layer_error("base", "localhost/awnix-base:latest", "qcow2") is None)
-    check("H-11: desktop-open + qcow2 with explicit --iso-config is accepted",
-          media_layer_error("desktop-open", "localhost/awnix-desktop-open:latest", "qcow2",
-                            "custom-users.toml") is None)
-    check("H-11: desktop-open + qcow2 with whitespace --iso-config is REFUSED",
-          media_layer_error("desktop-open", "localhost/awnix-desktop-open:latest", "qcow2",
-                            "   ") is not None)
-    check("H-11: desktop-open + qcow2 with --iso-config none is REFUSED",
-          media_layer_error("desktop-open", "localhost/awnix-desktop-open:latest", "qcow2",
-                            " NONE ") is not None)
 
     # --iso-layer resolves a LAYERS name to the image the dispatch actually
     # asked to build. This arm exists because the workflow never passed the
@@ -1890,10 +1842,9 @@ def _self_test() -> int:
               dict(_cloud.build_args) == {
                   "AITHEROS_BASE": "localhost/aitheros-bootc-base:latest",
                   "AITHEROS_DEFAULT_TARGET": "multi-user.target"})
-        if (_repo_root() / "AitherOS").is_dir() or (_bootc_dir() / _cloud.containerfile).is_file():
-            _par = parent_of(_cloud)
-            check("appliance-cloud's parent resolves through its build arg (appliance-base)",
-                  _par is not None and _par.name == "appliance-base")
+        _par = parent_of(_cloud)
+        check("appliance-cloud's parent resolves through its build arg (appliance-base)",
+              _par is not None and _par.name == "appliance-base")
         check("--customer adds the customer args to Containerfile.aitheros layers only",
               ("AITHER_IMAGE_MODE", "pull") in layer_build_args(_cloud, True)
               and ("AITHER_IMAGE_MODE", "pull") not in layer_build_args(LAYERS[0], True))
@@ -1948,13 +1899,12 @@ def _self_test() -> int:
     try:
         shutil.which = lambda _n, *_a, **_k: "/usr/bin/wsl"
         _wsl_dir = _shell_bootc_dir()
-        _win_host = os.name == "nt" or bool(re.match(r"^[A-Za-z]:[/\\]", str(_bootc_dir().resolve())))
         check(
             "with wsl present, commands go through the fleet distro",
             _host_prefix()[:1] == ["wsl"]
             and (
                 _wsl_dir.startswith("/mnt/")
-                if _win_host
+                if os.name == "nt"
                 else _wsl_dir.endswith(".DEPLOYMENT/standalone/bootc")
             ),
         )
@@ -2006,17 +1956,10 @@ def _self_test() -> int:
     # rather than on top of it, so the appliance carried none of the aw* tools and
     # every awnix fix had to be made twice. A `len(LAYERS) == N` arm cannot express
     # that -- both chains had a perfectly good length.
-    _is_monorepo = (_repo_root() / "AitherOS").is_dir()
     _fleet = next(x for x in LAYERS if x.name == "fleet-wsl")
     _chain = chain_for(_fleet)
-    if _is_monorepo:
-        check("the fleet-wsl chain is base -> fleet -> fleet-wsl (parameterised FROM resolves)",
-              [x.name for x in _chain] == ["base", "fleet", "fleet-wsl"])
-    else:
-        _pub_chain = chain_for(next(x for x in LAYERS if x.name == "runner-ai"))
-        check("the public runner-ai chain is base -> runner -> runner-ai",
-              [x.name for x in _pub_chain] == ["base", "runner", "runner-ai"])
-        _chain = _pub_chain
+    check("the fleet-wsl chain is base -> fleet -> fleet-wsl (parameterised FROM resolves)",
+          [x.name for x in _chain] == ["base", "fleet", "fleet-wsl"])
     check("--force-top forces only the requested layer, never its ancestors",
           [force_for(x, _chain, False, True) for x in _chain] == [False, False, True]
           and all(force_for(x, _chain, True, False) for x in _chain))
@@ -2042,10 +1985,9 @@ def _self_test() -> int:
           _parent_of("Containerfile.base") == "localhost/awnix-base:latest")
     check("every layer FROMs either the upstream bootc base or the previous tag",
           _chain_is_unbroken())
-    if _is_monorepo or (_bootc_dir() / "Containerfile.awnix-hypr").is_file():
-        check("desktop-hypr stacks on desktop-open (EPEL 9 has no Hyprland; fedora-bootc:42 does)",
-              [x.name for x in chain_for(next(x for x in LAYERS if x.name == "desktop-hypr"))]
-              == ["desktop-open", "desktop-hypr"])
+    check("desktop-hypr stacks on desktop-open (EPEL 9 has no Hyprland; fedora-bootc:42 does)",
+          [x.name for x in chain_for(next(x for x in LAYERS if x.name == "desktop-hypr"))]
+          == ["desktop-open", "desktop-hypr"])
     # A parameterised base resolves through its ARG default, and one WITHOUT a
     # default does not -- the second half is what keeps this from turning the
     # chain arm into a rubber stamp for any variable someone introduces.
@@ -2070,17 +2012,14 @@ def _self_test() -> int:
     # has been wrong before in this exact family of tools (SHW family,
     # aitheros-dispatch.md), silently scanning the wrong tree instead of
     # failing loudly.
-    repo_root = _repo_root()
-    bootc_dir = _bootc_dir()
+    repo_root = Path(__file__).resolve()
+    while repo_root != repo_root.parent and not (repo_root / ".git").exists():
+        repo_root = repo_root.parent
+    bootc_dir = repo_root / ".DEPLOYMENT" / "standalone" / "bootc"
     check("resolved a real repo root (found a .git directory walking up)",
           (repo_root / ".git").exists())
-    _public_required_layers = {
-        "base", "runner", "runner-ai", "full", "ai-full", "ai-offline",
-        "desktop-open", "desktop-hypr-gpu", "gpu", "appliance-base", "appliance-desktop",
-    }
     for name, cf in containerfiles.items():
-        if _is_monorepo or name in _public_required_layers:
-            check(f"{name}: {cf} actually exists on disk", (bootc_dir / cf).is_file())
+        check(f"{name}: {cf} actually exists on disk", (bootc_dir / cf).is_file())
 
     # Every COPY --from= must name a declared context or a build stage. An
     # UNDECLARED name dies ~20 minutes into the build at the first COPY with
@@ -2163,10 +2102,9 @@ def _self_test() -> int:
     # (2026-09-28: runner_work_prune.py, then runner-job-completed-hook.sh -- each found
     # only by a 20-minute CI build). Pure text: the manifest's 3rd column vs the COPY lines.
     _missing = fleet_carry_gaps()
-    if _is_monorepo or _missing is not None:
-        check("every host-units.manifest source is COPY'd into the fleet image"
-              + (f" (missing: {', '.join(_missing)})" if _missing else ""),
-              _missing == [])
+    check("every host-units.manifest source is COPY'd into the fleet image"
+          + (f" (missing: {', '.join(_missing)})" if _missing else ""),
+          _missing == [])
 
     # ── _image_exists: a probe timeout is a clean DEAD, never a traceback ──
     # Measured 2026-08-27: on the loaded box a 30s probe timed out and

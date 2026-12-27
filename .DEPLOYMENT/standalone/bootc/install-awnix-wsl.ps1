@@ -3,10 +3,8 @@
   Run awnix as a WSL2 distro on this Windows machine -- one line, no account.
 
 .DESCRIPTION
-  New to awnix on Windows without Docker or podman? Use the zero-Docker one-liner
-  first:  irm https://a30.run/goodbye | iex  (Aitherium/windowsgoodbye).
-  This script is the OCI-export lane for custom variants (awnix-full, awnix-ai-full):
-  everything it touches is public, the image is pulled anonymously from ghcr.io, the
+  The self-service lane for a machine you are not signed in on. Everything this
+  script touches is public: the image is pulled anonymously from ghcr.io, the
   tarball is built locally, and nothing is sent anywhere.
 
       irm https://raw.githubusercontent.com/Aitherium/awnix/main/.DEPLOYMENT/standalone/bootc/install-awnix-wsl.ps1 | iex
@@ -24,9 +22,9 @@
 
   Defaults: the awnix-ai-full image (the whole aw* stack; the model sized to
   this machine downloads on first boot). The default is a DATE TAG, not :latest:
-  as of 2026-12-25, :latest still lags dated builds, so default is pinned to
-  verified tag 2026.12.13 for awnix-ai-full. Pass -Image for awnix:2026.12.25,
-  awnix-full:2026.12.13, or any OTHER dated tag. Needs ~2 GB of download and ~10 GB free.
+  :latest resolves to an old build (2026.07.31 as of 2026-11-22) and silently
+  installs an OS months behind the ISO lane. Pass -Image for awnix or awnix-full,
+  or any OTHER dated tag. Needs ~2 GB of download and ~10 GB free.
 
   On a machine whose live fleet runs in a WSL distro, use bootstrap-awnix.ps1
   -Target wsl beside this script instead -- it carries the fleet refusals.
@@ -419,9 +417,9 @@ function Invoke-SelfTest {
     Ck '220 GB free admits a 10 GB need' ($null -eq (Test-FreeSpacePure -FreeBytes ([int64](220GB)) -NeedBytes ([int64](10GB)) -Where 'E:'))
     Ck 'unknown free space refuses' ([bool](Test-FreeSpacePure -FreeBytes -1 -NeedBytes 1 -Where 'X:'))
 
-    # G-05: while promote.yml was unrun, :latest lagged dated builds, so the
-    # default MUST be a date tag. This fails the self-test the moment someone
-    # "simplifies" it back to :latest.
+    # G-05: :latest resolved to a months-old build (2026.07.31 while the ISO lane
+    # shipped 2026.11.x), so the default MUST be a date tag. This fails the
+    # self-test the moment someone "simplifies" it back to :latest.
     Ck 'default image is a dated tag, not :latest' ($Image -match ':20\d\d\.\d\d\.\d\d$')
 
     # Data-preservation upgrade contract: -Force preserves user data by default; -WipeData opts into wipe

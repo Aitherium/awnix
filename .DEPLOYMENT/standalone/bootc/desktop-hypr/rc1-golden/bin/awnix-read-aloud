@@ -116,7 +116,7 @@ def _describe_screen_via_vision() -> str:
                         {
                             "type": "text",
                             "text": (
-                                "Act as a crisp screen reader for the user. Read the primary visible text or "
+                                "Act as a crisp screen reader for David. Read the primary visible text or "
                                 "explain what is on the active window in 2 to 4 natural spoken sentences. "
                                 "Zero markdown, no bullet symbols, no file paths."
                             ),

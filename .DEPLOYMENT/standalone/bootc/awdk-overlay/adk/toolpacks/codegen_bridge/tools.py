@@ -622,9 +622,8 @@ def codegen_diagnose_failure(status: str, error: str) -> dict:
 # .PLANS/bonsai-27b-awdk-coder-2026-08-22.md phases 4c/10/11.
 
 _QWEN_MODEL_PATH = "/models/Qwen3.8-27B-UD-IQ1_S.gguf"
-_QWEN_LIBRARY_MOUNT = os.environ.get(
-    "AITHER_CODEGEN_MODEL_MOUNT",
-    f"{os.environ.get('AITHER_LIBRARY_ROOT', '/var/lib/aither/Library')}/qwen38-27b:/models:ro",
+_QWEN_LIBRARY_MOUNT = (
+    f"{os.environ.get('AITHER_LIBRARY_ROOT', '/var/lib/aither/Library')}/qwen38-27b:/models:ro"
 )
 _QWEN_ALIAS = "qwen38-27b-iq1s"
 _QWEN_PORT = 8092
@@ -790,15 +789,6 @@ def codegen_generate(
     _record_reasoning_phase(
         cache_key, _phase.ANALYSIS if _phase else "analysis",
         "cache miss — a real swap-load generation is required")
-
-    if not _QWEN_LIBRARY_MOUNT.strip():
-        result["error"] = (
-            "AITHER_CODEGEN_MODEL_MOUNT is not set "
-            "(expected '<host_model_dir>:/models:ro')"
-        )
-        result["status"] = "error"
-        result["elapsed_s"] = round(time.time() - t0, 2)
-        return result
 
     try:
         if not skip_caller_swap:
