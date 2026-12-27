@@ -277,6 +277,14 @@ TZ="$(cat $C/timezone 2>/dev/null || true)"
 if [ -n "$TZ" ] && { [ -f "/mnt/sysroot/usr/share/zoneinfo/$TZ" ] || [ -f "/usr/share/zoneinfo/$TZ" ]; }; then
     ln -sfn "../usr/share/zoneinfo/$TZ" "$ETC/localtime"
 fi
+# Anaconda's `text` kickstart directive forces default.target -> multi-user.target,
+# clobbering the graphical.target baked into desktop images (greetd/Hyprland).
+# Restore graphical.target whenever the deployed image enables a display manager.
+if [ -L "$ETC/systemd/system/display-manager.service" ] \
+   || [ -e "$ETC/greetd/config.toml" ]; then
+    mkdir -p "$ETC/systemd/system"
+    ln -sfn /usr/lib/systemd/system/graphical.target "$ETC/systemd/system/default.target"
+fi
 REF="@@AWNIX_IMAGE_REF@@"
 SEED_USED=false; [ -f "$C/awnix-seed.json" ] && SEED_USED=true
 cat > "$ETC/awnix/install.json" <<INSTALLJSON

@@ -100,7 +100,9 @@ RUN curl -fsSL -o /etc/yum.repos.d/nvidia-container-toolkit.repo \
 
 # Blacklist nouveau/nova_core + hybrid AMD+NVIDIA safe modprobe/kargs + ensure sysusers on bootc switch + rebuild initramfs
 RUN mkdir -p /usr/lib/modprobe.d /usr/lib/bootc/kargs.d /usr/lib/dracut/dracut.conf.d \
-             /usr/lib/systemd/system/nvidia-persistenced.service.d && \
+             /usr/lib/systemd/system/nvidia-persistenced.service.d \
+             /usr/lib/systemd/system/nvidia-powerd.service.d \
+             /usr/lib/systemd/system/nvidia-cdi-refresh.service.d && \
     rm -f /usr/lib/modules-load.d/awnix-nvidia.conf && \
     printf 'blacklist nouveau\nblacklist nova_core\noptions nouveau modeset=0\n' \
         > /usr/lib/modprobe.d/blacklist-nouveau.conf && \
@@ -116,8 +118,12 @@ RUN mkdir -p /usr/lib/modprobe.d /usr/lib/bootc/kargs.d /usr/lib/dracut/dracut.c
         > /usr/lib/bootc/kargs.d/10-awnix-nvidia.toml && \
     printf 'omit_drivers+=" nouveau nova_core nvidia nvidia_drm nvidia_modeset nvidia_uvm nvidia_peermem "\n' \
         > /usr/lib/dracut/dracut.conf.d/99-awnix-nvidia.conf && \
-    printf '[Service]\nExecStartPre=+/usr/bin/systemd-sysusers /usr/lib/sysusers.d/nvidia-persistenced.conf\n' \
+    printf '[Unit]\nConditionPathExists=/dev/nvidia0\n\n[Service]\nExecStartPre=+/usr/bin/systemd-sysusers /usr/lib/sysusers.d/nvidia-persistenced.conf\n' \
         > /usr/lib/systemd/system/nvidia-persistenced.service.d/10-awnix-sysusers.conf && \
+    printf '[Unit]\nConditionPathExists=/dev/nvidia0\n' \
+        > /usr/lib/systemd/system/nvidia-powerd.service.d/10-awnix-gpu-guard.conf && \
+    printf '[Unit]\nConditionPathExists=/dev/nvidia0\n' \
+        > /usr/lib/systemd/system/nvidia-cdi-refresh.service.d/10-awnix-gpu-guard.conf && \
     { [ "$(ls -1 /usr/lib/modules | wc -l)" -eq 1 ] || { echo "awnix-hypr-gpu: expected exactly 1 kernel dir in /usr/lib/modules" >&2; exit 1; }; } && \
     KVER="$(ls /usr/lib/modules | head -n1)" && \
     mkdir -p /tmp/dracut && \
