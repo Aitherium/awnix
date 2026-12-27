@@ -24,6 +24,8 @@ import signal
 import sqlite3
 import subprocess
 import sys
+
+sys.dont_write_bytecode = True
 import tempfile
 import threading
 import time
@@ -320,10 +322,14 @@ def load_bindings_items(bindings_path: Optional[Path] = None) -> List[Dict[str, 
         return []
     if str(pkg) not in sys.path:
         sys.path.insert(0, str(pkg))
+    prev_dont_write = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
     try:
         from awnix_desktop import keys as keys_mod  # noqa: PLC0415
     except Exception:
         return []
+    finally:
+        sys.dont_write_bytecode = prev_dont_write
     src = bindings_path
     if src is None:
         installed = Path("/usr/share/awnix/desktop/bindings.toml")

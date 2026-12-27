@@ -14,11 +14,22 @@ on:
           - awnix-ai
           - awnix-full
           - awnix-ai-full
+          - awnix-ai-offline
           - gobbonet-appliance
           - awnix-desktop-open
           - awnix-hypr-gpu
       digest:
-        description: "sha256:... that awnix-update-proof proved"
+        description: "sha256:... that awnix-update-proof proved (or 'beta' to resolve current :beta digest)"
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      variant:
+        description: "public image under ghcr.io/aitherium"
+        required: true
+        type: string
+      digest:
+        description: "sha256:... that awnix-update-proof proved (or 'beta' to resolve current :beta digest)"
         required: true
         type: string
 
@@ -41,10 +52,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: the digest is a digest
+      - name: resolve and validate immutable digest
         run: |
-          echo "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$' \
-            || { echo "::error::digest must be sha256:<64 hex>"; exit 1; }
+          set -euo pipefail
+          RAW="${DIGEST}"
+          if [ "$RAW" = "beta" ]; then
+            RESOLVED=$(skopeo inspect --format '{{.Digest}}' "docker://ghcr.io/aitherium/$VARIANT:beta")
+            echo "resolved ghcr.io/aitherium/$VARIANT:beta -> $RESOLVED"
+            echo "DIGEST=$RESOLVED" >> "$GITHUB_ENV"
+            RAW="$RESOLVED"
+          fi
+          echo "$RAW" | grep -Eq '^sha256:[0-9a-f]{64}$' \
+            || { echo "::error::digest must be sha256:<64 hex> or 'beta' (got: $RAW)"; exit 1; }
+
+      - name: gate 0 -- digest is anonymously pullable from ghcr.io
+        run: |
+          set -euo pipefail
+          accept='application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json'
+          tok=$(curl -sf "https://ghcr.io/token?scope=repository:aitherium/$VARIANT:pull&service=ghcr.io" \
+                | python3 -c 'import sys,json;print(json.load(sys.stdin).get("token",""))')
+          code=$(curl -s -o /dev/null -w '%{http_code}' \
+                 -H "Authorization: Bearer $tok" \
+                 -H "Accept: $accept" \
+                 "https://ghcr.io/v2/aitherium/$VARIANT/manifests/$DIGEST")
+          if [ "$code" != "200" ]; then
+            echo "::error::ghcr.io/aitherium/$VARIANT@$DIGEST returned HTTP $code for anonymous pull; refusing to promote"
+            exit 1
+          fi
+          echo "anonymous pull OK: ghcr.io/aitherium/$VARIANT@$DIGEST"
 
       # The proof lives in the PRIVATE monorepo; reading its runs needs a token with
       # actions:read there. No token = no promotion (fail closed, never skip the gate).
@@ -110,5 +145,10 @@ jobs:
           fi
           RE=$(awk -v r="ghcr.io/aitherium/$VARIANT" '$1 == r {print $2}' .DEPLOYMENT/standalone/bootc/awnix-signers.conf)
           bash .DEPLOYMENT/standalone/bootc/sign-awnix-image.sh verify "ghcr.io/aitherium/$VARIANT:stable" "$RE"
-          echo "promoted ghcr.io/aitherium/$VARIANT $DIGEST -> stable, latest" \
-            >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Promoted \`ghcr.io/aitherium/$VARIANT\`"
+            echo ""
+            echo "- **Digest:** \`$DIGEST\`"
+            echo "- **Tags updated:** \`:stable\`, \`:latest\`"
+            echo "- **Sync reminder:** if dated pins in \`install-awnix-wsl.ps1\`, \`install.sh\`, or \`README.md\` should advance, update them to match this promoted release."
+          } >> "$GITHUB_STEP_SUMMARY"

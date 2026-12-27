@@ -147,8 +147,9 @@ def check_dgx() -> tuple[bool, list[str]]:
             _warn(f"DGX/Remote: {dgx_url} — unreachable")
             return False, []
 
-    # Auto-scan common DGX Spark addresses
-    for host in ("spark.local", "192.168.0.33"):
+    # Scan user-configured remote hosts only (zero unsolicited LAN/mDNS probes by default)
+    dgx_hosts = [h.strip() for h in os.environ.get("AITHER_DGX_HOSTS", "").split(",") if h.strip()]
+    for host in dgx_hosts:
         for port in dict.fromkeys((8000, 8120, 8209, _embed_lane_port())):
             try:
                 req = urllib.request.Request(f"http://{host}:{port}/v1/models")

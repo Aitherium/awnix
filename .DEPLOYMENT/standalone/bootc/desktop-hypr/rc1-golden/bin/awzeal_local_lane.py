@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified local LLM lane dispatcher & switcher for awnix0 (:10000).
+"""Unified local LLM lane dispatcher & switcher for the local awnix host (:10000).
 
 Reads ~/.config/awnix/model-lane.json and execs the selected engine
 (awzeal-qwen4-v2 for AitherZeal-35B, or awzeal_serve.py for Bonsai 2.5 / 4B)

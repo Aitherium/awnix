@@ -26,6 +26,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:
@@ -244,8 +245,16 @@ def _http_json(
             headers["X-Aither-Local-Token"] = tok
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     ctx = None
-    if insecure_local_tls and url.startswith("https://127.0.0.1"):
-        ctx = ssl._create_unverified_context()
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        parsed = None
+    if parsed and parsed.scheme.lower() == "https":
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if insecure_local_tls and host in ("127.0.0.1", "localhost", "::1"):
+            ctx = ssl._create_unverified_context()
+        else:
+            ctx = ssl.create_default_context()
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
             raw = resp.read().decode("utf-8", errors="replace").strip()
@@ -711,11 +720,11 @@ def run_demo_meeting(
             "DTSTART:20261208T170000Z",
             "DTEND:20261208T174500Z",
             "SUMMARY:Q4 Awnix Fleet & Executive Assistant Review",
-            "ORGANIZER;CN=Jason Morse:mailto:jmorse@garg.example",
-            "ATTENDEE:mailto:david@aitherium.com",
-            "ATTENDEE:mailto:jmorse@garg.example",
+            "ORGANIZER;CN=Alice Example:mailto:alice@example.com",
+            "ATTENDEE:mailto:user@example.com",
+            "ATTENDEE:mailto:alice@example.com",
             "LOCATION:https://meet.aitherium.com/fleet-q4",
-            "DESCRIPTION:Agenda:\\n- Review awnix0 & garg-jason ring convergence\\n- Demo Executive Assistant Meeting-to-Deck\\n- Confirm Q1 rollout milestones",
+            "DESCRIPTION:Agenda:\\n- Review node-alpha & node-beta ring convergence\\n- Demo Executive Assistant Meeting-to-Deck\\n- Confirm Q1 rollout milestones",
             "END:VEVENT",
             "END:VCALENDAR",
         ]
@@ -726,7 +735,7 @@ def run_demo_meeting(
         attention_fn=lambda: AttentionState(can_interrupt=True, reason="demo_available", budget_remaining=3),
         calendar_fn=lambda: [],
         memory_recall_fn=lambda _q: [
-            "Jason runs garg-jason (prod ring, 192.168.1.217) on AitherOS Linux.",
+            "Bob runs node-beta (prod ring, 198.51.100.20) on AitherOS Linux.",
             "Last sync validated clipboard AI transforms and desktop scrubber on both laptops.",
         ],
         card_emitter=lambda _card: None,

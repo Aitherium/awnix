@@ -356,7 +356,7 @@ def discover_repo_root(
       1. ``--repo PATH``
       2. ``$AITHEROS_REPO``
       3. Walk upward from ``cwd`` looking for AitherOS monorepo markers
-      4. Platform default: ``$AITHEROS_REPO`` or ``~/AitherOS``
+      4. Platform default: ``$AITHEROS_REPO`` or ``~/AitherOS`` (override with ``--repo``)
       5. Package-relative parent (if running from an editable checkout)
     """
     runtime = rt or StackRuntime()

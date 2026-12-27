@@ -1,4 +1,4 @@
-/** Mirror AitherShell's avatar state onto the awdesk desktop overlay (D:\aitheros-ui\apps\desk; formerly
+/** Mirror AitherShell's avatar state onto the awdesk desktop overlay (Aitherium/aitheros-ui apps/desk; formerly
  * Persona -- renamed 2026-09-06, owner decision, `.claude/skills/awdesk-avatar`).
  *
  * awdesk listens on 127.0.0.1:47931 by default (47831 fell inside a Windows reserved TCP

@@ -124,7 +124,7 @@ reconcile() {
         update_hosts "$HOSTS" ""
         return 1
     fi
-    # Support comma-separated failover list (e.g. wired 192.0.2.112,Wi-Fi 192.0.2.125):
+    # Support comma-separated failover list (e.g. wired 198.51.100.10,Wi-Fi 198.51.100.11):
     # probes strictly in priority order and pins the first CA-verified LAN endpoint.
     _pinned=""
     _old_ifs="$IFS"

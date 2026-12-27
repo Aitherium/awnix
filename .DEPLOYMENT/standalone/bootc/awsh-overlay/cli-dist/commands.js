@@ -8805,15 +8805,28 @@ COMMANDS['desk'] = {
                 return;
             }
             spinner.text = 'Starting awdesk...';
-            const personaStart = process.env.AWDESK_START_CMD || process.env.PERSONA_START_CMD
-                || 'D:\\aitheros-ui\\apps\\desk\\desk-start.cmd';
+            const personaStart = process.env.AWDESK_START_CMD || process.env.PERSONA_START_CMD || '';
+            if (!personaStart) {
+                spinner.fail('AWDESK_START_CMD is not set');
+                console.log(chalk.dim('  Set AWDESK_START_CMD (or PERSONA_START_CMD) to your awdesk launcher script'));
+                return;
+            }
             try {
                 // Spawn detached so it runs independently
-                spawn('cmd', ['/c', personaStart], {
-                    detached: true,
-                    stdio: 'ignore',
-                    windowsHide: true,
-                }).unref();
+                if (process.platform === 'win32') {
+                    spawn('cmd', ['/c', personaStart], {
+                        detached: true,
+                        stdio: 'ignore',
+                        windowsHide: true,
+                    }).unref();
+                }
+                else {
+                    spawn(personaStart, [], {
+                        detached: true,
+                        stdio: 'ignore',
+                        shell: true,
+                    }).unref();
+                }
                 // POLL, don't peek once. awdesk is an Electron app cold-loading a VRM
                 // model; measured 2026-08-24 it binds :47831 well after the old fixed
                 // 1.5s wait, so this path warned "health check failed" on every cold
@@ -8833,13 +8846,13 @@ COMMANDS['desk'] = {
                     spinner.succeed('awdesk started');
                 }
                 else {
-                    spinner.warn('awdesk did not answer /health within 30s — check D:\\aitheros-ui\\apps\\desk\\electron-launch.log');
+                    spinner.warn('awdesk did not answer /health within 30s — check ~/.aither/logs/ or your awdesk launcher logs');
                 }
             }
             catch (err) {
                 spinner.fail('Failed to start awdesk');
                 console.log(chalk.red(`  ${err?.message || err}`));
-                console.log(chalk.dim(`  Ensure D:\\aitheros-ui\\apps\\desk\\desk-start.cmd exists (or set AWDESK_START_CMD)`));
+                console.log(chalk.dim('  Check that AWDESK_START_CMD points to an executable awdesk launcher script'));
             }
             return;
         }

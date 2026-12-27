@@ -20,9 +20,10 @@
                   --no-distribution` (one Windows "allow changes?" prompt), then ONE
                   restart. A RunOnce entry brings this installer back after sign-in.
     3. DOWNLOAD   the prebuilt awnix root filesystem from the newest
-                  awnix-wsl-<edition>-<date> release on Aitherium/awnix: its parts,
-                  each sha256-checked, resumed with HTTP Range after a dropped
-                  connection, then joined and checked again as a whole.
+                  awnix-wsl-<edition>-<date> release on Aitherium/awnix (parts
+                  sha256-checked, resumed with HTTP Range). When no awnix-wsl-*
+                  release is published yet, automatically falls back for 'base'
+                  to Windows Goodbye (Aitherium/windowsgoodbye, https://a30.run/goodbye).
     4. INSTALL    `wsl --import` as distro 'awnix', systemd as PID 1 (/etc/wsl.conf),
                   verified by reading /proc/1/comm.
     5. CONNECT    `awnix-setup --link --json` inside the distro: the existing device
@@ -55,6 +56,7 @@ param(
     [string]$FallbackRepo = 'Aitherium/windowsgoodbye',
     [string]$ManifestUrl = '',
     [string]$ScriptUrl = 'https://raw.githubusercontent.com/Aitherium/awnix/main/.DEPLOYMENT/standalone/bootc/install-aither-windows.ps1',
+    [string]$FallbackScriptUrl = 'https://raw.githubusercontent.com/Aitherium/windowsgoodbye/main/WindowsGoodbye.ps1',
     [string]$StartUrl = '',
     [switch]$Resume,
     [switch]$DryRun,
@@ -248,6 +250,14 @@ function Select-WslRelease {
     }
     if ($best) { $best.BaseUrl = "https://github.com/$Repo/releases/download/$($best.Tag)/" }
     return $best
+}
+
+function Get-WindowsGoodbyeArgs {
+    <# Pure argv builder for delegating to Aitherium/windowsgoodbye (https://a30.run/goodbye). #>
+    param([string]$ScriptPath, [string]$DistroName, [string]$DistroDir, [bool]$IsDryRun)
+    $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath, '-DistroName', $DistroName, '-InstallDir', $DistroDir, '-NoLaunch')
+    if ($IsDryRun) { $a += '-DryRun' }
+    return $a
 }
 
 function ConvertFrom-WindowsGoodbyeRelease {
@@ -676,6 +686,9 @@ function Resolve-RootfsManifest {
             Write-Verbose "fallback release check failed: $($_.Exception.Message)"
         }
     }
+    if ($Edition -eq 'base') {
+        return @{ Fallback = 'windowsgoodbye'; Edition = $Edition }
+    }
     Stop-Install "The Aither download for Windows ('$Edition') has not been published yet: please try again tomorrow, or tell the person who sent you this command."
 }
 
@@ -787,9 +800,55 @@ function Update-DownloadProgress {
     }
 }
 
+function Invoke-WindowsGoodbyeFallback {
+    $distroDir = Join-Path $InstallDir $Name
+    $fbScript = Join-Path $InstallDir 'WindowsGoodbye.ps1'
+    $fbArgs = Get-WindowsGoodbyeArgs -ScriptPath $fbScript -DistroName $Name -DistroDir $distroDir -IsDryRun ([bool]$DryRun)
+    Say "No awnix-wsl-base-* release is published on $ReleaseRepo yet -- switching automatically to Windows Goodbye (Aitherium/windowsgoodbye, https://a30.run/goodbye)."
+    if ($DryRun) {
+        Say ("[dry-run] would download {0} to {1}" -f $FallbackScriptUrl, $fbScript)
+        Say ("[dry-run] would run: powershell.exe {0}" -f ($fbArgs -join ' '))
+        Stop-StepTimer 2 'fallback planned (Windows Goodbye)'
+        return @{ HandledByFallback = $true; Tar = '' }
+    }
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    try {
+        Invoke-WebRequest -Uri $FallbackScriptUrl -OutFile $fbScript -UseBasicParsing -Headers @{ 'User-Agent' = $script:UA }
+    } catch {
+        Stop-Install "Could not download Windows Goodbye from $FallbackScriptUrl : run 'irm https://a30.run/goodbye | iex' directly once internet access is restored."
+    }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & powershell.exe @fbArgs 2>&1 | ForEach-Object { Write-Host "  $_" }
+        $fbExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($fbExit -ne 0) {
+        Stop-Install "Windows Goodbye exited with code $fbExit : run 'irm https://a30.run/goodbye | iex' directly to see the full output."
+    }
+    Stop-StepTimer 2 'downloaded and imported via Windows Goodbye'
+    return @{ HandledByFallback = $true; Tar = '' }
+}
+
 function Step-Download {
     Start-StepTimer 2
     $r = Resolve-RootfsManifest
+    if ($r.Fallback -eq 'windowsgoodbye') {
+        if ($Edition -ne 'base') {
+            Stop-Install "No prebuilt awnix-wsl-$Edition release is published on $ReleaseRepo yet: run 'irm https://a30.run/goodbye | iex' for the prebuilt base awnix WSL2 distro, or run install-awnix-wsl.ps1 -Image ghcr.io/aitherium/awnix-$($Edition):2026.12.13 with Docker or podman."
+        }
+        if ($DownloadOnly) {
+            Say "No awnix-wsl-base-* release is published on $ReleaseRepo yet; use 'irm https://a30.run/goodbye | iex' (Aitherium/windowsgoodbye) for the prebuilt base awnix WSL2 distro."
+            if ($DryRun) {
+                Stop-StepTimer 2 'fallback noted (download-only dry-run)'
+                return @{ HandledByFallback = $true; Tar = '' }
+            }
+            Stop-Install "No awnix-wsl-base-* release exists on $ReleaseRepo yet for -DownloadOnly: run 'irm https://a30.run/goodbye | iex' (Aitherium/windowsgoodbye) instead."
+        }
+        return (Invoke-WindowsGoodbyeFallback)
+    }
     $m = $r.Manifest
     $why = Test-RootfsManifest $m
     if ($why) { Stop-Install "The Aither download on the server is not usable ($why): please try again later, or tell the person who sent you this command." }
@@ -800,13 +859,13 @@ function Step-Download {
         foreach ($p in @($m.parts)) { Say "[dry-run] would download $($r.BaseUrl)$($p.name) ($(Format-Bytes ([int64]$p.size)))" }
         Say "[dry-run] would join them into $tar and check sha256 $($m.sha256)"
         Stop-StepTimer 2 'download planned'
-        return $tar
+        return @{ HandledByFallback = $false; Tar = $tar }
     }
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     if ((Test-Path -LiteralPath $tar) -and ((Get-Item -LiteralPath $tar).Length -eq [int64]$m.total) -and
         ((Get-Sha256Hex $tar) -eq "$($m.sha256)")) {
         Stop-StepTimer 2 'already downloaded'
-        return $tar
+        return @{ HandledByFallback = $false; Tar = $tar }
     }
     $script:DlTotal = [int64]$m.total
     $script:DlDone = 0
@@ -849,7 +908,7 @@ function Step-Download {
     foreach ($p in @($m.parts)) { Remove-Item -LiteralPath (Join-Path $stage "$($p.name)") -Force -ErrorAction SilentlyContinue }
     $rate = ($script:DlTotal - $script:DlStartBytes) / [math]::Max(1, $script:DlWatch.Elapsed.TotalSeconds)
     Stop-StepTimer 2 ('downloaded and checked, {0}/s on this connection' -f (Format-Bytes $rate))
-    return $tar
+    return @{ HandledByFallback = $false; Tar = $tar }
 }
 
 function Test-DistroRegistered {
@@ -860,9 +919,11 @@ function Test-DistroRegistered {
 }
 
 function Step-Install {
-    param([string]$Tar)
+    param([string]$Tar, [bool]$HandledByFallback = $false)
     Start-StepTimer 3
-    if (Test-DistroRegistered) {
+    if ($HandledByFallback) {
+        Say "Windows Goodbye already imported WSL distro '$Name' -- verifying systemd."
+    } elseif (Test-DistroRegistered) {
         Say "Aither is already installed here (WSL distro '$Name') -- keeping it."
     } else {
         $dir = Join-Path $InstallDir $Name
@@ -893,19 +954,26 @@ function Step-Install {
         Start-Sleep -Seconds 2
     }
     if (-not $ok) { Stop-Install 'Aither started but its services did not: restart your computer, then run the same command again.' }
-    if (-not $DryRun) { Remove-Item -LiteralPath $Tar -Force -ErrorAction SilentlyContinue }
+    if (-not $DryRun -and $Tar) { Remove-Item -LiteralPath $Tar -Force -ErrorAction SilentlyContinue }
     Stop-StepTimer 3 'Aither is installed and running'
 }
 
 function Step-Connect {
     Start-StepTimer 4
-    Say 'Opening the Aitherium sign-in page so this computer joins your account.'
+    Say 'Checking if this awnix image includes awnix-setup for optional account linking.'
     if ($DryRun) {
         Invoke-InDistro @('/usr/bin/awnix-setup', '--link', '--json')
-        Say '[dry-run] would open the sign-in page it prints and wait for your approval'
+        Say '[dry-run] would open the sign-in page it prints and wait for your approval (if /usr/bin/awnix-setup is present)'
         Stop-StepTimer 4 'connect planned'
-        return
+        return $false
     }
+    $hasSetup = (Invoke-InDistro @('sh', '-c', 'test -x /usr/bin/awnix-setup && echo yes || echo no') | Out-String).Trim()
+    if ($hasSetup -ne 'yes') {
+        Say "Base awnix is ready; open it with 'wsl -d $Name' -- no Aitherium account is required."
+        Stop-StepTimer 4 'ready (standalone base awnix)'
+        return $false
+    }
+    Say 'Opening the Aitherium sign-in page so this computer joins your account.'
     $linked = $false; $shown = $false; $err = ''
     Invoke-InDistro @('/usr/bin/awnix-setup', '--link', '--json') | ForEach-Object {
         $e = ConvertFrom-LinkEvent "$_"
@@ -934,6 +1002,7 @@ function Step-Connect {
         Stop-Install 'The connection was not approved in time: run the same command again and click Approve on the page that opens.'
     }
     Stop-StepTimer 4 'connected to your Aitherium account'
+    return $true
 }
 
 # ===== self-test ==============================================================
@@ -1035,6 +1104,11 @@ function Invoke-SelfTest {
     Ck 'broken json is ignored' ($null -eq (ConvertFrom-LinkEvent '{"event": '))
     Ck 'resume command reruns this file with -Resume' ((Get-ResumeCommand 'C:\Users\<u>\AppData\Local\Aither\install-aither-windows.ps1' 'base') -eq 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Users\<u>\AppData\Local\Aither\install-aither-windows.ps1" -Resume -Edition base')
 
+    $wg = Get-WindowsGoodbyeArgs -ScriptPath 'C:\Aither\WindowsGoodbye.ps1' -DistroName 'awnix' -DistroDir 'C:\Aither\awnix' -IsDryRun $false
+    Ck 'Windows Goodbye fallback argv includes -NoLaunch and distro name' (($wg -contains '-NoLaunch') -and ($wg -contains 'awnix') -and (-not ($wg -contains '-DryRun')))
+    $wgDry = Get-WindowsGoodbyeArgs -ScriptPath 'C:\Aither\WindowsGoodbye.ps1' -DistroName 'awnix' -DistroDir 'C:\Aither\awnix' -IsDryRun $true
+    Ck 'Windows Goodbye fallback dry-run appends -DryRun' ($wgDry -contains '-DryRun')
+
     $src = $null
     if ($PSCommandPath) { $src = [IO.File]::ReadAllBytes($PSCommandPath) }
     if ($src) { Ck 'this file is pure ASCII (PowerShell 5.1 reads it without a BOM)' (@($src | Where-Object { $_ -gt 127 }).Count -eq 0) }
@@ -1086,19 +1160,20 @@ if ($DryRun) { Say 'DRY RUN: nothing will be changed, installed or downloaded (b
 if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null }
 if ($Resume) { Say 'Welcome back -- carrying on from before the restart.' }
 
+$connected = $false
 try {
     $state = Read-State
     $facts = Step-Check $state
     if (-not $DownloadOnly) { Step-Wsl $state $facts }
-    $tar = Step-Download
+    $dl = Step-Download
     if ($DownloadOnly) {
         # Test lane: proves download, resume and the join on a machine where WSL must not be touched.
         Save-Times
-        Say "download-only: $tar is ready; WSL was not touched."
+        Say "download-only: $($dl.Tar) is ready; WSL was not touched."
         exit 0
     }
-    Step-Install $tar
-    Step-Connect
+    Step-Install -Tar "$($dl.Tar)" -HandledByFallback ([bool]$dl.HandledByFallback)
+    $connected = [bool](Step-Connect)
 } catch {
     Write-Host "  ($($_.Exception.Message))"
     Stop-Install (Get-FriendlyWslError "$($_.Exception.Message)")
@@ -1110,7 +1185,11 @@ Write-Progress -Activity 'Installing Aither' -Completed
 $script:Times['total'] = [math]::Round($total.Elapsed.TotalSeconds, 1)
 Save-Times
 Write-Host ''
-Write-Host '  [100%] Aither is installed and connected to your Aitherium account.' -ForegroundColor Green
+if ($connected) {
+    Write-Host '  [100%] Aither is installed and connected to your Aitherium account.' -ForegroundColor Green
+} else {
+    Write-Host '  [100%] Aither (awnix) is installed and ready.' -ForegroundColor Green
+}
 Say 'How long each step took on this computer:'
 foreach ($k in $script:Times.Keys) { Say ('  {0,-40} {1}' -f $k, (Format-Duration $script:Times[$k])) }
 Say ''

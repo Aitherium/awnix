@@ -29,6 +29,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -77,7 +78,7 @@ SPIRITS = [
     ("hera", "Hera", "News Wire & Broadcast", "#FB7185", "chromium-browser --app=https://app.aitherium.com/solo?app=hera"),
 ]
 
-# Full Signed-In Sovereign Roster (david@aitherium.com — all 44 agents, real /solo?app= surfaces, right-click: awsh)
+# Full Signed-In Sovereign Roster (all 44 agents, real /solo?app= surfaces, right-click: awsh)
 FULL_AGENT_TIERS = [
     ("CORE SPIRITS", True, SPIRITS),
     ("SPECIALISTS", False, [
@@ -170,7 +171,7 @@ def _signed_in_email() -> str:
                 return str(em)
     except Exception:
         pass
-    return "david@aitherium.com"
+    return ""
 
 
 def _fetch_live_swarm_ids() -> set:
@@ -1081,14 +1082,14 @@ def _run_left_rail() -> int:
         av_card.append(btn_row)
         root.append(av_card)
 
-        # ---- 2. Full Signed-In Agent Roster (david@aitherium.com — 44 Sovereign Agents) + Live Fleet Pulse ----
+        # ---- 2. Full Signed-In Agent Roster (44 Sovereign Agents) + Live Fleet Pulse ----
         user_email = _signed_in_email()
         acct_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         acct_lbl = Gtk.Label()
         acct_lbl.set_xalign(0.0)
         acct_lbl.set_hexpand(True)
         acct_lbl.set_markup(
-            f"<span foreground='#4ADE80'>●</span> <span foreground='#94A3B8' size='small'>{user_email}</span>"
+            f"<span foreground='#4ADE80'>●</span> <span foreground='#94A3B8' size='small'>{user_email or 'local session'}</span>"
         )
         cnt_lbl = Gtk.Label()
         cnt_lbl.set_markup("<span foreground='#00E5FF' size='small'><b>44</b></span>")
@@ -1264,7 +1265,7 @@ def _run_left_rail() -> int:
                         lines.append(f"<span foreground='{col}'>●</span> <b>{h.get('host')}</b> {h.get('units_active','?')}/{h.get('units_total','?')}")
                     live_fleet_lbl.set_markup("\n".join(lines))
                 else:
-                    live_fleet_lbl.set_text(f"awnix0 · load {snap['load']}")
+                    live_fleet_lbl.set_text(f"{os.uname().nodename} · load {snap['load']}")
                 return False
 
             threading.Thread(target=_bg, daemon=True).start()
@@ -1289,8 +1290,8 @@ def _run_left_rail() -> int:
         def _sig_pin(_sn, _fr):
             def _dp():
                 st["pinned"] = not st["pinned"]
-                st["visible"] = True
-                _sync_handle()
+                st["expanded"] = True
+                _apply_geometry()
                 return False
             GLib.idle_add(_dp)
 
@@ -1595,24 +1596,64 @@ def _start_window_bridge() -> None:
         except Exception:
             return []
 
+    _ALLOWED_BRIDGE_ORIGINS = frozenset({"https://app.aitherium.com", "https://aitherium.com", "http://127.0.0.1:3000"})
+
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             return
 
+        def _check_security(self, *, require_json: bool = False) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            host_only = host.split("]", 1)[0][1:] if host.startswith("[") else host.split(":", 1)[0]
+            if host_only not in ("127.0.0.1", "localhost", "::1"):
+                body = b'{"ok":false,"error":"forbidden host header"}'
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return False
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin and origin not in _ALLOWED_BRIDGE_ORIGINS:
+                body = b'{"ok":false,"error":"cross-origin request blocked"}'
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return False
+            if require_json:
+                raw_ct = (self.headers.get("Content-Type") or "").strip()
+                ct = raw_ct.split(";", 1)[0].strip().lower() if raw_ct else ""
+                if ct != "application/json":
+                    body = b'{"ok":false,"error":"Content-Type must be application/json"}'
+                    self.send_response(415)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return False
+            return True
+
         def _cors(self):
-            origin = self.headers.get("Origin") or ""
-            allow = origin if origin in ("https://app.aitherium.com", "https://aitherium.com", "http://127.0.0.1:3000") else "https://app.aitherium.com"
-            self.send_header("Access-Control-Allow-Origin", allow)
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin in _ALLOWED_BRIDGE_ORIGINS:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
-            self.send_header("Access-Control-Allow-Private-Network", "true")
 
         def do_OPTIONS(self):
+            if not self._check_security(require_json=False):
+                return
             self.send_response(204)
             self._cors()
             self.end_headers()
 
         def do_GET(self):
+            if not self._check_security(require_json=False):
+                return
             if self.path.split("?", 1)[0] == "/windows":
                 body = json.dumps({"ok": True, "windows": _list_windows()}).encode("utf-8")
                 self.send_response(200)
@@ -1627,17 +1668,22 @@ def _start_window_bridge() -> None:
             self.end_headers()
 
         def do_POST(self):
+            if not self._check_security(require_json=True):
+                return
             ln = int(self.headers.get("Content-Length") or "0")
-            raw = self.rfile.read(min(ln, 4096)) if ln > 0 else b"{}"
+            raw = self.rfile.read(min(max(0, ln), 4096)) if ln > 0 else b"{}"
             try:
                 data = json.loads(raw.decode("utf-8", errors="replace"))
             except Exception:
                 data = {}
+            if not isinstance(data, dict):
+                data = {}
             path = self.path.split("?", 1)[0]
             addr = str(data.get("address") or "")
-            if path == "/focus" and addr.startswith("0x"):
+            valid_addr = bool(re.fullmatch(r"0x[0-9a-fA-F]{1,16}", addr))
+            if path == "/focus" and valid_addr:
                 _hyprctl("dispatch", "focuswindow", f"address:{addr}")
-            elif path == "/close" and addr.startswith("0x"):
+            elif path == "/close" and valid_addr:
                 _hyprctl("dispatch", "closewindow", f"address:{addr}")
             elif path == "/cmd":
                 act = str(data.get("action") or "")
@@ -1794,7 +1840,7 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
 
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         hdr_lbl = Gtk.Label()
-        hdr_lbl.set_markup("<b>✦ Aither HUD</b> <span foreground='#00E5FF' size='small'>● awnix0</span>")
+        hdr_lbl.set_markup(f"<b>✦ Aither HUD</b> <span foreground='#00E5FF' size='small'>● {os.uname().nodename}</span>")
         hdr_lbl.set_xalign(0.0)
         hdr_lbl.set_hexpand(True)
         x_btn = Gtk.Button(label="✕")
@@ -1862,7 +1908,7 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
 
             def _paint(snap, pulse):
                 hw_lbl.set_markup(
-                    f"<b>LINUX HOST · awnix0</b>\n"
+                    f"<b>LINUX HOST · {os.uname().nodename}</b>\n"
                     f"Load: <span foreground='#00E5FF'>{snap['load']}</span>   RAM: <b>{snap['ram_used_gb']}/{snap['ram_tot_gb']} GB</b> ({snap['ram_pct']}%)\n"
                     f"GPU: <span foreground='#4ADE80'>{snap['gpu_name']}</span>  {snap['vram_used_mb']}/{snap['vram_tot_mb']} MiB  {snap['gpu_util']}%  {snap['gpu_temp']}°C\n"
                     f"Power: {snap['bat_pct'] or 'AC'}   awsh: {'UP' if snap['awsh_ok'] else 'standby'}"

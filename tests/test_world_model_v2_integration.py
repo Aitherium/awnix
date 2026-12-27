@@ -20,8 +20,13 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Tuple
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-AWNIX_DIR = REPO_ROOT / "awnix"
+import pytest
+
+_THIS_FILE = Path(__file__).resolve()
+AWNIX_DIR = _THIS_FILE.parents[1]
+REPO_ROOT = _THIS_FILE.parents[2]
+_IS_MONOREPO = (REPO_ROOT / "AitherOS").is_dir() and (REPO_ROOT / ".DEPLOYMENT" / "quadlets").is_dir()
+BOOTC_DIR = (REPO_ROOT if _IS_MONOREPO else AWNIX_DIR) / ".DEPLOYMENT" / "standalone" / "bootc"
 QUADLETS_DIR = REPO_ROOT / ".DEPLOYMENT" / "quadlets"
 PODMAN_DIR = REPO_ROOT / ".DEPLOYMENT" / "podman"
 
@@ -108,9 +113,7 @@ def test_awnix_containerfile_pins_awpredict_and_awwm_v2_env():
     for key, expected in EXPECTED_ENV_DEFAULTS.items():
         assert f"{key}={expected}" in text
 
-    full_cf = (
-        REPO_ROOT / ".DEPLOYMENT" / "standalone" / "bootc" / "Containerfile.awnix-full"
-    ).read_text(encoding="utf-8")
+    full_cf = (BOOTC_DIR / "Containerfile.awnix-full").read_text(encoding="utf-8")
     assert "awpredict==0.3.0" in full_cf
     assert "git+https://github.com/Aitherium/awpredict.git@main" not in full_cf
     assert "COPY world-model-v2.env /etc/awnix/world-model-v2.env" in full_cf
@@ -127,15 +130,19 @@ def test_awnix_containerfile_pins_awpredict_and_awwm_v2_env():
 
 
 def test_tmpfiles_and_permanent_ci_gate_selftest():
-    for tf_path in (
-        REPO_ROOT / ".DEPLOYMENT" / "systemd" / "tmpfiles.d" / "aither-deploy.conf",
+    tf_paths = [
         AWNIX_DIR / "files" / "awnix-world-model.tmpfiles.conf",
-        REPO_ROOT / ".DEPLOYMENT" / "standalone" / "bootc" / "awnix-world-model.tmpfiles.conf",
-    ):
+        BOOTC_DIR / "awnix-world-model.tmpfiles.conf",
+    ]
+    if _IS_MONOREPO:
+        tf_paths.insert(0, REPO_ROOT / ".DEPLOYMENT" / "systemd" / "tmpfiles.d" / "aither-deploy.conf")
+    for tf_path in tf_paths:
         assert tf_path.is_file(), f"Missing tmpfiles.d rule: {tf_path}"
         assert "d /srv/aither-models/worldmodel" in tf_path.read_text(encoding="utf-8")
 
     gate_script = REPO_ROOT / "AitherOS" / "dev" / "tools" / "check_world_model_v2.py"
+    if not gate_script.is_file():
+        return
     proc = subprocess.run(
         [sys.executable, str(gate_script), "--self-test"],
         capture_output=True,
@@ -175,6 +182,7 @@ def test_awnix_declarative_env_and_unit_dropin():
         assert unit_envs[key] == expected
 
 
+@pytest.mark.skipif(not _IS_MONOREPO, reason="monorepo .DEPLOYMENT/quadlets checkout required")
 def test_deployment_quadlets_valid_syntax_and_awwm_v2_wired():
     awzeal_35b = _parse_systemd_unit(QUADLETS_DIR / "aither-awzeal-35b.container")
     assert {"Unit", "Container", "Service"}.issubset(awzeal_35b.keys())
@@ -218,6 +226,7 @@ def test_deployment_quadlets_valid_syntax_and_awwm_v2_wired():
     assert env_ms["AWZEAL_WM_RELOAD_PATH"] == "/v1/worldmodel/reload"
 
 
+@pytest.mark.skipif(not _IS_MONOREPO, reason="monorepo AitherOS/awdk checkout required")
 def test_awsettings_world_model_domain_and_lazy_torch_hygiene():
     wm_hooks_file = str(REPO_ROOT / "awdk" / "adk" / "harnesses" / "wm_hooks.py")
     probe = (

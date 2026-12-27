@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# media-hub-gpu-lease — RTX 5070 VRAM arbiter for Framework Laptop 16 (awnix0)
+# media-hub-gpu-lease — Local GPU VRAM arbiter for awnix workstations
 #
 # Policy (approved):
 #   acquire: Cleanly stops `awnix-model.service` (freeing ~7.7 GiB VRAM held by
 #            Ternary-Bonsai-2.5-27B on the RTX 5070), updates inference routing
 #            hint to DGX/5090 over AitherMesh, and records the active lease in
 #            ~/.aither/media-hub-gpu-lease.json.
-#   release: Clears the lease and restores `awnix-model.service` if `awnix0` is
+#   release: Clears the lease and restores `awnix-model.service` if the host is
 #            offline (tailscale0 down / mesh unreachable) or if --restore-local
 #            is passed.
 #   status:  Prints JSON summary of current lease, awnix-model state, and VRAM.

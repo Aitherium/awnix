@@ -197,7 +197,7 @@ QUICK_CONTROLS: List[Dict[str, str]] = [
     {"id": "ctrl-power-settings", "title": "Power, Sleep/Hibernate Timers & Wake-on-LAN Settings", "subtitle": "Configure power button, lid close, AC/Battery sleep & lockscreen timers, hibernate & WoL", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-power settings"},
     {"id": "ctrl-sleep", "title": "Sleep / Suspend Laptop", "subtitle": "Lock screen and suspend laptop to RAM (sleep, suspend, power)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-power sleep"},
     {"id": "ctrl-hibernate", "title": "Hibernate Laptop (Suspend to Disk)", "subtitle": "Lock screen and hibernate laptop to disk swapfile (hibernate, sleep, power)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-power hibernate"},
-    {"id": "ctrl-wol", "title": "Wake-on-LAN — Wake Fleet Device", "subtitle": "Send Wake-on-LAN (WoL) magic packet to DESKTOP-EG38V5F, awnix0, or garg-jason", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-power settings"},
+    {"id": "ctrl-wol", "title": "Wake-on-LAN — Wake Fleet Device", "subtitle": "Send Wake-on-LAN (WoL) magic packet to a configured fleet peer", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-power settings"},
     {"id": "ctrl-stratagem", "title": "Stratagem Caller — Arrow-Key Command HUD (Super+CapsLock)", "subtitle": "Helldivers-style arrow-key HUD for spirits, tactical & capture commands (stratagem)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-stratagem"},
     {"id": "ctrl-dictate", "title": "Voice Dictation — Speak to Active Cursor (Super+Alt+D)", "subtitle": "Hands-free live speech-to-text typing directly into the active window (dictate, voice)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-dictate toggle"},
     {"id": "ctrl-snapshot-save", "title": "Save Live Snapshot", "subtitle": "Capture all workspaces, windows, terminal CWDs, browser tabs & IDE state (snapshot, autosave)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-snapshot save --reason launcher --flush"},
@@ -1267,7 +1267,7 @@ _CUSTOMER_HIDDEN_IDS = frozenset({
 
 
 def is_customer_tenant(home: Optional[Path] = None) -> bool:
-    """True when this host is configured for a non-platform customer tenant (e.g. tnt_garg / GargBot)."""
+    """True when this host is configured for a non-platform customer tenant."""
     h = home or Path.home()
     for rel, brand_keys, tenant_keys in (
         (".config/awnix/desktop.json", ("brand",), ("tenant", "tenant_id")),

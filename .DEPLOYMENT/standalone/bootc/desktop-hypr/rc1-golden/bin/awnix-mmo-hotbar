@@ -909,7 +909,7 @@ ADAPTIVE_SKILL_POOL: List[Dict[str, Any]] = [
     {"id": "clipboard_hist","icon": "\uf328", "color": "#A3E635", "label": "Clipboard",  "domains": ["web", "code", "files", "comms", "ops"], "base": 72, "desc": "Clipboard history & 1-click AI text/image transform", "cmd": "~/.local/bin/awnix-palette --clipboard"},
     {"id": "record_screen", "icon": "\uf03d", "color": "#FB7185", "label": "Record",     "domains": ["files", "web", "ops"],                  "base": 65, "desc": "Start/stop screen recording", "cmd": "~/.local/bin/awnix-record"},
     {"id": "wing-copilot",  "icon": "\uf0e6", "color": "#38BDF8", "label": "Copilot",    "domains": ["code", "web", "files", "comms", "ops"], "base": 83, "desc": "Toggle live awcopilot browser & desktop agent rail", "cmd": "~/.local/bin/awnix-shell-mode copilot"},
-    {"id": "awbeam",        "icon": "\uf108", "color": "#00E5FF", "label": "awbeam",     "domains": ["ops", "code", "files", "web", "comms"], "base": 86, "desc": "awbeam — 1-click AitherMesh Remote Desktop (DESKTOP-EG38V5F)", "cmd": "~/.local/bin/adk mesh stream connect"},
+    {"id": "awbeam",        "icon": "\uf108", "color": "#00E5FF", "label": "awbeam",     "domains": ["ops", "code", "files", "web", "comms"], "base": 86, "desc": "awbeam — 1-click AitherMesh Remote Desktop", "cmd": "~/.local/bin/adk mesh stream connect"},
     {"id": "awcast",        "icon": "\uf519", "color": "#10B981", "label": "awcast",     "domains": ["ops", "comms", "code"],                 "base": 76, "desc": "awcast — Host Console & awnboard/awiam/awshare Guest Shares", "cmd": "~/.local/bin/adk mesh stream connect --webui"},
 ]
 
@@ -1062,11 +1062,11 @@ _TASKBAR_BRIDGES_LEFT_DUAL: List[Tuple[int, int, str, str, str]] = [
 ]
 
 _TASKBAR_BRIDGES_RIGHT_OFFSETS: List[Tuple[int, int, str, str, str]] = [
-    (432, 108, "Local Node (awnix0) — Control Center · Right-click: awcopilot", "~/.local/bin/awnix-console-app", "~/.local/bin/awnix-shell-mode copilot"),
+    (432, 108, "Local Node — Control Center · Right-click: awcopilot", "~/.local/bin/awnix-console-app", "~/.local/bin/awnix-shell-mode copilot"),
     (318, 30, "Toggle Mic Mute · Right-click: Voice Dictate into Active Cursor", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+9 waybar", "~/.local/bin/awnix-dictate toggle"),
     (285, 30, "Audio Mixer (pavucontrol) · Right-click: Mute Speakers", "pavucontrol", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),
     (253, 30, "Obsidian Decision Center · Right-click: Command Center", "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions", "~/.local/bin/awnix-mission-control"),
-    (217, 62, "David User Hub (Profile · Settings · Telemetry · Command) · Right-click: Toggle Left Rail", "~/.local/bin/awnix-shell-mode user-hub", "~/.local/bin/awnix-mmo-hotbar --toggle-left"),
+    (217, 62, "User Hub (Profile · Settings · Telemetry · Command) · Right-click: Toggle Left Rail", "~/.local/bin/awnix-shell-mode user-hub", "~/.local/bin/awnix-mmo-hotbar --toggle-left"),
     (148, 58, "awcopilot · Right-click: Workspace Chats", "~/.local/bin/awnix-shell-mode copilot", "~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats?embed=1 aitherchat"),
 ]
 

@@ -2,7 +2,7 @@
 # awnix-aws-ami -- build an awnix image into an AMI in YOUR AWS account.
 #
 #   curl -fsSL https://raw.githubusercontent.com/Aitherium/awnix/main/awnix-aws-ami.sh \
-#     | sh -s -- --region us-east-1
+#     | sh -s -- --region us-east-1 --cidr "$(curl -fsSL https://checkip.amazonaws.com)/32"
 #
 # WHAT IT DOES, in order and with nothing hidden:
 #   1. checks for podman (or docker), the aws CLI, and AWS credentials that answer
@@ -47,7 +47,8 @@ SSH_KEY_FILE=${AWNIX_AMI_SSH_KEY:-}
 USER_NAME=${AWNIX_AMI_USER:-admin}
 USER_SET=0
 INSTANCE_TYPE=${AWNIX_AMI_INSTANCE_TYPE:-$DEFAULT_INSTANCE_TYPE}
-CIDR=${AWNIX_AMI_CIDR:-0.0.0.0/0}
+CIDR=${AWNIX_AMI_CIDR:-}
+ALLOW_OPEN_CIDR=0
 SG_NAME=${AWNIX_AMI_SG_NAME:-awnix-ssh}
 CONSOLE=0
 LAUNCH=0
@@ -89,7 +90,10 @@ awnix-aws-ami -- build an awnix image into an AMI in your own AWS account.
   --ssh-key PATH        an OpenSSH .pub file; cloud-init installs it for --user
   --user NAME           admin user cloud-init creates with --ssh-key (default: admin; --key-name alone uses cloud-user)
   --instance-type TYPE  launch type (default: t3.medium, 4 GiB)
-  --cidr CIDR           source for the security group (default: 0.0.0.0/0)
+  --cidr CIDR           source IPv4 CIDR for the security group (required for
+                        real runs, e.g. 203.0.113.10/32; wide-open 0.0.0.0/0
+                        is refused unless --allow-open-cidr is also passed)
+  --allow-open-cidr     explicitly permit wide-open 0.0.0.0/0 security group ingress
   --console             also open 9443 (the on-box web console)
   --launch              run the printed aws ec2 run-instances command
   --dry-run             print every step and command; touch nothing
@@ -133,6 +137,31 @@ pubkey_ok() {
         "ssh-"*\ *|"ecdsa-"*\ *) return 0 ;;
         *) return 1 ;;
     esac
+}
+
+cidr_is_open() {
+    case "$1" in
+        */0|::/0) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+cidr_ok() {
+    case "$1" in
+        *[!0-9./]*|"") return 1 ;;
+    esac
+    printf '%s\n' "$1" | grep -Eq '^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}/(0|[1-9][0-9]?)$' || return 1
+    old_ifs=$IFS
+    IFS=./
+    # shellcheck disable=SC2086
+    set -- $1
+    IFS=$old_ifs
+    [ $# -eq 5 ] || return 1
+    for o in "$1" "$2" "$3" "$4"; do
+        [ "$o" -ge 0 ] && [ "$o" -le 255 ] 2>/dev/null || return 1
+    done
+    [ "$5" -ge 0 ] && [ "$5" -le 32 ] 2>/dev/null || return 1
+    return 0
 }
 
 image_ref() {
@@ -295,7 +324,11 @@ resolve_defaults() {
         esac
     fi
     if [ -z "$OUT_DIR" ]; then
-        OUT_DIR=${TMPDIR:-/tmp}/awnix-ami-output
+        if [ "$DRY" -eq 0 ] && [ "$PLAN" -eq 0 ] && [ "$CLEANUP" -eq 0 ]; then
+            OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/awnix-ami-output.XXXXXX")" || die "failed to create temp output dir"
+        else
+            OUT_DIR=${TMPDIR:-/tmp}/awnix-ami-output
+        fi
     fi
     USERDATA=$OUT_DIR/user-data.yaml
     if [ -z "$BUCKET" ]; then
@@ -332,6 +365,15 @@ validate_args() {
             die "$SSH_KEY_FILE is not an OpenSSH public key (expected ssh-ed25519/ssh-rsa/ecdsa-...)"
         fi
     fi
+    if [ -n "$CIDR" ]; then
+        cidr_ok "$CIDR" || die "--cidr must be a valid IPv4 CIDR (e.g. 203.0.113.10/32), got: $CIDR"
+        if cidr_is_open "$CIDR"; then
+            if [ "$ALLOW_OPEN_CIDR" -ne 1 ]; then
+                die "refusing wide-open CIDR $CIDR without --allow-open-cidr (use --cidr <your-ip>/32 to restrict SSH/console)"
+            fi
+            say "WARNING: wide-open CIDR $CIDR enabled via --allow-open-cidr (ports: $(sg_ports))"
+        fi
+    fi
     if [ "$LAUNCH" -eq 1 ] && [ -z "$KEY_NAME" ] && [ -z "$SSH_KEY_FILE" ]; then
         die "--launch needs --key-name (an existing EC2 keypair) or --ssh-key (a .pub file), or the box is unreachable"
     fi
@@ -349,6 +391,7 @@ emit_plan() {
     plan "image=$IMAGE"
     plan "sg_name=$SG_NAME"
     plan "sg_ports=$(sg_ports)"
+    plan "cidr=${CIDR:-<your-ip>/32}"
     plan "instance_type=$INSTANCE_TYPE"
     plan "BIB_ARGV: $(bib_argv_line)"
     plan "RUN_ARGV: $ENGINE $(container_argv_line)"
@@ -368,13 +411,16 @@ emit_dry_run() {
     printf '     policy for s3://%s:\n' "$BUCKET"
     role_policy | sed 's/^/       /'
     printf '  4. build + upload (15-45 minutes)\n     %s %s\n' "$ENGINE" "$(container_argv_line)"
-    printf '  5. launch\n     security group %s, ports %s\n' "$SG_NAME" "$(sg_ports)"
+    printf '  5. launch\n     security group %s, ports %s, cidr %s\n' "$SG_NAME" "$(sg_ports)" "${CIDR:-<your-ip>/32 (pass --cidr)}"
     printf '     %s\n\n' "$(launch_cmd '<ami-id>' '<sg-id>')"
     say "cost: EBS snapshot for the AMI (GB-month) + any instance you launch; S3 is transient"
     say "nothing was created"
 }
 
 preflight() {
+    if [ -z "$CIDR" ]; then
+        die "--cidr is required for real runs so SSH/console is not opened to 0.0.0.0/0 (example: --cidr \$(curl -fsSL https://checkip.amazonaws.com)/32, or pass --cidr 0.0.0.0/0 --allow-open-cidr)"
+    fi
     command -v aws >/dev/null 2>&1 || die "the aws CLI is not on PATH (CloudShell has it; elsewhere install AWS CLI v2)"
     command -v "$ENGINE" >/dev/null 2>&1 || die "$ENGINE is not on PATH; install podman or docker and run again"
 
@@ -387,6 +433,7 @@ preflight() {
     esac
     say "account $ACCOUNT, region $REGION, engine $ENGINE"
 
+    [ ! -L "$OUT_DIR" ] || die "refusing to use symlink output dir: $OUT_DIR"
     mkdir -p "$OUT_DIR"
     FREE_KB=$(df -Pk "$OUT_DIR" | awk 'NR==2 {print $4}')
     NEED_KB=$(( (${AWNIX_AMI_MIN_FREE_GB:-20}) * 1024 * 1024 ))
@@ -449,6 +496,7 @@ ensure_role() {
 }
 
 run_bib() {
+    [ ! -L "$OUT_DIR" ] || die "refusing to use symlink output dir: $OUT_DIR"
     mkdir -p "$OUT_DIR"
     LOG=$OUT_DIR/bootc-image-builder.log
     say "building $IMAGE and uploading to s3://$BUCKET (this is the long step)"
@@ -498,8 +546,12 @@ ensure_sg() {
 
 write_user_data() {
     [ -n "$SSH_KEY_FILE" ] || return 0
+    [ ! -L "$OUT_DIR" ] || die "refusing to use symlink output dir: $OUT_DIR"
+    [ ! -L "$USERDATA" ] || die "refusing to overwrite symlink: $USERDATA"
     KEYLINE=$(sed -n '1p' "$SSH_KEY_FILE")
-    cat > "$USERDATA" <<EOF
+    (
+        umask 077
+        cat > "$USERDATA" <<EOF
 #cloud-config
 users:
   - default
@@ -511,6 +563,7 @@ users:
     ssh_authorized_keys:
       - $KEYLINE
 EOF
+    )
     chmod 600 "$USERDATA"
     say "user-data written for $USER_NAME: $USERDATA"
 }
@@ -628,6 +681,39 @@ self_test() {
     fi
     checks=$((checks + 1))
 
+    if ! cidr_ok '203.0.113.10/32'; then
+        printf '%s: self-test FAILED: valid /32 CIDR rejected\n' "$PROG" >&2; exit 1
+    fi
+    checks=$((checks + 1))
+    if ! cidr_ok '10.0.0.0/8'; then
+        printf '%s: self-test FAILED: valid /8 CIDR rejected\n' "$PROG" >&2; exit 1
+    fi
+    checks=$((checks + 1))
+    if ! cidr_ok '0.0.0.0/0'; then
+        printf '%s: self-test FAILED: syntactically valid 0.0.0.0/0 rejected by cidr_ok\n' "$PROG" >&2; exit 1
+    fi
+    checks=$((checks + 1))
+    for bad_cidr in 'not-a-cidr' '999.0.0.1/32' '1.2.3.4/33' '' '1/2/3/4/5' '1.2.3.4.5' '1.2.3.4.24' '1.2.3.4/32/' '0.0.0.0/00' '00.0.0.0/0' '0.0.0.0/0/'; do
+        if cidr_ok "$bad_cidr"; then
+            printf '%s: self-test FAILED: invalid CIDR accepted: %s\n' "$PROG" "$bad_cidr" >&2; exit 1
+        fi
+        checks=$((checks + 1))
+    done
+    for open_cidr in '0.0.0.0/0' '10.0.0.0/0' '1.2.3.4/0' '::/0'; do
+        if ! cidr_is_open "$open_cidr"; then
+            printf '%s: self-test FAILED: %s not classified as open\n' "$PROG" "$open_cidr" >&2; exit 1
+        fi
+        checks=$((checks + 1))
+    done
+    if cidr_is_open '203.0.113.10/32' || cidr_is_open '10.0.0.0/8'; then
+        printf '%s: self-test FAILED: restricted CIDR misclassified as open\n' "$PROG" >&2; exit 1
+    fi
+    checks=$((checks + 1))
+    if [ -z "${AWNIX_AMI_CIDR:-}" ] && cidr_is_open "$CIDR"; then
+        printf '%s: self-test FAILED: default CIDR must not be wide-open 0.0.0.0/0\n' "$PROG" >&2; exit 1
+    fi
+    checks=$((checks + 1))
+
     if [ "$DEFAULT_TAG" = "latest" ]; then
         printf '%s: self-test FAILED: DEFAULT_TAG must not be stale latest\n' "$PROG" >&2; exit 1
     fi
@@ -661,7 +747,6 @@ self_test() {
         *"aws ec2 run-instances --region eu-west-1 --image-id <ami-id>"*) checks=$((checks + 1)) ;;
         *) printf '%s: self-test FAILED: emit_dry_run missing --region eu-west-1\n' "$PROG" >&2; exit 1 ;;
     esac
-
     printf '%s: self-test OK (%d checks)\n' "$PROG" "$checks"
 }
 
@@ -680,6 +765,7 @@ main() {
             --user) [ $# -ge 2 ] || die "--user needs a value"; USER_SET=1; USER_NAME=$2; shift 2 ;;
             --instance-type) [ $# -ge 2 ] || die "--instance-type needs a value"; INSTANCE_TYPE=$2; shift 2 ;;
             --cidr) [ $# -ge 2 ] || die "--cidr needs a value"; CIDR=$2; shift 2 ;;
+            --allow-open-cidr) ALLOW_OPEN_CIDR=1; shift ;;
             --console) CONSOLE=1; shift ;;
             --launch) LAUNCH=1; shift ;;
             --dry-run) DRY=1; shift ;;

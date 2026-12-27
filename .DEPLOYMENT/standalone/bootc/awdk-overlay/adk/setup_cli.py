@@ -630,8 +630,8 @@ def find_aitherzero() -> Optional[Path]:
         candidates.append(parent / "AitherZero")
 
     candidates.extend([
+        Path.home() / "AitherZero",
         Path.home() / "AitherOS" / "AitherZero",
-        Path.home() / "AitherOS-Fresh" / "AitherZero",
     ])
 
     for p in candidates:
@@ -649,9 +649,9 @@ def deploy_stack(profile: str, dry_run: bool = False, api_key: str = "") -> int:
     if not az_root:
         warn("AitherZero not found — cannot deploy AitherOS stack")
         print()
-        print("  To deploy AitherOS, clone the repo:")
-        print(f"    {cyan('git clone https://github.com/Aitherium/AitherOS AitherOS-Fresh')}")
-        print(f"    {cyan('cd AitherOS-Fresh && aither setup --stack ' + profile)}")
+        print("  To deploy AitherOS, clone AitherZero:")
+        print(f"    {cyan('git clone https://github.com/Aitherium/AitherZero')}")
+        print(f"    {cyan('cd AitherZero && aither setup --stack ' + profile)}")
         print()
         print(f"  Or set {cyan('AITHERZERO_PATH')} to your AitherZero directory.")
         return 1
@@ -798,11 +798,8 @@ def _scan_existing_infra() -> ExistingInfra:
     # DGX Spark / remote vLLM
     dgx_url = os.environ.get("AITHER_DGX_URL", "")
     if not dgx_url:
-        # Try common DGX Spark / remote inference addresses.
-        # Respects AITHER_DGX_HOSTS for custom network topologies.
-        dgx_hosts = os.environ.get(
-            "AITHER_DGX_HOSTS", "spark.local,192.168.0.33"
-        ).split(",")
+        # Respects AITHER_DGX_HOSTS for user-configured remote inference hosts (empty by default).
+        dgx_hosts = os.environ.get("AITHER_DGX_HOSTS", "").split(",")
         for host in dgx_hosts:
             host = host.strip()
             if not host:
@@ -1302,8 +1299,8 @@ def cmd_setup(args) -> int:
     elif setup_mode == "hybrid":
         return _setup_hybrid(args)
 
-    # Handle --dgx-spark
-    dgx_url = getattr(args, "dgx_spark", None) or ""
+    # Handle --remote-vllm (keep legacy args.dgx_spark attribute fallback for programmatic callers)
+    dgx_url = getattr(args, "remote_vllm", None) or getattr(args, "dgx_spark", None) or ""
 
     # Handle --reasoning-api → forces hybrid tier if no tier set
     reasoning_api = getattr(args, "reasoning_api", None) or ""

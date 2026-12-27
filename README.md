@@ -17,10 +17,10 @@ machines where software writes software — and where you still need to know wha
 happened, undo it, and prove it.
 
 ```bash
-podman build -t awnix:latest -f Containerfile .
+sudo podman build -t awnix:latest -f Containerfile .
 ```
 
-That builds it from source. The OS is a container image: you build it, you sign it,
+That builds it from source into root's `/var/lib/containers/storage` so `bootc-image-builder --local` below can read `awnix:latest` directly (rootless `podman build` still works if you push to a registry instead). The OS is a container image: you build it, you sign it,
 you roll it back.
 
 There are two images, and they are not the same box:
@@ -46,37 +46,50 @@ gzipped raw disk image. Pick one, download it in one piece, check it, boot it.
 | awnix-full | `x86_64` | the whole aw* stack, no local model | [awnix-full-x86_64.iso](https://artifact.aitherium.com/awnix-full-x86_64.iso) |
 | awnix-ai | `x86_64` | runner + local model | [awnix-ai-x86_64.iso](https://artifact.aitherium.com/awnix-ai-x86_64.iso) |
 | awnix | `x86_64` | the immutable base + the aw* tools | [awnix-x86_64.iso](https://artifact.aitherium.com/awnix-x86_64.iso) |
-| awnix-desktop-open | `x86_64` | a keyboard-first tiling desktop: `Super+A` opens the agent shell (no local model is bundled — point it at one with `awsh --base-url`) | [awnix-desktop-open-x86_64.iso](https://artifact.aitherium.com/awnix-desktop-open-x86_64.iso) |
+| awnix-desktop-open | `x86_64` | a keyboard-first tiling desktop: `Super+A` opens the agent shell (no local model is bundled — point it at a local or remote OpenAI-compatible backend with `awsh --base-url <url>` or `adk setup`) | [awnix-desktop-open-x86_64.iso](https://artifact.aitherium.com/awnix-desktop-open-x86_64.iso) |
 | awnix (base raw disk) | `aarch64` | immutable base as a dd-able gzipped raw disk image (1.96 GB compressed; [release `awnix-arm64-2026.11.18`](https://github.com/Aitherium/awnix/releases/tag/awnix-arm64-2026.11.18)) | [awnix-aarch64.raw.gz](https://artifact.aitherium.com/awnix-aarch64.raw.gz) |
 
-Each file is the newest published build of its variant, stitched from the parts of the
-matching [GitHub release](https://github.com/Aitherium/awnix/releases), which also
-carries the split parts, an assemble script (or `awrtifact` manifest for `aarch64`), and
-checksums. As of 2026-12-25 the latest published tags are:
+Each variant is published on [GitHub Releases](https://github.com/Aitherium/awnix/releases)
+with split parts, an assemble script (or `awrtifact` manifest for `aarch64`), and
+authoritative `SHA256SUMS`. As of **2026-12-25** the latest published tags are:
 
-- **2026.12.25** (`awnix-iso-2026.12.25`, `awnix-iso-ai-2026.12.25`) for the base and AI `x86_64` server ISOs, and **2026.12.13** (`awnix-iso-full-2026.12.13`, `awnix-iso-ai-full-2026.12.13`) for the full `x86_64` server ISOs
-- **2026.09.27** (`awnix-iso-desktop-open-2026.09.27`) for `awnix-desktop-open` (`x86_64`)
+- **2026.12.25** (`awnix-iso-2026.12.25`, `awnix-iso-ai-2026.12.25`) for `awnix` and `awnix-ai` (`x86_64` ISOs)
+- **2026.12.13** (`awnix-iso-full-2026.12.13`, `awnix-iso-ai-full-2026.12.13`) for `awnix-full` and `awnix-ai-full` (`x86_64` ISOs)
+- **2026.09.27** (`awnix-iso-desktop-open-2026.09.27`) for `awnix-desktop-open` (`x86_64` ISO)
 - **2026.11.18** (`awnix-arm64-2026.11.18`) for the base `aarch64` raw disk (`awnix-aarch64.raw.gz`)
 
+> **Mirror note:** Single-file mirrors at `artifact.aitherium.com` can lag behind the newest
+> GitHub Release tag (for example, `x86_64` ISOs on `artifact.aitherium.com` may still serve
+> an earlier release while `awnix-aarch64.raw.gz` matches `awnix-arm64-2026.11.18`). GitHub
+> Releases and `install.sh` are authoritative for the newest builds and SHA-256 verification.
+
 ```bash
-curl -LO https://artifact.aitherium.com/awnix-ai-full-x86_64.iso
-sha256sum awnix-ai-full-x86_64.iso
-# compare that hash to the SHA256SUMS entry on the matching release page
-# (awnix-iso-ai-full-2026.12.13). The checksum line names the release's INTERNAL
-# file -- `install.iso` on new builds, `awnix-x86_64.iso` on older ones -- NOT the
-# served awnix-ai-full-x86_64.iso filename. Same bytes, different name: compare
-# the HASH. (There is no single artifact-root SHA256SUMS; per-variant checksums
-# live only on each release. For awnix-aarch64.raw.gz, compare against the
-# top-level `sha256` in awnix-aarch64.raw.gz.manifest.json on awnix-arm64-2026.11.18.)
+# Authoritative path: download the split parts + assemble-awnix-iso.sh + SHA256SUMS
+# from the matching GitHub Release (e.g. awnix-iso-ai-full-2026.12.13) and run:
+bash assemble-awnix-iso.sh
+sha256sum install.iso
+# Compare that hash to the SHA256SUMS entry on the matching release page
+# (awnix-iso-ai-full-2026.12.13). If you downloaded a single-file mirror from
+# artifact.aitherium.com, verify its hash against the release tag that mirror serves
+# (the checksum line names the release's internal `install.iso` or `awnix-x86_64.iso`,
+# not the variant filename). For awnix-aarch64.raw.gz, compare against the top-level
+# `sha256` in awnix-aarch64.raw.gz.manifest.json on awnix-arm64-2026.11.18.
 ```
 
-For verified flashing on Linux, `install.sh` downloads the matching base image, verifies its
-sha256 against the pinned release digest, and writes only the whole disk you explicitly name:
-on `x86_64`, it flashes the bootable Anaconda installer ISO to a removable USB stick (refusing
-internal non-removable SSDs unless `--allow-nonremovable-iso` is passed); on `aarch64`, it
-flashes the bootable raw OS disk image directly (`--dry-run` shows every step without writing):
+For verified flashing on either `x86_64` or `aarch64`, `install.sh` downloads the matching
+base release directly from GitHub Releases, verifies its sha256 against the pinned release
+digest, and writes only the whole disk you explicitly name (`--dry-run` shows every step
+without writing):
+
+- On **`x86_64`**, `install.sh` writes a bootable **Anaconda installer ISO** to a removable
+  **USB stick** such as `/dev/sdX` (refusing internal non-removable SSDs unless
+  `--allow-nonremovable-iso` is passed), then you boot from USB to install onto the machine's
+  internal disk.
+- On **`aarch64`**, `install.sh` writes a bootable **raw OS disk image** directly onto the
+  target disk (such as `/dev/nvme0n1`).
 
 ```bash
+# x86_64 USB installer stick (replace /dev/sdX with your USB drive; on aarch64, target the OS SSD e.g. /dev/nvme0n1):
 curl -fsSL https://raw.githubusercontent.com/Aitherium/awnix/main/install.sh \
   | sudo sh -s -- --disk /dev/sdX --dry-run
 ```
@@ -93,35 +106,37 @@ directly:
 | Workflow layer | Containerfile | Base & stack | Verified run |
 |---|---|---|---|
 | `layer=gpu` | `.DEPLOYMENT/standalone/bootc/Containerfile.gpu-nvidia` | Headless CentOS Stream 9 (`bootc` `aarch64`) + NVIDIA `rhel9/sbsa` open kernel modules + CUDA + `nvidia-container-toolkit` | green (run `45759813942`) |
-| `layer=hypr-gpu` | `.DEPLOYMENT/standalone/bootc/Containerfile.awnix-hypr-gpu` | Full Hyprland + AitherOS desktop + NVIDIA GPU on Fedora 42 `bootc` `aarch64` (Linux `6.19.14-101.fc42.aarch64`), NVIDIA `rhel10/sbsa` open kmods `620.70.10` + CUDA 13.5 + `mt7xxx-firmware` / `mt7925e` Wi-Fi 7 + `nvidia-container-toolkit` + `tailscale` + `sshd`; targets NVIDIA DGX Spark GB10 & ARM64 workstations | green (run `45786429191`: `build_exit=0`, `probe_exit=0`; OCI image 6.8 GB + dd-able raw disk 6.76 GB) |
+| `layer=hypr-gpu` | `.DEPLOYMENT/standalone/bootc/Containerfile.awnix-hypr-gpu` | Full Hyprland + AitherOS desktop + NVIDIA GPU on Fedora 42 `bootc` `aarch64` (Linux `6.19.14-101.fc42.aarch64`), NVIDIA `rhel10/sbsa` open kmods `620.70.10` + CUDA 13.5 + `mt7xxx-firmware` / `mt7925e` Wi-Fi 7 + `nvidia-container-toolkit` + `tailscale` + `sshd`; targets NVIDIA SBSA / ARM64 GPU workstations | green (run `45786429191`: `build_exit=0`, `probe_exit=0`; OCI image 6.8 GB + dd-able raw disk 6.76 GB) |
 
 **Windows, without leaving it (WSL2) — one line, zero Docker, no admin:**
 
 ```powershell
 # Clean base awnix WSL2 distro via Windows Goodbye (1.57 GB SHA-256 verified, removable with -Uninstall):
-irm a30.run/goodbye | iex
-# (same script: irm goodbyewindows.sh | iex)
+irm https://a30.run/goodbye | iex
+# Direct GitHub source: irm https://raw.githubusercontent.com/Aitherium/windowsgoodbye/main/WindowsGoodbye.ps1 | iex
 
 # Or full AitherZeal-35B GPU stack (clean awnix WSL2 + CUDA awzeal-d + 128E/256E GGUF + awsh v4):
-irm a30.run/zeal | iex
+irm https://a30.run/zeal | iex
 ```
 
-Windows Goodbye downloads a pre-flattened, SHA-256-verified CentOS Stream 9 `awnix` rootfs directly from [`Aitherium/windowsgoodbye`](https://github.com/Aitherium/windowsgoodbye) and runs `wsl --import awnix` with **no Docker, no podman, no reboot, and no auto-downloaded models**. *(Advanced: if you already have Docker or podman and want to export a custom OCI variant tag like `awnix-full`, `.DEPLOYMENT/standalone/bootc/install-awnix-wsl.ps1 -Image <ref>` remains available.)*
+Windows Goodbye downloads a pre-flattened, SHA-256-verified CentOS Stream 9 `awnix` rootfs directly from [`Aitherium/windowsgoodbye`](https://github.com/Aitherium/windowsgoodbye) and runs `wsl --import awnix` with **no Docker, no podman, no reboot, and no auto-downloaded models**. *(Advanced: if you already have Docker or podman and want to export a custom OCI variant tag like `awnix-full`, `.DEPLOYMENT/standalone/bootc/install-awnix-wsl.ps1 -Image ghcr.io/aitherium/awnix-full:2026.12.13` remains available.)*
 
 **AWS, into your own account — no account with us:**
 
 ```bash
-# Run from a clone of awnix (awnix/awnix-aws-ami.sh in the monorepo):
-sh awnix-aws-ami.sh --region us-east-1
+# Run from a clone of awnix (restrict SSH/console to your own IP with --cidr):
+sh awnix-aws-ami.sh --region us-east-1 --cidr "$(curl -fsSL https://checkip.amazonaws.com)/32"
 ```
 
 It builds the public image into an AMI in YOUR AWS account with YOUR
 credentials: it creates or reuses the S3 bucket and the `vmimport` service role
 the EC2 import needs, runs `bootc-image-builder --type ami`, and prints the AMI
 id plus a ready `aws ec2 run-instances` command. The security group opens only
-22, plus 9443 with `--console`. `--dry-run` prints every step and the exact
-command without calling AWS; `--self-test` touches nothing. You pay AWS for the
-snapshot and any instance you launch; a one-off build is cents.
+22, plus 9443 with `--console`, restricted to the `--cidr` you pass (wide-open
+`0.0.0.0/0` is refused unless you explicitly pass `--allow-open-cidr`).
+`--dry-run` prints every step and the exact command without calling AWS;
+`--self-test` touches nothing. You pay AWS for the snapshot and any instance
+you launch; a one-off build is cents.
 
 Write it to a USB stick (balenaEtcher, Rufus, or `dd`) and boot it, or boot it in a VM with
 4 GB of RAM and 20 GB of disk. On first boot `awnix-setup` walks you through creating your
@@ -172,7 +187,7 @@ have to trust nothing.
 skopeo and crun** (no daemon), **cloud-init** so key-only provisioning can reach
 the box, and **bootc** atomic updates with a real rollback.
 
-**The minimal source build** (`podman build -t awnix:latest -f Containerfile .`,
+**The minimal source build** (`sudo podman build -t awnix:latest -f Containerfile .`,
 i.e. `awnix/Containerfile`) adds:
 
 - **the 22 `aw` tools**, preinstalled and importable — the full install set is
@@ -235,8 +250,9 @@ Bonsai is served on boot and the loopback agent daemon `awdk-local.service` is e
 at boot and answers `awsh` on `127.0.0.1:9001`, pointed by `/usr/lib/awdk/awdk.env`
 at the model the image serves itself on `127.0.0.1:8199` — do not start a second llama
 server on `:8080`; prove it with `awnix awdk health`. On **awnix-desktop-open**,
-`Super+A` opens `awsh` but that image ships no model: run `aither bonsai start`, or
-point it at a model with `awsh --base-url`. Everywhere else, start one interactively
+`Super+A` opens `awsh`, but that image ships no local model: point it at a local or
+remote OpenAI-compatible backend with `awsh --base-url <url>` (or configure a backend
+with `adk setup` / `adk backend set`). Everywhere else, start one interactively
 with `adk run` (or serve it with `adk-serve` / `python3 -m adk.server`).
 
 `awdk` finds the `aw` tools by import — they are already on the image — so the
@@ -343,10 +359,12 @@ USB writer in DD mode. For an unattended install, make a second stick with
 setup; a seed never wipes a partitioned disk unless it says `"wipe": true`. See
 `man awnix-seed.json`.
 
-Building your own bootable media from the image instead:
+Building your own bootable media from the image instead (build `awnix:latest` with
+`sudo podman build -t awnix:latest -f Containerfile .` first so `--local` finds it in
+root's `/var/lib/containers/storage`, matching `.github/workflows/build-iso.yml`):
 
 ```bash
-podman run --rm -it --privileged \
+sudo podman run --rm -it --privileged \
   -v /var/lib/containers/storage:/var/lib/containers/storage \
   -v "$PWD/output":/output \
   quay.io/centos-bootc/bootc-image-builder:latest \
@@ -354,7 +372,7 @@ podman run --rm -it --privileged \
 ```
 
 `--type` also takes `ami`, `qcow2`, `vmdk`, `raw`. For `ami`, add
-`--aws-ami-name`, `--aws-bucket` and `--aws-region`; the one-liner above sets
+`--aws-ami-name`, `--aws-bucket` and `--aws-region`; `awnix-aws-ami.sh` above sets
 those up in your own account for you.
 
 ### First boot
@@ -396,9 +414,25 @@ See `man awnix-component`.
 ## Community
 
 Explore ecosystem quickstarts, packs, and MCP modules at [openaw.org](https://openaw.org/).
-Questions, ideas and show-and-tell go on the project boards at
-https://app.aitherium.com/forum (the `awnix` board is this project's; reading needs no account).
-Bugs go to [GitHub issues](https://github.com/Aitherium/awnix/issues).
+Bugs, questions, and ideas go to [GitHub Issues](https://github.com/Aitherium/awnix/issues)
+(public — no Aitherium account required). Project boards are also hosted at
+https://app.aitherium.com/forum (signing in with an Aitherium account is required to view
+or post).
+
+## License
+
+This repository is licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`,
+`SPDX-License-Identifier: LicenseRef-MITNC-1.0`)** — see [`LICENSE`](./LICENSE) for full
+terms (including Section 2, which excludes Anthropic, PBC and its affiliates/automated
+systems).
+
+Built images also bundle sibling and upstream components under their own respective
+licenses (shipped under `/usr/share/licenses/` inside the image):
+
+- **`awdk`**: `BUSL-1.1` (see [`licenses/LICENSE.BUSL-1.1.awdk`](./licenses/LICENSE.BUSL-1.1.awdk))
+- **`@aitherium/awsh` / `awsh-tui`**: `MIT`
+- **Obscura / `awzeal-microsec`**: `Apache-2.0`
+- **Base OS packages**: CentOS Stream / Fedora upstream licenses
 
 ---
 
@@ -554,9 +588,6 @@ Every repository here is public. Each publishes an `aither-manifest.json` beside
 | [awavatar](https://github.com/Aitherium/awavatar) | One character spec in, a rigged, animated, multi-style avatar pack out | [docs](https://aitherium.github.io/awavatar/) |
 
 **Built on** [REA (Reverse Engineer Anything)](https://github.com/morluto/rea) · [llama.cpp](https://github.com/ggml-org/llama.cpp) · [vLLM](https://github.com/vllm-project/vllm) · [ComfyUI](https://github.com/comfyanonymous/ComfyUI) · [CentOS Stream](https://www.centos.org/centos-stream/) · [Podman](https://github.com/containers/podman) · [Docker](https://github.com/moby/moby) · [LanceDB](https://github.com/lancedb/lancedb) · [WireGuard](https://www.wireguard.com/) · [FFmpeg](https://ffmpeg.org/) · [Blender + Rigify](https://www.blender.org/) · [headroom](https://github.com/headroomlabs-ai/headroom) · [SANA](https://github.com/NVlabs/Sana) · [Hunyuan3D](https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1) · [repowise](https://github.com/repowise-dev/repowise) · [Playwright](https://github.com/microsoft/playwright) · [Chromium](https://www.chromium.org/) · [Next.js](https://github.com/vercel/next.js) · [React](https://github.com/facebook/react) · [PhotoCraft](https://github.com/storytold/photocraft).
-
-<div id="aither-constellation" data-self="awnix"></div>
-<script src="aither-constellation.js"></script>
 
 <!-- aither-ecosystem:end -->
 

@@ -15,12 +15,16 @@ from __future__ import annotations
 
 import datetime
 import gzip
+import hmac
 import html
 import http.server
+import ipaddress
 import json
 import mimetypes
 import os
 import pathlib
+import re
+import secrets
 import shutil
 import socket
 import socketserver
@@ -42,6 +46,217 @@ HOST = "127.0.0.1"
 PORT = int(os.environ.get("AWNIX_STRATA_PORT", "9445"))
 HOME = Path.home()
 INBOX_DIR = HOME / "Downloads" / "StrataInbox"
+MAX_JSON_BODY_BYTES = 1 * 1024 * 1024
+_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,252}$")
+_EXTENSION_ID_RE = re.compile(r"^[a-p]{32}$")
+
+
+def _strata_token_path() -> Path:
+    custom = (os.environ.get("AWNIX_STRATA_TOKEN_FILE") or "").strip()
+    if custom:
+        return Path(custom).expanduser()
+    return Path.home() / ".aither" / "strata.token"
+
+
+def _init_session_token(*, force_new: bool = False) -> str:
+    tpath = _strata_token_path()
+    explicit = (os.environ.get("AWNIX_STRATA_TOKEN") or "").strip()
+    if explicit:
+        if (os.environ.get("AWNIX_STRATA_TOKEN_FILE") or "").strip() or force_new:
+            tpath.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(tpath.parent, 0o700)
+            except OSError:
+                pass
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(tpath), flags, 0o600)
+            try:
+                os.write(fd, (explicit + "\n").encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                os.chmod(tpath, 0o600)
+            except OSError:
+                pass
+        return explicit
+    tpath.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(tpath.parent, 0o700)
+    except OSError:
+        pass
+    if not force_new and tpath.exists() and not tpath.is_symlink() and tpath.is_file():
+        try:
+            existing = tpath.read_text(encoding="utf-8").strip()
+            if len(existing) >= 16:
+                try:
+                    os.chmod(tpath, 0o600)
+                except OSError:
+                    pass
+                return existing
+        except OSError:
+            pass
+    tok = secrets.token_urlsafe(32)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tpath), flags, 0o600)
+    try:
+        os.write(fd, (tok + "\n").encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(tpath, 0o600)
+    except OSError:
+        pass
+    return tok
+
+
+SESSION_TOKEN: str = _init_session_token()
+
+
+def _trusted_explicit_origins() -> set:
+    raw = (os.environ.get("AWNIX_TRUSTED_ORIGINS") or "").strip()
+    out = set()
+    for part in raw.split(","):
+        o = part.strip().rstrip("/")
+        if not o or o == "*" or "*" in o:
+            continue
+        u = urllib.parse.urlparse(o)
+        if u.scheme in ("http", "https") and u.hostname and not u.path and not u.query and not u.fragment:
+            out.add(o)
+        elif u.scheme == "chrome-extension" and u.hostname and _EXTENSION_ID_RE.fullmatch(u.hostname.lower()) and not u.path:
+            out.add(f"chrome-extension://{u.hostname.lower()}")
+    return out
+
+
+def _is_loopback_hostname(hostname: str) -> bool:
+    h = (hostname or "").strip().lower()
+    if not h:
+        return False
+    if h == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            return False
+        return ip.is_loopback
+    except ValueError:
+        return False
+
+
+def _is_valid_loopback_host(host_header: Optional[str], expected_port: Optional[int] = None) -> bool:
+    if not host_header:
+        return False
+    h = host_header.strip()
+    if not h or any(c in h for c in " \t\r\n/@\\"):
+        return False
+    port_num: Optional[int] = None
+    if h.startswith("["):
+        end = h.find("]")
+        if end < 0:
+            return False
+        host_part = h[1:end]
+        rest = h[end + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return False
+            try:
+                port_num = int(rest[1:])
+            except ValueError:
+                return False
+    else:
+        if h.count(":") == 1:
+            host_part, port_str = h.split(":", 1)
+            try:
+                port_num = int(port_str)
+            except ValueError:
+                return False
+        elif ":" in h:
+            return False
+        else:
+            host_part = h
+    if not _is_loopback_hostname(host_part):
+        return False
+    if port_num is not None and not (1 <= port_num <= 65535):
+        return False
+    if expected_port is not None and port_num is not None and port_num != expected_port:
+        return False
+    return True
+
+
+def _is_valid_origin(origin_header: Optional[str], expected_port: Optional[int] = None) -> bool:
+    if not origin_header:
+        return True
+    o = origin_header.strip()
+    if not o or o.lower() == "null" or any(c in o for c in " \t\r\n"):
+        return False
+    if o.rstrip("/") in _trusted_explicit_origins():
+        return True
+    try:
+        u = urllib.parse.urlparse(o)
+        orig_port = u.port
+    except ValueError:
+        return False
+    if u.params or u.query or u.fragment or u.path not in ("", "/"):
+        return False
+    if u.scheme == "http":
+        if not _is_loopback_hostname(u.hostname or ""):
+            return False
+        effective_port = orig_port if orig_port is not None else 80
+        if expected_port is not None and effective_port != expected_port:
+            return False
+        return True
+    return False
+
+
+def _inject_token_bootstrap(html_doc: str, token: str) -> str:
+    if not token or "__AWNIX_STRATA_TOKEN_BOOTSTRAPPED__" in html_doc:
+        return html_doc
+    tok_js = json.dumps(token)
+    script = (
+        "<script>(function(){"
+        "if(window.__AWNIX_STRATA_TOKEN_BOOTSTRAPPED__)return;"
+        "window.__AWNIX_STRATA_TOKEN_BOOTSTRAPPED__=true;"
+        f"const _t={tok_js};"
+        "const _of=window.fetch;"
+        "if(typeof _of!=='function')return;"
+        "window.fetch=function(input,init){"
+        "try{"
+        "const raw=(typeof input==='string')?input:(input&&typeof input.url==='string'?input.url:'');"
+        "const u=new URL(raw,window.location.origin);"
+        "if(u.origin===window.location.origin&&u.pathname.startsWith('/api/')){"
+        "const opts=Object.assign({},init||{});"
+        "const h=new Headers(opts.headers||(typeof Request!=='undefined'&&input instanceof Request?input.headers:undefined));"
+        "if(!h.has('Authorization')&&!h.has('X-Aither-Local-Token')&&!h.has('X-Awnix-Token'))h.set('Authorization','Bearer '+_t);"
+        "opts.headers=h;"
+        "return _of.call(this,input,opts);"
+        "}"
+        "}catch(_e){}"
+        "return _of.call(this,input,init);"
+        "};"
+        "})();</script>"
+    )
+    low = html_doc.lower()
+    idx = low.find("</head>")
+    if idx >= 0:
+        return html_doc[:idx] + script + html_doc[idx:]
+    idx = low.find("</body>")
+    if idx >= 0:
+        return html_doc[:idx] + script + html_doc[idx:]
+    return script + html_doc
+
+
+def _validate_single_name(name: str) -> str:
+    cleaned = str(name or "").strip()
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "\x00" in cleaned
+    ):
+        raise ValueError(f"Invalid filename: {name!r}")
+    return cleaned
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".avif"}
 VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"}
@@ -301,15 +516,18 @@ def _file_kind(p: Path, is_dir: bool) -> str:
 
 
 def _safe_path(raw: Optional[str]) -> Path:
+    home_real = Path(os.path.realpath(str(HOME)))
     if not raw:
-        return HOME
-    try:
-        p = Path(raw).expanduser()
-        if not p.is_absolute():
-            p = HOME / p
-        return p.resolve(strict=False)
-    except Exception:
-        return HOME
+        return home_real
+    if "\x00" in str(raw):
+        raise ValueError("Invalid null byte in path")
+    p = Path(str(raw)).expanduser()
+    if not p.is_absolute():
+        p = home_real / p
+    resolved = Path(os.path.realpath(str(p)))
+    if not resolved.is_relative_to(home_real):
+        raise PermissionError(f"Path escapes HOME directory: {raw!r}")
+    return resolved
 
 
 def _tcp_open(ip: str, port: int, timeout: float = 0.45) -> bool:
@@ -579,9 +797,7 @@ def _strata_probe_urls() -> List[str]:
         urls.append(env_url)
     for default_url in (
         "https://127.0.0.1:8136",
-        "https://100.64.0.2:8136",
         "https://127.0.0.1:8114",
-        "https://100.64.0.2:8114",
     ):
         if default_url not in urls:
             urls.append(default_url)
@@ -2323,14 +2539,14 @@ document.addEventListener("keydown", (e) => {
     pid = e.pointerId;
     bar.style.cursor = "grabbing";
     try { bar.setPointerCapture(pid); } catch {}
-    fetch("/api/win/drag_start", {method:"POST", body:"{}"}).catch(() => {});
+    fetch("/api/win/drag_start", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}).catch(() => {});
   });
   bar.addEventListener("pointermove", (e) => {
     if (!dragging) return;
     const now = performance.now();
     if (now - lastSend < 16) return;
     lastSend = now;
-    fetch("/api/win/drag_move", {method:"POST", body:"{}"}).catch(() => {});
+    fetch("/api/win/drag_move", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}).catch(() => {});
   });
   const endDrag = () => {
     if (!dragging) return;
@@ -2342,7 +2558,7 @@ document.addEventListener("keydown", (e) => {
   bar.addEventListener("pointercancel", endDrag);
   bar.addEventListener("dblclick", (e) => {
     if (e.target.closest("button,input,select,a,.crumb")) return;
-    fetch("/api/win/fullscreen", {method:"POST", body:"{}"}).catch(() => {});
+    fetch("/api/win/fullscreen", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}).catch(() => {});
   });
 })();
 
@@ -2430,26 +2646,123 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             return
         self._send_json(200, {"ok": True})
 
-    def _send_bytes(self, code: int, body: bytes, ctype: str = "application/json") -> None:
+    def _server_port(self) -> Optional[int]:
+        try:
+            addr = getattr(self.server, "server_address", None)
+            if isinstance(addr, tuple) and len(addr) >= 2 and isinstance(addr[1], int):
+                return addr[1]
+        except Exception:
+            pass
+        return PORT
+
+    def _send_bytes(
+        self,
+        code: int,
+        body: bytes,
+        ctype: str = "application/json",
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if ctype.lower().startswith("text/html"):
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_json(self, code: int, obj: Any) -> None:
-        self._send_bytes(code, json.dumps(obj).encode("utf-8"), "application/json")
+    def _send_json(self, code: int, obj: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
+        self._send_bytes(code, json.dumps(obj).encode("utf-8"), "application/json", extra_headers=extra_headers)
+
+    def _has_valid_auth(self) -> bool:
+        auth = (self.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            provided = auth[7:].strip()
+            if provided and hmac.compare_digest(provided, SESSION_TOKEN):
+                return True
+        for hdr_name in ("X-Aither-Local-Token", "X-Awnix-Token"):
+            x_tok = (self.headers.get(hdr_name) or "").strip()
+            if x_tok and hmac.compare_digest(x_tok, SESSION_TOKEN):
+                return True
+        return False
+
+    def _check_request_security(self, *, require_auth: bool = True, reject_cors_simple_ct: bool = False) -> bool:
+        srv_port = self._server_port()
+        if not _is_valid_loopback_host(self.headers.get("Host"), expected_port=srv_port):
+            self._send_json(403, {"ok": False, "error": "forbidden host header"})
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and not _is_valid_origin(origin, expected_port=srv_port):
+            self._send_json(403, {"ok": False, "error": "cross-origin request blocked"})
+            return False
+        if reject_cors_simple_ct:
+            raw_ct = (self.headers.get("Content-Type") or "").strip()
+            ct = raw_ct.split(";", 1)[0].strip().lower() if raw_ct else ""
+            if ct in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data"):
+                self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
+                return False
+        if require_auth and not self._has_valid_auth():
+            self._send_json(
+                401,
+                {"ok": False, "error": "unauthorized: valid Authorization Bearer token required"},
+                extra_headers={"WWW-Authenticate": "Bearer"},
+            )
+            return False
+        return True
+
+    def _read_json_post_body(self) -> Optional[Dict[str, Any]]:
+        raw_ct = (self.headers.get("Content-Type") or "").strip()
+        ct = raw_ct.split(";", 1)[0].strip().lower() if raw_ct else ""
+        if ct != "application/json":
+            self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
+            return None
+        try:
+            n = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+            return None
+        if n < 0:
+            self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+            return None
+        if n > MAX_JSON_BODY_BYTES:
+            self._send_json(413, {"ok": False, "error": "request body too large"})
+            return None
+        if n == 0:
+            return {}
+        try:
+            data = json.loads(self.rfile.read(n).decode("utf-8"))
+        except Exception:
+            self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+            return None
+        if not isinstance(data, dict):
+            self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
+            return None
+        return data
+
+    def do_OPTIONS(self) -> None:
+        if not self._check_request_security(require_auth=False):
+            return
+        self._send_bytes(204, b"", "text/plain")
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
-
-        if parsed.path in ("/", "/index.html", "/strata", "/strata/"):
-            self._send_bytes(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        is_public = parsed.path in ("/", "/index.html", "/strata", "/strata/", "/health", "/api/health")
+        if not self._check_request_security(require_auth=not is_public):
             return
 
-        if parsed.path == "/health":
+        if parsed.path in ("/", "/index.html", "/strata", "/strata/"):
+            html_out = _inject_token_bootstrap(HTML_PAGE, SESSION_TOKEN)
+            self._send_bytes(200, html_out.encode("utf-8"), "text/html; charset=utf-8")
+            return
+
+        if parsed.path in ("/health", "/api/health"):
             self._send_json(200, {"ok": True, "service": "awnix-strata-server", "port": PORT})
             return
 
@@ -2464,7 +2777,10 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             q = (qs.get("q") or [""])[0]
             sort_by = (qs.get("sort") or ["name"])[0]
             desc = (qs.get("desc") or ["0"])[0] == "1"
-            self._send_json(200, list_directory(path, hidden, q, sort_by, desc))
+            try:
+                self._send_json(200, list_directory(path, hidden, q, sort_by, desc))
+            except (PermissionError, ValueError) as exc:
+                self._send_json(403, {"ok": False, "error": str(exc)})
             return
 
         if parsed.path == "/api/mesh":
@@ -2473,7 +2789,11 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/preview":
-            p = _safe_path((qs.get("path") or [""])[0])
+            try:
+                p = _safe_path((qs.get("path") or [""])[0])
+            except (PermissionError, ValueError) as exc:
+                self._send_json(403, {"ok": False, "error": str(exc)})
+                return
             if not p.is_file():
                 self._send_json(404, {"ok": False, "error": "Not a file"})
                 return
@@ -2489,7 +2809,11 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/raw":
-            p = _safe_path((qs.get("path") or [""])[0])
+            try:
+                p = _safe_path((qs.get("path") or [""])[0])
+            except (PermissionError, ValueError) as exc:
+                self._send_json(403, {"ok": False, "error": str(exc)})
+                return
             if not p.is_file():
                 self._send_bytes(404, b"Not found", "text/plain")
                 return
@@ -2533,24 +2857,43 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
+        is_json_route = parsed.path != "/api/upload"
+        if not self._check_request_security(require_auth=True, reject_cors_simple_ct=is_json_route):
+            return
         if parsed.path in ("/api/win/drag_start", "/api/win/drag_move", "/api/win/fullscreen"):
+            if self._read_json_post_body() is None:
+                return
             self._handle_win_drag(parsed.path)
             return
         if parsed.path == "/api/upload":
             qs = urllib.parse.parse_qs(parsed.query)
-            dst_dir = _safe_path((qs.get("dir") or [""])[0])
-            raw_rel = str((qs.get("name") or ["dropped_file"])[0]).replace("\\", "/").lstrip("/")
-            parts = [seg for seg in raw_rel.split("/") if seg and seg not in (".", "..")]
-            if not parts or not dst_dir.is_dir():
-                self._send_json(400, {"ok": False, "error": "Invalid drop destination or filename"})
+            try:
+                dst_dir = _safe_path((qs.get("dir") or [""])[0])
+            except (PermissionError, ValueError) as exc:
+                self._send_json(403, {"ok": False, "error": str(exc)})
+                return
+            try:
+                safe_name = _validate_single_name((qs.get("name") or ["dropped_file"])[0])
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            if not dst_dir.is_dir():
+                self._send_json(400, {"ok": False, "error": "Invalid drop destination"})
                 return
             try:
                 n = int(self.headers.get("Content-Length", "0"))
                 if n < 0 or n > 512 * 1024 * 1024:
                     self._send_json(413, {"ok": False, "error": "File exceeds 512MB drop limit"})
                     return
-                dst = dst_dir.joinpath(*parts)
-                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst = dst_dir / safe_name
+                if dst.is_symlink():
+                    self._send_json(403, {"ok": False, "error": "Refusing symlink destination"})
+                    return
+                dst_real = Path(os.path.realpath(str(dst)))
+                home_real = Path(os.path.realpath(str(HOME)))
+                if not dst_real.is_relative_to(home_real):
+                    self._send_json(403, {"ok": False, "error": "Upload destination escapes HOME"})
+                    return
                 if dst.exists():
                     stem, suf = dst.stem, dst.suffix
                     idx = 2
@@ -2582,19 +2925,26 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path != "/api/action":
             self._send_json(404, {"ok": False, "error": "Not found"})
             return
-        try:
-            n = int(self.headers.get("Content-Length", "0"))
-            data = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
-        except Exception:
-            data = {}
+        data = self._read_json_post_body()
+        if data is None:
+            return
 
         act = str(data.get("action") or "")
         raw_path = str(data.get("path") or "")
-        p = _safe_path(raw_path)
+        try:
+            p = _safe_path(raw_path)
+        except (PermissionError, ValueError) as exc:
+            self._send_json(403, {"ok": False, "error": str(exc)})
+            return
 
+        home_real = Path(os.path.realpath(str(HOME)))
         try:
             if act == "move":
-                dst_dir = _safe_path(str(data.get("dst_dir") or ""))
+                try:
+                    dst_dir = _safe_path(str(data.get("dst_dir") or ""))
+                except (PermissionError, ValueError) as exc:
+                    self._send_json(403, {"ok": False, "error": str(exc)})
+                    return
                 if not p.exists() or not dst_dir.is_dir():
                     self._send_json(400, {"ok": False, "error": "Source or target folder missing"})
                     return
@@ -2651,21 +3001,32 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             if act == "mkdir":
-                name = str(data.get("name") or "").strip()
-                if not name or "/" in name:
+                try:
+                    name = _validate_single_name(str(data.get("name") or ""))
+                except ValueError:
                     self._send_json(400, {"ok": False, "error": "Invalid folder name"})
                     return
                 dst = p / name
+                if not Path(os.path.realpath(str(dst))).is_relative_to(home_real):
+                    self._send_json(403, {"ok": False, "error": "Target escapes HOME"})
+                    return
                 dst.mkdir(parents=False, exist_ok=False)
                 self._send_json(200, {"ok": True, "msg": f"Created folder {name}"})
                 return
 
             if act == "rename":
-                name = str(data.get("name") or "").strip()
-                if not name or "/" in name:
+                try:
+                    name = _validate_single_name(str(data.get("name") or ""))
+                except ValueError:
                     self._send_json(400, {"ok": False, "error": "Invalid name"})
                     return
+                if p == home_real:
+                    self._send_json(403, {"ok": False, "error": "Cannot rename HOME directory"})
+                    return
                 dst = p.parent / name
+                if not Path(os.path.realpath(str(dst))).is_relative_to(home_real):
+                    self._send_json(403, {"ok": False, "error": "Target escapes HOME"})
+                    return
                 if dst.exists():
                     self._send_json(409, {"ok": False, "error": f"{name} already exists"})
                     return
@@ -2674,6 +3035,9 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             if act == "duplicate":
+                if p == home_real:
+                    self._send_json(403, {"ok": False, "error": "Cannot duplicate HOME directory"})
+                    return
                 stem = p.stem if not p.is_dir() else p.name
                 suf = p.suffix if not p.is_dir() else ""
                 dst = p.parent / f"{stem}_copy{suf}"
@@ -2689,6 +3053,9 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             if act == "trash":
+                if p == home_real:
+                    self._send_json(403, {"ok": False, "error": "Cannot trash HOME directory"})
+                    return
                 res = subprocess.run(["gio", "trash", str(p)], capture_output=True, text=True)
                 if res.returncode != 0:
                     trash_dir = HOME / ".local/share/Trash/files"
@@ -2699,7 +3066,7 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
 
             if act == "taildrop_send":
                 host = str(data.get("host") or "").strip()
-                if not host or not p.is_file():
+                if not host or host.startswith("-") or not _SSH_HOST_RE.fullmatch(host) or not p.is_file():
                     self._send_json(400, {"ok": False, "error": "Need valid file and peer"})
                     return
                 res = subprocess.run(
@@ -2725,13 +3092,16 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
 
             if act == "ssh":
                 host = str(data.get("host") or "").strip()
+                if not host or host.startswith("-") or not _SSH_HOST_RE.fullmatch(host):
+                    self._send_json(400, {"ok": False, "error": "Invalid SSH host"})
+                    return
                 label = str(data.get("label") or host)
-                _launch_detached(["foot", "--title", f"SSH {label}", "-e", "ssh", host])
+                _launch_detached(["foot", "--title", f"SSH {label}", "-e", "ssh", "--", host])
                 self._send_json(200, {"ok": True, "msg": f"Opened SSH to {label}"})
                 return
 
             if act == "iris_edit":
-                cmd = [str(Path.home() / ".local/bin/awnix-media-director")]
+                cmd = [str(pathlib.Path.home() / ".local/bin/awnix-media-director")]
                 if raw_path and p.is_file():
                     cmd.append(str(p))
                 _launch_detached(cmd)

@@ -393,7 +393,6 @@ export function resolveImagePath(relativePath) {
     // Try known AitherOS roots (the Library is bind-mounted under <root>/AitherOS).
     const roots = [
         process.env.AITHER_ROOT,
-        resolve(home, 'AitherOS-Fresh'),
         resolve(home, 'AitherOS'),
     ].filter(Boolean);
     for (const root of roots) {

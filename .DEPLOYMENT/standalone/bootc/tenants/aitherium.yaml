@@ -5,8 +5,8 @@ brand: AitherOS
 tenant_id: platform
 role: fleet
 hostname_prefix: awnix
-customer_user: wzns
-support_user: wzns
+customer_user: aither
+support_user: aither-support
 theme: aither-dark
 icon_theme: Papirus
 logo_svg: /usr/share/awnix/icons/aither.svg

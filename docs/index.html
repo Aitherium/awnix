@@ -413,7 +413,7 @@ machines where software writes software — and where you still need to know wha
 happened, undo it, and prove it.</p>
 
 <pre><code>```bash
-podman build -t awnix:latest -f Containerfile .
+sudo podman build -t awnix:latest -f Containerfile .
 </code></pre>
 <p>That builds it from source. The OS is a container image: you build it, you sign it,
 you roll it back.</p>
@@ -474,22 +474,23 @@ silently a promise about the other.</p>
 </tr>
 <tr>
 <td>awnix-desktop-open</td>
-<td>a keyboard-first tiling desktop: <code>Super+A</code> opens the agent shell (no local model is bundled — point it at one with <code>awsh --base-url</code>)</td>
+<td>a keyboard-first tiling desktop: <code>Super+A</code> opens the agent shell (no local model is bundled — point it at a local or remote OpenAI-compatible backend with <code>awsh --base-url &lt;url&gt;</code> or <code>adk setup</code>)</td>
 <td><a href="https://artifact.aitherium.com/awnix-desktop-open-x86_64.iso">awnix-desktop-open-x86_64.iso</a></td>
 </tr>
 </tbody>
 </table>
 <p>Each file is the newest build of its variant, stitched from the parts of the matching
 <a href="https://github.com/Aitherium/awnix/releases">GitHub release</a>, which also carries the
-split parts, an assemble script and <code>SHA256SUMS</code>. As of 2026-11-22 that is
-<strong>2026.11.22</strong> for awnix, awnix-ai, awnix-full and awnix-ai-full, and <strong>2026.09.27</strong>
-for awnix-desktop-open (the newest desktop-open build).</p>
+split parts, an assemble script and <code>SHA256SUMS</code>. As of <strong>2026-12-25</strong> the latest
+published tags are <strong>2026.12.25</strong> for awnix and awnix-ai, <strong>2026.12.13</strong> for
+awnix-full and awnix-ai-full, and <strong>2026.09.27</strong> for awnix-desktop-open (the newest
+desktop-open build).</p>
 
 <pre><code>```bash
 curl -LO https://artifact.aitherium.com/awnix-ai-full-x86_64.iso
 sha256sum awnix-ai-full-x86_64.iso
 # compare that hash to the SHA256SUMS entry on the matching release page
-# (awnix-iso-ai-full-2026.11.22). The checksum line names the release&#x27;s INTERNAL
+# (awnix-iso-ai-full-2026.12.13). The checksum line names the release&#x27;s INTERNAL
 # file -- `install.iso` on new builds, `awnix-x86_64.iso` on older ones -- NOT the
 # served awnix-ai-full-x86_64.iso filename. Same bytes, different name: compare
 # the HASH. (There is no single artifact-root SHA256SUMS; per-variant checksums
@@ -508,7 +509,7 @@ replaces an existing distro of that name.</p>
 
 <pre><code>```bash
 curl -fsSL https://raw.githubusercontent.com/Aitherium/awnix/main/awnix-aws-ami.sh \
-  | sh -s -- --region us-east-1
+  | sh -s -- --region us-east-1 --cidr &quot;$(curl -fsSL https://checkip.amazonaws.com)/32&quot;
 </code></pre>
 <p>It builds the public image into an AMI in YOUR AWS account with YOUR
 credentials: it creates or reuses the S3 bucket and the <code>vmimport</code> service role
@@ -551,7 +552,7 @@ have to trust nothing.</p>
 <p><strong>Both images</strong> are immutable bootc systems with rootless <strong>podman, buildah,
 skopeo and crun</strong> (no daemon), <strong>cloud-init</strong> so key-only provisioning can reach
 the box, and <strong>bootc</strong> atomic updates with a real rollback.</p>
-<p><strong>The minimal source build</strong> (<code>podman build -t awnix:latest -f Containerfile .</code>,
+<p><strong>The minimal source build</strong> (<code>sudo podman build -t awnix:latest -f Containerfile .</code>,
 i.e. <code>awnix/Containerfile</code>) adds:</p>
 <ul>
 <li><strong>the twenty <code>aw</code> tools</strong>, preinstalled and importable — the full install set is
@@ -605,9 +606,10 @@ Bonsai is served on boot and the loopback agent daemon <code>awdk-local.service<
 at boot and answers <code>awsh</code> on <code>127.0.0.1:9001</code>, pointed by <code>/usr/lib/awdk/awdk.env</code>
 at the model the image serves itself on <code>127.0.0.1:8199</code> — do not start a second llama
 server on <code>:8080</code>; prove it with <code>awnix awdk health</code>. On <strong>awnix-desktop-open</strong>,
-<code>Super+A</code> opens <code>awsh</code> but that image ships no model: run <code>aither bonsai start</code>, or
-point it at a model with <code>awsh --base-url</code>. Everywhere else, start one interactively
-with <code>adk run</code> (or serve it with <code>adk serve</code>).</p>
+<code>Super+A</code> opens <code>awsh</code>, but that image ships no local model: run <code>adk bonsai-local</code> to
+serve a local Bonsai model on <code>127.0.0.1:8090</code>, point it at a local or remote OpenAI-compatible backend with
+<code>awsh --base-url &lt;url&gt;</code>, or configure a backend with <code>adk setup</code> / <code>adk backend set</code>.
+Everywhere else, start one interactively with <code>adk run</code> (or serve it with <code>adk-serve</code> / <code>python3 -m adk.server</code>).</p>
 <p><code>awdk</code> finds the <code>aw</code> tools by import — they are already on the image — so the
 agent gets leases, the call graph, messaging, scoped memory, snapshots and
 verified artifacts without any wiring. That is the point of putting them in the
@@ -749,7 +751,7 @@ setup; a seed never wipes a partitioned disk unless it says <code>"wipe": true</
 <p>Building your own bootable media from the image instead:</p>
 
 <pre><code>```bash
-podman run --rm -it --privileged \
+sudo podman run --rm -it --privileged \
   -v /var/lib/containers/storage:/var/lib/containers/storage \
   -v &quot;$PWD/output&quot;:/output \
   quay.io/centos-bootc/bootc-image-builder:latest \
@@ -787,9 +789,10 @@ sudo awnix component rollback awbrowse
 </code></pre>
 <p>See <code>man awnix-component</code>.</p>
 <h2>Community</h2>
-<p>Questions, ideas and show-and-tell go on the project boards at
-https://app.aitherium.com/forum (the <code>awnix</code> board is this project's; reading needs no account).
-Bugs go to <a href="https://github.com/Aitherium/awnix/issues">GitHub issues</a>.</p>
+<p>Bugs, questions, and ideas go to <a href="https://github.com/Aitherium/awnix/issues">GitHub Issues</a>
+(public — no Aitherium account required). Project boards are also hosted at
+https://app.aitherium.com/forum (signing in with an Aitherium account is required to view
+or post).</p>
 <hr />
 <!-- aither-ecosystem:start GENERATED from the ecosystem registry. Edits here are overwritten; change the registry instead. -->
 

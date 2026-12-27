@@ -19,7 +19,14 @@
 #   Super+Space  launcher        Super+Ctrl+Print  screen text -> clipboard (tesseract)
 #   awdk + awsh baked in; greenboot rolls a failed update back (same check as awnix)
 #
-# Build: podman build -t awnix-desktop-open:latest -f Containerfile.awnix-desktop-open .
+# Media contract (H-11): this image enables greetd/tuigreet with NO baked user account
+# and NO cloud-init/firstboot user creator — Anaconda creates the user during ISO
+# installation (iso/awnix-installer.toml). Supported media is ISO only (`--iso-type iso`);
+# building seedless qcow2/raw/vmdk media without an explicit user-provisioning config
+# produces an unreachable login screen and is refused by dev/build_awnix_images.py and
+# .github/workflows/build-iso.yml.
+#
+# Build: sudo podman build -t awnix-desktop-open:latest -f Containerfile.awnix-desktop-open .
 # Licence: Apache-2.0 AND BUSL-1.1. The desktop's own files are Apache-2.0; awdk and
 # @aitherium/awsh, installed below, are BUSL-1.1. The label names both and the texts
 # ship in /usr/share/licenses/awnix-desktop-open/ (check_awnix_variants.py
@@ -182,8 +189,8 @@ RUN set -eu; \
     systemctl mask bootc-fetch-apply-updates.timer
 
 # The licence texts the label names, each a byte copy of its repo source (AWV013):
-# awnix/LICENSE, awdk/LICENSE and .PRODUCTS/.AITHERSHELL/cli/LICENSE (awsh).
-COPY licenses/LICENSE.Apache-2.0 licenses/LICENSE.MITNC-1.0 licenses/LICENSE.BUSL-1.1.awdk licenses/LICENSE.BUSL-1.1.awsh /usr/share/licenses/awnix-desktop-open/
+# awnix/LICENSE (MITNC-1.0), Apache-2.0, awdk/LICENSE, and the pinned awsh 1.19.2 LICENSE.
+COPY licenses/LICENSE.MITNC-1.0 licenses/LICENSE.Apache-2.0 licenses/LICENSE.BUSL-1.1.awdk licenses/LICENSE.BUSL-1.1.awsh /usr/share/licenses/awnix-desktop-open/
 
 COPY desktop-open/awnix.conf /etc/sway/config.d/50-awnix.conf
 
@@ -221,6 +228,7 @@ RUN cp /usr/bin/sway /tmp/sway-validate \
     && bootc container lint
 
 LABEL com.aitheros.layer="awnix-desktop-open" \
+      com.aitheros.supported-media="iso" \
       com.aitheros.description="awnix open desktop: sway tiling Wayland, Super+A opens awsh (no model bundled), greenboot rollback" \
-      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1 AND LicenseRef-MITNC-1.0" \
-      com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, each licensed by Aitherium, LLC with the Additional Use Grant that you may not use the Licensed Work for a Commercial Hosted Service. The Apache-2.0 text and both BUSL-1.1 texts ship in /usr/share/licenses/awnix-desktop-open/."
+      org.opencontainers.image.licenses="LicenseRef-MITNC-1.0 AND BUSL-1.1 AND MIT AND Apache-2.0" \
+      com.aitheros.licence-note="awnix OS configs are MITNC-1.0 (LICENSE.MITNC-1.0); awdk and the pinned @aitherium/awsh 1.19.2 bundle are BUSL-1.1 (Aitherium, LLC Additional Use Grant: no Commercial Hosted Service); Apache-2.0 and MIT aw* packages carry their respective licences. Licence texts ship in /usr/share/licenses/awnix-desktop-open/."

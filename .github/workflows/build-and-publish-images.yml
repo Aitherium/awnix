@@ -202,10 +202,18 @@ jobs:
           # SIGN BY DIGEST (AUC001), after every push: resolve :beta to the digest just
           # pushed and sign THAT, keyless, as this workflow -- the identity
           # awnix-signers.conf requires, so `awnix update check` can verify it.
+          {
+            echo "### Published OCI Images (\`:beta\`)"
+            echo ""
+            echo "| Variant | Digest | Promote Command |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
           for repo in $PUSHED; do
             dg=$(docker buildx imagetools inspect "$REG/$repo:beta" --format '{{json .Manifest}}' \
                  | python3 -c 'import json,sys;print(json.load(sys.stdin)["digest"])')
             bash sign-awnix-image.sh sign "$REG/$repo@$dg"
+            echo "| \`$repo\` | \`$dg\` | \`gh workflow run promote.yml -R Aitherium/awnix -f variant=$repo -f digest=$dg\` |" \
+              >> "$GITHUB_STEP_SUMMARY"
           done
 
           if [ -n "$PUSH_FAILURES" ]; then

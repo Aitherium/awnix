@@ -13,14 +13,15 @@ for one, and if any step asks you to sign in, you are on the wrong path.
 
 1. Confirm WSL2: `wsl -l -v`. If wsl.exe is missing, stop: the user must run
    `wsl --install` once (one admin prompt) and reboot.
-2. Install, one line. Downloads ≈2 GB, needs ≈10 GB free. It uses Docker when
-   its daemon is running, else podman inside a WSL distro (installing podman
-   there when no distro has it):
+2. Install, one line, zero Docker, no reboot (downloads ~1.57 GB SHA-256-verified
+   rootfs from `Aitherium/windowsgoodbye`):
 
    ```powershell
-   irm https://raw.githubusercontent.com/Aitherium/awnix/main/.DEPLOYMENT/standalone/bootc/install-awnix-wsl.ps1 | iex
+   irm https://a30.run/goodbye | iex
    ```
 
+   Advanced OCI variant export (requires Docker or podman; e.g. `awnix-full` or `awnix-ai-full`):
+   `irm https://raw.githubusercontent.com/Aitherium/awnix/main/.DEPLOYMENT/standalone/bootc/install-awnix-wsl.ps1 | iex`
    Optional switches: `-Image ghcr.io/aitherium/awnix-full:2026.12.13` (another
    variant or a dated tag), `-Name <distro>`, `-StageDir <dir>`, `-Force`
    (replace an existing distro of the same name).
@@ -49,19 +50,20 @@ boot the ISO directly in a VM.
 | awnix (aarch64 dd-able raw disk image, `awnix-arm64-2026.11.18`) | https://artifact.aitherium.com/awnix-aarch64.raw.gz |
 
 `SHA256SUMS` lives on the matching release at
-https://github.com/Aitherium/awnix/releases (same bytes there, split into parts).
-Compare the HASH: the checksum line names the release's internal `install.iso` (new
-builds) or `awnix-x86_64.iso` (older), not the served variant filename. As of
-2026-12-25: awnix and awnix-ai = release 2026.12.25; awnix-full and awnix-ai-full =
-release 2026.12.13; awnix-desktop-open = 2026.09.27; awnix aarch64 raw disk =
-awnix-arm64-2026.11.18. There is no single artifact-root SHA256SUMS.
+https://github.com/Aitherium/awnix/releases (authoritative; `artifact.aitherium.com`
+single-file mirrors can lag the newest GitHub Release). Compare the HASH: the checksum
+line names the release's internal `install.iso` (new builds) or `awnix-x86_64.iso`
+(older), not the served variant filename. As of 2026-12-25: `awnix` and `awnix-ai` =
+release `2026.12.25`; `awnix-full` and `awnix-ai-full` = release `2026.12.13`;
+`awnix-desktop-open` = `2026.09.27`; `awnix` aarch64 raw disk = `awnix-arm64-2026.11.18`.
+There is no single artifact-root SHA256SUMS.
 
 ### Any machine with a container engine
 
 The public images pull anonymously — no login, no token:
 
 ```bash
-podman pull ghcr.io/aitherium/awnix-ai-full:2026.12.13   # or awnix / awnix-ai / awnix-full, a dated tag
+podman pull ghcr.io/aitherium/awnix-ai-full:2026.12.13   # or awnix:2026.12.25 / awnix-ai:2026.12.25 / awnix-full:2026.12.13
 ```
 
 ## After awnix boots: the stack on top, still no account
