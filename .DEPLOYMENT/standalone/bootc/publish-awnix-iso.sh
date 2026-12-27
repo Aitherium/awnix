@@ -37,7 +37,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="Aitherium/awnix"
 PART_MB=1400          # comfortably under the 2 GiB cap, and a round number in the UI
-ISO=""; TAG=""; TITLE=""; NOTES=""; DRY=0; VARIANT=""; MIRROR=0; CALLER_LATEST=""
+ISO=""; TAG=""; TITLE=""; NOTES=""; DRY=0; VARIANT=""; MIRROR=0; CALLER_LATEST=""; PRERELEASE=0
 ARTIFACT_HOST="https://artifact.aitherium.com"
 
 die() { echo "publish-awnix-iso: $*" >&2; exit 1; }
@@ -134,6 +134,7 @@ while [ $# -gt 0 ]; do
     --repo)  REPO="${2:-}";  shift 2 ;;
     --variant) VARIANT="${2:-}"; shift 2 ;;
     --latest-flag) CALLER_LATEST="${2:-}"; shift 2 ;;
+    --prerelease) PRERELEASE=1; shift ;;
     --mirror-artifact) MIRROR=1; shift ;;
     --dry-run) DRY=1; shift ;;
     --self-test) SELFTEST=1; shift ;;
@@ -285,6 +286,7 @@ if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
   echo "  release $TAG exists — uploading assets with --clobber"
 else
   args=(--repo "$REPO" --title "${TITLE:-$TAG}" "$(latest_flag "$REPO" "$VARIANT" "$TAG" "$CALLER_LATEST")")
+  [ "$PRERELEASE" = "1" ] && args+=(--prerelease)
   [ -n "$NOTES" ] && args+=(--notes-file "$NOTES") || args+=(--notes "awnix ISO $TAG")
   gh release create "$TAG" "${args[@]}" || die "release create failed"
 fi
