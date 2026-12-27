@@ -1,0 +1,26 @@
+[Desktop Entry]
+Type=Application
+Name=Aither Desk
+GenericName=Desktop Companion & Decision Cards
+Comment=Native AitherDesktop companion with avatar, quick menu, fleet control, and decision cards (:47931)
+Exec=awdesk open
+Icon=user-desktop
+Terminal=false
+Categories=Utility;Network;
+Keywords=awdesk;aither;desk;desktop;companion;avatar;fairy;decisions;cards;fleet;
+MimeType=x-scheme-handler/desk;
+StartupWMClass=Desk
+StartupNotify=true
+Actions=overlay;decisions;fleet;
+
+[Desktop Action overlay]
+Name=Toggle Living Desktop Overlay
+Exec=awdesk overlay
+
+[Desktop Action decisions]
+Name=Open Decisions Inbox
+Exec=awdesk decisions
+
+[Desktop Action fleet]
+Name=Open Fleet Control
+Exec=awdesk fleet

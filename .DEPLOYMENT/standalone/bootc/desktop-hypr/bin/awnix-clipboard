@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -18,12 +19,277 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 MAX_HISTORY = 200
 PREVIEW_LEN = 96
+
+DEFAULT_CLIPBOARD_CONFIG: Dict[str, Any] = {
+    "secret_guard": True,
+    "secret_ttl_seconds": 60,
+    "strip_tracking_urls": False,
+}
+
+# Ordered (kind, regex) pairs for secret-shaped clipboard entries (never persisted in SQLite).
+_SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("PEM private key", re.compile(r"-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE KEY-----")),
+    ("Aither token", re.compile(r"\bAITHER1\.[A-Za-z0-9_=-]{8,}\.[A-Za-z0-9_=-]{8,}\b")),
+    ("GitHub token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
+    ("GitHub PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{24,}\b")),
+    ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("API key", re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b")),
+    ("Bearer token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{24,}\b")),
+)
+
+_CHAT_MAIL_BROWSER_TOKENS: Tuple[str, ...] = (
+    "discord",
+    "slack",
+    "telegram",
+    "signal",
+    "element",
+    "thunderbird",
+    "geary",
+    "evolution",
+    "teams",
+    "zoom",
+    "chromium",
+    "chrome",
+    "firefox",
+    "brave",
+    "vivaldi",
+)
+
+_TRACKING_PARAM_EXACT: frozenset[str] = frozenset({
+    "fbclid",
+    "gclid",
+    "dclid",
+    "msclkid",
+    "mc_eid",
+    "mc_cid",
+    "igsh",
+    "igshid",
+    "si",
+    "_hsenc",
+    "_hsmi",
+    "ref_src",
+    "ref_url",
+    "spm",
+    "yclid",
+    "wickedid",
+})
+
+
+def clipboard_config_path(override: Optional[Path] = None) -> Path:
+    if override is not None:
+        return Path(override)
+    env = os.environ.get("AWNIX_CLIPBOARD_CONFIG", "").strip()
+    if env:
+        return Path(env)
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / "awnix" / "clipboard.json"
+
+
+def secret_marker_path(override: Optional[Path] = None) -> Path:
+    if override is not None:
+        return Path(override)
+    env = os.environ.get("AWNIX_CLIPBOARD_SECRET_MARKER", "").strip()
+    if env:
+        return Path(env)
+    rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if rt and Path(rt).is_dir():
+        return Path(rt) / "awnix-clipboard-secret.json"
+    return Path(tempfile.gettempdir()) / f"awnix-clipboard-secret-{os.getuid()}.json"
+
+
+def load_clipboard_config(cfg_path: Optional[Path] = None) -> Dict[str, Any]:
+    cfg = dict(DEFAULT_CLIPBOARD_CONFIG)
+    p = clipboard_config_path(cfg_path)
+    if not p.is_file():
+        return cfg
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return cfg
+    if not isinstance(raw, dict):
+        return cfg
+    if isinstance(raw.get("secret_guard"), bool):
+        cfg["secret_guard"] = raw["secret_guard"]
+    if isinstance(raw.get("strip_tracking_urls"), bool):
+        cfg["strip_tracking_urls"] = raw["strip_tracking_urls"]
+    ttl = raw.get("secret_ttl_seconds")
+    if isinstance(ttl, int) and not isinstance(ttl, bool) and 5 <= ttl <= 600:
+        cfg["secret_ttl_seconds"] = ttl
+    return cfg
+
+
+def detect_secret(text: str) -> Optional[str]:
+    """Return a human-readable secret label if text looks like a credential/key, else None."""
+    if not text:
+        return None
+    for label, rx in _SECRET_PATTERNS:
+        if rx.search(text):
+            return label
+    return None
+
+
+def clean_tracking_url(text: str) -> Tuple[str, List[str]]:
+    """Strip tracking query params from a single HTTP(S) URL while preserving functional params."""
+    stripped = text.strip()
+    if not stripped or "\n" in stripped or " " in stripped:
+        return text, []
+    parsed = urllib.parse.urlsplit(stripped)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.query:
+        return text, []
+    pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    kept: List[Tuple[str, str]] = []
+    removed: List[str] = []
+    for k, v in pairs:
+        kl = k.lower()
+        if kl.startswith("utm_") or kl in _TRACKING_PARAM_EXACT:
+            removed.append(k)
+        else:
+            kept.append((k, v))
+    if not removed:
+        return text, []
+    new_query = urllib.parse.urlencode(kept, doseq=True)
+    cleaned = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, new_query, parsed.fragment))
+    return cleaned, removed
+
+
+def _write_secret_marker(
+    digest: str,
+    kind: str,
+    ttl_seconds: int,
+    *,
+    marker_path: Optional[Path] = None,
+    now: Optional[float] = None,
+) -> Path:
+    mp = secret_marker_path(marker_path)
+    ts = time.time() if now is None else now
+    payload = {
+        "sha256": digest,
+        "kind": kind,
+        "created_at": ts,
+        "expires_at": ts + max(5, int(ttl_seconds)),
+        "warned_classes": [],
+    }
+    _atomic_write_text(mp, json.dumps(payload, indent=2) + "\n", label="secret-marker")
+    return mp
+
+
+def read_secret_marker(
+    *,
+    marker_path: Optional[Path] = None,
+    now: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    mp = secret_marker_path(marker_path)
+    if not mp.is_file():
+        return None
+    try:
+        raw = json.loads(mp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    ts = time.time() if now is None else now
+    exp = _safe_float(raw.get("expires_at"), 0.0)
+    if exp <= ts:
+        try:
+            mp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    return raw
+
+
+def check_focus_secret_warning(
+    window_class: str,
+    *,
+    marker_path: Optional[Path] = None,
+    notify_fn: Optional[Callable[[str, str], None]] = None,
+    now: Optional[float] = None,
+) -> Optional[str]:
+    """Warn if an active secret is on the clipboard when a chat/mail/browser window gains focus."""
+    wclass = (window_class or "").strip().lower()
+    if not wclass:
+        return None
+    if not any(tok in wclass for tok in _CHAT_MAIL_BROWSER_TOKENS):
+        return None
+    ts = time.time() if now is None else now
+    marker = read_secret_marker(marker_path=marker_path, now=ts)
+    if not marker:
+        return None
+    warned = marker.get("warned_classes")
+    warned_list = [str(x).lower() for x in warned] if isinstance(warned, list) else []
+    if wclass in warned_list:
+        return None
+    warned_list.append(wclass)
+    marker["warned_classes"] = warned_list
+    _atomic_write_text(
+        secret_marker_path(marker_path),
+        json.dumps(marker, indent=2) + "\n",
+        label="secret-marker",
+    )
+    remaining = max(1, int(round(_safe_float(marker.get("expires_at"), ts) - ts)))
+    kind = str(marker.get("kind") or "Secret")
+    title = "Secret on clipboard"
+    body = f"{kind} is active while focusing {window_class} — auto-clears in {remaining}s."
+    if notify_fn is not None:
+        notify_fn(title, body)
+    elif shutil.which("notify-send"):
+        try:
+            subprocess.Popen(
+                ["notify-send", "-a", "awnix-clipboard", "-u", "normal", "-t", "5000", title, body],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            pass
+    return body
+
+
+def expire_clipboard_secret(
+    expected_sha256: str,
+    *,
+    delay_seconds: float = 0.0,
+    marker_path: Optional[Path] = None,
+) -> bool:
+    """Clear the Wayland clipboard after delay_seconds ONLY if its SHA-256 still matches expected_sha256."""
+    if delay_seconds > 0:
+        time.sleep(delay_seconds)
+    cleared = False
+    wl_paste = shutil.which("wl-paste")
+    wl_copy = shutil.which("wl-copy")
+    if wl_paste and wl_copy and os.environ.get("WAYLAND_DISPLAY"):
+        try:
+            proc = subprocess.run(
+                [wl_paste, "--no-newline"],
+                capture_output=True,
+                timeout=3.0,
+                stdin=subprocess.DEVNULL,
+            )
+            if proc.returncode == 0:
+                cur_digest = hashlib.sha256(proc.stdout).hexdigest()
+                if cur_digest == expected_sha256:
+                    subprocess.run([wl_copy, "--clear"], timeout=3.0, stdin=subprocess.DEVNULL, check=False)
+                    cleared = True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    mp = secret_marker_path(marker_path)
+    try:
+        if mp.is_file():
+            raw = json.loads(mp.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("sha256") == expected_sha256:
+                mp.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+    return cleared
 
 
 def resolve_data_dir(data_dir: Optional[Path] = None) -> Path:
@@ -46,24 +312,118 @@ def notes_dir(data_dir: Optional[Path] = None) -> Path:
     return nd
 
 
+def _open_and_init(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(path), timeout=5.0)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sha256 TEXT NOT NULL UNIQUE,
+                content TEXT NOT NULL,
+                preview TEXT NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        check_row = conn.execute("PRAGMA quick_check(1)").fetchone()
+        if not check_row or str(check_row[0]).lower() != "ok":
+            raise sqlite3.DatabaseError(f"quick_check failed: {check_row}")
+        conn.commit()
+    except BaseException:
+        try:
+            conn.close()
+        except sqlite3.Error as close_exc:
+            print(f"awnix-clipboard: close warning: {close_exc}", file=sys.stderr)
+        raise
+    return conn
+
+
+def _quarantine_corrupt_file(path: Path, exc: BaseException) -> None:
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
+    quarantine = path.with_name(f"{path.name}.corrupt.{stamp}")
+    if quarantine.exists():
+        quarantine = path.with_name(f"{path.name}.corrupt.{stamp}.{time.time_ns()}")
+    if path.exists():
+        try:
+            os.replace(str(path), str(quarantine))
+            print(
+                f"awnix-clipboard: quarantined corrupt {path} -> {quarantine}: {exc}",
+                file=sys.stderr,
+            )
+        except OSError as move_exc:
+            print(
+                f"awnix-clipboard: quarantine failed for {path}: {move_exc}",
+                file=sys.stderr,
+            )
+            path.unlink(missing_ok=True)
+
+
+def _quarantine_corrupt_db(path: Path, exc: BaseException) -> None:
+    _quarantine_corrupt_file(path, exc)
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            sidecar.unlink(missing_ok=True)
+        except OSError as side_exc:
+            print(
+                f"awnix-clipboard: sidecar cleanup warning ({sidecar}): {side_exc}",
+                file=sys.stderr,
+            )
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed):
+        return default
+    return parsed
+
+
+def _atomic_write_text(path: Path, text: str, label: str = "file") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    payload = text.encode("utf-8", errors="replace")
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(payload)
+            tf.flush()
+            os.fsync(tf.fileno())
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError as exc:
+            print(f"awnix-clipboard: {label} chmod warning: {exc}", file=sys.stderr)
+        os.replace(str(tmp_path), str(path))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError as exc:
+                print(f"awnix-clipboard: {label} temp cleanup warning: {exc}", file=sys.stderr)
+
+
 def _connect(data_dir: Optional[Path] = None) -> sqlite3.Connection:
     path = db_path(data_dir)
-    conn = sqlite3.connect(str(path), timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            sha256 TEXT NOT NULL UNIQUE,
-            content TEXT NOT NULL,
-            preview TEXT NOT NULL,
-            pinned INTEGER NOT NULL DEFAULT 0,
-            created_at REAL NOT NULL,
-            updated_at REAL NOT NULL
-        )
-        """
-    )
-    conn.commit()
+    try:
+        conn = _open_and_init(path)
+    except sqlite3.DatabaseError as exc:
+        _quarantine_corrupt_db(path, exc)
+        conn = _open_and_init(path)
     try:
         os.chmod(path, 0o600)
     except OSError as exc:
@@ -78,12 +438,46 @@ def _make_preview(text: str) -> str:
     return compact[: PREVIEW_LEN - 3] + "..."
 
 
-def store_text(text: str, data_dir: Optional[Path] = None) -> Optional[int]:
-    """Store clipboard text deduplicated by SHA-256; return row id or None if blank."""
+def store_text(
+    text: str,
+    data_dir: Optional[Path] = None,
+    *,
+    secret_guard: Optional[bool] = None,
+    secret_ttl: Optional[int] = None,
+    strip_tracking: Optional[bool] = None,
+    marker_path: Optional[Path] = None,
+    cfg_path: Optional[Path] = None,
+) -> Optional[int]:
+    """Store clipboard text deduplicated by SHA-256; return row id or None if blank/secret."""
     text = text.encode("utf-8", errors="replace").decode("utf-8")
     if not text or not text.strip():
         return None
+    cfg = load_clipboard_config(cfg_path)
+    use_secret_guard = cfg["secret_guard"] if secret_guard is None else bool(secret_guard)
+    use_ttl = cfg["secret_ttl_seconds"] if secret_ttl is None else int(secret_ttl)
+    use_strip = cfg["strip_tracking_urls"] if strip_tracking is None else bool(strip_tracking)
+
     digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+    if use_secret_guard:
+        secret_kind = detect_secret(text)
+        if secret_kind is not None:
+            _write_secret_marker(digest, secret_kind, use_ttl, marker_path=marker_path)
+            return None
+
+    # A non-secret copy supersedes any previous secret marker.
+    mp = secret_marker_path(marker_path)
+    if mp.is_file():
+        try:
+            mp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if use_strip:
+        cleaned, removed = clean_tracking_url(text)
+        if removed:
+            text = cleaned
+            digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
     now = time.time()
     preview = _make_preview(text)
     conn = _connect(data_dir)
@@ -155,8 +549,8 @@ def list_history(
                 "content": str(r["content"]),
                 "preview": str(r["preview"]),
                 "pinned": bool(r["pinned"]),
-                "created_at": float(r["created_at"]),
-                "updated_at": float(r["updated_at"]),
+                "created_at": _safe_float(r["created_at"]),
+                "updated_at": _safe_float(r["updated_at"]),
             }
             for r in rows
         ]
@@ -253,16 +647,16 @@ def load_scratchpad(data_dir: Optional[Path] = None) -> str:
     p = scratchpad_path(data_dir)
     if not p.is_file():
         return ""
-    return p.read_text(encoding="utf-8", errors="replace")
+    try:
+        return p.read_bytes().decode("utf-8", errors="replace")
+    except OSError as exc:
+        print(f"awnix-clipboard: scratchpad read warning ({p}): {exc}", file=sys.stderr)
+        return ""
 
 
 def save_scratchpad(text: str, data_dir: Optional[Path] = None) -> Path:
     p = scratchpad_path(data_dir)
-    p.write_text(text, encoding="utf-8")
-    try:
-        os.chmod(p, 0o600)
-    except OSError as exc:
-        print(f"awnix-clipboard: scratchpad chmod warning: {exc}", file=sys.stderr)
+    _atomic_write_text(p, text, label="scratchpad")
     return p
 
 
@@ -274,21 +668,49 @@ def list_notes(data_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
     p = _notes_json_path(data_dir)
     if not p.is_file():
         return []
-    raw = json.loads(p.read_text(encoding="utf-8"))
-    if not isinstance(raw, list):
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        _quarantine_corrupt_file(p, exc)
         return []
-    notes = [row for row in raw if isinstance(row, dict) and row.get("id")]
-    notes.sort(key=lambda row: float(row.get("updated_at") or 0.0), reverse=True)
+    if not isinstance(raw, list):
+        _quarantine_corrupt_file(
+            p, ValueError(f"expected JSON list, got {type(raw).__name__}")
+        )
+        return []
+    notes: List[Dict[str, Any]] = []
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+        nid = row.get("id")
+        if not isinstance(nid, str) or not nid.strip():
+            continue
+        title = row.get("title")
+        body = row.get("body")
+        norm = dict(row)
+        norm["id"] = nid.strip()
+        norm["title"] = (
+            title if isinstance(title, str) else ("" if title is None else str(title))
+        )
+        norm["body"] = (
+            body if isinstance(body, str) else ("" if body is None else str(body))
+        )
+        norm["created_at"] = _safe_float(row.get("created_at"), 0.0)
+        norm["updated_at"] = _safe_float(row.get("updated_at"), 0.0)
+        notes.append(norm)
+    if raw and not notes:
+        _quarantine_corrupt_file(
+            p, ValueError("notes list contained no valid note objects")
+        )
+        return []
+    notes.sort(key=lambda row: _safe_float(row.get("updated_at"), 0.0), reverse=True)
     return notes
 
 
 def _write_notes(notes: Sequence[Dict[str, Any]], data_dir: Optional[Path] = None) -> None:
     p = _notes_json_path(data_dir)
-    p.write_text(json.dumps(list(notes), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    try:
-        os.chmod(p, 0o600)
-    except OSError as exc:
-        print(f"awnix-clipboard: notes chmod warning: {exc}", file=sys.stderr)
+    payload = json.dumps(list(notes), indent=2, ensure_ascii=False) + "\n"
+    _atomic_write_text(p, payload, label="notes")
 
 
 def upsert_note(
@@ -298,14 +720,16 @@ def upsert_note(
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     now = time.time()
-    nid = (note_id or "").strip() or uuid.uuid4().hex[:10]
-    clean_title = title.strip() or "Untitled note"
+    nid = (note_id if isinstance(note_id, str) else str(note_id or "")).strip() or uuid.uuid4().hex[:10]
+    raw_title = title if isinstance(title, str) else str(title or "")
+    clean_title = raw_title.strip() or "Untitled note"
+    clean_body = body if isinstance(body, str) else str(body or "")
     notes = list_notes(data_dir)
     updated: Optional[Dict[str, Any]] = None
     for row in notes:
         if row.get("id") == nid:
             row["title"] = clean_title
-            row["body"] = body
+            row["body"] = clean_body
             row["updated_at"] = now
             updated = row
             break
@@ -313,7 +737,7 @@ def upsert_note(
         updated = {
             "id": nid,
             "title": clean_title,
-            "body": body,
+            "body": clean_body,
             "created_at": now,
             "updated_at": now,
         }
@@ -407,6 +831,112 @@ def self_test() -> int:
             else:
                 os.environ["WAYLAND_DISPLAY"] = old_wd
 
+        # GAP-17-2: corrupt/truncated clipboard.db is quarantined and cleanly reinitialized
+        corrupt_dd = dd / "corrupt_recovery"
+        corrupt_db = db_path(corrupt_dd)
+        corrupt_db.write_bytes(b"not sqlite garbage")
+        Path(f"{corrupt_db}-wal").write_bytes(b"stale-wal")
+        Path(f"{corrupt_db}-shm").write_bytes(b"stale-shm")
+        assert list_history(data_dir=corrupt_dd) == []
+        quarantined = sorted(corrupt_dd.glob("clipboard.db.corrupt.*"))
+        assert len(quarantined) == 1 and quarantined[0].read_bytes() == b"not sqlite garbage"
+        assert not Path(f"{corrupt_db}-wal").exists()
+        assert not Path(f"{corrupt_db}-shm").exists()
+        rec_id = store_text("recovered after corrupt db", data_dir=corrupt_dd)
+        assert rec_id is not None
+        rec_rows = list_history(data_dir=corrupt_dd)
+        assert len(rec_rows) == 1 and rec_rows[0]["content"] == "recovered after corrupt db"
+
+        trunc_dd = dd / "truncated_recovery"
+        trunc_db = db_path(trunc_dd)
+        assert store_text("before truncate", data_dir=trunc_dd) is not None
+        trunc_db.write_bytes(trunc_db.read_bytes()[:32])
+        trunc_id = store_text("after truncate", data_dir=trunc_dd)
+        assert trunc_id is not None
+        assert len(list(trunc_dd.glob("clipboard.db.corrupt.*"))) == 1
+        trunc_rows = list_history(data_dir=trunc_dd)
+        assert len(trunc_rows) == 1 and trunc_rows[0]["content"] == "after truncate"
+
+        # GAP-18-1: corrupt/non-UTF-8/non-list notes.json & invalid updated_at recovery + atomic writes
+        for label, raw_bytes in (
+            ("bad_json", b"not json garbage"),
+            ("bad_utf8", b"\xff\xfe\x00notutf8"),
+            ("non_list_obj", b"{}"),
+            ("non_list_str", b'"str"'),
+            ("non_list_int", b"123"),
+            ("non_list_null", b"null"),
+            ("non_dict_list", b'[123, "bad", null]'),
+        ):
+            ndd = dd / f"notes_{label}"
+            np = _notes_json_path(ndd)
+            np.write_bytes(raw_bytes)
+            assert list_notes(data_dir=ndd) == [], (label, raw_bytes)
+            q_notes = sorted(notes_dir(ndd).glob("notes.json.corrupt.*"))
+            assert len(q_notes) == 1 and q_notes[0].read_bytes() == raw_bytes, (label, q_notes)
+            added = upsert_note(f"Title {label}", "recovered body", data_dir=ndd)
+            listed = list_notes(data_dir=ndd)
+            assert len(listed) == 1 and listed[0]["id"] == added["id"]
+            assert not list(notes_dir(ndd).glob(".*.tmp"))
+            assert (np.stat().st_mode & 0o777) == 0o600
+
+        # Non-numeric / boolean / NaN updated_at and non-dict element mixed with valid note
+        bad_ts_dd = dd / "notes_bad_ts"
+        bad_ts_path = _notes_json_path(bad_ts_dd)
+        bad_ts_path.write_text(
+            json.dumps(
+                [
+                    "ignored-non-dict",
+                    {"id": "n-bad", "title": "Bad TS", "body": "b1", "updated_at": "not-a-float"},
+                    {"id": "n-bool", "title": "Bool TS", "body": "b2", "updated_at": True},
+                    {"id": "n-good", "title": "Good TS", "body": "b3", "updated_at": 100.5},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        recovered_notes = list_notes(data_dir=bad_ts_dd)
+        assert [r["id"] for r in recovered_notes] == ["n-good", "n-bad", "n-bool"]
+        assert recovered_notes[1]["updated_at"] == 0.0
+        assert recovered_notes[2]["updated_at"] == 0.0
+        assert _safe_float(float("nan")) == 0.0
+        assert _safe_float(float("inf")) == 0.0
+        added_ts = upsert_note("After Bad TS", "ok", data_dir=bad_ts_dd)
+        assert len(list_notes(data_dir=bad_ts_dd)) == 4
+        assert delete_note("n-bad", data_dir=bad_ts_dd) is True
+        assert delete_note(added_ts["id"], data_dir=bad_ts_dd) is True
+
+        # Scratchpad invalid UTF-8 + atomic write + no leftover temp files
+        sp_dd = dd / "scratch_bad_utf8"
+        sp_p = scratchpad_path(sp_dd)
+        sp_p.write_bytes(b"\xff\xfehello-scratch")
+        assert "hello-scratch" in load_scratchpad(data_dir=sp_dd)
+        save_scratchpad("clean scratchpad \udcff", data_dir=sp_dd)
+        assert "clean scratchpad" in load_scratchpad(data_dir=sp_dd)
+        assert not list(notes_dir(sp_dd).glob(".*.tmp"))
+
+        # Secret leak guard: never persisted to SQLite, triggers focus warning on chat/mail, debounced
+        sec_dd = dd / "secret_guard"
+        sec_marker = dd / "secret_marker.json"
+        fake_tok = "ghp_" + "a1b2c3d4e5f6g7h8i9j0k1l2"
+        assert detect_secret(fake_tok) == "GitHub token"
+        assert store_text(fake_tok, data_dir=sec_dd, secret_guard=True, secret_ttl=60, marker_path=sec_marker) is None
+        assert list_history(data_dir=sec_dd) == []
+        assert read_secret_marker(marker_path=sec_marker) is not None
+        alerts: List[Tuple[str, str]] = []
+        assert check_focus_secret_warning("foot", marker_path=sec_marker, notify_fn=lambda t, b: alerts.append((t, b))) is None
+        assert check_focus_secret_warning("discord", marker_path=sec_marker, notify_fn=lambda t, b: alerts.append((t, b))) is not None
+        assert len(alerts) == 1
+        # Debounced on second focus to same class
+        assert check_focus_secret_warning("discord", marker_path=sec_marker, notify_fn=lambda t, b: alerts.append((t, b))) is None
+        assert len(alerts) == 1
+        # Normal copy clears secret marker
+        assert store_text("hello world", data_dir=sec_dd, secret_guard=True, marker_path=sec_marker) is not None
+        assert read_secret_marker(marker_path=sec_marker) is None
+
+        # Tracking URL cleanup preserves functional params
+        cleaned, stripped_params = clean_tracking_url("https://example.com/p?utm_source=x&id=42&fbclid=abc#sec")
+        assert cleaned == "https://example.com/p?id=42#sec", cleaned
+        assert stripped_params == ["utm_source", "fbclid"]
+
     print("awnix-clipboard self-test: PASS")
     return 0
 
@@ -436,6 +966,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_clr = sub.add_parser("clear", help="clear unpinned clipboard history")
     p_clr.add_argument("--all", action="store_true", help="also delete pinned items")
 
+    p_cu = sub.add_parser("clean-url", help="strip tracking query params from a URL")
+    p_cu.add_argument("url", nargs="?", default=None)
+
+    p_cf = sub.add_parser("check-focus", help="warn if a secret is on clipboard when focusing a window class")
+    p_cf.add_argument("window_class")
+
+    p_ss = sub.add_parser("secret-status", help="report active ephemeral clipboard secret marker")
+    p_ss.add_argument("--json", action="store_true")
+
+    p_es = sub.add_parser("expire-secret", help="clear clipboard after delay if digest still matches")
+    p_es.add_argument("sha256")
+    p_es.add_argument("--delay", type=float, default=60.0)
+
     p_notes = sub.add_parser("notes", help="manage persistent scratchpad and notes")
     nsub = p_notes.add_subparsers(dest="notes_cmd")
     pnl = nsub.add_parser("list")
@@ -463,7 +1006,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             data = raw_stream.read().decode("utf-8", errors="replace")
         else:
             data = sys.stdin.read()
-        store_text(data, data_dir=dd)
+        cfg = load_clipboard_config()
+        row_id = store_text(data, data_dir=dd)
+        if row_id is None and cfg["secret_guard"] and detect_secret(data) is not None and os.environ.get("WAYLAND_DISPLAY"):
+            digest = hashlib.sha256(data.encode("utf-8", errors="replace")).hexdigest()
+            try:
+                subprocess.Popen(
+                    [sys.executable, str(Path(__file__).resolve()), "expire-secret", digest, "--delay", str(cfg["secret_ttl_seconds"])],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    close_fds=True,
+                    start_new_session=True,
+                )
+            except OSError:
+                pass
+        return 0
+    if args.cmd == "clean-url":
+        raw = args.url if args.url is not None else sys.stdin.read()
+        cleaned, _removed = clean_tracking_url(raw)
+        print(cleaned)
+        return 0
+    if args.cmd == "check-focus":
+        check_focus_secret_warning(args.window_class)
+        return 0
+    if args.cmd == "secret-status":
+        marker = read_secret_marker()
+        if args.json:
+            print(json.dumps({"active": marker is not None, "marker": marker}))
+        else:
+            print(f"active ({marker['kind']})" if marker else "none")
+        return 0
+    if args.cmd == "expire-secret":
+        expire_clipboard_secret(args.sha256, delay_seconds=args.delay)
         return 0
     if args.cmd == "list":
         rows = list_history(query=args.query, limit=args.limit, data_dir=dd)
@@ -495,14 +1070,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(json.dumps(rows, indent=2))
             else:
                 for n in rows:
-                    print(f"{n['id']}\t{n['title']}")
+                    print(f"{n.get('id', '')}\t{n.get('title', '')}")
             return 0
         if args.notes_cmd == "add":
             n = upsert_note(args.title, args.body, data_dir=dd)
             print(json.dumps(n))
             return 0
         if args.notes_cmd == "update":
-            existing = next((n for n in list_notes(dd) if n["id"] == args.id), None)
+            existing = next((n for n in list_notes(dd) if n.get("id") == args.id), None)
             if existing is None:
                 return 1
             t = args.title if args.title is not None else str(existing.get("title") or "Note")

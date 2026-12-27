@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=AwCode
+GenericName=Agentic Coding Terminal
+Comment=Launch AwCode (or awsh coding shell fallback) in native foot terminal
+Exec=foot --app-id=awcode --title="AwCode" -e bash -lc "command -v awcode >/dev/null 2>&1 && exec awcode || exec awsh"
+Icon=utilities-terminal
+Terminal=false
+Categories=Development;IDE;
+Keywords=awcode;code;ide;agent;awsh;terminal;coding;
+StartupWMClass=awcode

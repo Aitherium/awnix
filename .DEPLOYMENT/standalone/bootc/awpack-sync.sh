@@ -11,12 +11,40 @@
 #
 # Exit: 0 ok/notified/manual · 1 real failure · 2 offline / could not judge (non-fatal to systemd).
 set -u
+export PYTHONDONTWRITEBYTECODE=1
 
-AWPACK_BIN="${AWNIX_AWPACK:-awpack}"
-if ! command -v "$AWPACK_BIN" >/dev/null 2>&1 && [ ! -x "$AWPACK_BIN" ]; then
-    for cand in /usr/local/bin/awpack /usr/bin/awpack; do
-        if [ -x "$cand" ]; then AWPACK_BIN="$cand"; break; fi
+is_system_path() {
+    local p="${1:-}"
+    [ -n "$p" ] || return 1
+    case "$p" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    case "$p" in
+        */..|*/../*) return 1 ;;
+    esac
+    command -v readlink >/dev/null 2>&1 || return 1
+    p=$(readlink -f -- "$p" 2>/dev/null) || return 1
+    [ -n "$p" ] || return 1
+    case "$p" in
+        /usr/*|/opt/*|/var/usrlocal/*|/var/opt/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+if [ -n "${AWNIX_AWPACK:-}" ]; then
+    AWPACK_BIN="$AWNIX_AWPACK"
+else
+    AWPACK_BIN=""
+    for cand in /usr/local/bin/awpack /usr/bin/awpack /opt/awpack/bin/awpack; do
+        if [ -x "$cand" ] && is_system_path "$cand"; then AWPACK_BIN="$cand"; break; fi
     done
+    if [ -z "$AWPACK_BIN" ]; then
+        cand=$(command -v awpack 2>/dev/null || true)
+        if [ -n "$cand" ] && [ -x "$cand" ] && is_system_path "$cand"; then
+            AWPACK_BIN="$cand"
+        fi
+    fi
 fi
 AWPACK_PM_PY="${AWNIX_AWPACK_PM_PYTHON:-}"
 AWNIX_UPDATE_BIN="${AWNIX_UPDATE_BIN:-/usr/libexec/awnix/awnix-update}"
@@ -32,20 +60,21 @@ warn() { printf 'awpack-sync: %s\n' "$*" >&2; }
 
 PY="${AWNIX_PYTHON:-}"
 if [ -z "$PY" ]; then
+    for c in /usr/bin/python3.11 /usr/local/bin/python3.11 /usr/bin/python3 /usr/local/bin/python3; do
+        if [ -x "$c" ] && is_system_path "$c" && "$c" -s -B -c 'import json' >/dev/null 2>&1; then PY=$c; break; fi
+    done
+fi
+if [ -z "$PY" ]; then
     for c in python3.11 python3 python; do
-        if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import json' >/dev/null 2>&1; then PY=$c; break; fi
+        cand=$(command -v "$c" 2>/dev/null || true)
+        if [ -n "$cand" ] && [ -x "$cand" ] && is_system_path "$cand" && "$cand" -s -B -c 'import json' >/dev/null 2>&1; then PY=$cand; break; fi
     done
 fi
 
 read_policy_state() {
     [ -n "$PY" ] || { printf 'stage 0\n'; return 0; }
-    "$PY" - "$AWPACK_CONF" "$AWPACK_USER_CONF" <<'PYEOF'
-import glob, json, os, re, sys
-
-for pat in ("/home/*/.local/lib/python*/site-packages", "/var/home/*/.local/lib/python*/site-packages"):
-    for sp in glob.glob(pat):
-        if sp not in sys.path:
-            sys.path.append(sp)
+    "$PY" -s -B - "$AWPACK_CONF" "$AWPACK_USER_CONF" <<'PYEOF'
+import json, os, re, sys
 
 def load_doc(p):
     if not p or not os.path.isfile(p):
@@ -118,30 +147,33 @@ PYEOF
 
 resolve_pm_python() {
     AWPACK_RUNNER_PY=""
-    AWPACK_RUNNER_PYTHONPATH=""
     if [ -n "$AWPACK_PM_PY" ]; then
         [ "$AWPACK_PM_PY" = "none" ] && return 1
-        if [ -x "$AWPACK_PM_PY" ]; then
+        if [ -x "$AWPACK_PM_PY" ] && is_system_path "$AWPACK_PM_PY"; then
             AWPACK_RUNNER_PY="$AWPACK_PM_PY"
             return 0
         fi
+        return 1
     fi
-    local cand py first
+    local cand py first resolved d
     for cand in \
         "$PY" \
-        /usr/bin/python3 \
+        /usr/bin/python3.11 \
         /usr/local/bin/python3.11 \
-        /usr/bin/python3.11; do
-        [ -n "$cand" ] && [ -x "$cand" ] || continue
-        if "$cand" -c 'import adk.pack_manager_cli' >/dev/null 2>&1; then
+        /usr/bin/python3 \
+        /usr/local/bin/python3 \
+        /opt/*/bin/python3.11 \
+        /opt/*/bin/python3; do
+        [ -n "$cand" ] && [ -x "$cand" ] && is_system_path "$cand" || continue
+        if "$cand" -s -B -c 'import adk.pack_manager_cli' >/dev/null 2>&1; then
             AWPACK_RUNNER_PY="$cand"
             return 0
         fi
     done
-    # Check installed adk console scripts (including desktop user site-packages when run as root)
-    local uhome sp
-    for cand in /usr/local/bin/adk /usr/bin/adk "${HOME:-/root}/.local/bin/adk" /home/*/.local/bin/adk /var/home/*/.local/bin/adk; do
-        [ -f "$cand" ] || continue
+    # Check system-installed adk console scripts only (/usr, /usr/local, /opt).
+    # Never traverse user directories or user site-packages when running as root.
+    for cand in /usr/local/bin/adk /usr/bin/adk /opt/*/bin/adk; do
+        [ -f "$cand" ] && is_system_path "$cand" || continue
         first=$(head -n 1 "$cand" 2>/dev/null || true)
         case "$first" in
             '#!'*)
@@ -151,20 +183,22 @@ resolve_pm_python() {
                     */env\ *) py=${py#*env } ;;
                 esac
                 py=${py%% *}
-                if [ -n "$py" ] && [ -x "$py" ]; then
-                    if "$py" -c 'import adk.pack_manager_cli' >/dev/null 2>&1; then
-                        AWPACK_RUNNER_PY="$py"
-                        return 0
-                    fi
-                    uhome=${cand%/.local/bin/adk}
-                    for sp in "$uhome"/.local/lib/python*/site-packages; do
-                        [ -d "$sp/adk" ] || continue
-                        if PYTHONPATH="$sp${PYTHONPATH:+:$PYTHONPATH}" "$py" -c 'import adk.pack_manager_cli' >/dev/null 2>&1; then
-                            AWPACK_RUNNER_PY="$py"
-                            AWPACK_RUNNER_PYTHONPATH="$sp"
+                if [ -n "$py" ]; then
+                    case "$py" in
+                        /*) resolved="$py" ;;
+                        *)
+                            resolved=""
+                            for d in /usr/local/bin /usr/bin; do
+                                if [ -x "$d/$py" ]; then resolved="$d/$py"; break; fi
+                            done
+                            ;;
+                    esac
+                    if [ -n "$resolved" ] && [ -x "$resolved" ] && is_system_path "$resolved"; then
+                        if "$resolved" -s -B -c 'import adk.pack_manager_cli' >/dev/null 2>&1; then
+                            AWPACK_RUNNER_PY="$resolved"
                             return 0
                         fi
-                    done
+                    fi
                 fi
                 ;;
         esac
@@ -174,13 +208,11 @@ resolve_pm_python() {
 
 AWPACK_RUNNER_MODE="none"
 AWPACK_RUNNER_PY=""
-AWPACK_RUNNER_PYTHONPATH=""
 
 detect_awpack_runner() {
     AWPACK_RUNNER_MODE="none"
     AWPACK_RUNNER_PY=""
-    AWPACK_RUNNER_PYTHONPATH=""
-    if command -v "$AWPACK_BIN" >/dev/null 2>&1 || [ -x "$AWPACK_BIN" ]; then
+    if [ -n "$AWPACK_BIN" ] && { command -v "$AWPACK_BIN" >/dev/null 2>&1 || [ -x "$AWPACK_BIN" ]; }; then
         local verbs
         if verbs=$("$AWPACK_BIN" --list-verbs 2>/dev/null); then
             if [ -z "$verbs" ] || printf '%s\n' "$verbs" | grep -qx 'repo'; then
@@ -201,17 +233,12 @@ detect_awpack_runner() {
 }
 
 run_awpack() {
-    if [ "$AWPACK_RUNNER_MODE" = "bin" ]; then
+    if [ "$AWPACK_RUNNER_MODE" = "bin" ] && [ -n "$AWPACK_BIN" ]; then
         "$AWPACK_BIN" --config "$AWPACK_CONF" --state-dir "$STATE_DIR" "$@" 2>/dev/null \
             || "$AWPACK_BIN" "$@"
         return $?
     elif [ "$AWPACK_RUNNER_MODE" = "py" ] && [ -n "$AWPACK_RUNNER_PY" ]; then
-        if [ -n "$AWPACK_RUNNER_PYTHONPATH" ]; then
-            PYTHONPATH="$AWPACK_RUNNER_PYTHONPATH${PYTHONPATH:+:$PYTHONPATH}" \
-                "$AWPACK_RUNNER_PY" -m adk.pack_manager_cli --config "$AWPACK_CONF" --state-dir "$STATE_DIR" "$@"
-        else
-            "$AWPACK_RUNNER_PY" -m adk.pack_manager_cli --config "$AWPACK_CONF" --state-dir "$STATE_DIR" "$@"
-        fi
+        "$AWPACK_RUNNER_PY" -s -B -m adk.pack_manager_cli --config "$AWPACK_CONF" --state-dir "$STATE_DIR" "$@"
         return $?
     fi
     return 127
@@ -255,7 +282,7 @@ EOF
             printf '%s\n' "$check_out" > "$PENDING_JSON.tmp.$$" 2>/dev/null \
                 && mv "$PENDING_JSON.tmp.$$" "$PENDING_JSON" 2>/dev/null || true
         fi
-    elif command -v "$AWPACK_BIN" >/dev/null 2>&1 || [ -x "$AWPACK_BIN" ]; then
+    elif [ -n "$AWPACK_BIN" ] && { command -v "$AWPACK_BIN" >/dev/null 2>&1 || [ -x "$AWPACK_BIN" ]; }; then
         say "shelf-only awpack detected (and no adk.pack_manager_cli found) -- delegating OS and component convergence to awnix-update & awnix-component"
     fi
 
@@ -275,7 +302,7 @@ EOF
         fi
         if [ -n "$upg_out" ] && [ -n "$PY" ]; then
             local summary
-            summary=$("$PY" - "$upg_out" <<'PYEOF' 2>/dev/null || true
+            summary=$("$PY" -s -B - "$upg_out" <<'PYEOF' 2>/dev/null || true
 import json, sys
 try:
     d = json.loads(sys.argv[1])

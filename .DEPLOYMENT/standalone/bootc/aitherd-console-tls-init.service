@@ -1,0 +1,25 @@
+[Unit]
+Description=Generate initial AitherOS console TLS keypair before aitherd-host starts
+Documentation=man:aitherd(8)
+ConditionPathExists=!/var/lib/awnix-console/tls/key.pem
+Before=aitherd-host.service
+DefaultDependencies=no
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+Group=root
+ExecStart=/usr/bin/aitherd host tls-init --tls-dir /var/lib/awnix-console/tls
+UMask=0077
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+StateDirectory=awnix-console
+StateDirectoryMode=0755
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUSERBASE=/nonexistent
+
+[Install]
+WantedBy=multi-user.target

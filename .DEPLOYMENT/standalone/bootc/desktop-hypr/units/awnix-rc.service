@@ -1,5 +1,7 @@
 [Unit]
 Description=Aither Remote Control (adk rc -> a30.link)
+ConditionUser=!root
+ConditionPathExists=!%t/aither/user.sock
 After=awsh-harness.service network-online.target
 Wants=network-online.target
 ConditionPathExists=%h/.aither/auth.json

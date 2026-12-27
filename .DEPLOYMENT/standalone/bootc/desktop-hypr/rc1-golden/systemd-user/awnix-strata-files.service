@@ -1,0 +1,15 @@
+[Unit]
+Description=AitherStrata Mesh File Manager Daemon (127.0.0.1:9445)
+ConditionUser=!root
+After=network-online.target graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/awnix-strata-server
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

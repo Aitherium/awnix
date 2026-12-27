@@ -10,8 +10,10 @@ set -u
 SYSTEMCTL_BIN="${AWNIX_SYSTEMCTL_BIN:-/usr/bin/systemctl}"
 AWPACK_SYNC_BIN="${AWNIX_AWPACK_SYNC_BIN:-/usr/libexec/awnix/awpack-sync}"
 AWPACK_CONF="${AWPACK_CONFIG:-/etc/aither/awpack.yaml}"
+SCHEDULER_ACTIVE_FILE="${AWNIX_SCHEDULER_ACTIVE_FILE:-/run/aitherd/scheduler.active}"
 
 handle_event() {
+    [ -e "$SCHEDULER_ACTIVE_FILE" ] && return 0
     _iface="${1:-}"
     _action="${2:-}"
     case "$_action" in
@@ -48,6 +50,7 @@ self_test() {
     SYSTEMCTL_BIN="$_t/systemctl"
     AWPACK_SYNC_BIN="$_t/awpack-sync"
     AWPACK_CONF="$_t/awpack.yaml"
+    SCHEDULER_ACTIVE_FILE="$_t/scheduler.active"
     _log="$_t/systemctl.log"
     cat > "$SYSTEMCTL_BIN" <<EOF
 #!/bin/sh
@@ -90,6 +93,16 @@ EOF
     handle_event wlan0 up
     _chk "$(wc -l < "$_log" | tr -d ' ')" "0" "missing awpack.yaml skips cleanly"
 
+    # 6. 1-release rollback bridge: active aitherd scheduler suppresses NM hook
+    : > "$_log"
+    printf 'schema_version: 1\n' > "$AWPACK_CONF"
+    : > "$SCHEDULER_ACTIVE_FILE"
+    handle_event wlan0 up
+    _chk "$(wc -l < "$_log" | tr -d ' ')" "0" "scheduler.active suppresses NM hook"
+    rm -f "$SCHEDULER_ACTIVE_FILE"
+    handle_event wlan0 up
+    _chk "$(cat "$_log")" "start --no-block awpack-sync.service" "removing scheduler.active restores NM hook"
+
     [ "$_fail" -eq 0 ] && { echo "SELF-TEST PASS"; exit 0; } || { echo "SELF-TEST FAILED"; exit 1; }
 }
 
@@ -97,5 +110,7 @@ if [ "${1:-}" = "--self-test" ]; then
     self_test
 fi
 
+# 1-release rollback bridge: defer to aitherd-host's internal scheduler when active.
+[ -e /run/aitherd/scheduler.active ] && exit 0
 handle_event "${1:-}" "${2:-}"
 exit $?

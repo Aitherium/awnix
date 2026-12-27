@@ -1,9 +1,15 @@
 # ═══════════════════════════════════════════════════════════════════════════════
-# AitherOS Bootc — Base Layer
-# awnix + Podman Compose + Cockpit + Ollama + the AitherOS service account
+# AitherOS Bootc — Legacy Base Layer (DEPRECATED: superseded by Containerfile.awnix-layer-base)
+# awnix + Podman Compose + Cockpit + least-privilege AitherOS service account
 #
 # Build: podman build -t aitheros-bootc-base:latest -f Containerfile.base .
 #        (requires awnix-base:latest — `build_awnix_images.py --layer base`)
+#
+# NOTE (Phase 4 deprecation & hardening):
+#   New appliance builds should layer on `Containerfile.awnix-layer-base` +
+#   Layer 1 overlays (`gpu-nvidia`, `desktop`, `airgap`) + `aitherd.lock.json`.
+#   Blanket passwordless root sudo and unpinned shell-piped Ollama installation
+#   have been retired from this legacy base layer.
 # ═══════════════════════════════════════════════════════════════════════════════
 #
 # 🚨 THIS LAYER IS BUILT ON awnix, AND UNTIL 2026-08-21 IT WAS NOT.
@@ -56,24 +62,22 @@ RUN dnf install -y --setopt=install_weak_deps=False \
     && dnf clean all
 
 # Create aither user (the appliance's service account — awnix deliberately has
-# no account of its own, which is why this belongs here and not one layer down)
-RUN useradd -m -G wheel -s /bin/bash -c "AitherOS Service Account" aither && \
+# no account of its own, which is why this belongs here and not one layer down).
+# Join `aitherd` group so administrative verbs route through aitherd-broker.sock
+# instead of blanket root sudo.
+RUN useradd -m -s /bin/bash -c "AitherOS Service Account" aither && \
+    (getent group aitherd >/dev/null 2>&1 && usermod -aG aitherd aither || true) && \
     loginctl enable-linger aither 2>/dev/null || true
 
-# NOPASSWD sudo for aither — the bootc twin of the kickstart's %post drop-in
-# (/etc/sudoers.d/aitheros-nopasswd). Without it the AMI probe reaches the
-# appliance as aither and its rootful-store question answers "(command
-# failed)": the fleet runs in ROOTFUL podman (/var/lib/containers) while a
-# sudo-less aither can only see its own ROOTLESS store, where nothing of the
-# 262 system quadlets exists -> CANNOT JUDGE on a healthy boot. Measured
-# 2026-08-29: rounds 37 AND 38 both died exactly there; the round-38 fix went
-# into kickstart.cfg, which the AMI lane never builds (bootc chain, not ISO).
-# awnix itself deliberately ships no sudoers entry of any kind; this layer
-# owns the account, so it owns the elevation, same convention as kickstart.
-# The deployed tree is relabelled at bootc install, so the baked file lands as
-# etc_t and sudo reads it normally.
-RUN printf 'aither ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/aitheros-nopasswd && \
-    chmod 0440 /etc/sudoers.d/aitheros-nopasswd
+# Narrow, least-privilege read-only probe sudoers (replaces legacy blanket root sudo).
+# Permits ONLY read-only rootful podman / systemd status inspection for AMI probes;
+# all mutating host operations route through aitherd-broker's 32-verb allowlist.
+RUN printf '%s\n' \
+        'Cmnd_Alias AITHER_RO_PROBE = /usr/bin/podman ps *, /usr/bin/podman inspect *, /usr/bin/systemctl status *, /usr/bin/systemctl is-active *, /usr/bin/systemctl is-enabled *' \
+        'aither ALL=(root) NOPASSWD: AITHER_RO_PROBE' \
+        > /etc/sudoers.d/aitheros-probe && \
+    chmod 0440 /etc/sudoers.d/aitheros-probe && \
+    visudo -cf /etc/sudoers.d/aitheros-probe
 
 # Rootless subuid/subgid for that account. awnix ships storage.conf; this adds
 # only the mapping for the user it just created.
@@ -86,8 +90,8 @@ RUN mkdir -p /var/lib/aitheros/{library,secrets,models,memory,training,redis,pos
     chown -R aither:aither /var/lib/aitheros /var/log/aitheros /opt/aitheros /etc/aither && \
     chmod 700 /etc/aither/secrets
 
-# Install Ollama
-RUN curl -fsSL https://ollama.com/install.sh | sh
+# Local LLM inference is provided by pinned PrismML llama-server / awzeal in
+# aither-ai.slice (unpinned `curl | sh` Ollama installation retired in Phase 4).
 
 # Enable base services. sshd is the AMI probe's access path
 # (probe_appliance_live.py) and the appliance operator's -- measured
@@ -96,8 +100,7 @@ RUN curl -fsSL https://ollama.com/install.sh | sh
 # sshd was never enabled and the aitheros zone opened no port 22.
 RUN systemctl enable cockpit.socket && \
     systemctl enable firewalld && \
-    systemctl enable sshd && \
-    systemctl enable ollama
+    systemctl enable sshd
 
 # sshd must not reverse-DNS or GSSAPI-probe its clients before the banner:
 # measured 2026-08-27 round 16, the two-phase probe found port 22 OPEN but

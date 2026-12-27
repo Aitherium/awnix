@@ -4,6 +4,8 @@
 # carry --detach (WL005). Enabled for every user by the image.
 [Unit]
 Description=awrise clock: wake run-due every 60s
+ConditionUser=!root
+ConditionPathExists=!%t/aither/user.sock
 
 [Timer]
 OnStartupSec=90

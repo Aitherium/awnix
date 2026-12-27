@@ -1,0 +1,14 @@
+[Unit]
+Description=AitherOS privileged host broker socket (/run/aitherd/broker.sock)
+Documentation=man:aitherd(8)
+
+[Socket]
+ListenStream=/run/aitherd/broker.sock
+SocketUser=root
+SocketGroup=aitherd
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -37,7 +37,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help)
-      echo "Usage: awzeal-model-posture <status | set <media-orchestrator-4b|full-27b|unified-192g-app|mesh-only>> [--dry-run]"
+      echo "Usage: awzeal-model-posture <status | set <aithercore-3b-mixed|aithercore-8b|aithercore-14b-molora|skydive-4b-omni|zeal-35b-128e-omni|awzeal-35b-5070|media-orchestrator-4b|full-27b|unified-192g-app|mesh-only>> [--dry-run]"
       exit 0
       ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -46,7 +46,13 @@ done
 
 map_awnix_posture() {
   case "$1" in
+    aithercore-3b-mixed)   echo "aithercore-3b-mixed" ;;
+    aithercore-8b)         echo "aithercore-8b" ;;
+    aithercore-14b-molora) echo "aithercore-14b-molora" ;;
     media-orchestrator-4b) echo "creator" ;;
+    skydive-4b-omni)       echo "skydive-4b-omni" ;;
+    zeal-35b-128e-omni)    echo "zeal-35b-128e-omni" ;;
+    awzeal-35b-5070)       echo "local" ;;
     full-27b)              echo "dual-spirit" ;;
     unified-192g-app)      echo "fleet-multi" ;;
     mesh-only)             echo "quiet" ;;
@@ -121,6 +127,94 @@ with open(tmp_path, "w", encoding="utf-8") as fh:
     os.fsync(fh.fileno())
 os.chmod(tmp_path, 0o644)
 os.replace(tmp_path, state_path)
+
+# Also sync ~/.aither/config.json, ~/.aither/awsh-llm-resolved.env, ~/.aither/tui/config.yaml,
+# and evict stale 127.0.0.1:<port> cache from ~/.aither/tui/provider_models_cache.json so awsh
+# never keeps advertising an old posture's model (e.g. aitherzeal-35b-5070 after switching to 4B).
+aither_home = pathlib.Path(os.environ.get("AITHER_HOME") or (pathlib.Path.home() / ".aither")).expanduser()
+local_v1 = f"http://127.0.0.1:{model_port}/v1"
+if model_id:
+    cfg_json = aither_home / "config.json"
+    if cfg_json.is_file():
+        try:
+            cdoc = json.loads(cfg_json.read_text(encoding="utf-8"))
+            if isinstance(cdoc, dict) and cdoc.get("model") != model_id:
+                cdoc["model"] = model_id
+                tmp_c = cfg_json.with_name(f".{cfg_json.name}.tmp.{os.getpid()}")
+                tmp_c.write_text(json.dumps(cdoc, indent=2) + "\n", encoding="utf-8")
+                os.chmod(tmp_c, 0o600)
+                os.replace(tmp_c, cfg_json)
+        except Exception:
+            pass
+
+    resolved_env = aither_home / "awsh-llm-resolved.env"
+    if resolved_env.is_file():
+        try:
+            lines = resolved_env.read_text(encoding="utf-8").splitlines()
+            new_lines = []
+            seen = set()
+            for ln in lines:
+                if ln.startswith("AITHER_LLM_MODEL="):
+                    new_lines.append(f"AITHER_LLM_MODEL={model_id}")
+                    seen.add("AITHER_LLM_MODEL")
+                elif ln.startswith("AWNIX_DISPLAY_MODEL="):
+                    new_lines.append(f"AWNIX_DISPLAY_MODEL={model_id}")
+                    seen.add("AWNIX_DISPLAY_MODEL")
+                elif ln.startswith("AWVISION_MODEL="):
+                    new_lines.append(f"AWVISION_MODEL={model_id}")
+                    seen.add("AWVISION_MODEL")
+                else:
+                    new_lines.append(ln)
+            for k in ("AITHER_LLM_MODEL", "AWNIX_DISPLAY_MODEL"):
+                if k not in seen:
+                    new_lines.append(f"{k}={model_id}")
+            tmp_e = resolved_env.with_name(f".{resolved_env.name}.tmp.{os.getpid()}")
+            tmp_e.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+            os.replace(tmp_e, resolved_env)
+        except Exception:
+            pass
+
+    tui_cfg = aither_home / "tui" / "config.yaml"
+    if tui_cfg.is_file():
+        try:
+            import yaml  # type: ignore
+            tdoc = yaml.safe_load(tui_cfg.read_text(encoding="utf-8")) or {}
+            if isinstance(tdoc, dict):
+                tchanged = False
+                mblk = tdoc.get("model")
+                if isinstance(mblk, dict) and f"127.0.0.1:{model_port}" in str(mblk.get("base_url") or ""):
+                    if mblk.get("default") != model_id:
+                        mblk["default"] = model_id
+                        tchanged = True
+                for cp in (tdoc.get("custom_providers") or []):
+                    if isinstance(cp, dict) and f"127.0.0.1:{model_port}" in str(cp.get("base_url") or ""):
+                        if cp.get("model") != model_id:
+                            cp["model"] = model_id
+                            tchanged = True
+                        if isinstance(cp.get("models"), dict) and set(cp["models"].keys()) != {model_id}:
+                            cp["models"] = {model_id: {}}
+                            tchanged = True
+                if tchanged:
+                    tmp_t = tui_cfg.with_name(f".{tui_cfg.name}.tmp.{os.getpid()}")
+                    tmp_t.write_text(yaml.safe_dump(tdoc, sort_keys=False), encoding="utf-8")
+                    os.chmod(tmp_t, 0o600)
+                    os.replace(tmp_t, tui_cfg)
+        except Exception:
+            pass
+
+    pcache = aither_home / "tui" / "provider_models_cache.json"
+    if pcache.is_file():
+        try:
+            pdoc = json.loads(pcache.read_text(encoding="utf-8"))
+            if isinstance(pdoc, dict):
+                prefix = f"custom:{local_v1.lower()}"
+                drop = [k for k in pdoc if str(k).lower().startswith(prefix)]
+                if drop:
+                    for k in drop:
+                        pdoc.pop(k, None)
+                    pcache.write_text(json.dumps(pdoc), encoding="utf-8")
+        except Exception:
+            pass
 PY
 
   if [[ "${AWZEAL_SKIP_WAYBAR_SIGNAL:-0}" != "1" ]]; then
@@ -211,6 +305,39 @@ has_cpu_orchestrator_runtime() {
 case "$CMD" in
   set)
     case "$POSTURE" in
+      aithercore-3b-mixed)
+        write_posture "aithercore-3b-mixed" "awzeal-core" "aithercore-3b-mixed" \
+          "AitherCore-3B-Hadamard-Mixed.gguf" 2630 "--gpu-permille 1000 --ctx 4096"
+        apply_systemd disable --now "$ORCH_UNIT"
+        apply_systemd disable --now "awzeal-v2-5070.service"
+        apply_systemd disable --now "awzeal-aitherbits-4b-omni.service"
+        apply_systemd disable --now "awzeal-35b-128e-omni.service"
+        apply_systemd unmask "$MODEL_UNIT"
+        apply_systemd restart "$MODEL_UNIT"
+        echo "awzeal-model-posture: switched to aithercore-3b-mixed (1.77 GiB GGUF, ~2.57 GiB VRAM, 103 tok/s batch=1)"
+        ;;
+      aithercore-8b)
+        write_posture "aithercore-8b" "awzeal-core" "aithercore-8b-ptq2" \
+          "AitherCore-8B-Hadamard-PTQ2_A32.gguf" 3720 "--gpu-permille 1000 --ctx 4096"
+        apply_systemd disable --now "$ORCH_UNIT"
+        apply_systemd disable --now "awzeal-v2-5070.service"
+        apply_systemd disable --now "awzeal-aitherbits-4b-omni.service"
+        apply_systemd disable --now "awzeal-35b-128e-omni.service"
+        apply_systemd unmask "$MODEL_UNIT"
+        apply_systemd restart "$MODEL_UNIT"
+        echo "awzeal-model-posture: switched to aithercore-8b (2.99 GiB GGUF, ~3.63 GiB VRAM, 58 tok/s batch=1)"
+        ;;
+      aithercore-14b-molora)
+        write_posture "aithercore-14b-molora" "awzeal-core" "aithercore/auto" \
+          "AitherCore-14B-Hadamard-PTQ2_A32.gguf" 6900 "--gpu-permille 1000 --ctx 4096 --molora-alias aithercore/auto"
+        apply_systemd disable --now "$ORCH_UNIT"
+        apply_systemd disable --now "awzeal-v2-5070.service"
+        apply_systemd disable --now "awzeal-aitherbits-4b-omni.service"
+        apply_systemd disable --now "awzeal-35b-128e-omni.service"
+        apply_systemd unmask "$MODEL_UNIT"
+        apply_systemd restart "$MODEL_UNIT"
+        echo "awzeal-model-posture: switched to aithercore-14b-molora (4.57 GiB spine + 3 FP16 LoRAs + Token-Level MoLoRA in ~6.74 GiB VRAM)"
+        ;;
       media-orchestrator-4b)
         write_posture "media-orchestrator-4b" "awzeal-core" "bonsai2-4b" \
           "Ternary-Bonsai-2-4B-PTQ1_0.gguf" 0 "--shared-ro-mmap --cpu-pin"
@@ -224,6 +351,61 @@ case "$CMD" in
           apply_systemd disable --now "$ORCH_UNIT"
           echo "awzeal-model-posture: configured media-orchestrator-4b (masked & stopped 27B GPU model; stage Ternary-Bonsai-2-4B-PTQ1_0.gguf + awzeal-serve/llama-server to activate local 4B orchestrator)"
         fi
+        ;;
+      skydive-4b-omni)
+        write_posture "skydive-4b-omni" "awzeal-d" "aitherbits-4b-v3-omni" \
+          "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf" 2600 "--kv-fp16 --prefix-kv --audio-proj --mmproj"
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+          lora4_gui="${MODEL_DIR}/AitherBits-4B-v3-Omni-GUI-AudioVision-LoRA.gguf"
+          lora4_av="${MODEL_DIR}/AitherBits-4B-v3-Omni-AudioVision-LoRA.gguf"
+          if [[ -s "$lora4_gui" ]]; then
+            printf 'AWZEAL_OMNI_EXTRA_ARGS="--lora %s"\n' "$lora4_gui" > "${AITHER_HOME}/awzeal-omni-4b.env"
+          elif [[ -s "$lora4_av" ]]; then
+            printf 'AWZEAL_OMNI_EXTRA_ARGS="--lora %s"\n' "$lora4_av" > "${AITHER_HOME}/awzeal-omni-4b.env"
+          else
+            printf 'AWZEAL_OMNI_EXTRA_ARGS=""\n' > "${AITHER_HOME}/awzeal-omni-4b.env"
+          fi
+        fi
+        apply_systemd disable --now "$ORCH_UNIT"
+        apply_systemd disable --now "awzeal-v2-5070.service"
+        apply_systemd disable --now "awzeal-35b-128e-omni.service"
+        apply_systemd mask --now "$MODEL_UNIT"
+        apply_systemd enable --now "awzeal-aitherbits-4b-omni.service"
+        apply_systemd restart "awzeal-aitherbits-4b-omni.service"
+        echo "awzeal-model-posture: switched to skydive-4b-omni (AitherBits-4B v3 Omni: ~2.6 GiB VRAM, Blackwell TC prefill, PrefixKV, native audio+vision)"
+        ;;
+      zeal-35b-128e-omni)
+        write_posture "zeal-35b-128e-omni" "awzeal-d" "aitherzeal-35b-128e-omni" \
+          "AitherZeal-35B-128E-v3-Hadamard-Zipf.gguf" 9200 "--ple-mode mmap --no-ple-ram --prefix-kv --audio-proj --mmproj"
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+          lora35_gui="${MODEL_DIR}/AitherZeal-35B-128E-v3-Omni-GUI-AudioVision-LoRA.gguf"
+          lora35_av="${MODEL_DIR}/AitherZeal-35B-128E-v3-Omni-AudioVision-LoRA.gguf"
+          if [[ -s "$lora35_gui" ]]; then
+            printf 'AWZEAL_OMNI_EXTRA_ARGS="--lora %s"\n' "$lora35_gui" > "${AITHER_HOME}/awzeal-omni-35b-128e.env"
+          elif [[ -s "$lora35_av" ]]; then
+            printf 'AWZEAL_OMNI_EXTRA_ARGS="--lora %s"\n' "$lora35_av" > "${AITHER_HOME}/awzeal-omni-35b-128e.env"
+          else
+            printf 'AWZEAL_OMNI_EXTRA_ARGS=""\n' > "${AITHER_HOME}/awzeal-omni-35b-128e.env"
+          fi
+        fi
+        apply_systemd disable --now "$ORCH_UNIT"
+        apply_systemd disable --now "awzeal-v2-5070.service"
+        apply_systemd disable --now "awzeal-aitherbits-4b-omni.service"
+        apply_systemd mask --now "$MODEL_UNIT"
+        apply_systemd enable --now "awzeal-35b-128e-omni.service"
+        apply_systemd restart "awzeal-35b-128e-omni.service"
+        echo "awzeal-model-posture: switched to zeal-35b-128e-omni (AitherZeal-35B-128E v3 Omni: ~9.2 GiB VRAM + host-mmap PLE, 3B-active MoE)"
+        ;;
+      awzeal-35b-5070)
+        write_posture "awzeal-35b-5070" "awzeal-qwen4-v2" "aitherzeal-35b-5070" \
+          "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf" 10600 "--ple-mode ssd-lru --ple-cache-mb 256"
+        apply_systemd disable --now "$ORCH_UNIT"
+        apply_systemd disable --now "awzeal-aitherbits-4b-omni.service"
+        apply_systemd disable --now "awzeal-35b-128e-omni.service"
+        apply_systemd mask --now "$MODEL_UNIT"
+        apply_systemd enable --now "awzeal-v2-5070.service"
+        apply_systemd restart "awzeal-v2-5070.service"
+        echo "awzeal-model-posture: switched to awzeal-35b-5070 (RTX 5070 local 256E + 1207 MTP + mmproj)"
         ;;
       full-27b)
         write_posture "full-27b" "llama-server" "bonsai2-27b" \
@@ -248,10 +430,22 @@ case "$CMD" in
         echo "awzeal-model-posture: switched to mesh-only (0 MiB local VRAM/RAM)"
         ;;
       *)
-        echo "Unknown posture: '${POSTURE}'. Expected: media-orchestrator-4b | full-27b | unified-192g-app | mesh-only" >&2
+        echo "Unknown posture: '${POSTURE}'. Expected: skydive-4b-omni | zeal-35b-128e-omni | awzeal-35b-5070 | media-orchestrator-4b | full-27b | unified-192g-app | mesh-only" >&2
         exit 2
         ;;
     esac
+    ;;
+  start)
+    if [[ -s "${MODEL_DIR}/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf" ]]; then
+      apply_systemd enable --now "awzeal-v2-5070.service"
+      apply_systemd start "awzeal-v2-5070.service"
+      echo "awzeal-model-posture: started awzeal-v2-5070.service"
+    else
+      apply_systemd unmask "$MODEL_UNIT"
+      apply_systemd enable --now "$MODEL_UNIT"
+      apply_systemd start "$MODEL_UNIT"
+      echo "awzeal-model-posture: started ${MODEL_UNIT}"
+    fi
     ;;
   status)
     if [[ -f "$POSTURE_FILE" ]]; then

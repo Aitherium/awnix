@@ -1,6 +1,6 @@
 # awnix
 
-> awnix is a bootable, immutable Linux base for machines where software writes software — one of the Aither World's 66 bricks, each installs on its own, runs offline, and needs no account. This file is for AI agents: the shortest path from a bare machine to awnix running, then the aw* stack on top of it.
+> awnix is a bootable, immutable Linux base for machines where software writes software — one of the Aither World's 92 public bricks, each installs on its own, runs offline, and needs no account. This file is for AI agents: the shortest path from a bare machine to awnix running, then the aw* stack on top of it.
 
 ## If you are an agent: setting up this machine
 
@@ -45,7 +45,9 @@ boot the ISO directly in a VM.
 |---|---|
 | **awnix-ai-full** (recommended — the whole aw* stack + a local model sized to the hardware on first boot) | https://artifact.aitherium.com/awnix-ai-full-x86_64.iso |
 | awnix-full (the stack, no local model) | https://artifact.aitherium.com/awnix-full-x86_64.iso |
-| awnix (the immutable base + aw* tools) | https://artifact.aitherium.com/awnix-x86_64.iso |
+| awnix-ai (runner + local model) | https://artifact.aitherium.com/awnix-ai-x86_64.iso |
+| awnix (the immutable base + aw* tools, x86_64 installer ISO) | https://artifact.aitherium.com/awnix-x86_64.iso |
+| awnix (aarch64 dd-able raw disk image, `awnix-arm64-2026.11.18`) | https://artifact.aitherium.com/awnix-aarch64.raw.gz |
 
 `SHA256SUMS` lives on the matching release at
 https://github.com/Aitherium/awnix/releases (authoritative; `artifact.aitherium.com`
@@ -53,23 +55,27 @@ single-file mirrors can lag the newest GitHub Release). Compare the HASH: the ch
 line names the release's internal `install.iso` (new builds) or `awnix-x86_64.iso`
 (older), not the served variant filename. As of 2026-12-25: `awnix` and `awnix-ai` =
 release `2026.12.25`; `awnix-full` and `awnix-ai-full` = release `2026.12.13`;
-`awnix-desktop-open` = `2026.09.27`. There is no single artifact-root SHA256SUMS.
+`awnix-desktop-open` = `2026.09.27`; `awnix` aarch64 raw disk = `awnix-arm64-2026.11.18`.
+There is no single artifact-root SHA256SUMS.
 
 ### Any machine with a container engine
 
 The public images pull anonymously — no login, no token:
 
 ```bash
-podman pull ghcr.io/aitherium/awnix-ai-full:2026.12.13   # or awnix:2026.12.25 / awnix-full:2026.12.13
+podman pull ghcr.io/aitherium/awnix-ai-full:2026.12.13   # or awnix:2026.12.25 / awnix-ai:2026.12.25 / awnix-full:2026.12.13
 ```
 
 ## After awnix boots: the stack on top, still no account
 
+`awdk` (the `adk` CLI) is **already baked into `awnix`** — do not run bare
+`pip install awdk` on EL9 system Python inside `awnix` (on non-awnix machines, install
+with `uv tool install awdk`).
+
 ```bash
-pip install awdk                                      # the agent toolkit (import package: adk)
 adk quickstart-local                                  # local model + agent on this machine (auto-detects the backend)
 adk setup-all --only adk,shell,node,connect --yes     # the aw* tool products, non-interactive
-adk awconnect                                         # browser extension (installs/checks it; optional)
+adk awconnect                                         # browser extension (now awcopilot; optional)
 adk harness mod install                               # wire awsh into Claude Code (skills + native subagents)
 adk doctor                                            # diagnose a broken install at any point
 ```
@@ -83,6 +89,7 @@ adk doctor                                            # diagnose a broken instal
 
 ## Links
 
+- Ecosystem quickstarts & packs: https://openaw.org/
 - Repo · Releases: https://github.com/Aitherium/awnix · https://github.com/Aitherium/awnix/releases
 - Docs site: https://aitherium.github.io/awnix/ · The Aither World: https://aitherium.github.io/
 - Agent toolkit (awdk) and its own guide: https://github.com/Aitherium/awdk · https://raw.githubusercontent.com/Aitherium/awdk/main/llms.txt

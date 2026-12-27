@@ -115,9 +115,46 @@ def _browser_bin() -> str:
     return "chromium-browser"
 
 
+def _awconnect_ext_flag() -> Optional[str]:
+    candidates = []
+    env_dir = (os.environ.get("AWNIX_AWCONNECT_DIR") or "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.extend([
+        Path("/usr/share/awnix/awconnect"),
+        Path.home() / ".local/share/awconnect",
+    ])
+    for d in candidates:
+        if (d / "manifest.json").is_file():
+            return f"--load-extension={d}"
+    return None
+
+
+def _browser_base_cmd(exe: str) -> List[str]:
+    cmd = [
+        exe,
+        "--ozone-platform=wayland",
+        "--enable-features=UseOzonePlatform,WebUIDarkMode",
+        "--force-dark-mode",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    ext_flag = _awconnect_ext_flag()
+    if ext_flag:
+        cmd.append(ext_flag)
+    return cmd
+
+
+def _detached_cmd(cmd: List[str]) -> List[str]:
+    """Run Chromium in its own transient systemd user scope so shell service restarts never kill it."""
+    if shutil.which("systemd-run"):
+        return ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", *cmd]
+    return list(cmd)
+
+
 def _spawn(cmd: List[str]) -> None:
     subprocess.Popen(
-        cmd,
+        _detached_cmd(cmd),
         env=_hypr_env(),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -126,16 +163,46 @@ def _spawn(cmd: List[str]) -> None:
     )
 
 
+def dismiss_active_special_workspace(monitors: Optional[List[Dict[str, Any]]] = None) -> Optional[str]:
+    """If the focused monitor has an open special workspace (e.g. special:scratch), dismiss it so new windows never spawn hidden."""
+    mons = monitors if monitors is not None else (_hypr_json(["monitors"]) or [])
+    if not isinstance(mons, list) or not mons:
+        return None
+    focused = next((m for m in mons if isinstance(m, dict) and m.get("focused")), mons[0])
+    sw = focused.get("specialWorkspace") if isinstance(focused, dict) else None
+    sw_name = str((sw or {}).get("name") or "").strip() if isinstance(sw, dict) else ""
+    if not sw_name:
+        return None
+    short = sw_name[len("special:"):] if sw_name.startswith("special:") else sw_name
+    if monitors is None and short and shutil.which("hyprctl"):
+        try:
+            subprocess.run(
+                ["hyprctl", "dispatch", "togglespecialworkspace", short],
+                env=_hypr_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.2,
+                check=False,
+            )
+        except Exception:
+            pass
+    return short
+
+
 def main(argv: List[str]) -> int:
     exe = _browser_bin()
+    base = _browser_base_cmd(exe)
     if "--new-window" in argv:
-        _spawn([exe, "--ozone-platform=wayland", "--new-window"])
+        dismiss_active_special_workspace()
+        _spawn([*base, "--new-window"])
         return 0
     if "--incognito" in argv:
+        dismiss_active_special_workspace()
         _spawn([exe, "--ozone-platform=wayland", "--incognito"])
         return 0
     if "--new-tab" in argv:
-        _spawn([exe, "--ozone-platform=wayland", "--new-tab", "chrome://newtab"])
+        dismiss_active_special_workspace()
+        _spawn([*base, "--new-tab", "chrome://newtab"])
         return 0
 
     clients = _hypr_json(["clients"]) or []
@@ -153,7 +220,8 @@ def main(argv: List[str]) -> int:
             )
         return 0
 
-    _spawn([exe, "--ozone-platform=wayland"])
+    dismiss_active_special_workspace()
+    _spawn([*base, "--new-window"])
     return 0
 
 

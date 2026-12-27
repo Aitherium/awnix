@@ -4,7 +4,7 @@ Description=AitherOS Role (container): Replication Partner
 After=aither-strata.service aither-stratadata.service
 Wants=aither-strata.service aither-stratadata.service
 Wants=aither-flux.service
-After=aither-tier2.target
+After=aither-network.service
 After=aither-dns.service
 Wants=aither-dns.service
 
@@ -141,4 +141,4 @@ TimeoutStartSec=120
 ExecStartPre=/usr/libexec/aither/role-entitlement-check StrataMeshReplicationTrigger addon:mesh
 
 [Install]
-WantedBy=aither-tier3.target
+WantedBy=aither-platform.target

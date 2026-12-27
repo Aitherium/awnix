@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Remote Desktop (Home PC)
+GenericName=AitherMesh Remote Desktop
+Comment=1-click GPU remote desktop over AitherMesh (Sunshine + Moonlight)
+Exec=adk mesh stream connect
+Icon=awbeam
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=remote;desktop;windows;sunshine;moonlight;aithermesh;rdp;pc;
+StartupNotify=false

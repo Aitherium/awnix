@@ -23,7 +23,10 @@ WORK="${AWNIX_DRILL_WORK:-/var/tmp/awnix-rollback-drill}"
 STORAGE="${AWNIX_DRILL_STORAGE:-/var/lib/containers/storage}"
 BIB="${AWNIX_DRILL_BIB:-quay.io/centos-bootc/bootc-image-builder:latest}"
 SERIAL="$WORK/serial.log"
-rm -rf "$WORK"; mkdir -p "$WORK/n1" "$WORK/n" "$WORK/out"
+rm -rf "$WORK"; mkdir -p "$WORK/n1" "$WORK/n" "$WORK/out" "$WORK/tmp" "$WORK/xdg"
+chmod 0700 "$WORK/xdg"
+export TMPDIR="$WORK/tmp"
+export XDG_RUNTIME_DIR="$WORK/xdg"
 
 if ! podman image exists "$BASE"; then
   case "$BASE" in
@@ -94,7 +97,7 @@ EOF
 cat > "$WORK/n/awnix-drill.service" <<'EOF'
 [Unit]
 Description=awnix rollback drill
-After=greenboot-healthcheck.service multi-user.target
+After=greenboot-healthcheck.service
 Wants=greenboot-healthcheck.service
 [Service]
 Type=oneshot
@@ -103,8 +106,7 @@ ExecStart=/usr/libexec/awnix-drill.sh
 [Install]
 WantedBy=multi-user.target
 EOF
-# awnix-setup.service is the INTERACTIVE first-boot prompt on tty1; headless it waits
-# forever and multi-user.target (which the drill unit orders after) is never reached.
+# Mask interactive first-boot setup/enrollment and kdump so headless drill boots never block.
 cat > "$WORK/n/Containerfile" <<EOF
 FROM $BASE
 COPY n1.tar /usr/share/awnix-drill/n1.tar
@@ -112,6 +114,8 @@ COPY drill.sh /usr/libexec/awnix-drill.sh
 COPY awnix-drill.service /usr/lib/systemd/system/awnix-drill.service
 RUN chmod 0755 /usr/libexec/awnix-drill.sh && systemctl enable awnix-drill.service \
     && (systemctl mask awnix-setup.service || true) \
+    && (systemctl mask awnix-enroll.service || true) \
+    && (systemctl mask kdump.service || true) \
     && mkdir -p /usr/lib/bootc/kargs.d \
     && printf 'kargs = ["console=ttyS0,115200n8"]\n' > /usr/lib/bootc/kargs.d/10-serial.toml \
     && mkdir -p /usr/lib/bootc/install \

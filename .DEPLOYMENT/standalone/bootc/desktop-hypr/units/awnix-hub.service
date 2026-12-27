@@ -15,6 +15,7 @@
 # another person's session already holds.
 [Unit]
 Description=awnode hub: the local MCP endpoint for the aw* bricks (this user's port)
+ConditionUser=!root
 After=awsh-agent.service
 ConditionEnvironment=AWNIX_HUB_PORT
 

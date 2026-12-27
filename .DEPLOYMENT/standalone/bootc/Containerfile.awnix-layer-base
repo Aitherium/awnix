@@ -1,0 +1,205 @@
+# ==============================================================================
+# Layer 0: awnix-layer-base -- Modern single-base composable bootc foundation.
+#
+# Replaces the split CentOS Stream 9 (glibc 2.34 + bundled libstdc++ sidecar)
+# and Fedora 42 base tracks with ONE modern bootc foundation (defaulting to
+# quay.io/fedora/fedora-bootc:42, also buildable on
+# quay.io/centos-bootc/centos-bootc:stream10 via --build-arg BASE_IMAGE=...).
+#
+# Zero Stream 9 glibc sidecar hacks. Unified static Node.js v22.14.0 pin.
+# Ships the canonical aitherd control-plane (broker, host, agent, user),
+# awzeal-microsec zero-libc static ELF, aither-ai.slice OOM isolation, and
+# the Layer-2 declarative OCI boundary lock (/usr/share/aither/aitherd.lock.json).
+#
+# Build:
+#   podman build --build-context awnix_files=../../../awnix/files \
+#       -f Containerfile.awnix-layer-base -t localhost/awnix-layer-base:latest .
+#
+# Layer 1 overlays build orthogonally FROM localhost/awnix-layer-base:latest:
+#   - Containerfile.awnix-layer-gpu-nvidia  (open-kmod + CDI + MOK signing)
+#   - Containerfile.awnix-layer-desktop     (Wayland + aitherd-user + awnix-shell-ui)
+#   - Containerfile.awnix-layer-airgap      (zero-ports + zero-egress profile)
+#
+# Licence: Apache-2.0 AND BUSL-1.1 (awdk and @aitherium/awsh are BUSL-1.1).
+# ==============================================================================
+ARG BASE_IMAGE=quay.io/fedora/fedora-bootc:42@sha256:077182b6ba853b3348d0bede602ac30b9e6568c6422bcf0654de5af96f19b9c3
+FROM ${BASE_IMAGE}
+
+ARG TARGETARCH
+ARG NODE_VERSION=22.14.0
+
+# ── Core OS packages + rootless container runtime + greenboot ────────────────
+RUN dnf -y install --setopt=install_weak_deps=False \
+        podman buildah skopeo crun \
+        slirp4netns fuse-overlayfs \
+        firewalld greenboot \
+        python3 python3-pip \
+        gcc git curl jq tar xz unzip openssl \
+    && dnf clean all
+
+# ── Unified static Node.js v22.14.0 pin (multi-arch, SHA-256 verified) ───────
+# Replaces distro shared libnode RPMs (Fedora 42 libnode/libicu Intl.Segmenter
+# SIGSEGV; EL9 module stream drift) with one pinned static tarball on both arches.
+RUN set -eu; \
+    case "${TARGETARCH:-$(uname -m)}" in \
+      amd64|x86_64) NARCH=x64; NSHA=69b09dba5c8dcb05c4e4273a4340db1005abeafe3927efda2bc5b249e80437ec ;; \
+      arm64|aarch64) NARCH=arm64; NSHA=08bfbf538bad0e8cbb0269f0173cca28d705874a67a22f60b57d99dc99e30050 ;; \
+      *) echo "awnix-layer-base: unsupported arch ${TARGETARCH:-$(uname -m)}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /tmp/node.tar.xz \
+        "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NARCH}.tar.xz"; \
+    echo "${NSHA}  /tmp/node.tar.xz" | sha256sum -c -; \
+    mkdir -p "/opt/node-v${NODE_VERSION}"; \
+    tar -xJf /tmp/node.tar.xz -C "/opt/node-v${NODE_VERSION}" --strip-components=1 --no-same-owner; \
+    rm -f /tmp/node.tar.xz; \
+    mkdir -p "/opt/node-v${NODE_VERSION}/etc"; \
+    printf 'prefix=/usr/local\n' > "/opt/node-v${NODE_VERSION}/etc/npmrc"; \
+    for b in node npm npx corepack; do \
+      ln -sfn "/opt/node-v${NODE_VERSION}/bin/${b}" "/usr/local/bin/${b}"; \
+      ln -sfn "/usr/local/bin/${b}" "/usr/bin/${b}"; \
+    done; \
+    /usr/local/bin/node -v | grep -qx "v${NODE_VERSION}"; \
+    /usr/local/bin/node -e 'new Intl.Segmenter("en",{granularity:"word"}).segment("hello world")'
+
+# ── Hash-pinned awdk + @aitherium/awsh (zero unpinned installs) ──────────────
+COPY desktop-open/awdk-requirements.txt /tmp/awdk-requirements.txt
+RUN python3 -m pip install --no-cache-dir --require-hashes --no-deps --only-binary=:all: \
+        -r /tmp/awdk-requirements.txt \
+    && rm -f /tmp/awdk-requirements.txt \
+    && adk --help >/dev/null
+
+COPY desktop-open/awsh-npm/package.json desktop-open/awsh-npm/package-lock.json /usr/lib/awsh-npm/
+RUN cd /usr/lib/awsh-npm \
+    && HOME=/tmp/npmhome npm ci --omit=dev --no-audit --no-fund --cache /tmp/npmhome/cache \
+    && rm -rf /tmp/npmhome \
+    && ln -sf /usr/lib/awsh-npm/node_modules/.bin/awsh /usr/bin/awsh \
+    && command -v awsh \
+    && awsh --version >/dev/null
+
+# ── Awzeal MicroSec (zero-libc static ELF) + boot verification ───────────────
+COPY --from=awnix_files usr/share/awzeal-microsec/awzeal_microsec.c /usr/share/awzeal-microsec/awzeal_microsec.c
+COPY --from=awnix_files usr/share/awzeal-microsec/awzeal_microsec_aarch64_entry.c /usr/share/awzeal-microsec/awzeal_microsec_aarch64_entry.c
+COPY --from=awnix_files usr/libexec/awnix/awnix-microsec-verify /usr/libexec/awnix/awnix-microsec-verify
+COPY --from=awnix_files usr/lib/systemd/system/awnix-microsec-verify.service /usr/lib/systemd/system/awnix-microsec-verify.service
+RUN set -eu; \
+    case "${TARGETARCH:-$(uname -m)}" in \
+      amd64|x86_64) \
+        gcc -Os -ffreestanding -fno-builtin -nostdlib -static \
+            -ffunction-sections -fdata-sections \
+            -Wl,--gc-sections -Wl,--strip-all -Wl,--build-id=none \
+            /usr/share/awzeal-microsec/awzeal_microsec.c \
+            -o /usr/local/bin/awzeal-microsec ;; \
+      arm64|aarch64) \
+        sed '/^#ifdef __wasm__/,$d' /usr/share/awzeal-microsec/awzeal_microsec.c > /tmp/awzeal_microsec_arm64.c; \
+        cat /usr/share/awzeal-microsec/awzeal_microsec_aarch64_entry.c >> /tmp/awzeal_microsec_arm64.c; \
+        gcc -Os -ffreestanding -fno-builtin -nostdlib -static \
+            -ffunction-sections -fdata-sections \
+            -Wl,--gc-sections -Wl,--strip-all -Wl,--build-id=none \
+            /tmp/awzeal_microsec_arm64.c \
+            -o /usr/local/bin/awzeal-microsec; \
+        rm -f /tmp/awzeal_microsec_arm64.c ;; \
+      *) echo "awnix-layer-base: unsupported arch ${TARGETARCH:-$(uname -m)}" >&2; exit 1 ;; \
+    esac; \
+    chmod 0755 /usr/local/bin/awzeal-microsec /usr/libexec/awnix/awnix-microsec-verify; \
+    sed -i 's/\r$//' /usr/libexec/awnix/awnix-microsec-verify /usr/lib/systemd/system/awnix-microsec-verify.service; \
+    chmod 0644 /usr/lib/systemd/system/awnix-microsec-verify.service; \
+    mkdir -p /etc/aither/microsec-rules; \
+    /usr/libexec/awnix/awnix-microsec-verify --self-test; \
+    systemctl enable awnix-microsec-verify.service
+
+# ── aitherd host / broker / agent / user plane + OCI lock + OOM slice ────────
+COPY storage.conf /etc/containers/storage.conf
+COPY sign-awnix-image.sh /usr/libexec/awnix/sign-awnix-image.sh
+COPY awnix-dispatch.sh /usr/bin/awnix
+COPY awnix-update.sh /usr/libexec/awnix/awnix-update
+COPY awnix-update.conf /etc/awnix/update.conf
+COPY awnix-update.service awnix-update.timer /usr/lib/systemd/system/
+COPY awnix-component.py /usr/libexec/awnix/awnix-component
+COPY awnix-baked-inventory.py /usr/libexec/awnix/awnix-baked-inventory
+COPY awnix-components.lock.yaml awnix-components.lock.json /usr/share/awnix/
+COPY awnix-signers.conf /usr/share/awnix/signers.conf
+COPY containers-policy.json /etc/containers/policy.json
+COPY registries.d-aitherium.yaml /etc/containers/registries.d/aitherium.yaml
+COPY awnix-health-check.sh /etc/greenboot/check/required.d/10-awnix-core.sh
+COPY sysusers.d/aitherd.conf /usr/lib/sysusers.d/aitherd.conf
+COPY modules-load.d/wireguard.conf /usr/lib/modules-load.d/wireguard.conf
+COPY aither-ai.slice /usr/lib/systemd/system/aither-ai.slice
+COPY aither-ai.slice /usr/lib/systemd/user/aither-ai.slice
+COPY aitherd-broker.socket aitherd-broker.service aitherd-console-tls-init.service aitherd-host.service /usr/lib/systemd/system/
+COPY awnix-console.service /usr/lib/systemd/system/awnix-console.service
+COPY awnix-console.conf /usr/lib/awnix/console.conf
+COPY awdk/aitherd-agent-key-init.service awdk/aitherd-agent.service awdk/awdk-local.service awdk/awdk-local-health.service /usr/lib/systemd/system/
+COPY awdk/air_gap.yaml awdk/awdk.env /usr/lib/awdk/
+COPY awdk/awnix-awdk.py /usr/libexec/awnix/awnix-awdk
+COPY awsh/aitherd-user.service /usr/lib/systemd/user/aitherd-user.service
+COPY aitherd.lock.json /usr/share/aither/aitherd.lock.json
+COPY licenses/LICENSE.Apache-2.0 licenses/LICENSE.BUSL-1.1.awdk licenses/LICENSE.BUSL-1.1.awsh /usr/share/licenses/awnix/
+
+RUN set -eu; \
+    sed -i 's/\r$//' /usr/bin/awnix /usr/libexec/awnix/* /etc/greenboot/check/required.d/10-awnix-core.sh \
+        /usr/lib/sysusers.d/aitherd.conf /usr/lib/modules-load.d/wireguard.conf /usr/share/aither/aitherd.lock.json \
+        /usr/lib/awdk/air_gap.yaml /usr/lib/awdk/awdk.env \
+        /usr/lib/systemd/system/aither-ai.slice /usr/lib/systemd/user/aither-ai.slice \
+        /usr/lib/systemd/system/aitherd-broker.socket /usr/lib/systemd/system/aitherd-broker.service \
+        /usr/lib/systemd/system/aitherd-console-tls-init.service /usr/lib/systemd/system/aitherd-host.service \
+        /usr/lib/systemd/system/aitherd-agent-key-init.service /usr/lib/systemd/system/aitherd-agent.service \
+        /usr/lib/systemd/system/awdk-local.service \
+        /usr/lib/systemd/system/awdk-local-health.service /usr/lib/systemd/system/awnix-console.service \
+        /usr/lib/systemd/user/aitherd-user.service; \
+    for f in /usr/libexec/awnix/awnix-component /usr/libexec/awnix/awnix-baked-inventory \
+             /usr/libexec/awnix/awnix-awdk; do \
+        sed -i '1s|^#!/usr/bin/python3\.11$|#!/usr/bin/python3|' "$f"; \
+    done; \
+    sed -i 's|^ExecStart=/usr/bin/python3\.11 |ExecStart=/usr/bin/python3 |' /usr/lib/systemd/user/aitherd-user.service; \
+    chmod 0755 /usr/bin/awnix /usr/libexec/awnix/sign-awnix-image.sh \
+        /usr/libexec/awnix/awnix-update /usr/libexec/awnix/awnix-component \
+        /usr/libexec/awnix/awnix-baked-inventory /usr/libexec/awnix/awnix-awdk \
+        /etc/greenboot/check/required.d/10-awnix-core.sh; \
+    chmod 0644 /usr/lib/sysusers.d/aitherd.conf /usr/lib/modules-load.d/wireguard.conf /usr/share/aither/aitherd.lock.json \
+        /usr/lib/awdk/air_gap.yaml /usr/lib/awdk/awdk.env \
+        /usr/lib/systemd/system/aither-ai.slice /usr/lib/systemd/user/aither-ai.slice \
+        /usr/lib/systemd/system/aitherd-broker.socket /usr/lib/systemd/system/aitherd-broker.service \
+        /usr/lib/systemd/system/aitherd-console-tls-init.service /usr/lib/systemd/system/aitherd-host.service \
+        /usr/lib/systemd/system/aitherd-agent-key-init.service /usr/lib/systemd/system/aitherd-agent.service \
+        /usr/lib/systemd/system/awdk-local.service \
+        /usr/lib/systemd/system/awdk-local-health.service /usr/lib/systemd/system/awnix-console.service \
+        /usr/lib/systemd/user/aitherd-user.service; \
+    id aitherd >/dev/null 2>&1 || useradd --system --home-dir /var/lib/aitherd --shell /sbin/nologin \
+        -c "AitherOS unprivileged host control plane" aitherd; \
+    aitherd_bin="$(command -v aitherd 2>/dev/null || true)"; \
+    if [ -n "$aitherd_bin" ] && [ -x "$aitherd_bin" ] && [ "$aitherd_bin" != "/usr/bin/aitherd" ]; then \
+        ln -sfn "$aitherd_bin" /usr/bin/aitherd; \
+    elif [ ! -x /usr/bin/aitherd ]; then \
+        printf '#!/bin/sh\nexec /usr/bin/python3 -m adk.aitherd.cli "$@"\n' > /usr/bin/aitherd; \
+        chmod 0755 /usr/bin/aitherd; \
+    fi; \
+    test -x /usr/bin/aitherd; \
+    /usr/bin/aitherd --help >/dev/null; \
+    python3 -c "import adk.aitherd"; \
+    test "$(readlink -f /usr/bin/aitherd)" != "$(readlink -f "$(command -v adk 2>/dev/null || true)" 2>/dev/null || true)"; \
+    test -s /usr/lib/awdk/awdk.env && test -s /usr/lib/awdk/air_gap.yaml; \
+    bash /usr/libexec/awnix/sign-awnix-image.sh install /usr/bin; \
+    cosign version >/dev/null; \
+    awnix --self-test >/dev/null; \
+    /usr/libexec/awnix/awnix-update --self-test >/dev/null; \
+    /usr/libexec/awnix/awnix-component --self-test >/dev/null; \
+    /usr/libexec/awnix/awnix-awdk --self-test >/dev/null; \
+    test -s /usr/share/aither/aitherd.lock.json; \
+    mkdir -p /usr/lib/bootc/install; \
+    printf '[install.filesystem.root]\ntype = "xfs"\n' > /usr/lib/bootc/install/00-awnix.toml; \
+    printf 'GREENBOOT_MAX_BOOT_ATTEMPTS=3\n' > /etc/greenboot/greenboot.conf; \
+    systemctl enable aitherd-broker.socket aitherd-console-tls-init.service aitherd-host.service aitherd-agent-key-init.service aitherd-agent.service awdk-local-health.service awnix-update.timer firewalld.service; \
+    systemctl is-enabled awnix-console.service awdk-local.service; \
+    systemctl --global enable aitherd-user.service; \
+    systemctl mask bootc-fetch-apply-updates.timer; \
+    for u in $(rpm -ql greenboot | grep -E '/systemd/system/[^/]+\.(service|target)$'); do \
+        grep -q '^\[Install\]' "$u" && systemctl enable "$(basename "$u")"; \
+    done; \
+    systemctl is-enabled greenboot-healthcheck.service; \
+    bootc container lint
+
+LABEL com.aitheros.layer="awnix-layer-base" \
+      com.aitheros.matrix-tier="layer-0" \
+      com.aitheros.description="awnix Layer-0 composable bootc base: modern Fedora 42/Stream 10 foundation, static Node v22.14.0, aitherd broker/host/agent/user, awzeal-microsec, aitherd.lock.json" \
+      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1" \
+      com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, each licensed by Aitherium, LLC with the Additional Use Grant that you may not use the Licensed Work for a Commercial Hosted Service. The Apache-2.0 text and both BUSL-1.1 texts ship in /usr/share/licenses/awnix/."

@@ -1,5 +1,8 @@
 #!/bin/sh
-# awdesk -- launch native Linux AitherDesktop (/opt/awdesk) with per-user awnix ports.
+# awdesk -- native CLI + GUI launcher for AitherDesktop (awdesk :47931).
+# Prefers user-writable overlay (~/.local/share/awdesk/current) over /opt/awdesk,
+# and routes CLI verbs (status, open, overlay, decisions, fleet, speak) cleanly to
+# the running loopback bridge instead of spawning duplicate Electron instances.
 set -u
 
 if [ -r /etc/profile.d/awnix-user-ports.sh ]; then
@@ -9,20 +12,217 @@ if [ -r /etc/profile.d/awnix-user-ports.sh ]; then
 fi
 
 export AWDESK_NO_UPDATE=1
-
-desk_bin=""
-for cand in /opt/awdesk/desk /opt/awdesk/AppRun; do
-    if [ -x "$cand" ]; then
-        desk_bin="$cand"
-        break
-    fi
-done
-
-if [ -z "$desk_bin" ]; then
-    echo "awdesk: /opt/awdesk/desk is not installed" >&2
-    exit 1
+export AWDESK_OBSCURA_URL="${AWDESK_OBSCURA_URL:-http://127.0.0.1:3000}"
+if [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/awnix/unified-shell" ]; then
+    export AWKIT_UNIFIED_SHELL="${AWKIT_UNIFIED_SHELL:-1}"
+else
+    export AWKIT_UNIFIED_SHELL="${AWKIT_UNIFIED_SHELL:-0}"
+    export AWDESK_DISABLE_ORB="${AWDESK_DISABLE_ORB:-1}"
+    export AWDESK_DISABLE_CARD_TOASTS="${AWDESK_DISABLE_CARD_TOASTS:-1}"
 fi
 
-# Default to XWayland (x11) so orb-window global positioning and cursor tracking work
-# under Hyprland; override with AWDESK_OZONE_PLATFORM=wayland if desired.
-exec "$desk_bin" --ozone-platform="${AWDESK_OZONE_PLATFORM:-x11}" "$@"
+AWDESK_BRIDGE_URL="${AWDESK_BRIDGE_URL:-http://127.0.0.1:${AWDESK_BRIDGE_PORT:-47931}}"
+
+_usage() {
+    cat <<'EOF'
+awdesk — Aither Desktop Companion, Avatar & Decision Cards (:47931)
+
+Usage:
+  awdesk                      Raise running AitherDesk window (or launch if offline)
+  awdesk open | show | app    Raise the AitherDesk app window (starts daemon if offline)
+  awdesk overlay              Request the Living Desktop overlay via :47931
+  awdesk status | health [--json]
+                              Query live bridge health and desktop surface status
+  awdesk decisions | cards [--json]
+                              Open native Decisions Inbox (or print JSON from :47931)
+  awdesk fleet [--json]       Open Fleet Control window (or print /fleet/status JSON)
+  awdesk speak <text...>      Speak a message through the Desk avatar / AitherVoice
+  awdesk start [args...]      Launch the Electron binary directly (e.g. --background)
+  awdesk --help | -h          Show this help
+EOF
+}
+
+_bridge_call() {
+    # $1=METHOD $2=PATH $3=JSON_BODY(optional)
+    python3 - "$AWDESK_BRIDGE_URL" "$1" "$2" "${3:-}" <<'PY'
+import json, sys, urllib.error, urllib.request
+
+base, method, path, body = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+url = base.rstrip("/") + path
+data = body.encode("utf-8") if body else None
+headers = {"Content-Type": "application/json"} if data is not None else {}
+req = urllib.request.Request(url, data=data, headers=headers, method=method)
+try:
+    with urllib.request.urlopen(req, timeout=2.5) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        sys.stdout.write(raw)
+        if raw and not raw.endswith("\n"):
+            sys.stdout.write("\n")
+        sys.exit(0)
+except urllib.error.HTTPError as e:
+    raw = e.read().decode("utf-8", errors="replace")
+    if raw:
+        sys.stderr.write(raw + ("\n" if not raw.endswith("\n") else ""))
+    else:
+        sys.stderr.write(f"awdesk: HTTP {e.code} on {method} {url}\n")
+    sys.exit(2)
+except Exception:
+    sys.exit(1)
+PY
+}
+
+_bridge_alive() {
+    _bridge_call GET /health >/dev/null 2>&1
+}
+
+_find_desk_bin() {
+    for cand in \
+        "${XDG_DATA_HOME:-$HOME/.local/share}/awdesk/current/aitheros" \
+        "${XDG_DATA_HOME:-$HOME/.local/share}/awdesk/current/desk" \
+        /opt/awdesk/desk \
+        /opt/awdesk/AppRun; do
+        if [ -x "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+_launch_gui() {
+    desk_bin="$(_find_desk_bin || true)"
+    if [ -z "$desk_bin" ]; then
+        echo "awdesk: no executable found under ~/.local/share/awdesk/current or /opt/awdesk" >&2
+        exit 1
+    fi
+    exec "$desk_bin" --ozone-platform="${AWDESK_OZONE_PLATFORM:-x11}" "$@"
+}
+
+cmd="${1:-}"
+case "$cmd" in
+    -h|--help|help)
+        _usage
+        exit 0
+        ;;
+    status|health)
+        shift || true
+        want_json=0
+        [ "${1:-}" = "--json" ] && want_json=1
+        python3 - "$AWDESK_BRIDGE_URL" "$want_json" <<'PY'
+import json, sys, urllib.request
+
+base, want_json = sys.argv[1].rstrip("/"), sys.argv[2] == "1"
+def get(p):
+    with urllib.request.urlopen(base + p, timeout=2.5) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+try:
+    h = get("/health")
+    try:
+        d = get("/desktop/status")
+    except Exception:
+        d = {}
+    try:
+        decs = get("/decisions")
+        dec_count = len(decs.get("decisions") or [])
+    except Exception:
+        dec_count = None
+except Exception as exc:
+    out = {"ok": False, "bridge": base, "error": str(exc)}
+    if want_json:
+        print(json.dumps(out))
+    else:
+        print(f"awdesk: offline ({base})")
+    sys.exit(1)
+
+payload = {
+    "ok": bool(h.get("ok")),
+    "bridge": base,
+    "phase": (h.get("lastState") or {}).get("phase"),
+    "activity": (h.get("lastState") or {}).get("activity"),
+    "memory_mb": (h.get("memory") or {}).get("totalMb"),
+    "decisions_open": dec_count,
+    "desktop": {"opened": d.get("opened"), "url": d.get("url")},
+}
+if want_json:
+    print(json.dumps(payload, indent=2))
+else:
+    print(
+        f"awdesk: online ({base}) | phase={payload['phase']} activity={payload['activity']} "
+        f"| decisions={payload['decisions_open']} | mem={payload['memory_mb']}MB"
+    )
+PY
+        exit $?
+        ;;
+    open|show|app)
+        if _bridge_alive; then
+            _bridge_call POST /desktop/app >/dev/null
+            exit $?
+        fi
+        _launch_gui
+        ;;
+    overlay)
+        if _bridge_alive; then
+            _bridge_call POST /desktop/overlay
+            exit $?
+        fi
+        _launch_gui
+        ;;
+    decisions|cards)
+        shift || true
+        if [ "${1:-}" = "--json" ]; then
+            _bridge_call GET /decisions
+            exit $?
+        fi
+        if [ -x "${HOME}/.local/bin/awnix-decisions" ]; then
+            exec "${HOME}/.local/bin/awnix-decisions" "$@"
+        elif command -v awnix-decisions >/dev/null 2>&1; then
+            exec awnix-decisions "$@"
+        elif _bridge_alive; then
+            _bridge_call POST /desktop/app >/dev/null
+            exit $?
+        else
+            _launch_gui
+        fi
+        ;;
+    fleet)
+        shift || true
+        if [ "${1:-}" = "--json" ]; then
+            _bridge_call GET /fleet/status
+            exit $?
+        fi
+        if _bridge_alive; then
+            _bridge_call POST /fleet/open >/dev/null
+            exit $?
+        fi
+        _launch_gui
+        ;;
+    speak)
+        shift || true
+        if [ $# -eq 0 ]; then
+            echo "Usage: awdesk speak <message>" >&2
+            exit 2
+        fi
+        msg="$(python3 - "$@" <<'PY'
+import json, sys
+print(json.dumps({"text": " ".join(sys.argv[1:])}))
+PY
+)"
+        _bridge_call POST /speak "$msg"
+        exit $?
+        ;;
+    start)
+        shift || true
+        _launch_gui "$@"
+        ;;
+    "")
+        if _bridge_alive; then
+            _bridge_call POST /desktop/app >/dev/null
+            exit $?
+        fi
+        _launch_gui
+        ;;
+    *)
+        _launch_gui "$@"
+        ;;
+esac

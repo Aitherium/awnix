@@ -1,0 +1,53 @@
+[Unit]
+Description=AitherOS unprivileged host control plane (https :9443 + scheduler)
+Documentation=man:aitherd(8)
+After=network-online.target aitherd-broker.socket aitherd-console-tls-init.service
+Wants=network-online.target aitherd-broker.socket aitherd-console-tls-init.service
+
+[Service]
+Type=simple
+User=aitherd
+Group=aitherd
+ExecStart=/usr/bin/aitherd host serve
+Restart=on-failure
+RestartSec=5
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+DevicePolicy=closed
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RemoveIPC=yes
+KeyringMode=private
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallArchitectures=native
+OOMScoreAdjust=-900
+MemorySwapMax=0
+LoadCredential=tls-key:/var/lib/awnix-console/tls/key.pem
+RuntimeDirectory=aitherd aitherd-host
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+StateDirectory=aitherd
+StateDirectoryMode=0750
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUSERBASE=/nonexistent
+
+[Install]
+WantedBy=multi-user.target
+Alias=awnix-console.service

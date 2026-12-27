@@ -1,5 +1,6 @@
 [Unit]
 Description=awnix: check for a signed update every six hours
+ConditionPathExists=!/run/aitherd/scheduler.active
 # Replaces garg-update.timer and the stock bootc-fetch-apply-updates.timer (masked in
 # Containerfile.awnix: it pulls a TAG unverified and reboots on its own).
 

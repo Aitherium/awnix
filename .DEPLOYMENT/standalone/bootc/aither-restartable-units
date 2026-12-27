@@ -2,8 +2,16 @@
 # Units the owner may restart remotely (restart-lane, approve tier). Never protected,
 # pool, embedder or kernel/platform-ring units (RSU001). Do not edit by hand.
 aither-aither-omniparser.service
+aither-aithercore-14b.service
+aither-aithercore-3b.service
+aither-aithercore-8b.service
 aither-assetvision.service
+aither-awzeal-35b.service
+aither-awzeal-loyal6gb.service
+aither-awzeal-plane1.service
 aither-comfyui.service
 aither-llamacpp-bonsai.service
+aither-llamacpp-bonsai4b-tc.service
 aither-sana.service
 aither-vllm-gemma4-12b.service
+aither-voicecloner.service

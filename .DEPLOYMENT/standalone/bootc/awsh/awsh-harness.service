@@ -7,6 +7,8 @@
 [Unit]
 Description=awsh harness daemon (loopback 127.0.0.1:8362)
 Documentation=man:awnix-awsh(8)
+# Defer to the unified per-UID aitherd-user.service when active.
+ConditionPathExists=!%t/aither/user.sock
 # No After=default.target: WantedBy=default.target already orders the target
 # after this unit, so the pair would be an ordering cycle.
 

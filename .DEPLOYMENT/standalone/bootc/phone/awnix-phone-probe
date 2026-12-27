@@ -1,0 +1,149 @@
+#!/usr/bin/python3
+"""awnix-phone-probe: does this phone's hardware answer? One JSON report, one exit code.
+
+Run it ON the phone. It reads the kernel's own view (device tree, sysfs) and reports,
+per part, whether a driver bound -- which is the difference between "the image booted"
+and "the phone works". It changes nothing.
+
+    awnix-phone-probe            # report, exit 0 only if every required part answers
+    awnix-phone-probe --json     # the same, machine-readable only
+    awnix-phone-probe --self-test
+
+Exit: 0 every required part is present, 1 a required part is missing (named in the
+report), 2 this is not a supported phone (cannot judge).
+
+The modem is reported but NOT required by default: it takes ~20 s to enumerate after
+eg25-manager powers it, and its kill switch may be off. `--require-modem` makes it count.
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+#: device-tree compatible -> the parts that must bind on that device.
+DEVICES = {"pine64,pinephone": "PINE64 PinePhone (Allwinner A64)"}
+MODEM_USB_ID = ("2c7c", "0125")  # Quectel EG25-G
+
+
+def _read(p: Path) -> str:
+    try:
+        return p.read_text(encoding="utf-8", errors="replace").strip("\0\n ")
+    except OSError:
+        return ""
+
+
+def _any(paths) -> bool:
+    return any(True for _ in paths)
+
+
+def probe(root: Path, require_modem: bool = False) -> tuple[int, dict]:
+    compat = [c for c in _read(root / "proc/device-tree/compatible").split("\0") if c]
+    device = next((c for c in compat if c in DEVICES), None)
+    if not device:
+        return 2, {"device": None, "compatible": compat,
+                   "error": "not a supported phone (no known device-tree compatible)"}
+    sys_ = root / "sys"
+    inputs = [_read(n).lower() for n in (sys_ / "class/input").glob("input*/name")]
+    usb = {(_read(d / "idVendor"), _read(d / "idProduct")) for d in (sys_ / "bus/usb/devices").glob("*")}
+    parts = {
+        "display": any(_read(s) == "connected" for s in (sys_ / "class/drm").glob("card*-DSI-*/status")),
+        "gpu": _any((sys_ / "bus/platform/drivers/lima").glob("*.gpu")),
+        "touchscreen": any("goodix" in n for n in inputs),
+        "wifi": _any((sys_ / "class/net").glob("wlan*")),
+        "bluetooth": _any((sys_ / "class/bluetooth").glob("hci*")),
+        "battery": _any((sys_ / "class/power_supply").glob("axp20x-battery")),
+        "storage": _any((sys_ / "block").glob("mmcblk*")),
+        "sound": _any((sys_ / "class/sound").glob("card*")),
+        "modem": MODEM_USB_ID in usb,
+    }
+    required = [k for k in parts if k != "modem" or require_modem]
+    missing = [k for k in required if not parts[k]]
+    report = {"device": device, "model": _read(root / "proc/device-tree/model") or DEVICES[device],
+              "parts": parts, "required": required, "missing": missing}
+    return (1 if missing else 0), report
+
+
+def _fake(root: Path, drop: str = "") -> None:
+    def put(rel: str, text: str = "") -> None:
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+    put("proc/device-tree/compatible", "pine64,pinephone-1.2\0pine64,pinephone\0allwinner,sun50i-a64\0")
+    put("proc/device-tree/model", "Pine64 PinePhone (1.2)\0")
+    have = {
+        "display": ("sys/class/drm/card0-DSI-1/status", "connected\n"),
+        "gpu": ("sys/bus/platform/drivers/lima/1c40000.gpu/uevent", ""),
+        "touchscreen": ("sys/class/input/input2/name", "Goodix Capacitive TouchScreen\n"),
+        "wifi": ("sys/class/net/wlan0/address", ""),
+        "bluetooth": ("sys/class/bluetooth/hci0/uevent", ""),
+        "battery": ("sys/class/power_supply/axp20x-battery/status", "Charging\n"),
+        "storage": ("sys/block/mmcblk0/size", "1\n"),
+        "sound": ("sys/class/sound/card0/id", "PinePhone\n"),
+    }
+    for part, (rel, text) in have.items():
+        if part != drop:
+            put(rel, text)
+    if drop != "modem":
+        put("sys/bus/usb/devices/2-1/idVendor", "2c7c\n")
+        put("sys/bus/usb/devices/2-1/idProduct", "0125\n")
+
+
+def self_test() -> int:
+    import tempfile
+    ok = True
+
+    def chk(cond: bool, what: str) -> None:
+        nonlocal ok
+        print(("  ok   " if cond else "  FAIL ") + what)
+        ok = ok and bool(cond)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        full = Path(tmp) / "full"
+        _fake(full)
+        rc, rep = probe(full, require_modem=True)
+        chk(rc == 0 and not rep["missing"] and all(rep["parts"].values()), "a complete PinePhone reads as complete")
+        for part in ("display", "touchscreen", "wifi", "battery"):
+            r = Path(tmp) / f"no-{part}"
+            _fake(r, drop=part)
+            rc, rep = probe(r)
+            chk(rc == 1 and rep["missing"] == [part], f"a phone with no {part} fails and names it")
+        nomodem = Path(tmp) / "no-modem"
+        _fake(nomodem, drop="modem")
+        chk(probe(nomodem)[0] == 0, "a missing modem does not fail the default run")
+        chk(probe(nomodem, require_modem=True)[0] == 1, "...and does fail with --require-modem")
+        vm = Path(tmp) / "vm"
+        (vm / "proc/device-tree").mkdir(parents=True)
+        (vm / "proc/device-tree/compatible").write_text("linux,dummy-virt\0", encoding="utf-8")
+        chk(probe(vm)[0] == 2, "a machine that is not a supported phone is 'cannot judge', not a pass")
+        chk(probe(Path(tmp) / "empty")[0] == 2, "a box with no device tree is 'cannot judge'")
+    print("SELF-TEST " + ("PASS" if ok else "FAIL"))
+    return 0 if ok else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--require-modem", action="store_true")
+    ap.add_argument("--root", default="/", help=argparse.SUPPRESS)
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args()
+    if args.self_test:
+        return self_test()
+    rc, rep = probe(Path(args.root), args.require_modem)
+    if args.json:
+        print(json.dumps(rep, indent=2))
+        return rc
+    if rc == 2:
+        print(f"awnix-phone-probe: {rep['error']}")
+        return rc
+    print(rep["model"])
+    for part, present in rep["parts"].items():
+        note = "" if part in rep["required"] else "  (not required)"
+        print(f"  {'ok     ' if present else 'MISSING'} {part}{note}")
+    print("all required parts answer" if rc == 0 else "missing: " + ", ".join(rep["missing"]))
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -23,6 +23,7 @@
 Description=Aither node agent (heartbeat + placement converge)
 Documentation=man:awnix(8)
 ConditionPathExists=/etc/aither/placement/agent.env
+ConditionPathExists=!/run/aitherd/fleet.active
 Wants=network-online.target
 After=network-online.target aither-attach-fleet-data.service
 

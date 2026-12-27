@@ -6,7 +6,7 @@ Wants=aither-dns.service
 
 [Container]
 ContainerName=aitheros-genesis
-Image=aitheros-genesis:latest
+Image=ghcr.io/aitherium/aitheros-genesis:latest
 Environment=AITHER_SERVICE=genesis
 PublishPort=8001:8001
 Environment=AITHER_PORT=8001
@@ -172,7 +172,8 @@ Environment=GENESIS_STALL_DUMP=0
 Environment=GENESIS_STALL_THRESHOLD_S=2.0
 Environment=PULSE_URL=https://aither-pulse:8081
 Environment=CHRONICLE_URL=https://aitheros-chronicle:8121
-Environment=MAIL_URL=https://aitheros-communication-core:8205
+Environment=MAIL_URL=https://aitheros-mail:8202
+Environment=AITHER_MAIL_URL=https://aitheros-mail:8202
 Environment=AITHER_DATA_DIR=/app/data
 Environment=AITHER_IN_DOCKER=true
 Environment=DOCKER_HOST=tcp://aitheros-docker-proxy:2375
@@ -212,9 +213,14 @@ Label=aitheros.service-type=core
 PodmanArgs=--memory=12g
 PodmanArgs=--cpus=6
 StopTimeout=100
-AddDevice=nvidia.com/gpu=all
-Environment=NVIDIA_VISIBLE_DEVICES=all
-Environment=NVIDIA_DRIVER_CAPABILITIES=compute,utility
+HealthCmd=healthcheck.sh 8001 /health
+HealthInterval=30s
+HealthTimeout=15s
+HealthStartPeriod=180s
+HealthRetries=5
+# GPU CDI is opt-in so CPU-only hosts start cleanly. On NVIDIA hosts install the
+# optional drop-in from platform/optional/aither-genesis-gpu.conf to
+# /etc/containers/systemd/aither-genesis.container.d/50-gpu-cdi.conf.
 
 [Service]
 Slice=aither-crit.slice

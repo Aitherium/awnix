@@ -6,6 +6,8 @@ ConditionPathExists=/usr/libexec/awnix/awpack-sync
 
 [Service]
 Type=oneshot
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONNOUSERSITE=1
 # Invoke via /usr/bin/bash so SELinux enforcing hosts (e.g. bootc / dgx-spark) never hit
 # 203/EXEC when /usr/libexec/awnix/awpack-sync lacks a bin_t exec transition label.
 ExecStart=/usr/bin/bash /usr/libexec/awnix/awpack-sync sync
@@ -14,3 +16,6 @@ SuccessExitStatus=2
 TimeoutStartSec=15min
 Nice=10
 IOSchedulingClass=idle
+ProtectHome=yes
+NoNewPrivileges=yes
+PrivateTmp=yes

@@ -1,510 +1,2213 @@
-#!/usr/bin/python3
-"""awnix-stage -- Aitherium Obsidian Stage Manager, Desktop Minimap & Vim Window Switcher.
+#!/usr/bin/env python3
+"""awnix-stage — Aitherium Engineering Dark Glass Stage Manager Daemon & CLI for Hyprland.
 
-Controls (zero mouse required):
-  a s d f g h j k l ;   instant jump & focus window
-  Up / Down             select window
-  Enter                 focus selected window
-  H / L                 snap selected window Left / Right 50%
-  F                     toggle fullscreen on selected window
-  M                     move selected window to Stage Shelf (special:minimized)
-  U                     toggle Stage Shelf (special:minimized)
-  X                     close selected window
-  1..9                  jump to workspace 1..9
-  Space                 open Aither Command Wheel (awnix-palette --radial)
-  Esc / q               dismiss
+Replaces shrinking real Electron/Chromium windows into clipped boxes with a true
+per-workspace macOS-grade Stage Manager built natively on Hyprland 0.45+ IPC:
+
+  - Per-workspace staging (`special:stage-<ws>`): unfocused windows stay at full crisp
+    native resolution and never leak across desktops.
+  - Direct Hyprland Unix socket IPC (`.socket.sock` / `.socket2.sock`): sub-millisecond
+    queries and batches with zero fork/exec storms.
+  - Aitherium Engineering Dark Glass GTK4 LayerShell Left Stage Strip (`#07080B` / `#0C0E13`,
+    1px hairlines, live `grim` window preview thumbnails, zero emojis, zero neon gradients,
+    Vulkan disabled / Cairo renderer pinned for NVIDIA Wayland stability).
+  - Supports 1-window Focus Stage AND 2-window Side-by-Side Split Pair (`pair` / Shift+Click / `+`).
+  - Unified window snapping (`--snap left|right|max|center|top-left|top-right|bottom-left|bottom-right`)
+    that honors multi-monitor logical work areas and active Stage Strip clearance.
+  - Single source of truth for click-to-raise (`auto-raise`) in tile/mixed mode.
+
+Usage:
+  awnix-stage daemon              # Persistent GTK4 LayerShell strip + socket2 + IPC daemon
+  awnix-stage toggle              # Toggle Stage Manager (cascade <-> tile)
+  awnix-stage on | off            # Enable or disable Stage Manager (restores all staged windows on off)
+  awnix-stage promote <addr>      # Bring staged window to Active Stage (parks previous active)
+  awnix-stage pair <addr>         # Add staged window side-by-side onto Active Stage (2-up split)
+  awnix-stage park [addr]         # Park active window onto left Stage Strip
+  awnix-stage next | prev         # Cycle staged windows on current workspace
+  awnix-stage --snap <pos>        # Snap active window (left|right|max|center|top-left|...)
+  awnix-stage autohide [on|off|toggle]  # Toggle auto-hide left-edge peek mode
+  awnix-stage status              # Print JSON status
+  awnix-stage --self-test         # Headless unit + GTK4LayerShell verification
 """
 from __future__ import annotations
 
-import argparse
+import ctypes
+import fcntl
 import json
 import os
+import re
 import signal
+import socket
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
-PID_FILE = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "awnix-stage.pid"
-JUMP_KEYS = "asdfghjkl;qwertyuiop"
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+SOCK_PATH = RUNTIME_DIR / "awnix-stage.sock"
+LOCK_PATH = RUNTIME_DIR / "awnix-stage-watch.lock"
+STAMP_FILE = RUNTIME_DIR / "awnix-layout-self.ts"
+THUMBS_DIR = RUNTIME_DIR / "awnix-stage-thumbs"
+STATE_FILE = Path.home() / ".config/awnix/layout-mode.json"
+STAGE_CFG_FILE = Path.home() / ".config/awnix/stage-manager.json"
+STAGE_MANIFEST_FILE = RUNTIME_DIR / "awnix-stage-state.json"
+
+STAGE_WS_PREFIX = "special:stage-"
+STRIP_W = 208
+STRIP_MARGIN_L = 8
+STRIP_GAP = 10
+THUMB_W = 186
+THUMB_H = 104
+
+_RATIONAL_SCALES: Tuple[Tuple[int, int], ...] = (
+    (4, 3),
+    (5, 3),
+    (5, 4),
+    (3, 2),
+    (7, 4),
+    (7, 6),
+    (8, 5),
+)
+
+IGNORED_CLASSES = {
+    "chrome-127.0.0.1__copilot_sidepanel.html-Default",
+    "chrome-127.0.0.1__embed_taskbar-Default",
+    "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
+    "chrome-app.aitherium.com__embed_taskbar-Default",
+    "Desk",
+    "desk",
+    "awnix-radial",
+    "awnix-draw-type",
+    "awnix-stage",
+    "awnix-desktop-scrubber",
+    "awnix-palette",
+    "xdg-desktop-portal-gtk",
+    "Xdg-desktop-portal-gtk",
+    "org.freedesktop.impl.portal.desktop.gtk",
+    "xdg-desktop-portal-hyprland",
+    "zenity",
+    "kdialog",
+    "com.moonlight_stream.Moonlight",
+    "com.moonlight_stream.moonlight",
+    "moonlight",
+    "awbeam",
+}
+
+APP_GLYPHS: Tuple[Tuple[str, str], ...] = (
+    ("antigravity", "✦"),
+    ("chromium", "◈"),
+    ("chrome", "◈"),
+    ("firefox", "◎"),
+    ("brave", "◈"),
+    ("foot", "▸"),
+    ("kitty", "▸"),
+    ("alacritty", "▸"),
+    ("wezterm", "▸"),
+    ("code", "⌘"),
+    ("cursor", "⌘"),
+    ("awcode", "⌘"),
+    ("thunar", "▤"),
+    ("nautilus", "▤"),
+    ("strata", "▤"),
+    ("discord", "◉"),
+    ("spotify", "♪"),
+    ("vlc", "▶"),
+    ("mpv", "▶"),
+    ("obs", "●"),
+    ("gimp", "✎"),
+    ("swappy", "✎"),
+    ("aither", "✦"),
+    ("awnix", "✦"),
+)
 
 
-def hypr_json(cmd: str) -> Any:
+def _configure_gtk_renderer_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    target = os.environ if env is None else env
+    target.setdefault("GDK_DISABLE", "vulkan")
+    target.setdefault("GSK_RENDERER", "cairo")
+    return target
+
+
+def _hypr_signature() -> str:
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or ""
+    if sig:
+        sock = RUNTIME_DIR / "hypr" / sig / ".socket.sock"
+        if sock.exists():
+            return sig
+    hd = RUNTIME_DIR / "hypr"
+    if hd.is_dir():
+        cands = sorted(hd.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+        for c in cands:
+            if (c / ".socket.sock").exists():
+                return c.name
+    return sig
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    env["XDG_RUNTIME_DIR"] = str(RUNTIME_DIR)
+    sig = _hypr_signature()
+    if sig:
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = sig
+    if not env.get("WAYLAND_DISPLAY"):
+        for sock in sorted(RUNTIME_DIR.glob("wayland-*")):
+            if not sock.name.endswith(".lock"):
+                env["WAYLAND_DISPLAY"] = sock.name
+                break
+    return env
+
+
+def hypr_socket_cmd(payload: str, timeout: float = 0.8) -> Optional[str]:
+    """Direct Unix domain socket request to Hyprland (.socket.sock) — ~0.2ms, zero fork."""
+    sig = _hypr_signature()
+    if not sig:
+        return None
+    sock_path = RUNTIME_DIR / "hypr" / sig / ".socket.sock"
+    if not sock_path.exists():
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
     try:
-        out = subprocess.check_output(["hyprctl", cmd, "-j"], text=True, timeout=2.0)
+        s.connect(str(sock_path))
+        s.sendall(payload.encode("utf-8"))
+        chunks: List[bytes] = []
+        while True:
+            data = s.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+        return b"".join(chunks).decode("utf-8", errors="ignore")
+    except OSError:
+        return None
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def hypr_json(cmd: List[str]) -> Any:
+    raw = hypr_socket_cmd("j/" + " ".join(cmd))
+    if raw is not None:
+        try:
+            return json.loads(raw)
+        except Exception:
+            pass
+    try:
+        out = subprocess.check_output(
+            ["hyprctl", *cmd, "-j"],
+            env=_hypr_env(),
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.2,
+        )
         return json.loads(out)
     except Exception:
-        return []
+        return None
 
 
-def hypr_dispatch(*args: str) -> None:
-    subprocess.run(
-        ["hyprctl", "dispatch", *args],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-
-
-def snap_active(side: str) -> None:
-    """Snap focused window left/right/max/center (works for tiled or floating windows)."""
-    if side == "max":
-        hypr_dispatch("fullscreen", "1")
+def hypr_batch(cmds: List[str]) -> None:
+    if not cmds:
         return
-    if side == "center":
-        hypr_dispatch("setfloating", "active")
-        hypr_dispatch("resizeactive", "exact", "72%", "78%")
-        hypr_dispatch("centerwindow")
+    res = hypr_socket_cmd("[[BATCH]]" + " ; ".join(cmds), timeout=1.2)
+    if res is not None:
         return
-    if side in ("left", "right"):
-        mons = hypr_json("monitors") or []
-        mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
-        if not mon:
-            hypr_dispatch("movewindow", "l" if side == "left" else "r")
-            return
-        scale = float(mon.get("scale") or 1.0)
-        mw = int(float(mon.get("width", 1920)) / scale)
-        mh = int(float(mon.get("height", 1200)) / scale)
-        top_r, bot_r = 34, 42
-        gap = 8
-        avail_h = max(300, mh - top_r - bot_r - gap * 2)
-        half_w = max(320, (mw - gap * 3) // 2)
-        x = gap if side == "left" else (gap * 2 + half_w)
-        y = top_r + gap
-        hypr_dispatch("setfloating", "active")
-        hypr_dispatch("resizeactive", "exact", str(half_w), str(avail_h))
-        hypr_dispatch("moveactive", "exact", str(x), str(y))
-
-
-def collect_state() -> Dict[str, Any]:
-    clients = hypr_json("clients") or []
-    workspaces = hypr_json("workspaces") or []
-    active_ws = hypr_json("activeworkspace") or {}
-    filtered = []
-    for c in clients:
-        if not c.get("mapped"):
-            continue
-        title = (c.get("title") or "").strip()
-        cls = (c.get("class") or "").strip()
-        if cls in ("awnix-stage", "com.aitherium.awnix.stage") or title in (
-            "Aither spirit",
-            "Aither spirit trail",
-        ):
-            continue
-        filtered.append(c)
-    filtered.sort(
-        key=lambda c: (
-            c.get("focusHistoryID", 999),
-            c.get("workspace", {}).get("id", 99),
+    try:
+        subprocess.run(
+            ["hyprctl", "--batch", " ; ".join(cmds)],
+            env=_hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+            check=False,
         )
+    except Exception:
+        pass
+
+
+def _touch_self() -> None:
+    try:
+        STAMP_FILE.write_text(f"{time.time():.3f}", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _osd(title: str, body: str = "") -> None:
+    try:
+        args = [
+            "notify-send",
+            "-t",
+            "1150",
+            "-a",
+            "AitherStage",
+            "-h",
+            "string:x-canonical-private-synchronous:stage",
+            title,
+        ]
+        if body:
+            args.append(body)
+        subprocess.Popen(
+            args,
+            env=_hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
+def load_layout_mode() -> str:
+    try:
+        if STATE_FILE.is_file():
+            m = str(json.loads(STATE_FILE.read_text(encoding="utf-8")).get("mode") or "tile").strip().lower()
+            if m == "stage":
+                return "cascade"
+            if m in ("tile", "cascade", "zen", "activity"):
+                return m
+    except Exception:
+        pass
+    return "tile"
+
+
+def save_layout_mode(mode: str) -> None:
+    if mode == "stage":
+        mode = "cascade"
+    if mode not in ("tile", "cascade", "zen", "activity"):
+        mode = "tile"
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"mode": mode}), encoding="utf-8")
+    os.replace(tmp, STATE_FILE)
+
+
+def load_stage_config() -> Dict[str, Any]:
+    defaults: Dict[str, Any] = {
+        "autohide": False,
+        "strip_width": STRIP_W,
+        "max_visible_cards": 6,
+        "capture_thumbnails": True,
+        "auto_park_on_open": True,
+    }
+    try:
+        if STAGE_CFG_FILE.is_file():
+            data = json.loads(STAGE_CFG_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                defaults.update(data)
+    except Exception:
+        pass
+    return defaults
+
+
+def save_stage_config(cfg: Dict[str, Any]) -> None:
+    STAGE_CFG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STAGE_CFG_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, STAGE_CFG_FILE)
+
+
+def _snap_scale(scale: float) -> float:
+    sc = float(scale or 1.0)
+    if sc <= 0:
+        return 1.0
+    for num, den in _RATIONAL_SCALES:
+        if abs(sc - (num / den)) < 0.006:
+            return num / den
+    return sc
+
+
+def monitor_logical_rect(mon: Optional[Dict[str, Any]]) -> Tuple[str, int, int, int, int]:
+    if not mon:
+        return ("", 0, 0, 1920, 1080)
+    sc = _snap_scale(float(mon.get("scale") or 1.0))
+    transform = int(mon.get("transform") or 0)
+    raw_w = mon.get("height") if (transform % 2 == 1) else mon.get("width")
+    raw_h = mon.get("width") if (transform % 2 == 1) else mon.get("height")
+    mw = max(320, int(round(float(raw_w or 2560) / sc)))
+    mh = max(240, int(round(float(raw_h or 1600) / sc)))
+    return (
+        str(mon.get("name") or ""),
+        int(mon.get("x") or 0),
+        int(mon.get("y") or 0),
+        mw,
+        mh,
     )
-    return {"clients": filtered, "workspaces": workspaces, "active_ws": active_ws}
 
 
-def toggle_existing() -> bool:
-    if PID_FILE.exists():
+def work_area(mons: Optional[List[Dict[str, Any]]] = None, *, include_strip: bool = False) -> Tuple[int, int, int, int]:
+    """Compute exact logical work area on the focused monitor, honoring Waybar + MMO Hotbar + optional Stage Strip."""
+    if mons is None:
+        mons = hypr_json(["monitors"]) or []
+    mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
+    if not mon:
+        wx, wy, ww, wh = (8, 40, 1904, 1092)
+    else:
+        _, mx, my, mw, mh = monitor_logical_rect(mon)
+        res = mon.get("reserved") or [8, 32, 0, 56]
+        left_res = int(res[0]) if len(res) > 0 else 8
+        top_res = int(res[1]) if len(res) > 1 else 32
+        right_res = int(res[2]) if len(res) > 2 else 0
+        bot_res = int(res[3]) if len(res) > 3 else 56
+        rx0 = max(8, left_res)
+        # Preserve 2-row Waybar clearance (>=56px -> +16px) and tight 8px gap for 32px Unified Single Bar
+        ry0 = (top_res + 16) if top_res >= 56 else max(40, top_res + 8)
+        rx1 = max(8, right_res)
+        ry1 = max(bot_res + 12, 68) if bot_res >= 48 else max(8, bot_res + 8)
+        wx = mx + rx0
+        wy = my + ry0
+        ww = max(320, mw - rx0 - rx1)
+        wh = max(240, mh - ry0 - ry1)
+    if include_strip:
+        cfg = load_stage_config()
+        if not cfg.get("autohide", False):
+            sw = int(cfg.get("strip_width") or STRIP_W) + STRIP_MARGIN_L + STRIP_GAP
+            if ww > sw + 480:
+                wx += sw
+                ww -= sw
+    return (wx, wy, ww, wh)
+
+
+_FILE_CHOOSER_PREFIXES = (
+    "open file",
+    "open files",
+    "open folder",
+    "select file",
+    "select files",
+    "save file",
+    "save as",
+    "choose file",
+    "choose files",
+    "file upload",
+    "all files",
+)
+
+
+def plan_portal_dialog_geometry(
+    cls: str,
+    title: str,
+    area: Tuple[int, int, int, int],
+) -> Tuple[int, int, int, int]:
+    """Compute centered, work-area-clamped (x, y, w, h) for file pickers vs compact modal popups.
+
+    Prevents tiny GTK3 confirmation dialogs (e.g. 'Replace existing file?' with empty/short title)
+    from being stretched to 960x660 or positioned below the bottom hotbar.
+    """
+    wx, wy, ww, wh = area
+    tlow = str(title or "").strip().lower()
+    is_file_chooser = any(tlow.startswith(p) for p in _FILE_CHOOSER_PREFIXES)
+    if is_file_chooser:
+        tw = min(920, max(520, ww - 120))
+        th = min(600, max(360, wh - 120))
+    else:
+        # Compact modal / Replace? / Confirm / Question dialog — never blow up to file-chooser height
+        tw = min(520, max(360, ww - 160))
+        th = min(220, max(160, wh - 240))
+    tw = min(tw, max(300, ww - 24))
+    th = min(th, max(150, wh - 24))
+    tx = wx + max(0, (ww - tw) // 2)
+    ty = wy + max(0, (wh - th) // 2)
+    # Hard bottom clamp: bottom edge MUST remain strictly inside work_area (above bottom hotbar)
+    if ty + th > wy + wh:
+        ty = max(wy, wy + wh - th)
+    return (tx, ty, tw, th)
+
+
+def is_portal_or_modal(c: Dict[str, Any]) -> bool:
+    cls = str(c.get("class") or "").strip().lower()
+    if (
+        cls.startswith("xdg-desktop-portal")
+        or cls.startswith("org.freedesktop.impl.portal.")
+        or cls in ("zenity", "kdialog")
+    ):
+        return True
+    return bool(c.get("modal"))
+
+
+def is_shell_ignored_class(cls: str) -> bool:
+    cl = str(cls or "").strip().lower()
+    return (
+        cls in IGNORED_CLASSES
+        or cl in IGNORED_CLASSES
+        or cl.startswith("com.aitherium.awnix.osd")
+        or "__embed_taskbar" in cl
+        or "__copilot_sidepanel" in cl
+        or "__sidepanel.html" in cl
+    )
+
+
+def is_stageable_window(c: Dict[str, Any]) -> bool:
+    if not isinstance(c, dict):
+        return False
+    if not c.get("mapped", True):
+        return False
+    if c.get("pinned"):
+        return False
+    if is_portal_or_modal(c):
+        return False
+    cls = str(c.get("class") or "")
+    if is_shell_ignored_class(cls):
+        return False
+    return bool(c.get("address"))
+
+
+def stage_ws_name(ws_id: int) -> str:
+    return f"{STAGE_WS_PREFIX}{max(1, int(ws_id))}"
+
+
+def parse_stage_ws_id(ws_name: str) -> Optional[int]:
+    if not ws_name.startswith(STAGE_WS_PREFIX):
+        return None
+    tail = ws_name[len(STAGE_WS_PREFIX) :].strip()
+    try:
+        wid = int(tail)
+        return wid if wid > 0 else None
+    except ValueError:
+        return None
+
+
+def glyph_for_class(cls: str) -> str:
+    low = str(cls or "").lower()
+    for key, glyph in APP_GLYPHS:
+        if key in low:
+            return glyph
+    return "□"
+
+
+def clean_app_label(cls: str, title: str, max_len: int = 24) -> Tuple[str, str]:
+    cl = str(cls or "").strip()
+    low = cl.lower()
+    t = " ".join(str(title or "").split())
+    if low in ("chromium-browser", "chromium", "google-chrome", "brave-browser"):
+        app = "Browser"
+        t = re.sub(r"\s*[-—]\s*(Chromium|Google Chrome|Brave)$", "", t, flags=re.I)
+    elif "antigravity" in low:
+        app = "Antigravity"
+        t = re.sub(r"\s*[-—]\s*Google Antigravity$", "", t, flags=re.I)
+        t = re.sub(r"^Google Antigravity\s*[-—]\s*", "", t, flags=re.I)
+    elif low in ("foot", "kitty", "alacritty", "wezterm"):
+        app = "Terminal"
+    elif "code" in low or "cursor" in low:
+        app = "Code"
+    elif "strata" in low or "thunar" in low or "nautilus" in low:
+        app = "Files"
+    else:
+        app = cl.split(".")[-1].replace("awnix-app-", "").replace("-", " ").title()[:16] or "App"
+    if not t:
+        t = app
+    if len(t) > max_len:
+        t = t[: max_len - 1] + "…"
+    return app, t
+
+
+def _thumb_path(addr: str) -> Path:
+    safe = re.sub(r"[^0-9a-fA-Fx_]", "", str(addr or "none"))
+    return THUMBS_DIR / f"{safe}.png"
+
+
+def capture_window_thumbnail(win: Dict[str, Any]) -> Optional[Path]:
+    """Capture a crisp scaled PNG thumbnail of a visible window via `grim` (~15ms)."""
+    if not load_stage_config().get("capture_thumbnails", True):
+        return None
+    addr = str(win.get("address") or "")
+    if not addr:
+        return None
+    at = win.get("at") or [0, 0]
+    sz = win.get("size") or [0, 0]
+    mons = hypr_json(["monitors"]) or []
+    mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
+    _, mx, my, mw, mh = monitor_logical_rect(mon)
+    x0 = max(mx, int(at[0]))
+    y0 = max(my, int(at[1]))
+    x1 = min(mx + mw, int(at[0]) + int(sz[0]))
+    y1 = min(my + mh, int(at[1]) + int(sz[1]))
+    w, h = x1 - x0, y1 - y0
+    if w < 80 or h < 60:
+        return None
+    THUMBS_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = _thumb_path(addr)
+    tmp_path = out_path.with_suffix(".tmp.png")
+    scale = max(0.18, min(0.35, float(THUMB_W * 2) / float(max(w, 1))))
+    try:
+        subprocess.run(
+            ["grim", "-g", f"{x0},{y0} {w}x{h}", "-s", f"{scale:.3f}", "-t", "png", str(tmp_path)],
+            env=_hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=0.75,
+            check=True,
+        )
+        if tmp_path.is_file() and tmp_path.stat().st_size > 100:
+            os.replace(tmp_path, out_path)
+            return out_path
+    except Exception:
         try:
-            pid = int(PID_FILE.read_text().strip())
-            if pid > 0 and pid != os.getpid():
-                os.kill(pid, signal.SIGTERM)
-                PID_FILE.unlink(missing_ok=True)
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return out_path if out_path.is_file() else None
+
+
+def should_hide_stage_strip(
+    active_wins: List[Dict[str, Any]],
+    *,
+    strip_right_x: int = STRIP_MARGIN_L + STRIP_W,
+    peek_active: bool = False,
+) -> bool:
+    """Never cover fullscreen (`fullscreen > 0` or `fullscreenClient > 0`) or full-width/left-edge windows."""
+    for c in (active_wins or []):
+        if not isinstance(c, dict):
+            continue
+        # Any fullscreen or maximized window (fullscreen 1, fullscreen 2, or Wayland client fullscreenClient)
+        if int(c.get("fullscreen") or 0) > 0 or int(c.get("fullscreenClient") or 0) > 0:
+            return True
+        if not peek_active:
+            at = c.get("at") or [0, 0]
+            sz = c.get("size") or [0, 0]
+            ax = int(at[0] or 0) if len(at) >= 1 else 0
+            aw = int(sz[0] or 0) if len(sz) >= 1 else 0
+            # Hide when a wide/tiled window extends into the left Stage Strip zone so we never cover its sidebar
+            if ax < (strip_right_x - 24) and aw >= 900:
                 return True
-        except Exception:
-            PID_FILE.unlink(missing_ok=True)
     return False
 
 
-CSS = """
-window {
-  background-color: rgba(7, 8, 11, 0.94);
-  color: #E6EDF3;
-  font-family: "Inter", "JetBrains Mono", sans-serif;
+def _unfullscreen_cmds(c: Dict[str, Any]) -> List[str]:
+    """Always clear maximized/fullscreen AND Wayland fullscreenClient state before floating/moving/resizing in Hyprland 0.45+."""
+    if int(c.get("fullscreen") or 0) > 0 or int(c.get("fullscreenClient") or 0) > 0:
+        addr = str(c["address"])
+        return [
+            f"dispatch focuswindow address:{addr}",
+            "dispatch fullscreenstate 0 0",
+        ]
+    return []
+
+
+def plan_snap_geometry(
+    pos: str,
+    wa: Tuple[int, int, int, int],
+) -> Tuple[int, int, int, int]:
+    """Pure geometry planner for window snapping within work area (wx, wy, ww, wh)."""
+    wx, wy, ww, wh = wa
+    p = (pos or "center").strip().lower()
+    gap = 8
+    half_w = max(360, (ww - gap) // 2)
+    half_h = max(240, (wh - gap) // 2)
+    if p in ("left", "l"):
+        return (wx, wy, half_w, wh)
+    if p in ("right", "r"):
+        return (wx + ww - half_w, wy, half_w, wh)
+    if p in ("max", "maximize", "full", "up"):
+        return (wx, wy, ww, wh)
+    if p in ("top-left", "tl"):
+        return (wx, wy, half_w, half_h)
+    if p in ("top-right", "tr"):
+        return (wx + ww - half_w, wy, half_w, half_h)
+    if p in ("bottom-left", "bl"):
+        return (wx, wy + wh - half_h, half_w, half_h)
+    if p in ("bottom-right", "br"):
+        return (wx + ww - half_w, wy + wh - half_h, half_w, half_h)
+    # center (78% width x 84% height, balanced editorial framing)
+    cw = max(560, min(ww - 24, int(round(ww * 0.78))))
+    ch = max(420, min(wh - 16, int(round(wh * 0.84))))
+    cx = wx + (ww - cw) // 2
+    cy = wy + (wh - ch) // 2
+    return (cx, cy, cw, ch)
+
+
+def snap_active_window(pos: str) -> Dict[str, Any]:
+    """Snap the active user window cleanly, clearing fullscreen and honoring Stage Strip clearance."""
+    _touch_self()
+    aw = hypr_json(["activewindow"]) or {}
+    if not is_stageable_window(aw):
+        return {"ok": False, "reason": "no_stageable_active_window"}
+    addr = str(aw["address"])
+    mode = load_layout_mode()
+    ws_id = int((aw.get("workspace") or {}).get("id") or 1)
+    clients = hypr_json(["clients"]) or []
+    staged_here = [
+        c for c in clients
+        if is_stageable_window(c) and str((c.get("workspace") or {}).get("name") or "") == stage_ws_name(ws_id)
+    ]
+    use_strip_margin = (mode == "cascade" and len(staged_here) > 0)
+    wa = work_area(include_strip=use_strip_margin)
+    tx, ty, tw, th = plan_snap_geometry(pos, wa)
+    cmds: List[str] = []
+    cmds.extend(_unfullscreen_cmds(aw))
+    cmds.append(f"dispatch setfloating address:{addr}")
+    cmds.append(f"dispatch resizewindowpixel exact {tw} {th},address:{addr}")
+    cmds.append(f"dispatch movewindowpixel exact {tx} {ty},address:{addr}")
+    cmds.append(f"dispatch alterzorder top,address:{addr}")
+    cmds.append(f"dispatch focuswindow address:{addr}")
+    hypr_batch(cmds)
+    _touch_self()
+    labels = {
+        "left": "◧ Snap Left",
+        "right": "◨ Snap Right",
+        "max": "⤢ Fit Stage",
+        "center": "◫ Center Stage",
+        "top-left": "◰ Top Left",
+        "top-right": "◳ Top Right",
+        "bottom-left": "◱ Bottom Left",
+        "bottom-right": "◲ Bottom Right",
+    }
+    _osd(labels.get(pos.lower(), f"◫ Snap {pos}"))
+    return {"ok": True, "address": addr, "pos": pos, "rect": [tx, ty, tw, th]}
+
+
+def collect_workspace_stage_state(
+    ws_id: int,
+    clients: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Return (active_wins_on_ws, staged_wins_in_special_stage_ws) sorted deterministically."""
+    if clients is None:
+        clients = hypr_json(["clients"]) or []
+    sw_name = stage_ws_name(ws_id)
+    active_wins: List[Dict[str, Any]] = []
+    staged_wins: List[Dict[str, Any]] = []
+    for c in clients:
+        if not is_stageable_window(c):
+            continue
+        wobj = c.get("workspace") or {}
+        cname = str(wobj.get("name") or "")
+        cid = int(wobj.get("id") or 0)
+        if cname == sw_name:
+            staged_wins.append(c)
+        elif cid == ws_id:
+            active_wins.append(c)
+    active_wins.sort(key=lambda c: int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 999))
+    staged_wins.sort(key=lambda c: int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 999))
+    return active_wins, staged_wins
+
+
+def _has_open_modal_on_ws(ws_id: int, clients: List[Dict[str, Any]]) -> bool:
+    return any(
+        is_portal_or_modal(c)
+        and int((c.get("workspace") or {}).get("id") or 0) == ws_id
+        and c.get("mapped", True)
+        for c in clients
+    )
+
+
+def _save_manifest(clients: List[Dict[str, Any]]) -> None:
+    entries: Dict[str, int] = {}
+    for c in clients:
+        ws_name = str((c.get("workspace") or {}).get("name") or "")
+        wid = parse_stage_ws_id(ws_name)
+        addr = str(c.get("address") or "")
+        if wid and addr:
+            entries[addr] = wid
+    try:
+        STAGE_MANIFEST_FILE.write_text(json.dumps({"staged": entries, "ts": time.time()}), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def stage_workspace(
+    ws_id: Optional[int] = None,
+    *,
+    focus_addr: str = "",
+    pair_addrs: Optional[List[str]] = None,
+    capture_thumbs: bool = True,
+) -> Dict[str, Any]:
+    """Arrange workspace `ws_id` in true Stage Manager mode:
+    - 1 primary window (or 2 paired windows) placed cleanly beside the left Stage Strip
+    - All other windows on `ws_id` parked at FULL native resolution in `special:stage-<ws_id>`
+    - Fullscreen state is always cleared cleanly so maximized Electron/Chromium windows never get stuck!
+    """
+    _touch_self()
+    aw_ws = hypr_json(["activeworkspace"]) or {}
+    if ws_id is None:
+        ws_id = int(aw_ws.get("id") or 1)
+    clients = hypr_json(["clients"]) or []
+    if _has_open_modal_on_ws(ws_id, clients):
+        return {"ok": False, "reason": "modal_open", "workspace": ws_id}
+
+    active_wins, staged_wins = collect_workspace_stage_state(ws_id, clients)
+    all_ws_wins = active_wins + staged_wins
+    if not all_ws_wins:
+        _save_manifest(clients)
+        return {"ok": True, "workspace": ws_id, "active": [], "staged": []}
+
+    # Resolve target active set (1 primary, or 2 paired)
+    by_addr = {str(c["address"]): c for c in all_ws_wins}
+    target_active: List[Dict[str, Any]] = []
+    if pair_addrs:
+        for a in pair_addrs:
+            if a in by_addr and all(str(x["address"]) != a for x in target_active):
+                target_active.append(by_addr[a])
+    else:
+        if not focus_addr:
+            act = hypr_json(["activewindow"]) or {}
+            cand = str(act.get("address") or "")
+            if cand in by_addr:
+                focus_addr = cand
+        if focus_addr and focus_addr in by_addr:
+            target_active.append(by_addr[focus_addr])
+        elif active_wins:
+            target_active.append(active_wins[0])
+        else:
+            target_active.append(staged_wins[0])
+
+    active_set = {str(c["address"]) for c in target_active}
+    to_park = [c for c in active_wins if str(c["address"]) not in active_set]
+    total_staged = len(staged_wins) + len(to_park) - sum(1 for c in staged_wins if str(c["address"]) in active_set)
+
+    # Capture thumbnails of windows about to be parked BEFORE moving them off-screen
+    if capture_thumbs:
+        for c in to_park:
+            capture_window_thumbnail(c)
+
+    sw_name = stage_ws_name(ws_id)
+    phase1: List[str] = []
+    phase2: List[str] = []
+
+    # Phase 1: Park unfocused windows cleanly into special:stage-<ws> (clearing fullscreen first),
+    # move active window(s) onto ws_id, clear fullscreen, and setfloating BEFORE resizing/moving
+    # (Hyprland 0.45+ ignores resize/move sent in the same frame as setfloating/movetoworkspacesilent).
+    for c in to_park:
+        addr = str(c["address"])
+        phase1.extend(_unfullscreen_cmds(c))
+        phase1.append(f"dispatch movetoworkspacesilent {sw_name},address:{addr}")
+
+    # Phase 2: Place active window(s) into the crisp Stage Frame beside the Stage Strip
+    wa = work_area(include_strip=(total_staged > 0))
+    wx, wy, ww, wh = wa
+    gap = 10
+    if len(target_active) == 1:
+        c = target_active[0]
+        addr = str(c["address"])
+        if str((c.get("workspace") or {}).get("name") or "") == sw_name:
+            phase1.append(f"dispatch movetoworkspacesilent {ws_id},address:{addr}")
+        phase1.extend(_unfullscreen_cmds(c))
+        if not c.get("floating"):
+            phase1.append(f"dispatch setfloating address:{addr}")
+        # Subtle breathing room on 1-window stage (still >96% of frame)
+        pad_x = 6 if total_staged > 0 else 10
+        sw = max(480, ww - pad_x * 2)
+        sh = max(320, wh - 6)
+        sx = wx + pad_x
+        sy = wy + 2
+        phase2.append(f"dispatch resizewindowpixel exact {sw} {sh},address:{addr}")
+        phase2.append(f"dispatch movewindowpixel exact {sx} {sy},address:{addr}")
+        phase2.append(f"dispatch alterzorder top,address:{addr}")
+        phase2.append(f"dispatch focuswindow address:{addr}")
+    else:
+        # 2-up Side-by-Side Active Stage!
+        pair_w = max(400, (ww - gap - 8) // 2)
+        pair_h = max(320, wh - 6)
+        for idx, c in enumerate(target_active[:2]):
+            addr = str(c["address"])
+            if str((c.get("workspace") or {}).get("name") or "") == sw_name:
+                phase1.append(f"dispatch movetoworkspacesilent {ws_id},address:{addr}")
+            phase1.extend(_unfullscreen_cmds(c))
+            if not c.get("floating"):
+                phase1.append(f"dispatch setfloating address:{addr}")
+            sx = wx + 4 + idx * (pair_w + gap)
+            sy = wy + 2
+            phase2.append(f"dispatch resizewindowpixel exact {pair_w} {pair_h},address:{addr}")
+            phase2.append(f"dispatch movewindowpixel exact {sx} {sy},address:{addr}")
+            phase2.append(f"dispatch alterzorder top,address:{addr}")
+        phase2.append(f"dispatch focuswindow address:{target_active[-1]['address']}")
+
+    if phase1:
+        hypr_batch(phase1)
+        time.sleep(0.05)
+    if phase2:
+        hypr_batch(phase2)
+    _touch_self()
+    post_clients = hypr_json(["clients"]) or clients
+    _save_manifest(post_clients)
+    return {
+        "ok": True,
+        "workspace": ws_id,
+        "active": [str(c["address"]) for c in target_active[:2]],
+        "staged_count": max(0, total_staged),
+    }
+
+
+def park_active_window(addr: str = "") -> Dict[str, Any]:
+    """Park the currently focused window onto this workspace's Stage Strip (exposing canvas or next app)."""
+    _touch_self()
+    aw_ws = hypr_json(["activeworkspace"]) or {}
+    ws_id = int(aw_ws.get("id") or 1)
+    clients = hypr_json(["clients"]) or []
+    active_wins, _ = collect_workspace_stage_state(ws_id, clients)
+    if not active_wins:
+        return {"ok": False, "reason": "no_active_window"}
+    if not addr:
+        aw = hypr_json(["activewindow"]) or {}
+        addr = str(aw.get("address") or "")
+    target = next((c for c in active_wins if str(c["address"]) == addr), active_wins[0])
+    taddr = str(target["address"])
+    tcls = str(target.get("class") or "")
+    ttitle = str(target.get("title") or "")
+    ws_strip = Path.home() / ".local/bin/awnix-window-strip"
+    if ws_id > 0 and ws_strip.is_file():
+        subprocess.run(
+            [str(ws_strip), "record-home", taddr, str(ws_id), tcls, ttitle],
+            env=_hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+            check=False,
+        )
+    capture_window_thumbnail(target)
+    sw_name = stage_ws_name(ws_id)
+    cmds = _unfullscreen_cmds(target)
+    cmds.append(f"dispatch movetoworkspacesilent {sw_name},address:{taddr}")
+    hypr_batch(cmds)
+    _touch_self()
+    _save_manifest(hypr_json(["clients"]) or clients)
+    _, title = clean_app_label(str(target.get("class") or ""), str(target.get("title") or ""))
+    _osd("◧ Parked to Stage", title)
+    return {"ok": True, "parked": taddr, "workspace": ws_id}
+
+
+def pair_window_onto_stage(addr: str) -> Dict[str, Any]:
+    """Bring `addr` from Stage Strip side-by-side onto Active Stage with the current active window."""
+    if not addr:
+        return {"ok": False, "reason": "missing_addr"}
+    aw_ws = hypr_json(["activeworkspace"]) or {}
+    ws_id = int(aw_ws.get("id") or 1)
+    clients = hypr_json(["clients"]) or []
+    active_wins, _ = collect_workspace_stage_state(ws_id, clients)
+    aw = hypr_json(["activewindow"]) or {}
+    cur_addr = str(aw.get("address") or "")
+    primary = cur_addr if any(str(c["address"]) == cur_addr for c in active_wins) else (
+        str(active_wins[0]["address"]) if active_wins else ""
+    )
+    pair = [a for a in (primary, addr) if a and a != ""]
+    if len(set(pair)) < 2:
+        return stage_workspace(ws_id, focus_addr=addr)
+    res = stage_workspace(ws_id, pair_addrs=pair[:2])
+    _osd("◫ Paired Side-by-Side", "2 windows on active stage")
+    return res
+
+
+def cycle_staged_window(direction: int = 1) -> Dict[str, Any]:
+    """Swap active stage window with next (+1) or prev (-1) staged window on current workspace."""
+    aw_ws = hypr_json(["activeworkspace"]) or {}
+    ws_id = int(aw_ws.get("id") or 1)
+    clients = hypr_json(["clients"]) or []
+    _, staged_wins = collect_workspace_stage_state(ws_id, clients)
+    if not staged_wins:
+        return {"ok": False, "reason": "no_staged_windows"}
+    target = staged_wins[0] if direction >= 0 else staged_wins[-1]
+    res = stage_workspace(ws_id, focus_addr=str(target["address"]))
+    _, title = clean_app_label(str(target.get("class") or ""), str(target.get("title") or ""))
+    _osd("⇄ Stage Focus", title)
+    return res
+
+
+def restore_all_staged_windows(*, retile: bool = True) -> Dict[str, Any]:
+    """Restore EVERY window parked in any `special:stage-<ws>` back to its home workspace `<ws>`.
+    Uses two-phase Hyprland batching so `settiled` reliably lands after `movetoworkspacesilent`.
+    """
+    _touch_self()
+    clients = hypr_json(["clients"]) or []
+    restored: List[str] = []
+    move_cmds: List[str] = []
+    retile_cmds: List[str] = []
+    seen_addrs: set[str] = set()
+    for c in clients:
+        ws_name = str((c.get("workspace") or {}).get("name") or "")
+        home_ws = parse_stage_ws_id(ws_name)
+        if home_ws is None:
+            continue
+        addr = str(c.get("address") or "")
+        if not addr:
+            continue
+        move_cmds.append(f"dispatch movetoworkspacesilent {home_ws},address:{addr}")
+        if retile:
+            retile_cmds.append(f"dispatch settiled address:{addr}")
+            seen_addrs.add(addr)
+        restored.append(addr)
+    if retile:
+        # Retile floating stageable windows across ALL normal workspaces (ws_id > 0),
+        # not only the active workspace, so leaving Stage Manager / entering Zen Mode
+        # never leaves apps like Strata or Terminal stuck floating over tiled windows.
+        for c in clients:
+            addr = str(c.get("address") or "")
+            ws_id = int((c.get("workspace") or {}).get("id") or 0)
+            if addr and addr not in seen_addrs and ws_id > 0 and is_stageable_window(c) and c.get("floating"):
+                retile_cmds.append(f"dispatch settiled address:{addr}")
+                seen_addrs.add(addr)
+    if move_cmds:
+        hypr_batch(move_cmds)
+        if retile_cmds:
+            time.sleep(0.05)
+    if retile_cmds:
+        hypr_batch(retile_cmds)
+    ws_strip = Path.home() / ".local/bin/awnix-window-strip"
+    if restored and ws_strip.is_file():
+        for raddr in restored:
+            subprocess.Popen(
+                [str(ws_strip), "release-home", raddr],
+                env=_hypr_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+    _touch_self()
+    _save_manifest([])
+    return {"ok": True, "restored": len(restored), "addresses": restored}
+
+
+def _is_shell_overlay_chrome(c: Dict[str, Any]) -> bool:
+    """True only for true shell chrome/HUD windows — NOT portals/modals and NOT awbeam/Moonlight."""
+    cls = str(c.get("class") or "").strip()
+    cl = cls.lower()
+    return (
+        cl in (
+            "desk",
+            "awnix-radial",
+            "awnix-draw-type",
+            "awnix-stage",
+            "awnix-desktop-scrubber",
+            "awnix-palette",
+        )
+        or cl.startswith("com.aitherium.awnix.osd")
+        or "__embed_taskbar" in cl
+        or "__copilot_sidepanel" in cl
+        or "__sidepanel.html" in cl
+    )
+
+
+def _rects_overlap(a: Dict[str, Any], b: Dict[str, Any], *, min_overlap_px: int = 24) -> bool:
+    ax, ay = a.get("at") or [0, 0]
+    aw, ah = a.get("size") or [0, 0]
+    bx, by = b.get("at") or [0, 0]
+    bw, bh = b.get("size") or [0, 0]
+    ox = min(int(ax) + int(aw), int(bx) + int(bw)) - max(int(ax), int(bx))
+    oy = min(int(ay) + int(ah), int(by) + int(bh)) - max(int(ay), int(by))
+    return ox >= min_overlap_px and oy >= min_overlap_px
+
+
+def _clamp_floating_window_cmds(c: Dict[str, Any], wa: Tuple[int, int, int, int]) -> List[str]:
+    """Clamp an off-screen or under-hotbar floating window strictly inside work_area (wx, wy, ww, wh)."""
+    if not c.get("floating") or int(c.get("fullscreen") or 0) > 0 or int(c.get("fullscreenClient") or 0) > 0:
+        return []
+    addr = str(c.get("address") or "")
+    if not addr:
+        return []
+    at = c.get("at") or [0, 0]
+    sz = c.get("size") or [0, 0]
+    if len(at) < 2 or len(sz) < 2:
+        return []
+    cx, cy = int(at[0] or 0), int(at[1] or 0)
+    cw, ch = int(sz[0] or 0), int(sz[1] or 0)
+    if cw <= 0 or ch <= 0:
+        return []
+    wx, wy, ww, wh = wa
+    nw = min(cw, ww)
+    nh = min(ch, wh)
+    nx = max(wx, min(cx, wx + ww - nw))
+    ny = max(wy, min(cy, wy + wh - nh))
+    cmds: List[str] = []
+    if nw != cw or nh != ch:
+        cmds.append(f"dispatch resizewindowpixel exact {nw} {nh},address:{addr}")
+    if nx != cx or ny != cy or nw != cw or nh != ch:
+        cmds.append(f"dispatch movewindowpixel exact {nx} {ny},address:{addr}")
+    return cmds
+
+
+def auto_raise_window(addr: str) -> None:
+    """Single source of truth for click-to-raise, off-screen clamping, and portal/awbeam z-order."""
+    if not addr:
+        return
+    aw_ws = hypr_json(["activeworkspace"]) or {}
+    ws_id = int(aw_ws.get("id") or 1)
+    clients = hypr_json(["clients"]) or []
+    ws_clients = [
+        c for c in clients
+        if isinstance(c, dict)
+        and c.get("mapped", True)
+        and not c.get("pinned")
+        and not _is_shell_overlay_chrome(c)
+        and int((c.get("workspace") or {}).get("id") or 0) == ws_id
+        and c.get("address")
+    ]
+    target = next((c for c in ws_clients if str(c["address"]) == addr), None)
+    if not target:
+        return
+
+    open_portals = [c for c in ws_clients if is_portal_or_modal(c) and str(c["address"]) != addr]
+    wa = work_area(include_strip=False)
+
+    # 1. Clicked a portal / modal dialog directly (e.g. Open Files picker): ALWAYS raise + clamp!
+    if is_portal_or_modal(target):
+        cmds = _clamp_floating_window_cmds(target, wa)
+        cmds.append(f"dispatch alterzorder top,address:{addr}")
+        hypr_batch(cmds)
+        return
+
+    # 2. Clicked a floating app window: clamp into work_area, raise it, then keep any open portal on TOP!
+    if target.get("floating"):
+        cmds = _clamp_floating_window_cmds(target, wa)
+        cmds.append(f"dispatch alterzorder top,address:{addr}")
+        for p in open_portals:
+            cmds.extend(_clamp_floating_window_cmds(p, wa))
+            cmds.append(f"dispatch alterzorder top,address:{p['address']}")
+        hypr_batch(cmds)
+        return
+
+    # 3. Clicked a tiled window (including awbeam/Moonlight!) while an overlapping floating app covers it:
+    #    In tile mode (Stage Manager OFF), retile the stray overlapping floating stageable app(s)
+    #    instead of letting them stay plastered over the clicked tiled window!
+    overlapping_floats: List[str] = []
+    for other in ws_clients:
+        if str(other["address"]) == addr or not other.get("floating") or not is_stageable_window(other):
+            continue
+        if _rects_overlap(target, other, min_overlap_px=1):
+            overlapping_floats.append(str(other["address"]))
+    if overlapping_floats:
+        if load_layout_mode() != "cascade":
+            cmds = [f"dispatch settiled address:{fa}" for fa in overlapping_floats]
+            cmds.append(f"dispatch focuswindow address:{addr}")
+            for p in open_portals:
+                cmds.append(f"dispatch alterzorder top,address:{p['address']}")
+            hypr_batch(cmds)
+        else:
+            ax, ay = target.get("at") or [0, 0]
+            aw, ah = target.get("size") or [0, 0]
+            cmds = [
+                f"dispatch setfloating address:{addr}",
+                f"dispatch resizewindowpixel exact {int(aw)} {int(ah)},address:{addr}",
+                f"dispatch movewindowpixel exact {int(ax)} {int(ay)},address:{addr}",
+                f"dispatch alterzorder top,address:{addr}",
+            ]
+            for p in open_portals:
+                cmds.append(f"dispatch alterzorder top,address:{p['address']}")
+            hypr_batch(cmds)
+    elif open_portals:
+        cmds = [f"dispatch alterzorder top,address:{p['address']}" for p in open_portals]
+        hypr_batch(cmds)
+
+
+def enforce_stage_on_focus(addr: str) -> None:
+    """Enforce Stage Manager discipline whenever focus changes in `cascade` mode.
+
+    - Portal/modal dialogs stay raised & clamped on top (never park their parent!).
+    - Focusing a staged window or one of >=2 overlapping unpaired stageable windows parks background
+      windows cleanly into `special:stage-<ws>` via `stage_workspace`.
+    - Clean non-overlapping 2-window side-by-side pairs stay paired without being broken apart.
+    """
+    if not addr or load_layout_mode() != "cascade":
+        return
+    aw_ws = hypr_json(["activeworkspace"]) or {}
+    ws_id = int(aw_ws.get("id") or 1)
+    clients = hypr_json(["clients"]) or []
+    target = next((c for c in clients if isinstance(c, dict) and str(c.get("address") or "") == addr), None)
+    if not target or _is_shell_overlay_chrome(target):
+        return
+
+    wa_no_strip = work_area(include_strip=False)
+    if is_portal_or_modal(target):
+        cmds = _clamp_floating_window_cmds(target, wa_no_strip)
+        cmds.append(f"dispatch alterzorder top,address:{addr}")
+        hypr_batch(cmds)
+        return
+
+    open_portals = [
+        c for c in clients
+        if isinstance(c, dict)
+        and c.get("mapped", True)
+        and is_portal_or_modal(c)
+        and int((c.get("workspace") or {}).get("id") or 0) == ws_id
+        and c.get("address")
+    ]
+    if open_portals:
+        # Never park windows while a modal/file-chooser is open, but clamp & keep portal on top!
+        cmds = _clamp_floating_window_cmds(target, wa_no_strip)
+        cmds.append(f"dispatch alterzorder top,address:{addr}")
+        for p in open_portals:
+            cmds.extend(_clamp_floating_window_cmds(p, wa_no_strip))
+            cmds.append(f"dispatch alterzorder top,address:{p['address']}")
+        hypr_batch(cmds)
+        return
+
+    active_wins, staged_wins = collect_workspace_stage_state(ws_id, clients)
+    if is_stageable_window(target):
+        t_ws_name = str((target.get("workspace") or {}).get("name") or "")
+        # Promote cleanly if target was in special:stage-<ws>
+        if t_ws_name == stage_ws_name(ws_id):
+            stage_workspace(ws_id, focus_addr=addr)
+            return
+        # Enforce stage if >2 active windows, or >=2 overlapping/tiled unpaired windows collide
+        if len(active_wins) > 2:
+            stage_workspace(ws_id, focus_addr=addr)
+            return
+        if len(active_wins) == 2:
+            w0, w1 = active_wins[0], active_wins[1]
+            if _rects_overlap(w0, w1, min_overlap_px=24) or (not w0.get("floating")) or (not w1.get("floating")):
+                stage_workspace(ws_id, focus_addr=addr)
+                return
+        wa = work_area(include_strip=(len(staged_wins) > 0))
+        cmds = _clamp_floating_window_cmds(target, wa)
+        cmds.append(f"dispatch alterzorder top,address:{addr}")
+        hypr_batch(cmds)
+        return
+
+    # Non-stageable user window (e.g. awbeam/Moonlight): park any floating stageable app overlapping it
+    overlapping_stageable = [c for c in active_wins if c.get("floating") and _rects_overlap(target, c, min_overlap_px=24)]
+    if overlapping_stageable:
+        sw_name = stage_ws_name(ws_id)
+        cmds: List[str] = []
+        for c in overlapping_stageable:
+            caddr = str(c["address"])
+            cmds.extend(_unfullscreen_cmds(c))
+            cmds.append(f"dispatch movetoworkspacesilent {sw_name},address:{caddr}")
+        cmds.append(f"dispatch focuswindow address:{addr}")
+        hypr_batch(cmds)
+        _save_manifest(hypr_json(["clients"]) or clients)
+    else:
+        hypr_batch([f"dispatch alterzorder top,address:{addr}"])
+
+
+def send_ipc(payload: Dict[str, Any], timeout: float = 0.4) -> Optional[Dict[str, Any]]:
+    if not SOCK_PATH.exists():
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(SOCK_PATH))
+        s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        data = s.recv(8192).decode("utf-8", errors="ignore").strip()
+        if data:
+            return json.loads(data)
+        return {"ok": True}
+    except Exception:
+        return None
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def daemon_alive() -> bool:
+    res = send_ipc({"cmd": "ping"}, timeout=0.15)
+    return bool(res and res.get("ok"))
+
+
+def _ensure_daemon_running() -> bool:
+    if daemon_alive():
+        return True
+    # Prefer systemd user unit so we never spawn unmanaged orphans that lock out awnix-stage.service
+    if shutil.which("systemctl"):
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "reset-failed", "awnix-stage.service"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=2.0,
+            )
+            r = subprocess.run(
+                ["systemctl", "--user", "start", "awnix-stage.service"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=3.0,
+            )
+            if r.returncode == 0:
+                for _ in range(30):
+                    if daemon_alive():
+                        return True
+                    time.sleep(0.05)
+        except Exception:
+            pass
+    try:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "daemon"],
+            env=_hypr_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        return False
+    for _ in range(30):
+        if daemon_alive():
+            return True
+        time.sleep(0.03)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Aitherium Engineering Dark Glass GTK4 LayerShell Stage Strip Daemon
+# ---------------------------------------------------------------------------
+
+DARK_GLASS_STAGE_CSS = b"""
+window, .background {
+    background-color: transparent;
+    color: #E2E8F0;
+    font-family: "Inter", "JetBrains Mono", sans-serif;
 }
-.stage-frame {
-  background-color: #0C0E13;
-  border: 1px solid rgba(0, 229, 255, 0.35);
-  border-radius: 14px;
-  padding: 18px 20px;
+.stage-strip {
+    background-color: rgba(7, 8, 11, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 12px;
+    padding: 8px;
 }
-.stage-title {
-  color: #00E5FF;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 1.5px;
+.stage-hdr-title {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: #94A3B8;
 }
-.stage-hint {
-  color: #8B949E;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 11px;
+.stage-ws-pill {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+    color: #00E5FF;
+    background-color: rgba(0, 229, 255, 0.08);
+    border: 1px solid rgba(0, 229, 255, 0.28);
+    border-radius: 999px;
+    padding: 1px 6px;
 }
-.ws-pill {
-  background-color: #121620;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 8px;
-  padding: 6px 12px;
-  color: #C9D1D9;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 11px;
+.stage-toolbar-btn {
+    background-color: #0C0E13;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
+    color: #CBD5E1;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 3px 6px;
+    min-height: 22px;
 }
-.ws-pill.active {
-  border-color: #00E5FF;
-  background-color: rgba(0, 229, 255, 0.12);
-  color: #00E5FF;
+.stage-toolbar-btn:hover {
+    background-color: #141923;
+    background-image: none;
+    border-color: rgba(255, 255, 255, 0.26);
+    color: #FFFFFF;
 }
-.win-row {
-  background-color: #11151E;
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  border-radius: 10px;
-  padding: 10px 12px;
+.stage-toolbar-btn.active {
+    background-color: rgba(0, 229, 255, 0.08);
+    background-image: none;
+    border-color: rgba(0, 229, 255, 0.55);
+    color: #00E5FF;
 }
-.win-row.selected {
-  border-color: #00E5FF;
-  background-color: rgba(0, 229, 255, 0.10);
+.stage-sec-lbl {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: #64748B;
+    margin-top: 2px;
 }
-.jump-badge {
-  background-color: #00E5FF;
-  color: #07080B;
-  border-radius: 6px;
-  padding: 2px 7px;
-  font-family: "JetBrains Mono", monospace;
-  font-weight: 800;
-  font-size: 12px;
+.stage-active-chip {
+    background-color: #0C0E13;
+    border: 1px solid rgba(0, 229, 255, 0.34);
+    border-radius: 8px;
+    padding: 5px 7px;
 }
-.win-title {
-  color: #F0F6FC;
-  font-weight: 600;
-  font-size: 13px;
+.stage-active-title {
+    font-size: 11px;
+    font-weight: 600;
+    color: #F1F5F9;
 }
-.win-meta {
-  color: #8B949E;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 11px;
+.stage-card {
+    background-color: #0C0E13;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 9px;
+    padding: 5px;
 }
-.act-btn {
-  background-color: #161B26;
-  border: 1px solid rgba(255, 255, 255, 0.10);
-  border-radius: 6px;
-  padding: 3px 8px;
-  color: #C9D1D9;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 10px;
+.stage-card:hover {
+    background-color: #121722;
+    border-color: rgba(0, 229, 255, 0.48);
 }
-.act-btn:hover {
-  border-color: #00E5FF;
-  color: #00E5FF;
+.stage-thumb-frame {
+    background-color: #07080B;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 6px;
+    min-height: 88px;
+}
+.stage-thumb-glyph {
+    font-size: 22px;
+    color: #475569;
+}
+.stage-card-app {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+    color: #94A3B8;
+}
+.stage-card-title {
+    font-size: 11px;
+    font-weight: 500;
+    color: #E2E8F0;
+}
+.stage-mini-btn {
+    background-color: rgba(255, 255, 255, 0.04);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 5px;
+    color: #94A3B8;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    padding: 1px 5px;
+    min-width: 20px;
+    min-height: 20px;
+}
+.stage-mini-btn:hover {
+    background-color: rgba(0, 229, 255, 0.14);
+    border-color: rgba(0, 229, 255, 0.45);
+    color: #FFFFFF;
+}
+.stage-mini-btn.danger:hover {
+    background-color: rgba(244, 114, 182, 0.18);
+    border-color: rgba(244, 114, 182, 0.55);
+    color: #F472B6;
+}
+.stage-empty-hint {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    color: #64748B;
+    padding: 8px 4px;
 }
 """
 
 
-def run_gui() -> int:
-    if toggle_existing():
-        return 0
-    PID_FILE.write_text(str(os.getpid()))
+def _run_daemon() -> int:
+    _configure_gtk_renderer_env()
+
+    # Singleton lock so `awnix-stage daemon` and legacy `awnix-layout-mode watch` never race.
+    # If launched by systemd (INVOCATION_ID set) and an unmanaged orphan holds the lock,
+    # replace the stale orphan cleanly instead of exiting 0 into a systemd restart loop.
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lock_fh = open(LOCK_PATH, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if os.environ.get("INVOCATION_ID"):
+            try:
+                lock_fh.seek(0)
+                old_pid = int((lock_fh.read() or "0").strip().splitlines()[0])
+                if old_pid > 1 and old_pid != os.getpid():
+                    os.kill(old_pid, signal.SIGTERM)
+                    for _ in range(20):
+                        time.sleep(0.05)
+                        try:
+                            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except OSError:
+                            pass
+                    else:
+                        if daemon_alive():
+                            return 0
+                elif daemon_alive():
+                    return 0
+            except Exception:
+                if daemon_alive():
+                    return 0
+        elif daemon_alive():
+            return 0
+    lock_fh.seek(0)
+    lock_fh.truncate()
+    lock_fh.write(f"{os.getpid()}\n")
+    lock_fh.flush()
+
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        pass
 
     import gi
 
     gi.require_version("Gtk", "4.0")
-    from gi.repository import Gdk, Gtk
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Pango", "1.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
-    use_layer = False
-    LayerShell = None
+    layer_shell = None
     try:
         gi.require_version("Gtk4LayerShell", "1.0")
-        from gi.repository import Gtk4LayerShell as _LS
-
-        LayerShell = _LS
-        use_layer = bool(LayerShell.is_supported())
+        from gi.repository import Gtk4LayerShell as layer_shell  # type: ignore
     except Exception:
-        LayerShell = None
+        layer_shell = None
 
-    state = collect_state()
-    clients: List[Dict[str, Any]] = state["clients"]
-    active_ws_id = state["active_ws"].get("id", 1)
-    selected_idx = [0]
-    row_widgets: List[Any] = []
+    if SOCK_PATH.exists():
+        try:
+            SOCK_PATH.unlink()
+        except OSError:
+            pass
 
-    app = Gtk.Application(application_id="com.aitherium.awnix.stage")
+    app = Gtk.Application(
+        application_id="com.aitherium.awnix.stage",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
 
-    def cleanup_and_quit(win: Any) -> None:
-        PID_FILE.unlink(missing_ok=True)
-        win.close()
-        app.quit()
+    def _on_activate(a: Gtk.Application) -> None:
+        app.hold()
 
-    def focus_client(win: Any, c: Dict[str, Any]) -> None:
-        addr = c.get("address")
-        ws = c.get("workspace", {})
-        ws_name = str(ws.get("name") or "")
-        if ws_name.startswith("special:"):
-            hypr_dispatch("movetoworkspace", f"{active_ws_id},address:{addr}")
-        if addr:
-            hypr_dispatch("focuswindow", f"address:{addr}")
-        cleanup_and_quit(win)
-
-    def act_on_selected(
-        win: Any, action: str, client_override: Dict[str, Any] | None = None
-    ) -> None:
-        if not clients and client_override is None:
-            return
-        c = client_override or clients[max(0, min(selected_idx[0], len(clients) - 1))]
-        addr = c.get("address")
-        if not addr:
-            return
-        if action == "focus":
-            focus_client(win, c)
-            return
-        hypr_dispatch("focuswindow", f"address:{addr}")
-        if action in ("left", "right", "max", "center"):
-            snap_active(action)
-        elif action == "stage":
-            hypr_dispatch("movetoworkspacesilent", f"special:minimized,address:{addr}")
-        elif action == "close":
-            hypr_dispatch("closewindow", f"address:{addr}")
-        cleanup_and_quit(win)
-
-    def on_activate(a: Any) -> None:
-        provider = Gtk.CssProvider()
-        provider.load_from_data(CSS.encode("utf-8"))
+        live_acc = "#00E5FF"
+        try:
+            dg_p = Path.home() / ".config" / "awnix" / "theme" / "darkglass-live.json"
+            if dg_p.is_file():
+                dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(dg, dict):
+                    raw_a = str(dg.get("accent") or "").strip()
+                    if raw_a.startswith("#") and len(raw_a) == 7:
+                        live_acc = raw_a.upper()
+        except Exception:
+            pass
+        h_a = live_acc.lstrip("#")
+        ar, ag, ab = (int(h_a[0:2], 16), int(h_a[2:4], 16), int(h_a[4:6], 16)) if len(h_a) == 6 else (0, 229, 255)
+        stage_css = DARK_GLASS_STAGE_CSS.decode("utf-8")
+        if live_acc != "#00E5FF":
+            stage_css = stage_css.replace("#00E5FF", live_acc).replace("#00e5ff", live_acc).replace("rgba(0, 229, 255,", f"rgba({ar}, {ag}, {ab},")
+        css = Gtk.CssProvider()
+        css.load_from_data(stage_css.encode("utf-8"))
         Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(),
-            provider,
-            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
 
-        win = Gtk.ApplicationWindow(application=a, title="Aither Stage Manager")
-        win.set_default_size(940, 580)
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("Aither Stage Manager")
         win.set_decorated(False)
-        if use_layer and LayerShell is not None:
-            LayerShell.init_for_window(win)
-            LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
-            LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE)
-            LayerShell.set_namespace(win, "awnix-stage")
 
-        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        outer.add_css_class("stage-frame")
-
-        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        lbl = Gtk.Label(label="STAGE MANAGER & DESKTOP MINIMAP")
-        lbl.add_css_class("stage-title")
-        lbl.set_hexpand(True)
-        lbl.set_halign(Gtk.Align.START)
-        hint = Gtk.Label(
-            label="a-l jump · Up/Down · H/L snap · F max · M stage · X close · 1-9 ws · Esc"
-        )
-        hint.add_css_class("stage-hint")
-        hdr.append(lbl)
-        hdr.append(hint)
-        outer.append(hdr)
-
-        ws_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        ws_counts: Dict[str, int] = {}
-        for c in clients:
-            wn = str(
-                c.get("workspace", {}).get("name")
-                or c.get("workspace", {}).get("id")
-                or "1"
-            )
-            ws_counts[wn] = ws_counts.get(wn, 0) + 1
-        for ws_num in range(1, 7):
-            cnt = ws_counts.get(str(ws_num), 0)
-            btn = Gtk.Button(label=f"[{ws_num}] WS {ws_num}" + (f" ({cnt})" if cnt else ""))
-            btn.add_css_class("ws-pill")
-            if ws_num == active_ws_id:
-                btn.add_css_class("active")
-            btn.connect(
-                "clicked",
-                lambda _b, n=ws_num: (
-                    hypr_dispatch("workspace", str(n)),
-                    cleanup_and_quit(win),
-                ),
-            )
-            ws_box.append(btn)
-        staged_cnt = ws_counts.get("special:minimized", 0)
-        shelf_btn = Gtk.Button(label=f"[U] Staged ({staged_cnt})")
-        shelf_btn.add_css_class("ws-pill")
-        shelf_btn.connect(
-            "clicked",
-            lambda _b: (
-                hypr_dispatch("togglespecialworkspace", "minimized"),
-                cleanup_and_quit(win),
-            ),
-        )
-        ws_box.append(shelf_btn)
-        outer.append(ws_box)
-
-        scroll = Gtk.ScrolledWindow()
-        scroll.set_vexpand(True)
-        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-
-        if not clients:
-            empty = Gtk.Label(
-                label="No open windows — press Space for Aither Launcher or Super+A for awsh"
-            )
-            empty.add_css_class("stage-hint")
-            empty.set_margin_top(30)
-            list_box.append(empty)
+        if layer_shell is not None and layer_shell.is_supported():
+            layer_shell.init_for_window(win)
+            layer_shell.set_namespace(win, "awnix-stage")
+            layer_shell.set_layer(win, layer_shell.Layer.TOP)
+            layer_shell.set_exclusive_zone(win, 0)
+            layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)
+            layer_shell.set_anchor(win, layer_shell.Edge.LEFT, True)
+            layer_shell.set_anchor(win, layer_shell.Edge.TOP, True)
+            layer_shell.set_margin(win, layer_shell.Edge.LEFT, STRIP_MARGIN_L)
+            layer_shell.set_margin(win, layer_shell.Edge.TOP, 44)
         else:
-            for idx, c in enumerate(clients):
-                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-                row.add_css_class("win-row")
-                if idx == 0:
-                    row.add_css_class("selected")
-                key_ch = JUMP_KEYS[idx] if idx < len(JUMP_KEYS) else str(idx)
-                badge = Gtk.Label(label=key_ch.upper())
-                badge.add_css_class("jump-badge")
-                row.append(badge)
+            win.set_default_size(STRIP_W, 640)
 
-                info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-                info.set_hexpand(True)
-                t_lbl = Gtk.Label(
-                    label=(c.get("title") or c.get("class") or "Window")[:72]
-                )
-                t_lbl.add_css_class("win-title")
-                t_lbl.set_halign(Gtk.Align.START)
-                ws_name = str(
-                    c.get("workspace", {}).get("name")
-                    or c.get("workspace", {}).get("id")
-                    or "?"
-                )
-                cls_name = c.get("class") or ""
-                flt = " · float" if c.get("floating") else " · tile"
-                m_lbl = Gtk.Label(label=f"ws:{ws_name} · {cls_name}{flt}")
-                m_lbl.add_css_class("win-meta")
-                m_lbl.set_halign(Gtk.Align.START)
-                info.append(t_lbl)
-                info.append(m_lbl)
+        shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        shell.add_css_class("stage-strip")
+        shell.set_size_request(STRIP_W, -1)
 
-                focus_btn = Gtk.Button()
-                focus_btn.set_child(info)
-                focus_btn.set_hexpand(True)
-                focus_btn.add_css_class("flat")
-                focus_btn.connect("clicked", lambda _b, item=c: focus_client(win, item))
-                row.append(focus_btn)
+        # Header row
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        hdr_lbl = Gtk.Label(label="STAGE", xalign=0.0)
+        hdr_lbl.add_css_class("stage-hdr-title")
+        hdr_lbl.set_hexpand(True)
+        ws_pill = Gtk.Label(label="WS 1")
+        ws_pill.add_css_class("stage-ws-pill")
+        hdr.append(hdr_lbl)
+        hdr.append(ws_pill)
+        shell.append(hdr)
 
-                for lbl_txt, act in (
-                    ("Left", "left"),
-                    ("Right", "right"),
-                    ("Max", "max"),
-                    ("Stage", "stage"),
-                    ("x", "close"),
-                ):
-                    ab = Gtk.Button(label=lbl_txt)
-                    ab.add_css_class("act-btn")
-                    ab.connect(
-                        "clicked",
-                        lambda _b, item=c, ac=act: act_on_selected(win, ac, item),
-                    )
-                    row.append(ab)
+        # Quick toolbar (Park / Auto / Tile / Overview)
+        tbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        tbar.set_homogeneous(True)
+        btn_park = Gtk.Button(label="Park")
+        btn_park.add_css_class("stage-toolbar-btn")
+        btn_park.set_tooltip_text("Park active window onto strip")
+        btn_auto = Gtk.Button(label="Pin")
+        btn_auto.add_css_class("stage-toolbar-btn")
+        btn_auto.set_tooltip_text("Toggle pinned vs auto-hide strip")
+        btn_tile = Gtk.Button(label="Tile")
+        btn_tile.add_css_class("stage-toolbar-btn")
+        btn_tile.set_tooltip_text("Exit Stage Manager and restore all windows to Auto-Tile")
+        tbar.append(btn_park)
+        tbar.append(btn_auto)
+        tbar.append(btn_tile)
+        shell.append(tbar)
 
-                list_box.append(row)
-                row_widgets.append(row)
+        active_sec_lbl = Gtk.Label(label="ACTIVE", xalign=0.0)
+        active_sec_lbl.add_css_class("stage-sec-lbl")
+        shell.append(active_sec_lbl)
 
-        scroll.set_child(list_box)
-        outer.append(scroll)
-        win.set_child(outer)
+        active_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        shell.append(active_box)
 
-        def refresh_sel() -> None:
-            for i, rw in enumerate(row_widgets):
-                if i == selected_idx[0]:
-                    rw.add_css_class("selected")
-                else:
-                    rw.remove_css_class("selected")
+        staged_sec_lbl = Gtk.Label(label="STAGED", xalign=0.0)
+        staged_sec_lbl.add_css_class("stage-sec-lbl")
+        shell.append(staged_sec_lbl)
 
-        key_ctrl = Gtk.EventControllerKey()
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.set_vexpand(True)
+        scroller.set_max_content_height(640)
+        scroller.set_propagate_natural_height(True)
 
-        def on_key(_ctrl: Any, keyval: int, _kc: int, state_mask: Any) -> bool:
-            name = Gdk.keyval_name(keyval) or ""
-            shift = bool(state_mask & Gdk.ModifierType.SHIFT_MASK)
-            if name in ("Escape", "q"):
-                cleanup_and_quit(win)
-                return True
-            if name in ("Return", "KP_Enter"):
-                act_on_selected(win, "focus")
-                return True
-            if name == "Down":
-                if clients:
-                    selected_idx[0] = (selected_idx[0] + 1) % len(clients)
-                    refresh_sel()
-                return True
-            if name == "Up":
-                if clients:
-                    selected_idx[0] = (selected_idx[0] - 1) % len(clients)
-                    refresh_sel()
-                return True
-            if shift and name == "H":
-                act_on_selected(win, "left")
-                return True
-            if shift and name == "L":
-                act_on_selected(win, "right")
-                return True
-            if shift and name == "F":
-                act_on_selected(win, "max")
-                return True
-            if shift and name == "M":
-                act_on_selected(win, "stage")
-                return True
-            if shift and name == "U":
-                hypr_dispatch("togglespecialworkspace", "minimized")
-                cleanup_and_quit(win)
-                return True
-            if shift and name == "X":
-                act_on_selected(win, "close")
-                return True
-            if name == "space":
-                cleanup_and_quit(win)
-                hypr_dispatch("exec", "awnix-palette --radial")
-                return True
-            if len(name) == 1 and name in "123456789":
-                hypr_dispatch("workspace", name)
-                cleanup_and_quit(win)
-                return True
-            if not shift:
-                ch = ";" if name == "semicolon" else name.lower()
-                if len(ch) == 1 and ch in JUMP_KEYS:
-                    idx = JUMP_KEYS.index(ch)
-                    if idx < len(clients):
-                        focus_client(win, clients[idx])
-                        return True
+        cards_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        scroller.set_child(cards_box)
+        shell.append(scroller)
+
+        btn_overview = Gtk.Button(label="Overview  Super+O")
+        btn_overview.add_css_class("stage-toolbar-btn")
+        shell.append(btn_overview)
+
+        win.set_child(shell)
+
+        state: Dict[str, Any] = {
+            "visible": False,
+            "ws_id": 1,
+            "staged_count": 0,
+            "active_addrs": [],
+            "peek_until": 0.0,
+            "refresh_pending": False,
+            "last_render_key": "",
+        }
+
+        def _clear_box(box: Gtk.Box) -> None:
+            while True:
+                ch = box.get_first_child()
+                if ch is None:
+                    break
+                box.remove(ch)
+
+        def _update_top_margin() -> None:
+            if layer_shell is None or not layer_shell.is_supported():
+                return
+            mons = hypr_json(["monitors"]) or []
+            mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
+            if not mon:
+                return
+            res = mon.get("reserved") or [8, 32, 0, 56]
+            top_res = int(res[1]) if len(res) > 1 else 32
+            top_m = (top_res + 16) if top_res >= 56 else max(40, top_res + 8)
+            layer_shell.set_margin(win, layer_shell.Edge.TOP, top_m)
+            _, _, _, _, mh = monitor_logical_rect(mon)
+            bot_res = int(res[3]) if len(res) > 3 else 56
+            avail_h = max(280, mh - top_m - max(68, bot_res + 16) - 180)
+            scroller.set_max_content_height(avail_h)
+
+        def _render_strip(*, force: bool = False) -> bool:
+            state["refresh_pending"] = False
+            mode = load_layout_mode()
+            cfg = load_stage_config()
+            autohide = bool(cfg.get("autohide", False))
+            btn_auto.set_label("Auto" if autohide else "Pin")
+            if autohide:
+                btn_auto.remove_css_class("active")
+            else:
+                btn_auto.add_css_class("active")
+
+            if mode != "cascade":
+                if state["visible"]:
+                    state["visible"] = False
+                    win.set_visible(False)
+                state["last_render_key"] = ""
+                return False
+
+            aw_ws = hypr_json(["activeworkspace"]) or {}
+            ws_id = int(aw_ws.get("id") or 1)
+            clients = hypr_json(["clients"]) or []
+            active_wins, staged_wins = collect_workspace_stage_state(ws_id, clients)
+
+            # Hide completely when any active window is fullscreen/maximized (fullscreen 1/2 or fullscreenClient)
+            # OR overlaps the left Stage Strip zone (unless actively edge-peeking).
+            now = time.monotonic()
+            peek_active = now < state["peek_until"]
+            strip_right = STRIP_MARGIN_L + int(cfg.get("strip_width") or STRIP_W)
+            hide_for_window = should_hide_stage_strip(
+                active_wins,
+                strip_right_x=strip_right,
+                peek_active=peek_active,
+            )
+            should_show = (not hide_for_window) and (
+                (not autohide and len(staged_wins) > 0) or peek_active
+            )
+
+            state["ws_id"] = ws_id
+            state["staged_count"] = len(staged_wins)
+            state["active_addrs"] = [str(c["address"]) for c in active_wins]
+
+            if not should_show:
+                if state["visible"]:
+                    state["visible"] = False
+                    win.set_visible(False)
+                return False
+
+            render_key = json.dumps({
+                "ws": ws_id,
+                "auto": autohide,
+                "active": [(c.get("address"), c.get("title")) for c in active_wins],
+                "staged": [(c.get("address"), c.get("title"), _thumb_path(str(c.get("address") or "")).stat().st_mtime if _thumb_path(str(c.get("address") or "")).is_file() else 0) for c in staged_wins],
+            })
+            if not force and state["visible"] and render_key == state["last_render_key"]:
+                return False
+            state["last_render_key"] = render_key
+
+            _update_top_margin()
+            ws_pill.set_text(f"WS {ws_id}")
+            staged_sec_lbl.set_text(f"STAGED  ·  {len(staged_wins)}")
+
+            _clear_box(active_box)
+            if not active_wins:
+                el = Gtk.Label(label="Canvas open", xalign=0.0)
+                el.add_css_class("stage-empty-hint")
+                active_box.append(el)
+            else:
+                for c in active_wins[:2]:
+                    addr = str(c["address"])
+                    cls = str(c.get("class") or "")
+                    _, title = clean_app_label(cls, str(c.get("title") or ""), max_len=20)
+                    chip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+                    chip.add_css_class("stage-active-chip")
+                    lbl = Gtk.Label(label=f"{glyph_for_class(cls)} {title}", xalign=0.0)
+                    lbl.add_css_class("stage-active-title")
+                    lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                    lbl.set_hexpand(True)
+                    chip.append(lbl)
+                    b_pk = Gtk.Button(label="−")
+                    b_pk.add_css_class("stage-mini-btn")
+                    b_pk.set_tooltip_text("Park to Stage Strip")
+                    b_pk.connect("clicked", lambda _b, a=addr: _async_action(lambda: park_active_window(a)))
+                    chip.append(b_pk)
+                    active_box.append(chip)
+
+            _clear_box(cards_box)
+            max_cards = int(cfg.get("max_visible_cards") or 6)
+            if not staged_wins:
+                eh = Gtk.Label(label="Open another app or click Park", xalign=0.0)
+                eh.add_css_class("stage-empty-hint")
+                eh.set_wrap(True)
+                cards_box.append(eh)
+            else:
+                for c in staged_wins[:max_cards]:
+                    addr = str(c["address"])
+                    cls = str(c.get("class") or "")
+                    app_name, title = clean_app_label(cls, str(c.get("title") or ""), max_len=20)
+                    card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                    card.add_css_class("stage-card")
+
+                    # Thumbnail preview box
+                    tframe = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+                    tframe.add_css_class("stage-thumb-frame")
+                    tframe.set_overflow(Gtk.Overflow.HIDDEN)
+                    tframe.set_size_request(THUMB_W, THUMB_H)
+                    tp = _thumb_path(addr)
+                    if tp.is_file():
+                        pic = Gtk.Picture.new_for_filename(str(tp))
+                        pic.set_content_fit(Gtk.ContentFit.COVER)
+                        pic.set_can_shrink(True)
+                        pic.set_size_request(THUMB_W, THUMB_H)
+                        tframe.append(pic)
+                    else:
+                        gl = Gtk.Label(label=glyph_for_class(cls))
+                        gl.add_css_class("stage-thumb-glyph")
+                        gl.set_vexpand(True)
+                        gl.set_valign(Gtk.Align.CENTER)
+                        tframe.append(gl)
+                    card.append(tframe)
+
+                    # Footer: App badge + action buttons (+ pair, close)
+                    foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                    meta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+                    meta.set_hexpand(True)
+                    albl = Gtk.Label(label=f"{glyph_for_class(cls)} {app_name}", xalign=0.0)
+                    albl.add_css_class("stage-card-app")
+                    albl.set_ellipsize(Pango.EllipsizeMode.END)
+                    tlbl = Gtk.Label(label=title, xalign=0.0)
+                    tlbl.add_css_class("stage-card-title")
+                    tlbl.set_ellipsize(Pango.EllipsizeMode.END)
+                    meta.append(albl)
+                    meta.append(tlbl)
+                    foot.append(meta)
+
+                    btn_pair = Gtk.Button(label="+")
+                    btn_pair.add_css_class("stage-mini-btn")
+                    btn_pair.set_tooltip_text("Pair side-by-side onto Active Stage")
+                    btn_pair.connect("clicked", lambda _b, a=addr: _async_action(lambda: pair_window_onto_stage(a)))
+                    foot.append(btn_pair)
+
+                    btn_x = Gtk.Button(label="✕")
+                    btn_x.add_css_class("stage-mini-btn")
+                    btn_x.add_css_class("danger")
+                    btn_x.set_tooltip_text("Close window")
+                    btn_x.connect("clicked", lambda _b, a=addr: _async_action(lambda: hypr_batch([f"dispatch closewindow address:{a}"])))
+                    foot.append(btn_x)
+
+                    card.append(foot)
+
+                    # Click thumbnail / card body -> promote (Shift+Click -> pair!)
+                    click = Gtk.GestureClick.new()
+
+                    def _on_card_click(gesture: Any, _n: int, _x: float, _y: float, a: str = addr) -> None:
+                        ev = gesture.get_current_event()
+                        shift = False
+                        if ev is not None:
+                            try:
+                                shift = bool(ev.get_modifier_state() & Gdk.ModifierType.SHIFT_MASK)
+                            except Exception:
+                                shift = False
+                        if shift:
+                            _async_action(lambda: pair_window_onto_stage(a))
+                        else:
+                            _async_action(lambda: stage_workspace(state["ws_id"], focus_addr=a))
+
+                    click.connect("pressed", _on_card_click)
+                    tframe.add_controller(click)
+                    meta_click = Gtk.GestureClick.new()
+                    meta_click.connect("pressed", _on_card_click)
+                    meta.add_controller(meta_click)
+
+                    cards_box.append(card)
+
+                if len(staged_wins) > max_cards:
+                    more = Gtk.Label(label=f"+{len(staged_wins) - max_cards} more in Overview", xalign=0.0)
+                    more.add_css_class("stage-empty-hint")
+                    cards_box.append(more)
+
+            state["visible"] = True
+            win.set_visible(True)
             return False
 
-        key_ctrl.connect("key-pressed", on_key)
-        win.add_controller(key_ctrl)
-        win.present()
+        def _schedule_refresh(*, force: bool = False, delay_ms: int = 40) -> None:
+            if state["refresh_pending"] and not force:
+                return
+            state["refresh_pending"] = True
+            GLib.timeout_add(delay_ms, lambda: _render_strip(force=force))
 
-    app.connect("activate", on_activate)
-    signal.signal(
-        signal.SIGTERM, lambda *_: (PID_FILE.unlink(missing_ok=True), sys.exit(0))
-    )
-    try:
-        return app.run(None)
-    finally:
-        PID_FILE.unlink(missing_ok=True)
+        def _async_action(fn: Any) -> None:
+            def _worker() -> None:
+                try:
+                    fn()
+                finally:
+                    GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=50), False)[1])
+            threading.Thread(target=_worker, daemon=True).start()
 
+        btn_park.connect("clicked", lambda _b: _async_action(park_active_window))
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="awnix-stage Stage Manager & Window Snapper")
-    ap.add_argument("--snap", choices=("left", "right", "max", "center"))
-    ap.add_argument("--self-test", action="store_true")
-    args = ap.parse_args()
-    if args.self_test:
-        st = collect_state()
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "windows": len(st["clients"]),
-                    "workspaces": len(st["workspaces"]),
-                    "active_ws": st["active_ws"].get("id"),
-                }
-            )
+        def _toggle_autohide(_b: Any) -> None:
+            cfg = load_stage_config()
+            cfg["autohide"] = not bool(cfg.get("autohide", False))
+            save_stage_config(cfg)
+            if not cfg["autohide"]:
+                state["peek_until"] = 0.0
+            _async_action(lambda: stage_workspace(state["ws_id"]) if load_layout_mode() == "cascade" else None)
+
+        btn_auto.connect("clicked", _toggle_autohide)
+
+        def _exit_to_tile(_b: Any) -> None:
+            def _do() -> None:
+                save_layout_mode("tile")
+                restore_all_staged_windows(retile=True)
+                _osd("◫ Auto-Tile", "Restored all staged windows")
+            _async_action(_do)
+
+        btn_tile.connect("clicked", _exit_to_tile)
+        btn_overview.connect(
+            "clicked",
+            lambda _b: subprocess.Popen(
+                [str(Path.home() / ".local/bin/awnix-desktop-scrubber"), "toggle"],
+                env=_hypr_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            ),
         )
+
+        # Hyprland socket2 event watcher (single source of truth for Stage Manager + auto-raise!)
+        def _socket2_watcher() -> None:
+            last_addr = ""
+            last_addr_ts = 0.0
+            while True:
+                sig = _hypr_signature()
+                if not sig:
+                    time.sleep(1.0)
+                    continue
+                sock_p = RUNTIME_DIR / "hypr" / sig / ".socket2.sock"
+                if not sock_p.exists():
+                    time.sleep(1.0)
+                    continue
+                try:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.connect(str(sock_p))
+                    buf = ""
+                    while True:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk.decode("utf-8", errors="ignore")
+                        while "\n" in buf:
+                            line, buf = buf.split("\n", 1)
+                            if line.startswith(("workspace>>", "workspacev2>>", "focusedmon>>", "fullscreen>>", "closewindow>>", "movewindow>>", "movewindowv2>>")):
+                                GLib.idle_add(lambda: (_schedule_refresh(delay_ms=55), False)[1])
+                                if line.startswith(("workspace>>", "workspacev2>>")) and load_layout_mode() == "cascade":
+                                    def _stage_visited_ws() -> None:
+                                        time.sleep(0.10)
+                                        try:
+                                            aws_j = hypr_json(["activeworkspace"]) or {}
+                                            ws_now = int(aws_j.get("id") or 0)
+                                            if ws_now <= 0:
+                                                return
+                                            cls_now = hypr_json(["clients"]) or []
+                                            if _has_open_modal_on_ws(ws_now, cls_now):
+                                                return
+                                            act_w, stg_w = collect_workspace_stage_state(ws_now, cls_now)
+                                            # If this workspace has un-staged/tiled windows while Stage Manager is active,
+                                            # stage it cleanly so the left strip and Stage Frame work on every workspace.
+                                            has_tiled = any(not c.get("floating") for c in act_w)
+                                            if len(act_w) >= 2 and (len(stg_w) == 0 or len(act_w) > 2 or has_tiled):
+                                                stage_workspace(ws_now)
+                                                GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=40), False)[1])
+                                        except Exception:
+                                            pass
+                                    threading.Thread(target=_stage_visited_ws, daemon=True).start()
+                                if line.startswith(("closewindow>>", "movewindowv2>>")) and load_layout_mode() == "cascade":
+                                    def _refit_when_strip_empty() -> None:
+                                        time.sleep(0.14)
+                                        try:
+                                            aws_j = hypr_json(["activeworkspace"]) or {}
+                                            ws_now = int(aws_j.get("id") or 0)
+                                            if ws_now <= 0:
+                                                return
+                                            cls_now = hypr_json(["clients"]) or []
+                                            if _has_open_modal_on_ws(ws_now, cls_now):
+                                                return
+                                            act_w, stg_w = collect_workspace_stage_state(ws_now, cls_now)
+                                            if len(stg_w) == 0 and len(act_w) == 1:
+                                                c0 = act_w[0]
+                                                if c0.get("floating") and int(c0.get("fullscreen") or 0) == 0:
+                                                    at0 = c0.get("at") or [0, 0]
+                                                    sz0 = c0.get("size") or [0, 0]
+                                                    wx, wy, ww, wh = work_area(include_strip=False)
+                                                    # Expand lone window back to full work area if stranded at x>=180 or clipping below hotbar
+                                                    if int(at0[0] or 0) >= 180 or (int(at0[1] or 0) + int(sz0[1] or 0)) > (wy + wh + 6):
+                                                        _touch_self()
+                                                        sw, sh = max(480, ww - 20), max(320, wh - 6)
+                                                        sx, sy = wx + 10, wy + 2
+                                                        addr0 = str(c0["address"])
+                                                        hypr_batch([
+                                                            f"dispatch resizewindowpixel exact {sw} {sh},address:{addr0}",
+                                                            f"dispatch movewindowpixel exact {sx} {sy},address:{addr0}",
+                                                        ])
+                                        except Exception:
+                                            pass
+                                    threading.Thread(target=_refit_when_strip_empty, daemon=True).start()
+                            elif line.startswith("openwindow>>"):
+                                parts = line.split(">>", 1)[1].split(",", 3)
+                                if len(parts) >= 3:
+                                    oaddr_raw, _ows, ocls = parts[0].strip(), parts[1].strip(), parts[2].strip()
+                                    otitle = parts[3].strip().lower() if len(parts) > 3 else ""
+                                    oaddr = oaddr_raw if oaddr_raw.startswith("0x") else f"0x{oaddr_raw}"
+                                    is_dialog = (
+                                        ocls.lower().startswith("xdg-desktop-portal")
+                                        or ocls in ("zenity", "kdialog")
+                                        or any(otitle.startswith(p) for p in _FILE_CHOOSER_PREFIXES)
+                                    )
+                                    if is_dialog and oaddr_raw:
+                                        _touch_self()
+                                        area = work_area(include_strip=False)
+                                        dx, dy, dw, dh = plan_portal_dialog_geometry(ocls, otitle, area)
+                                        hypr_batch([
+                                            f"dispatch setfloating address:{oaddr}",
+                                            f"dispatch resizewindowpixel exact {dw} {dh},address:{oaddr}",
+                                            f"dispatch movewindowpixel exact {dx} {dy},address:{oaddr}",
+                                            f"dispatch alterzorder top,address:{oaddr}",
+                                            f"dispatch focuswindow address:{oaddr}",
+                                        ])
+                                        def _reclamp_dialog(a: str = oaddr, c_cls: str = ocls, c_title: str = otitle) -> None:
+                                            # Re-clamp after GTK3 applies saved dconf window-position/window-size
+                                            for delay in (0.08, 0.22):
+                                                time.sleep(delay)
+                                                try:
+                                                    cls_list = hypr_json(["clients"]) or []
+                                                    cur = next((c for c in cls_list if str(c.get("address") or "") == a), None)
+                                                    if not cur:
+                                                        return
+                                                    cur_title = str(cur.get("title") or c_title or "")
+                                                    ax, ay, aw, ah = work_area(include_strip=False)
+                                                    rx, ry, rw, rh = plan_portal_dialog_geometry(c_cls, cur_title, (ax, ay, aw, ah))
+                                                    at = cur.get("at") or [0, 0]
+                                                    sz = cur.get("size") or [rw, rh]
+                                                    cw, ch = int(sz[0] or rw), int(sz[1] or rh)
+                                                    cx, cy = int(at[0] or rx), int(at[1] or ry)
+                                                    # Clamp oversized or offscreen/under-hotbar dialogs cleanly back to center
+                                                    too_big = cw > rw + 40 or ch > rh + 40
+                                                    off_bot = (cy + ch) > (ay + ah) or cy < ay
+                                                    off_side = (cx + cw) > (ax + aw) or cx < ax
+                                                    if too_big or off_bot or off_side:
+                                                        _touch_self()
+                                                        fw = min(cw, rw) if not too_big else rw
+                                                        fh = min(ch, rh) if not too_big else rh
+                                                        fx = ax + max(0, (aw - fw) // 2)
+                                                        fy = ay + max(0, (ah - fh) // 2)
+                                                        hypr_batch([
+                                                            f"dispatch resizewindowpixel exact {fw} {fh},address:{a}",
+                                                            f"dispatch movewindowpixel exact {fx} {fy},address:{a}",
+                                                            f"dispatch alterzorder top,address:{a}",
+                                                        ])
+                                                except Exception:
+                                                    return
+                                        threading.Thread(target=_reclamp_dialog, daemon=True).start()
+                                    elif load_layout_mode() == "cascade" and not is_shell_ignored_class(ocls):
+                                        if load_stage_config().get("auto_park_on_open", True):
+                                            def _stage_new(a: str = oaddr) -> None:
+                                                time.sleep(0.10)
+                                                stage_workspace(focus_addr=a)
+                                                GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=40), False)[1])
+                                            threading.Thread(target=_stage_new, daemon=True).start()
+                                        else:
+                                            GLib.idle_add(lambda: (_schedule_refresh(delay_ms=80), False)[1])
+                            elif line.startswith("activewindowv2>>"):
+                                raw = line.split(">>", 1)[1].strip()
+                                if not raw or raw in ("0", ","):
+                                    continue
+                                addr = raw if raw.startswith("0x") else f"0x{raw}"
+                                now = time.monotonic()
+                                if addr == last_addr and (now - last_addr_ts) < 0.20:
+                                    continue
+                                last_addr = addr
+                                last_addr_ts = now
+                                # Ignore our own layout bursts for 0.65s
+                                try:
+                                    if STAMP_FILE.exists() and (time.time() - float(STAMP_FILE.read_text().strip() or 0)) < 0.65:
+                                        continue
+                                except Exception:
+                                    pass
+                                mode = load_layout_mode()
+                                if mode == "tile":
+                                    auto_raise_window(addr)
+                                elif mode == "cascade":
+                                    enforce_stage_on_focus(addr)
+                                    GLib.idle_add(lambda: (_schedule_refresh(delay_ms=60), False)[1])
+                except OSError:
+                    time.sleep(1.5)
+
+        # Autohide left-edge hover peek poller (only active when mode == cascade AND autohide == True!)
+        def _autohide_peek_tick() -> bool:
+            if load_layout_mode() != "cascade":
+                return True
+            cfg = load_stage_config()
+            if not cfg.get("autohide", False):
+                return True
+            raw = hypr_socket_cmd("cursorpos", timeout=0.15)
+            if raw and "," in raw:
+                try:
+                    cx = int(raw.split(",", 1)[0].strip())
+                    if cx <= 8 and not state["visible"]:
+                        state["peek_until"] = time.monotonic() + 3.5
+                        _schedule_refresh(force=True, delay_ms=10)
+                    elif state["visible"] and cx <= (STRIP_W + 24):
+                        state["peek_until"] = time.monotonic() + 1.4
+                    elif state["visible"] and cx > (STRIP_W + 32) and time.monotonic() >= state["peek_until"]:
+                        state["visible"] = False
+                        win.set_visible(False)
+                except ValueError:
+                    pass
+            return True
+
+        GLib.timeout_add(160, _autohide_peek_tick)
+
+        # IPC command handler
+        def _handle_ipc_cmd(msg: Dict[str, Any]) -> Dict[str, Any]:
+            cmd = str(msg.get("cmd") or "").strip().lower()
+            if cmd == "ping":
+                return {"ok": True, "pid": os.getpid()}
+            if cmd == "status":
+                return {
+                    "ok": True,
+                    "active": load_layout_mode() == "cascade",
+                    "mode": load_layout_mode(),
+                    "workspace": state["ws_id"],
+                    "staged_count": state["staged_count"],
+                    "active_stage": state["active_addrs"],
+                    "strip_visible": state["visible"],
+                    "autohide": bool(load_stage_config().get("autohide", False)),
+                }
+            if cmd == "refresh":
+                GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=20), False)[1])
+                return {"ok": True}
+            if cmd == "peek":
+                state["peek_until"] = time.monotonic() + float(msg.get("seconds") or 4.0)
+                GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=10), False)[1])
+                return {"ok": True}
+            if cmd == "on":
+                save_layout_mode("cascade")
+                res = stage_workspace(focus_addr=str(msg.get("addr") or ""))
+                if int(res.get("staged_count") or 0) == 0:
+                    state["peek_until"] = time.monotonic() + 3.5
+                GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=30), False)[1])
+                if msg.get("announce", True):
+                    _osd("◧ Stage Manager ON", f"{res.get('staged_count', 0)} staged · click strip to swap, + to pair")
+                return res
+            if cmd == "off":
+                save_layout_mode("tile")
+                res = restore_all_staged_windows(retile=True)
+                GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=10), False)[1])
+                if msg.get("announce", True):
+                    _osd("◫ Auto-Tile", "Stage Manager off · all windows restored")
+                return res
+            if cmd == "toggle":
+                if load_layout_mode() == "cascade":
+                    return _handle_ipc_cmd({"cmd": "off", "announce": msg.get("announce", True)})
+                return _handle_ipc_cmd({"cmd": "on", "announce": msg.get("announce", True)})
+            if cmd == "promote":
+                res = stage_workspace(focus_addr=str(msg.get("addr") or ""))
+                GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=30), False)[1])
+                return res
+            if cmd == "pair":
+                res = pair_window_onto_stage(str(msg.get("addr") or ""))
+                GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=30), False)[1])
+                return res
+            if cmd == "park":
+                res = park_active_window(str(msg.get("addr") or ""))
+                GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=30), False)[1])
+                return res
+            if cmd in ("next", "prev"):
+                res = cycle_staged_window(1 if cmd == "next" else -1)
+                GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=30), False)[1])
+                return res
+            if cmd == "snap":
+                return snap_active_window(str(msg.get("pos") or "center"))
+            if cmd == "autohide":
+                cfg = load_stage_config()
+                val = str(msg.get("value") or "toggle").lower()
+                if val in ("on", "true", "1"):
+                    cfg["autohide"] = True
+                elif val in ("off", "false", "0"):
+                    cfg["autohide"] = False
+                else:
+                    cfg["autohide"] = not bool(cfg.get("autohide", False))
+                save_stage_config(cfg)
+                if load_layout_mode() == "cascade":
+                    stage_workspace()
+                GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=20), False)[1])
+                _osd("◧ Stage Strip: " + ("Auto-Hide" if cfg["autohide"] else "Pinned"))
+                return {"ok": True, "autohide": cfg["autohide"]}
+            return {"ok": False, "error": f"unknown cmd: {cmd}"}
+
+        def _ipc_server() -> None:
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                srv.bind(str(SOCK_PATH))
+                os.chmod(SOCK_PATH, 0o600)
+                srv.listen(16)
+            except OSError:
+                return
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                    with conn:
+                        raw = conn.recv(4096).decode("utf-8", errors="ignore").strip()
+                        if not raw:
+                            continue
+                        try:
+                            msg = json.loads(raw.splitlines()[0])
+                        except Exception:
+                            conn.sendall(b'{"ok":false,"error":"bad_json"}\n')
+                            continue
+                        res = _handle_ipc_cmd(msg)
+                        conn.sendall((json.dumps(res) + "\n").encode("utf-8"))
+                except OSError:
+                    break
+
+        threading.Thread(target=_socket2_watcher, daemon=True).start()
+        threading.Thread(target=_ipc_server, daemon=True).start()
+        win.set_visible(False)
+        _schedule_refresh(force=True, delay_ms=150)
+
+    def _on_term(_sig: int, _frame: Any) -> None:
+        app.quit()
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
+
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    finally:
+        try:
+            SOCK_PATH.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            lock_fh.close()
+        except OSError:
+            pass
+    return 0
+
+
+def _self_test() -> int:
+    # 1. Pure planner geometry checks (unified 32px single bar + dual 60px bar + strip clearance)
+    mon_uni = [{"focused": True, "width": 2560, "height": 1600, "scale": 1.33, "reserved": [8, 32, 0, 56]}]
+    wa_no_strip = work_area(mon_uni, include_strip=False)
+    assert wa_no_strip == (8, 40, 1904, 1092), f"bad unified wa: {wa_no_strip}"
+    wa_strip = work_area(mon_uni, include_strip=True)
+    assert wa_strip[0] > wa_no_strip[0] + 200 and wa_strip[2] < wa_no_strip[2] - 200
+
+    lx, ly, lw, lh = plan_snap_geometry("left", wa_no_strip)
+    rx, ry, rw, rh = plan_snap_geometry("right", wa_no_strip)
+    assert lx == 8 and ly == 40 and lx + lw < rx and rx + rw == 8 + 1904 and lh == rh == 1092
+    assert parse_stage_ws_id("special:stage-3") == 3
+    assert parse_stage_ws_id("special:hotbar") is None
+
+    # 2. Verify GTK4 Vulkan/Cairo env guard
+    e: Dict[str, str] = {}
+    _configure_gtk_renderer_env(e)
+    assert e["GDK_DISABLE"] == "vulkan" and e["GSK_RENDERER"] == "cairo"
+
+    print("awnix-stage --self-test: PASS (per-workspace special:stage-<ws> + snap planner + Dark Glass CSS + Vulkan guard)")
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    if "--self-test" in argv:
+        return _self_test()
+    if len(argv) >= 2 and argv[1] == "--snap":
+        pos = argv[2] if len(argv) > 2 else "center"
+        res = send_ipc({"cmd": "snap", "pos": pos}) or snap_active_window(pos)
+        print(json.dumps(res))
         return 0
-    if args.snap:
-        snap_active(args.snap)
+    cmd = argv[1].lower() if len(argv) > 1 else "toggle"
+    if cmd == "daemon":
+        return _run_daemon()
+    if cmd == "status":
+        res = send_ipc({"cmd": "status"})
+        if not res:
+            aw_ws = hypr_json(["activeworkspace"]) or {}
+            ws_id = int(aw_ws.get("id") or 1)
+            active_w, staged_w = collect_workspace_stage_state(ws_id)
+            res = {
+                "ok": True,
+                "active": load_layout_mode() == "cascade",
+                "mode": load_layout_mode(),
+                "workspace": ws_id,
+                "staged_count": len(staged_w),
+                "active_stage": [str(c["address"]) for c in active_w],
+                "strip_visible": False,
+                "autohide": bool(load_stage_config().get("autohide", False)),
+            }
+        print(json.dumps(res))
         return 0
-    return run_gui()
+    if cmd in ("toggle", "on", "off", "promote", "pair", "park", "next", "prev", "peek", "refresh", "autohide"):
+        _ensure_daemon_running()
+        payload: Dict[str, Any] = {"cmd": cmd}
+        if cmd in ("promote", "pair", "park") and len(argv) > 2:
+            payload["addr"] = argv[2]
+        elif cmd == "autohide" and len(argv) > 2:
+            payload["value"] = argv[2]
+        elif cmd == "peek" and len(argv) > 2:
+            payload["seconds"] = float(argv[2])
+        res = send_ipc(payload, timeout=1.8)
+        if res is None:
+            # Direct fallback even if daemon couldn't start
+            if cmd == "on" or (cmd == "toggle" and load_layout_mode() != "cascade"):
+                save_layout_mode("cascade")
+                res = stage_workspace()
+            elif cmd == "off" or cmd == "toggle":
+                save_layout_mode("tile")
+                res = restore_all_staged_windows(retile=True)
+            elif cmd == "promote":
+                res = stage_workspace(focus_addr=payload.get("addr", ""))
+            elif cmd == "pair":
+                res = pair_window_onto_stage(payload.get("addr", ""))
+            elif cmd == "park":
+                res = park_active_window(payload.get("addr", ""))
+            elif cmd in ("next", "prev"):
+                res = cycle_staged_window(1 if cmd == "next" else -1)
+            else:
+                res = {"ok": False, "error": "daemon_offline"}
+        print(json.dumps(res))
+        return 0
+    print("usage: awnix-stage [daemon|toggle|on|off|promote <addr>|pair <addr>|park [addr]|next|prev|--snap <pos>|autohide|status|--self-test]")
+    return 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv))

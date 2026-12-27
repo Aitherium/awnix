@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Aither MicroSec
+GenericName=Autonomous Zero-Libc MicroSec Shield & Signed Patch Guard
+Comment=Open awnix Mission Control → Security (:9446/?view=security) — awseal verified rules, enforcement mode, static engine status & fleet convergence
+Exec=awnix-mission-control --view security
+Icon=security-high
+Terminal=false
+Categories=System;Security;
+Keywords=microsec;security;soc;shield;awseal;awpatch;rules;patches;firewall;mission-control;aither;

@@ -1,0 +1,33 @@
+#!/bin/sh
+# awnix-rpc-sleep-guard — release /dev/nvidia-uvm held by awnix-rpc.service
+# across suspend/hibernate so CUDA does not wedge with CUDA_ERROR_UNKNOWN (999)
+# on resume. Invoked by awnix-rpc-suspend.service / awnix-rpc-resume.service.
+set -u
+
+PHASE="${1:-}"
+STATE_FILE="/run/awnix-rpc-was-active"
+UNIT="awnix-rpc.service"
+
+[ -e /dev/nvidiactl ] || exit 0
+
+case "$PHASE" in
+  pre)
+    if systemctl is-active --quiet "$UNIT" 2>/dev/null; then
+      printf '1\n' > "$STATE_FILE"
+      timeout 8 systemctl stop "$UNIT" >/dev/null 2>&1 || true
+    fi
+    ;;
+  post)
+    if [ -d /sys/module/nvidia_uvm ] && command -v python3 >/dev/null 2>&1; then
+      cu_rc="$(timeout 5 python3 -c 'import ctypes; print(ctypes.CDLL("libcuda.so.1").cuInit(0))' 2>/dev/null || echo err)"
+      if [ "$cu_rc" != "0" ]; then
+        rmmod nvidia_uvm >/dev/null 2>&1 && modprobe nvidia_uvm >/dev/null 2>&1 || true
+      fi
+    fi
+    if [ -f "$STATE_FILE" ]; then
+      rm -f "$STATE_FILE"
+      systemctl start --no-block "$UNIT" >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+exit 0

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=AitherOne
+GenericName=Unified AitherOne Desktop Workspace (Brain, Roadmap, Canvas, Company Room & Office)
+Comment=Unified AitherOne Desktop Workspace (:8224) — Brain Fusion Spine, Roadmap Build with Fusion, Canvas, Company Room, Persistent Aither Chat & Local-First Office (Docs, Sheets, Slides, Notes)
+Exec=awnix-aitherone %U
+Icon=applications-office
+Terminal=false
+Categories=Office;Development;
+MimeType=text/markdown;text/csv;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/vnd.openxmlformats-officedocument.presentationml.presentation;
+Keywords=aitherone;aither1;workspace;fusion;brain;roadmap;canvas;relay;office;word;excel;powerpoint;docs;sheets;slides;notes;

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Aither TUI
+GenericName=AitherOS & Wesyn Agent Terminal
+Comment=Retired desktop launcher — run awsh directly in Terminal
+Exec=foot --app-id=awnix-aither-tui --title="Aither TUI" -e awsh
+Icon=utilities-terminal
+Terminal=false
+NoDisplay=true
+Hidden=true
+Categories=Development;System;Utility;
+Keywords=aither;tui;awsh;

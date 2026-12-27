@@ -3,6 +3,7 @@ Description=AitherOS automatic timezone detection
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists=!/var/lib/awnix/tz-auto.done
+ConditionPathExists=!/run/aitherd/scheduler.active
 
 [Service]
 Type=simple

@@ -51,7 +51,7 @@ tooltip {
     font-style: italic;
 }
 #custom-awsh, #custom-menu, #custom-files, #custom-terminal, #custom-vision,
-#custom-voice, #custom-posture, #clock, #pulseaudio, #network, #bluetooth,
+#custom-voice, #custom-health, #custom-posture, #clock, #pulseaudio, #network, #bluetooth,
 #battery, #cpu, #memory, #tray, #custom-theme, #custom-agent {
     padding: 0 10px;
     color: {{colors.fg_dim}};
@@ -66,6 +66,11 @@ tooltip {
 #custom-voice.listening { color: {{colors.good}}; font-weight: bold; }
 #custom-voice.thinking { color: {{colors.warn}}; }
 #custom-voice.speaking { color: {{colors.accent}}; font-weight: bold; }
+#custom-health.ok { color: {{colors.fg_dim}}; }
+#custom-health.calm { color: {{colors.accent}}; font-weight: bold; }
+#custom-health.warn { color: {{colors.warn}}; }
+#custom-health.pressure { color: {{colors.urgent}}; font-weight: bold; }
+#custom-health.off { color: {{colors.muted}}; }
 #custom-posture { color: {{colors.accent_alt}}; }
 /* awnix-agent-status: up = signed in, offline = local only (the default), down = a
    daemon is not answering. */

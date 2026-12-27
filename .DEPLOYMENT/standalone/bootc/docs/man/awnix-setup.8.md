@@ -11,7 +11,7 @@ status: live
 ---
 ## SYNOPSIS
 
-`awnix-setup` [`--tty`|`--status`|`--apply-seed`|`--validate-steps`|`--reset`|`--self-test`] · `awnix setup ...`
+`awnix-setup` [`--tty`|`--status`|`--apply-seed`|`--validate-steps`|`--features`|`--link`|`--reset`|`--self-test`] · `awnix setup ...`
 
 ## DESCRIPTION
 
@@ -34,6 +34,12 @@ The steps come from `/usr/share/awnix-setup/steps.d`, one file per step, filtere
 
 `--validate-steps`
 : `--validate-steps DIR` checks every step file in a directory and exits 1 on any bad one.
+
+`--features`
+: add or remove optional Roles & Features bricks on the local console (works anytime after first boot).
+
+`--link`
+: link this box to an Aitherium account using an RFC 8628 device code.
 
 `--reset`
 : `--reset --yes` removes `/etc/awnix/setup.json`, so setup runs again and the web console returns to setup mode.

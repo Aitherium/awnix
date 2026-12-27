@@ -93,9 +93,11 @@
     ]
   },
   "host_dirs": [
+    "/run/aither-secrets",
+    "/var/lib/aither-secrets",
     "/var/lib/aitheros/AitherOS/Library",
     "/var/lib/aitheros/AitherOS/Library/Data/identity",
-    "/var/lib/aitheros/AitherOS/Library/Data/secrets",
+    "/var/lib/aitheros/AitherOS/Library/Data/tls",
     "/var/lib/aitheros/data",
     "/var/lib/aitheros/data/aither-data",
     "/var/lib/aitheros/data/backups"

@@ -4,7 +4,7 @@
 # kept as a script so the hosted and Spark jobs run the same bytes.
 #
 # Usage:
-#   awnix-arm64-lane.sh --layer awnix|gpu|hypr-gpu|runner|runner-ai|garg --runner-kind hosted|spark
+#   awnix-arm64-lane.sh --layer awnix|gpu|hypr-gpu|phone|runner|runner-ai|garg --runner-kind hosted|spark
 #                       [--iso] [--boot-smoke] [--evidence FILE] [--self-test]
 #
 # Exit: 0 every requested stage passed, 1 a stage failed, 2 could not judge (wrong
@@ -41,6 +41,7 @@ chain_for() {
   local dopen="localhost/awnix-desktop-open:latest|Containerfile.awnix-desktop-open"
   local hypr="localhost/awnix-hypr:latest|Containerfile.awnix-hypr"
   local hyprgpu="localhost/awnix-hypr-gpu:latest|Containerfile.awnix-hypr-gpu"
+  local phone="localhost/awnix-phone:latest|Containerfile.awnix-phone"
   local runner="localhost/awnix-runner:latest|Containerfile.awnix-runner"
   local ai="localhost/awnix-runner-ai:latest|Containerfile.awnix-runner-ai"
   local garg="localhost/garg-appliance:latest|Containerfile.garg-appliance"
@@ -48,6 +49,7 @@ chain_for() {
     awnix)     echo "$base" ;;
     gpu)       echo "$base $gpu" ;;
     hypr-gpu)  echo "$dopen $hypr $hyprgpu" ;;
+    phone)     echo "$dopen $phone" ;;
     runner)    echo "$base $runner" ;;
     runner-ai) echo "$base $runner $ai" ;;
     garg)      echo "$base $runner $ai $garg" ;;
@@ -68,6 +70,8 @@ probe_cmd_for() {
       echo 'test "$(uname -m)" = aarch64 && mkdir -p -m 0700 /tmp/xdg && XDG_RUNTIME_DIR=/tmp/xdg Hyprland --version | grep -q Hyprland && command -v awnix-theme >/dev/null && command -v awnix-keys >/dev/null && echo HYPR_ARM64_OK' ;;
     Containerfile.awnix-hypr-gpu)
       echo 'test "$(uname -m)" = aarch64 && KVER="$(ls /usr/lib/modules | head -n1)" && find "/usr/lib/modules/${KVER}" -name "nvidia*.ko*" | grep -q . && find "/usr/lib/modules/${KVER}" -name "mt7925e.ko*" | grep -q . && find /usr/lib/firmware/mediatek -iname "*mt7925*" | grep -q . && command -v nvidia-smi >/dev/null && command -v nvidia-ctk >/dev/null && command -v tailscale >/dev/null && command -v sshd >/dev/null && mkdir -p -m 0700 /tmp/xdg && XDG_RUNTIME_DIR=/tmp/xdg Hyprland --version | grep -q Hyprland && echo HYPR_GPU_ARM64_OK' ;;
+    Containerfile.awnix-phone)
+      echo 'test "$(uname -m)" = aarch64 && KVER="$(ls /usr/lib/modules | head -n1)" && test -s "/usr/lib/modules/${KVER}/dtb/allwinner/sun50i-a64-pinephone-1.2.dtb" && find "/usr/lib/modules/${KVER}" -name "panel-sitronix-st7703.ko*" | grep -q . && find "/usr/lib/modules/${KVER}" -name "rtw88_8723cs.ko*" | grep -q . && command -v phosh-session >/dev/null && command -v phoc >/dev/null && command -v mmcli >/dev/null && test -x /usr/bin/eg25-manager && test "$(dd if=/usr/share/uboot/pinephone/u-boot-sunxi-with-spl.bin bs=1 skip=4 count=8 2>/dev/null)" = eGON.BT0 && awnix-phone-probe --self-test >/dev/null && command -v awsh >/dev/null && echo PHONE_ARM64_OK' ;;
     Containerfile.awnix-runner)
       echo 'test "$(uname -m)" = aarch64 && test -x /opt/actions-runner/config.sh && id runner >/dev/null && test "$(od -An -tx1 -j18 -N2 /opt/actions-runner/bin/Runner.Listener | tr -d " ")" = b700 && ls -d /opt/actions-runner/_work/_tool/Python/3.1*/arm64 && echo RUNNER_ARM64_OK' ;;
     Containerfile.awnix-runner-ai)
@@ -142,14 +146,15 @@ markers_json() {
 
 self_test() {
   local bad=0
-  for l in awnix gpu hypr-gpu runner runner-ai garg; do
+  for l in awnix gpu hypr-gpu phone runner runner-ai garg; do
     chain_for "$l" >/dev/null || { echo "  [FAIL] no chain for $l"; bad=1; }
   done
   chain_for bogus >/dev/null 2>&1 && { echo "  [FAIL] unknown layer accepted"; bad=1; }
   [ "$(chain_for gpu | wc -w)" -eq 2 ] || { echo "  [FAIL] gpu chain is not 2 layers"; bad=1; }
   [ "$(chain_for hypr-gpu | wc -w)" -eq 3 ] || { echo "  [FAIL] hypr-gpu chain is not 3 layers"; bad=1; }
+  [ "$(chain_for phone | wc -w)" -eq 2 ] || { echo "  [FAIL] phone chain is not 2 layers"; bad=1; }
   [ "$(chain_for runner-ai | wc -w)" -eq 3 ] || { echo "  [FAIL] runner-ai chain is not 3 layers"; bad=1; }
-  for cf in Containerfile.awnix Containerfile.gpu-nvidia Containerfile.awnix-desktop-open Containerfile.awnix-hypr Containerfile.awnix-hypr-gpu Containerfile.awnix-runner Containerfile.awnix-runner-ai Containerfile.garg-appliance; do
+  for cf in Containerfile.awnix Containerfile.gpu-nvidia Containerfile.awnix-desktop-open Containerfile.awnix-hypr Containerfile.awnix-hypr-gpu Containerfile.awnix-phone Containerfile.awnix-runner Containerfile.awnix-runner-ai Containerfile.garg-appliance; do
     probe_cmd_for "$cf" | grep -q '_ARM64_OK' || { echo "  [FAIL] no probe for $cf"; bad=1; }
     probe_cmd_for "$cf" | grep -q 'uname -m)" = aarch64' || { echo "  [FAIL] $cf probe does not assert aarch64"; bad=1; }
   done

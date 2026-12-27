@@ -1,0 +1,18 @@
+[Unit]
+Description=AitherDesktop Consolidated Shell Supervisor & Live DarkGlass Theme Sync (:47936)
+ConditionUser=!root
+ConditionEnvironment=WAYLAND_DISPLAY
+PartOf=graphical-session.target
+After=graphical-session.target awsh-agent.service
+Wants=awsh-agent.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'for i in $$(seq 1 50); do [ -n "$${WAYLAND_DISPLAY:-}" ] && [ -S "%t/$${WAYLAND_DISPLAY}" ] && exit 0; for s in %t/wayland-*; do [ -S "$$s" ] && exit 0; done; sleep 0.2; done'
+ExecStart=/usr/bin/aither-desktop daemon
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=graphical-session.target

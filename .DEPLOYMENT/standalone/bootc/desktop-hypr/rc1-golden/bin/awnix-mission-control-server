@@ -5650,8 +5650,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
 
         if p == "/api/decisions/read":
             cid = str(data.get("id") or "").strip()
-            _fairy = str(Path.home() / ".local/bin/awnix-fairy-voice")
-            cmd = [_fairy, "--read-card", cid] if cid else [_fairy, "--read-now"]
+            cmd = ["awnix-fairy-voice", "--read-card", cid] if cid else ["awnix-fairy-voice", "--read-now"]
             _spawn(cmd)
             self._json(200, {"ok": True})
             return
@@ -5719,7 +5718,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
 
         if p == "/api/layout/toggle":
             try:
-                tool = str(Path.home() / ".local/bin/aither-desktop")
+                tool = "/usr/bin/aither-desktop"
                 if not os.path.isfile(tool):
                     tool = "aither-desktop"
                 out = subprocess.check_output(
@@ -5830,7 +5829,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 if ws > 0:
                     _spawn(["hyprctl", "--batch", f"dispatch workspace {ws} ; dispatch focuswindow address:{addr} ; dispatch alterzorder top,address:{addr}"])
                 else:
-                    _spawn([str(Path.home() / ".local/bin/awnix-mmo-hotbar"), "recall"])
+                    _spawn(["awnix-mmo-hotbar", "recall"])
                 self._json(200, {"ok": True})
                 return
             if act == "close" and addr:
@@ -5846,7 +5845,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 if not url or parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
                     self._json(400, {"ok": False, "error": "launch url must be http or https"})
                     return
-                _spawn([str(Path.home() / ".local/bin/awnix-open-app"), url, "aitherchat"])
+                _spawn(["awnix-open-app", url, "aitherchat"])
                 self._json(200, {"ok": True})
                 return
             if act == "cmd":

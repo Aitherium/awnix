@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=AitherOS Decisions
+GenericName=Local-First Decisions Inbox
+Comment=Native Decisions Inbox backed directly by local awdesk (:47931) and local decision store
+Exec=awnix-decisions %U
+Icon=mail-inbox
+Terminal=false
+Categories=Utility;Office;
+StartupWMClass=awnix-app-decisions
+Keywords=aither;decisions;inbox;approve;cards;awdesk;local;

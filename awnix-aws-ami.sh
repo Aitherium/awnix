@@ -32,7 +32,7 @@ PROG=awnix-aws-ami
 BIB_IMAGE=quay.io/centos-bootc/bootc-image-builder:latest
 REGISTRY=ghcr.io/aitherium
 DEFAULT_VARIANT=awnix-ai-full
-DEFAULT_TAG=latest
+DEFAULT_TAG=2026.12.13
 DEFAULT_INSTANCE_TYPE=t3.medium
 
 VARIANT=$DEFAULT_VARIANT
@@ -45,6 +45,7 @@ ARCH=${AWNIX_AMI_ARCH:-}
 KEY_NAME=${AWNIX_AMI_KEY_NAME:-}
 SSH_KEY_FILE=${AWNIX_AMI_SSH_KEY:-}
 USER_NAME=${AWNIX_AMI_USER:-admin}
+USER_SET=0
 INSTANCE_TYPE=${AWNIX_AMI_INSTANCE_TYPE:-$DEFAULT_INSTANCE_TYPE}
 CIDR=${AWNIX_AMI_CIDR:-}
 ALLOW_OPEN_CIDR=0
@@ -77,7 +78,7 @@ awnix-aws-ami -- build an awnix image into an AMI in your own AWS account.
 
   --variant NAME        awnix | awnix-ai | awnix-full | awnix-ai-full
                         (default: awnix-ai-full)
-  --tag TAG             image tag, e.g. latest, beta, or 2026.12.13 (default: latest)
+  --tag TAG             image tag, e.g. 2026.12.13 or beta (default: 2026.12.13)
   --region REGION       AWS region (default: $AWS_REGION, else us-east-1)
   --bucket NAME         S3 bucket for the import; created if absent
                         (default: awnix-ami-<account>-<region>)
@@ -87,7 +88,7 @@ awnix-aws-ami -- build an awnix image into an AMI in your own AWS account.
   --arch ARCH           x86_64 or aarch64 (arm64 is accepted)
   --key-name NAME       an existing EC2 keypair to launch with
   --ssh-key PATH        an OpenSSH .pub file; cloud-init installs it for --user
-  --user NAME           admin user cloud-init creates (default: admin)
+  --user NAME           admin user cloud-init creates with --ssh-key (default: admin; --key-name alone uses cloud-user)
   --instance-type TYPE  launch type (default: t3.medium, 4 GiB)
   --cidr CIDR           source IPv4 CIDR for the security group (required for
                         real runs, e.g. 203.0.113.10/32; wide-open 0.0.0.0/0
@@ -190,9 +191,24 @@ bib_argv_line() {
     bib_argv | tr '\n' ' ' | sed 's/ *$//'
 }
 
+engine_pull_flag() {
+    case "$ENGINE" in
+        *podman*) printf '%s\n' "--pull=newer" ;;
+        *)        printf '%s\n' "--pull=always" ;;
+    esac
+}
+
+ssh_login_user() {
+    if [ -n "$SSH_KEY_FILE" ]; then
+        printf '%s\n' "$USER_NAME"
+    else
+        printf '%s\n' "cloud-user"
+    fi
+}
+
 # The exact argv handed to the container engine (engine name excluded).
 container_argv_lines() {
-    printf '%s\n' "run" "--rm" "--privileged" "--pull=newer"
+    printf '%s\n' "run" "--rm" "--privileged" "$(engine_pull_flag)"
     if [ "$SELINUX" -eq 1 ]; then
         printf '%s\n' "--security-opt" "label=type:unconfined_t"
     fi
@@ -396,10 +412,7 @@ emit_dry_run() {
     role_policy | sed 's/^/       /'
     printf '  4. build + upload (15-45 minutes)\n     %s %s\n' "$ENGINE" "$(container_argv_line)"
     printf '  5. launch\n     security group %s, ports %s, cidr %s\n' "$SG_NAME" "$(sg_ports)" "${CIDR:-<your-ip>/32 (pass --cidr)}"
-    printf '     aws ec2 run-instances --image-id <ami-id> --instance-type %s --security-group-ids <sg-id>' "$INSTANCE_TYPE"
-    if [ -n "$KEY_NAME" ]; then printf ' --key-name %s' "$KEY_NAME"; fi
-    if [ -n "$SSH_KEY_FILE" ]; then printf ' --user-data file://%s' "$USERDATA"; fi
-    printf '\n\n'
+    printf '     %s\n\n' "$(launch_cmd '<ami-id>' '<sg-id>')"
     say "cost: EBS snapshot for the AMI (GB-month) + any instance you launch; S3 is transient"
     say "nothing was created"
 }
@@ -510,10 +523,12 @@ EOF
 
 ensure_sg() {
     SG_ID=$(aws ec2 describe-security-groups \
+        --region "$REGION" \
         --filters "Name=group-name,Values=$SG_NAME" \
         --query 'SecurityGroups[0].GroupId' --output text 2>/dev/null || true)
     if [ -z "${SG_ID:-}" ] || [ "$SG_ID" = "None" ]; then
         SG_ID=$(aws ec2 create-security-group \
+            --region "$REGION" \
             --group-name "$SG_NAME" \
             --description "awnix AMI: SSH only (and 9443 with --console)" \
             --query GroupId --output text)
@@ -523,6 +538,7 @@ ensure_sg() {
     fi
     for port in $(sg_ports); do
         aws ec2 authorize-security-group-ingress \
+            --region "$REGION" \
             --group-id "$SG_ID" --protocol tcp --port "$port" --cidr "$CIDR" >/dev/null 2>&1 || true
     done
     say "ingress: $(sg_ports) from $CIDR"
@@ -553,8 +569,8 @@ EOF
 }
 
 launch_cmd() {
-    printf 'aws ec2 run-instances --image-id %s --instance-type %s --security-group-ids %s' \
-        "${1:-<ami-id>}" "$INSTANCE_TYPE" "${2:-<sg-id>}"
+    printf 'aws ec2 run-instances --region %s --image-id %s --instance-type %s --security-group-ids %s' \
+        "$REGION" "${1:-<ami-id>}" "$INSTANCE_TYPE" "${2:-<sg-id>}"
     if [ -n "$KEY_NAME" ]; then printf ' --key-name %s' "$KEY_NAME"; fi
     if [ -n "$SSH_KEY_FILE" ]; then printf ' --user-data file://%s' "$USERDATA"; fi
     printf '\n'
@@ -562,19 +578,20 @@ launch_cmd() {
 
 launch() {
     say "launching $INSTANCE_TYPE in $REGION"
-    if [ -n "$SSH_KEY_FILE" ]; then
-        IID=$(aws ec2 run-instances --image-id "$AMI_ID" --instance-type "$INSTANCE_TYPE" \
-            --security-group-ids "$SG_ID" --user-data "file://$USERDATA" \
-            --query 'Instances[0].InstanceId' --output text)
-    else
-        IID=$(aws ec2 run-instances --image-id "$AMI_ID" --instance-type "$INSTANCE_TYPE" \
-            --security-group-ids "$SG_ID" --key-name "$KEY_NAME" \
-            --query 'Instances[0].InstanceId' --output text)
+    set -- aws ec2 run-instances --region "$REGION" \
+        --image-id "$AMI_ID" --instance-type "$INSTANCE_TYPE" \
+        --security-group-ids "$SG_ID"
+    if [ -n "$KEY_NAME" ]; then
+        set -- "$@" --key-name "$KEY_NAME"
     fi
-    aws ec2 wait instance-running --instance-ids "$IID"
-    IP=$(aws ec2 describe-instances --instance-ids "$IID" \
+    if [ -n "$SSH_KEY_FILE" ]; then
+        set -- "$@" --user-data "file://$USERDATA"
+    fi
+    IID=$("$@" --query 'Instances[0].InstanceId' --output text)
+    aws ec2 wait instance-running --region "$REGION" --instance-ids "$IID"
+    IP=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" \
         --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
-    say "instance $IID running; ssh $USER_NAME@$IP (console: https://$IP:9443 when --console was used)"
+    say "instance $IID running; ssh $(ssh_login_user)@$IP (console: https://$IP:9443 when --console was used)"
 }
 
 cleanup_notes() {
@@ -697,6 +714,39 @@ self_test() {
     fi
     checks=$((checks + 1))
 
+    if [ "$DEFAULT_TAG" = "latest" ]; then
+        printf '%s: self-test FAILED: DEFAULT_TAG must not be stale latest\n' "$PROG" >&2; exit 1
+    fi
+    checks=$((checks + 1))
+
+    ENGINE=podman; SELINUX=0; OUT_DIR=/tmp/t; AWS_CREDS_MOUNT=""
+    case "$(container_argv_line)" in
+        *"--pull=newer"*) checks=$((checks + 1)) ;;
+        *) printf '%s: self-test FAILED: podman argv missing --pull=newer\n' "$PROG" >&2; exit 1 ;;
+    esac
+    ENGINE=docker; SELINUX=0; OUT_DIR=/tmp/t; AWS_CREDS_MOUNT=""
+    _docker_argv=$(container_argv_line)
+    case "$_docker_argv" in
+        *"--pull=newer"*) printf '%s: self-test FAILED: docker argv must not use --pull=newer\n' "$PROG" >&2; exit 1 ;;
+        *"--pull=always"*) checks=$((checks + 1)) ;;
+        *) printf '%s: self-test FAILED: docker argv missing --pull=always\n' "$PROG" >&2; exit 1 ;;
+    esac
+
+    SSH_KEY_FILE=""; AWNIX_AMI_USER=""; USER_SET=0; USER_NAME=admin
+    expect "ssh_login_user key-name only" "$(ssh_login_user)" "cloud-user"
+    SSH_KEY_FILE="/tmp/k.pub"; AWNIX_AMI_USER=""; USER_SET=0; USER_NAME=admin
+    expect "ssh_login_user with ssh-key" "$(ssh_login_user)" "admin"
+    SSH_KEY_FILE=""; AWNIX_AMI_USER=""; USER_SET=1; USER_NAME=ops
+    expect "ssh_login_user without ssh-key ignores --user" "$(ssh_login_user)" "cloud-user"
+    SSH_KEY_FILE="/tmp/k.pub"; USER_SET=1; USER_NAME=ops
+    expect "ssh_login_user with ssh-key and --user" "$(ssh_login_user)" "ops"
+    REGION="eu-west-1"; INSTANCE_TYPE="t3.medium"; KEY_NAME="mykey"; USERDATA="/tmp/ud.yaml"
+    expect "launch_cmd includes --region and both auth flags" "$(launch_cmd ami-1 sg-1)" \
+        "aws ec2 run-instances --region eu-west-1 --image-id ami-1 --instance-type t3.medium --security-group-ids sg-1 --key-name mykey --user-data file:///tmp/ud.yaml"
+    case "$(emit_dry_run)" in
+        *"aws ec2 run-instances --region eu-west-1 --image-id <ami-id>"*) checks=$((checks + 1)) ;;
+        *) printf '%s: self-test FAILED: emit_dry_run missing --region eu-west-1\n' "$PROG" >&2; exit 1 ;;
+    esac
     printf '%s: self-test OK (%d checks)\n' "$PROG" "$checks"
 }
 
@@ -712,7 +762,7 @@ main() {
             --arch) [ $# -ge 2 ] || die "--arch needs a value"; ARCH=$(clean_arch "$2") || die "--arch wants x86_64 or aarch64"; shift 2 ;;
             --key-name) [ $# -ge 2 ] || die "--key-name needs a value"; KEY_NAME=$2; shift 2 ;;
             --ssh-key) [ $# -ge 2 ] || die "--ssh-key needs a value"; SSH_KEY_FILE=$2; shift 2 ;;
-            --user) [ $# -ge 2 ] || die "--user needs a value"; USER_NAME=$2; shift 2 ;;
+            --user) [ $# -ge 2 ] || die "--user needs a value"; USER_SET=1; USER_NAME=$2; shift 2 ;;
             --instance-type) [ $# -ge 2 ] || die "--instance-type needs a value"; INSTANCE_TYPE=$2; shift 2 ;;
             --cidr) [ $# -ge 2 ] || die "--cidr needs a value"; CIDR=$2; shift 2 ;;
             --allow-open-cidr) ALLOW_OPEN_CIDR=1; shift ;;

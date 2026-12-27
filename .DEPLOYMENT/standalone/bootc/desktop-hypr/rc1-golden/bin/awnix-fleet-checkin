@@ -1,0 +1,1814 @@
+#!/usr/bin/env python3
+"""awnix-fleet-checkin — Pull-based self-checkin & auto-convergence for Aitherium/aitheros-ui.
+
+Eliminates manual push-only ring convergence for sleeping laptops. Each machine
+checks in on boot (OnBootSec=45s), every 15 minutes (awnix-fleet-checkin.timer),
+and on wake / network reconnect (awnix-fleet-checkin-wake.service).
+
+Design invariants:
+- Zero external dependencies (Python 3 stdlib + git + optional systemctl/dbus-monitor).
+- 100% portable `~` paths (never hardcoded user home directories).
+- Idempotent SHA-256 + git-rev diff check: zero file writes and zero service
+  restarts when already converged.
+- Pure LF normalization and atomic temp-file + os.replace writes.
+- Offline-safe: exits 2 (SuccessExitStatus=2) when network/git is unreachable so
+  offline laptops never accumulate failed systemd states.
+- Respects awsettings / ~/.aither/settings.json (`fleet_checkin.enabled`) and
+  ~/.config/awnix/fleet-checkin.json overrides.
+- Records a local checkin receipt at ~/.aither/state/fleet-checkin.json and
+  optionally posts a best-effort heartbeat to a configured fleet/mesh endpoint.
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+import urllib.error
+import urllib.request
+
+DEFAULT_REPO_URL = "https://github.com/Aitherium/aitheros-ui.git"
+DEFAULT_BRANCH = "main"
+EXIT_OFFLINE = 2
+DEFAULT_MICROSEC_REPO_INDEX_URL = (
+    "https://github.com/Aitherium/aitherkvcache/releases/download/awpack-v1/repo-index.json"
+)
+DEFAULT_MICROSEC_OUTER_PUBKEY = (
+    "d2649c65671a234c7c8b5d0cc043cfbfb9b3e01ad051b5eecd976e7fc6525c00"
+)
+DEFAULT_MICROSEC_INNER_PUBKEY = (
+    "3249be9b8c7f7ad43a93494adf804377682f2c21d0d14f0008724c4d98680626"
+)
+DEFAULT_MICROSEC_RULES_DIR = Path("/etc/aither/microsec-rules")
+DEFAULT_MICROSEC_PACK_ID = "awpatch.live-rules"
+RING_DEFAULT_BRANCHES: Dict[str, str] = {
+    "anchor": "main",
+    "dev": "develop",
+    "staging": "main",
+    "prod": "release",
+}
+
+# Managed artifact groups under desktop/linux/ in Aitherium/aitheros-ui
+BIN_FILES: Tuple[str, ...] = (
+    "aither",
+    "aither-desktop",
+    "aither-tui",
+    "awnix-agent-do",
+    "awnix-aitherone",
+    "awnix-aitherone-server",
+    "awnix-appify",
+    "awnix-bars-sync",
+    "awnix-browser-menu",
+    "awnix-capture",
+    "awnix-clipboard",
+    "awnix-console-app",
+    "awnix-console-ui",
+    "awnix-contextd",
+    "awnix-control-center",
+    "awnix-desktop-canvas",
+    "awnix-desktop-scrubber",
+    "awnix-dictate",
+    "awnix-doctor",
+    "awnix-execd",
+    "awnix-fairy-voice",
+    "awnix-fleet-checkin",
+    "awnix-gestures",
+    "awnix-gobbonet",
+    "awnix-install",
+    "awnix-keyhud",
+    "awnix-kids-draw",
+    "awnix_activity_rings.py",
+    "awnix_studio_native.py",
+    "awnix-layout-mode",
+    "awnix-magnify",
+    "awnix-manual",
+    "awnix-mission-control",
+    "awnix-mission-control-server",
+    "awnix-mmo-hotbar",
+    "awnix-nexus",
+    "awnix-nexus-server",
+    "awnix-oobe",
+    "awnix-open-app",
+    "awnix-open-browser",
+    "awnix-palette",
+    "awnix-power",
+    "awnix-proton-mail",
+    "awnix-radial",
+    "awnix-read-aloud",
+    "awnix-record",
+    "awnix-resolve-llm-env",
+    "awnix-screenshot",
+    "awnix-shell-mode",
+    "awnix-snapshot",
+    "awnix-strata-files",
+    "awnix-strata-server",
+    "awnix-stratagem",
+    "awnix-theme",
+    "awnix-theme-studio",
+    "awnix-touch-keys",
+    "awnix-voice",
+    "awnix-window-fx",
+    "awnix-window-strip",
+    "awnix_habit_graph.py",
+    "awnix_sso.py",
+    "awnix_vision_predict.py",
+    "awzeal-model-posture",
+    "awzeal_local_lane.py",
+    "dreams_sense_viewer.py",
+    "media-hub-gpu-lease",
+    "voice_room/a2a_mesh.py",
+    "voice_room/cognitive_console.py",
+)
+SYSTEMD_USER_FILES: Tuple[str, ...] = (
+    "aither-desktop.service",
+    "aither-execd.service",
+    "aither-nexus.service",
+    "aither-one.service",
+    "awnix-clipboard-images.service",
+    "awnix-contextd.service",
+    "awnix-control-center.service",
+    "awnix-fleet-checkin-wake.service",
+    "awnix-fleet-checkin.service",
+    "awnix-fleet-checkin.timer",
+    "awnix-gestures.service",
+    "awnix-idle.service",
+    "awnix-mission-control.service",
+    "awnix-palette.service",
+    "awnix-power-guard.service",
+    "awnix-radial.service",
+    "awnix-right-handle.service",
+    "awnix-snapshot.service",
+    "awnix-taskbar-top.service",
+    "awnix-waybar-top.service",
+    "awnix-window-fx.service",
+    "awzeal-v2-5070.service",
+)
+WAYBAR_FILES: Tuple[str, ...] = (
+    "waybar.jsonc",
+    "waybar.css",
+    "waybar-unified.jsonc",
+    "waybar-unified.css",
+    "waybar-taskbar.jsonc",
+    "waybar-taskbar.css",
+)
+HYPR_USER_FILES: Tuple[str, ...] = ("awnix-user.conf",)
+HYPR_CONF_D_SUBDIR = "hypr-conf.d"
+ENV_D_SUBDIR = "environment.d"
+TOKENS_SUBDIR = "tokens"
+PACKS_SUBDIR = "packs"
+DESKTOP_GLOB = "*.desktop"
+UI_SUBDIR = "aitherone-ui"
+
+AITHER_ONE_RELOAD_TRIGGERS = frozenset({"awnix-aitherone-server", "aither-one.service"})
+ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
+    (
+        "awnix-mission-control.service",
+        frozenset(
+            {
+                "awnix-mission-control-server",
+                "awnix-mission-control.service",
+                "awnix_studio_native.py",
+                "awnix_sso.py",
+                "dreams_sense_viewer.py",
+                "a2a_mesh.py",
+                "cognitive_console.py",
+            }
+        ),
+    ),
+    ("awnix-strata-files.service", frozenset({"awnix-strata-server"})),
+    ("aither-nexus.service", frozenset({"awnix-nexus-server", "aither-nexus.service"})),
+    ("awnix-fairy-voice.service", frozenset({"awnix-fairy-voice", "awnix_vision_predict.py"})),
+    (
+        "aither-desktop.service",
+        frozenset(
+            {
+                "aither-desktop",
+                "aither-desktop.service",
+                "awnix-bars-sync",
+                "awnix-layout-mode",
+                "awnix-shell-mode",
+                "awnix_sso.py",
+                "themes_12.json",
+            }
+        ),
+    ),
+    ("awnix-desktop-canvas.service", frozenset({"awnix-desktop-canvas"})),
+    ("aither-execd.service", frozenset({"awnix-execd", "aither-execd.service"})),
+    ("awnix-clipboard-images.service", frozenset({"awnix-clipboard", "awnix-clipboard-images.service"})),
+    ("awnix-contextd.service", frozenset({"awnix-contextd", "awnix-contextd.service", "awnix_vision_predict.py"})),
+    ("awnix-control-center.service", frozenset({"awnix-control-center", "awnix-control-center.service"})),
+    ("awnix-gestures.service", frozenset({"awnix-gestures", "awnix-gestures.service"})),
+    ("awnix-idle.service", frozenset({"awnix-power", "awnix-idle.service"})),
+    ("awnix-power-guard.service", frozenset({"awnix-power", "awnix-power-guard.service"})),
+    ("awnix-palette.service", frozenset({"awnix-palette", "awnix-palette.service"})),
+    ("awnix-radial.service", frozenset({"awnix-radial", "awnix-radial.service"})),
+    ("awnix-right-handle.service", frozenset({"awnix-shell-mode", "awnix-right-handle.service"})),
+    ("awnix-snapshot.service", frozenset({"awnix-snapshot", "awnix-snapshot.service"})),
+    ("awnix-window-fx.service", frozenset({"awnix-window-fx", "awnix-window-fx.service"})),
+    ("awsh-agent.service", frozenset({"awsh_fast_runner.py"})),
+    (
+        "awnix-waybar-top.service",
+        frozenset(
+            {
+                "waybar.jsonc",
+                "config.jsonc",
+                "waybar.css",
+                "waybar-unified.jsonc",
+                "waybar-unified.css",
+                "awnix-waybar-top.service",
+                "themes_12.json",
+            }
+        ),
+    ),
+)
+TASKBAR_RESTART_TRIGGERS = frozenset({"waybar-taskbar.jsonc", "waybar-taskbar.css", "awnix-taskbar-top.service"})
+AWZEAL_SPECIALIST_LORAS: Tuple[Dict[str, Any], ...] = (
+    {
+        "name": "aitherzeal-voice-agent-v3-lora.gguf",
+        "sha256": "3cc2095603d79d92ef69d7bdc8e5bd85516fb2970e4c8aba90d6a8b95056a346",
+        "bytes": 36404608,
+        "url": "https://github.com/Aitherium/aitherkvcache/releases/download/aitherzeal-35b-voice-agent-v3-lora/aitherzeal-voice-agent-v3-lora.gguf",
+    },
+)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sync_awzeal_loras(home: Path, *, dry_run: bool = False, timeout_s: int = 45) -> Dict[str, Any]:
+    """Idempotently sync SHA-256 verified AitherZeal per-slot LoRAs when AitherZeal-35B v2 is present."""
+    models_dir = home / ".local" / "share" / "awnix" / "models"
+    if not (models_dir / "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf").is_file():
+        return {"status": "skipped_no_base_model", "synced": [], "present": []}
+    loras_dir = home / ".local" / "share" / "awnix" / "loras"
+    synced: List[str] = []
+    present: List[str] = []
+    errors: List[str] = []
+    for spec in AWZEAL_SPECIALIST_LORAS:
+        dst = loras_dir / str(spec["name"])
+        want_sha = str(spec["sha256"]).lower()
+        want_bytes = int(spec["bytes"])
+        try:
+            if dst.is_file() and dst.stat().st_size == want_bytes and _sha256_file(dst) == want_sha:
+                present.append(dst.name)
+                continue
+        except OSError:
+            pass
+        if dry_run:
+            synced.append(f"{dst.name}(would-download)")
+            continue
+        try:
+            loras_dir.mkdir(parents=True, exist_ok=True)
+            tmp = loras_dir / f".{dst.name}.tmp.{os.getpid()}"
+            req = urllib.request.Request(str(spec["url"]), headers={"User-Agent": "awnix-fleet-checkin/1.0"})
+            h = hashlib.sha256()
+            nbytes = 0
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp, tmp.open("wb") as out:
+                while True:
+                    buf = resp.read(256 * 1024)
+                    if not buf:
+                        break
+                    out.write(buf)
+                    h.update(buf)
+                    nbytes += len(buf)
+            got_sha = h.hexdigest()
+            if nbytes != want_bytes or got_sha != want_sha:
+                tmp.unlink(missing_ok=True)
+                errors.append(f"{dst.name}: verify_failed bytes={nbytes} sha={got_sha[:12]}")
+                continue
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, dst)
+            synced.append(dst.name)
+            present.append(dst.name)
+        except Exception as exc:
+            errors.append(f"{dst.name}: {type(exc).__name__}")
+    return {"status": "synced" if synced else ("error" if errors else "up_to_date"), "synced": synced, "present": present, "errors": errors}
+TEXT_SUFFIXES = frozenset(
+    {
+        "",
+        ".py",
+        ".sh",
+        ".service",
+        ".timer",
+        ".desktop",
+        ".html",
+        ".css",
+        ".js",
+        ".svg",
+        ".json",
+        ".jsonc",
+        ".yaml",
+        ".yml",
+        ".md",
+        ".txt",
+        ".conf",
+        ".rules",
+        ".link",
+        ".toml",
+        ".ini",
+    }
+)
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _home(home: Optional[Path] = None) -> Path:
+    return (home or Path.home()).expanduser()
+
+
+def receipt_path(home: Optional[Path] = None) -> Path:
+    override = (os.environ.get("AITHER_FLEET_CHECKIN_RECEIPT") or "").strip()
+    if override and home is None:
+        return Path(override).expanduser()
+    return _home(home) / ".aither" / "state" / "fleet-checkin.json"
+
+
+def config_path(home: Optional[Path] = None) -> Path:
+    override = (os.environ.get("AITHER_FLEET_CHECKIN_CONFIG") or "").strip()
+    if override and home is None:
+        return Path(override).expanduser()
+    return _home(home) / ".config" / "awnix" / "fleet-checkin.json"
+
+
+def awsettings_path(home: Optional[Path] = None) -> Path:
+    return _home(home) / ".aither" / "settings.json"
+
+
+def desktop_config_path(home: Optional[Path] = None) -> Path:
+    return _home(home) / ".config" / "awnix" / "desktop.json"
+
+
+def ring_state_path(home: Optional[Path] = None) -> Path:
+    return _home(home) / ".local" / "state" / "aitheros" / "ring-converge-state.json"
+
+
+def _read_desktop_modes(home: Optional[Path] = None) -> Tuple[str, str]:
+    """Read (top_bar_mode, layout_mode) from ~/.config/awnix/desktop.json without mutating it."""
+    data = _read_json_dict(desktop_config_path(home))
+    raw_tbm = str(data.get("top_bar_mode") or "").strip().lower()
+    top_bar_mode = raw_tbm if raw_tbm in ("single", "dual") else "dual"
+    raw_lm = str(data.get("layout_mode") or "").strip().lower()
+    if raw_lm == "minimal":
+        layout_mode = "zen"
+    elif raw_lm == "desktop":
+        layout_mode = "command"
+    else:
+        layout_mode = raw_lm
+    return top_bar_mode, layout_mode
+
+
+def _parse_rings_yaml_device_rings(path: Path) -> Tuple[Dict[str, str], Dict[str, Tuple[str, str]]]:
+    """Zero-dependency stdlib parser for ``device_rings.{lanes,devices}`` in rings.yaml.
+
+    Returns ``(lane_branches, device_map)`` where ``device_map[name_lower] = (ring, ui_branch)``.
+    """
+    lane_branches: Dict[str, str] = {}
+    device_map: Dict[str, Tuple[str, str]] = {}
+    if not path.is_file():
+        return lane_branches, device_map
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return lane_branches, device_map
+
+    in_device_rings = False
+    section = ""  # "lanes" | "devices" | ""
+    cur_key = ""
+    cur_fields: Dict[str, str] = {}
+
+    def _flush() -> None:
+        nonlocal cur_key, cur_fields
+        if not cur_key:
+            return
+        if section == "lanes":
+            br = cur_fields.get("ui_branch", "")
+            if br:
+                lane_branches[cur_key.lower()] = br
+        elif section == "devices":
+            ring_val = cur_fields.get("ring", "").lower()
+            br = cur_fields.get("ui_branch", "")
+            if ring_val:
+                for alias in (cur_key, cur_fields.get("hostname", "")):
+                    a = alias.strip().lower()
+                    if a:
+                        device_map[a] = (ring_val, br)
+                        device_map[a.split(".")[0]] = (ring_val, br)
+        cur_key = ""
+        cur_fields = {}
+
+    for raw_line in lines:
+        stripped = raw_line.split("#", 1)[0].rstrip()
+        if not stripped.strip():
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        text = stripped.strip()
+
+        if indent == 0:
+            _flush()
+            in_device_rings = text == "device_rings:"
+            section = ""
+            continue
+        if not in_device_rings:
+            continue
+        if indent == 2:
+            _flush()
+            if text == "lanes:":
+                section = "lanes"
+            elif text == "devices:":
+                section = "devices"
+            else:
+                section = ""
+            continue
+        if section not in ("lanes", "devices"):
+            continue
+        if indent == 4 and text.endswith(":"):
+            _flush()
+            cur_key = text[:-1].strip().strip("\"'")
+            cur_fields = {}
+            continue
+        if indent == 6 and ":" in text and cur_key:
+            k, v = text.split(":", 1)
+            cur_fields[k.strip()] = v.strip().strip("\"'")
+
+    _flush()
+    return lane_branches, device_map
+
+
+def resolve_ring_branch(
+    *,
+    ring: Optional[str] = None,
+    hostname: Optional[str] = None,
+    rings_config: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> Tuple[str, str]:
+    """Resolve ``(ring, branch)`` from explicit ring, host metadata, or rings.yaml."""
+    host = (hostname or socket.gethostname()).strip().lower()
+    short_host = host.split(".")[0]
+    norm_ring = (ring or "").strip().lower()
+
+    candidates: List[Path] = []
+    if rings_config is not None:
+        candidates.append(Path(rings_config).expanduser())
+    env_rc = (os.environ.get("AITHER_RINGS_CONFIG") or "").strip()
+    if env_rc:
+        candidates.append(Path(env_rc).expanduser())
+    candidates.append(_home(home) / ".config" / "awnix" / "rings.yaml")
+    candidates.append(Path("/etc/aitheros/rings.yaml"))
+
+    lane_branches = dict(RING_DEFAULT_BRANCHES)
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        parsed_lanes, device_map = _parse_rings_yaml_device_rings(cand)
+        lane_branches.update(parsed_lanes)
+        if not norm_ring:
+            hit = device_map.get(host) or device_map.get(short_host)
+            if hit:
+                norm_ring = hit[0]
+                if hit[1]:
+                    return norm_ring, hit[1]
+        elif (host in device_map or short_host in device_map):
+            hit = device_map.get(host) or device_map.get(short_host)
+            if hit and hit[0] == norm_ring and hit[1]:
+                return norm_ring, hit[1]
+        break
+
+    if norm_ring:
+        return norm_ring, lane_branches.get(norm_ring, DEFAULT_BRANCH)
+    return "", DEFAULT_BRANCH
+
+
+def default_repo_cache_dir(home: Optional[Path] = None) -> Path:
+    override = (os.environ.get("AITHER_UI_CACHE_DIR") or "").strip()
+    if override and home is None:
+        return Path(override).expanduser()
+    return _home(home) / ".local" / "share" / "aitheros-ui" / "repo"
+
+
+def _read_json_dict(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _atomic_write_bytes(dest: Path, data: bytes, mode: int = 0o644) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, dest)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_json(dest: Path, payload: Dict[str, Any]) -> None:
+    raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    _atomic_write_bytes(dest, raw, mode=0o644)
+
+
+def _normalize_bytes(data: bytes, path: Path) -> bytes:
+    if b"\x00" not in data and path.suffix.lower() in TEXT_SUFFIXES:
+        return data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return data
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def load_config(
+    home: Optional[Path] = None,
+    *,
+    hostname: Optional[str] = None,
+    rings_config: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Load merged checkin configuration from defaults, ring metadata, settings, local config, and env."""
+    cfg: Dict[str, Any] = {
+        "enabled": True,
+        "repo_url": DEFAULT_REPO_URL,
+        "branch": DEFAULT_BRANCH,
+        "ring": "",
+        "rings_config": "",
+        "repo_cache_dir": str(default_repo_cache_dir(home)),
+        "heartbeat_url": "",
+        "git_timeout_s": 45,
+        "manage_services": True,
+        "openaw_pack_dir": str(_home(home) / ".aither" / "packs" / "openaw"),
+    }
+
+    explicit_branch = False
+    ring_state = _read_json_dict(ring_state_path(home))
+    if isinstance(ring_state.get("ring"), str) and ring_state["ring"].strip():
+        cfg["ring"] = ring_state["ring"].strip().lower()
+
+    # 1. awsettings / ~/.aither/settings.json (`fleet_checkin` section)
+    aw_raw = _read_json_dict(awsettings_path(home))
+    fc_sec = aw_raw.get("fleet_checkin")
+    if isinstance(fc_sec, dict):
+        for k in ("enabled", "repo_url", "branch", "ring", "rings_config", "repo_cache_dir", "heartbeat_url", "git_timeout_s", "manage_services"):
+            if k in fc_sec and fc_sec[k] is not None:
+                cfg[k] = fc_sec[k]
+                if k == "branch" and str(fc_sec[k]).strip():
+                    explicit_branch = True
+
+    # 2. Local config override (~/.config/awnix/fleet-checkin.json)
+    local_raw = _read_json_dict(config_path(home))
+    for k in ("enabled", "repo_url", "branch", "ring", "rings_config", "repo_cache_dir", "heartbeat_url", "git_timeout_s", "manage_services"):
+        if k in local_raw and local_raw[k] is not None:
+            cfg[k] = local_raw[k]
+            if k == "branch" and str(local_raw[k]).strip():
+                explicit_branch = True
+
+    # 3. Environment overrides
+    env_en = (os.environ.get("AITHER_FLEET_CHECKIN_ENABLED") or "").strip().lower()
+    if env_en in ("0", "false", "no", "off"):
+        cfg["enabled"] = False
+    elif env_en in ("1", "true", "yes", "on"):
+        cfg["enabled"] = True
+
+    if os.environ.get("AITHER_UI_REPO"):
+        cfg["repo_url"] = os.environ["AITHER_UI_REPO"].strip()
+    if os.environ.get("AITHER_FLEET_RING"):
+        cfg["ring"] = os.environ["AITHER_FLEET_RING"].strip().lower()
+    if os.environ.get("AITHER_RINGS_CONFIG"):
+        cfg["rings_config"] = os.environ["AITHER_RINGS_CONFIG"].strip()
+    if os.environ.get("AITHER_UI_BRANCH"):
+        cfg["branch"] = os.environ["AITHER_UI_BRANCH"].strip()
+        explicit_branch = True
+    if os.environ.get("AITHER_UI_CACHE_DIR") and home is None:
+        cfg["repo_cache_dir"] = str(Path(os.environ["AITHER_UI_CACHE_DIR"]).expanduser())
+    if os.environ.get("AITHER_FLEET_HEARTBEAT_URL"):
+        cfg["heartbeat_url"] = os.environ["AITHER_FLEET_HEARTBEAT_URL"].strip()
+
+    rc_arg = rings_config or (Path(cfg["rings_config"]).expanduser() if str(cfg.get("rings_config") or "").strip() else None)
+    resolved_ring, ring_branch = resolve_ring_branch(
+        ring=str(cfg.get("ring") or ""),
+        hostname=hostname,
+        rings_config=rc_arg,
+        home=home,
+    )
+    if resolved_ring:
+        cfg["ring"] = resolved_ring
+    else:
+        cfg["ring"] = str(cfg.get("ring") or "").strip().lower()
+
+    if not explicit_branch:
+        if resolved_ring:
+            cfg["branch"] = ring_branch
+        elif isinstance(ring_state.get("ui_branch"), str) and ring_state["ui_branch"].strip():
+            cfg["branch"] = ring_state["ui_branch"].strip()
+
+    cfg["enabled"] = bool(cfg["enabled"])
+    cfg["manage_services"] = bool(cfg["manage_services"])
+    cfg["git_timeout_s"] = max(5, min(300, int(cfg.get("git_timeout_s") or 45)))
+    return cfg
+
+
+def set_enabled(enabled: bool, home: Optional[Path] = None) -> Dict[str, Any]:
+    path = config_path(home)
+    cur = _read_json_dict(path)
+    cur["enabled"] = bool(enabled)
+    cur["updated_at"] = now_iso()
+    _atomic_write_json(path, cur)
+    return load_config(home)
+
+
+def inspect_openaw_pack(home: Optional[Path] = None) -> Dict[str, Any]:
+    pack_dir = _home(home) / ".aither" / "packs" / "openaw"
+    pack_yaml = pack_dir / "pack.yaml"
+    if not pack_yaml.is_file():
+        return {"installed": False, "version": "", "path": str(pack_dir)}
+    text = pack_yaml.read_text(encoding="utf-8", errors="replace")
+    m = re.search(r"^\s*version:\s*[\"']?([0-9A-Za-z._-]+)[\"']?\s*$", text, re.M)
+    ver = m.group(1) if m else "unknown"
+    return {"installed": True, "version": ver, "path": str(pack_dir)}
+
+
+def _systemd_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    if not env.get("XDG_RUNTIME_DIR"):
+        uid = os.getuid()
+        cand = Path(f"/run/user/{uid}")
+        if cand.is_dir():
+            env["XDG_RUNTIME_DIR"] = str(cand)
+            bus = cand / "bus"
+            if bus.exists() and not env.get("DBUS_SESSION_BUS_ADDRESS"):
+                env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+    return env
+
+
+def _default_run_cmd(argv: Sequence[str], timeout: int = 45, env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
+    run_env = dict(env if env is not None else os.environ)
+    run_env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    run_env.setdefault("GCM_INTERACTIVE", "never")
+    try:
+        proc = subprocess.run(
+            list(argv),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=run_env,
+        )
+        return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timed out after {timeout}s"
+    except OSError as exc:
+        return 127, "", str(exc)
+
+
+def sync_git_checkout(
+    repo_url: str,
+    branch: str,
+    cache_dir: Path,
+    *,
+    timeout_s: int = 45,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+) -> Tuple[bool, str, str, str]:
+    """Shallow-clone or fast-forward ``cache_dir`` to ``repo_url`` @ ``branch``.
+
+    Returns ``(ok, prev_rev, new_rev, detail)``.
+    """
+    prev_rev = ""
+    if (cache_dir / ".git").exists():
+        rc_p, out_p, _ = run_cmd(["git", "-C", str(cache_dir), "rev-parse", "HEAD"], timeout=10)
+        if rc_p == 0:
+            prev_rev = out_p.strip()
+        # Ensure remote URL matches configured repo_url
+        run_cmd(["git", "-C", str(cache_dir), "remote", "set-url", "origin", repo_url], timeout=10)
+        rc_f, _, err_f = run_cmd(
+            ["git", "-C", str(cache_dir), "fetch", "--depth", "1", "origin", branch],
+            timeout=timeout_s,
+        )
+        if rc_f != 0:
+            return False, prev_rev, prev_rev, err_f or f"git fetch failed (rc={rc_f})"
+        rc_r, _, err_r = run_cmd(["git", "-C", str(cache_dir), "reset", "--hard", "FETCH_HEAD"], timeout=15)
+        if rc_r != 0:
+            return False, prev_rev, prev_rev, err_r or f"git reset failed (rc={rc_r})"
+    else:
+        cache_dir.parent.mkdir(parents=True, exist_ok=True)
+        # Clean partial non-git dir if left behind
+        if cache_dir.exists() and not (cache_dir / ".git").exists():
+            shutil.rmtree(cache_dir, ignore_errors=True)
+        rc_c, _, err_c = run_cmd(
+            ["git", "clone", "--depth", "1", "--branch", branch, repo_url, str(cache_dir)],
+            timeout=timeout_s,
+        )
+        if rc_c != 0:
+            return False, "", "", err_c or f"git clone failed (rc={rc_c})"
+
+    rc_h, out_h, err_h = run_cmd(["git", "-C", str(cache_dir), "rev-parse", "HEAD"], timeout=10)
+    if rc_h != 0 or not out_h.strip():
+        return False, prev_rev, prev_rev, err_h or "unable to resolve HEAD"
+    return True, prev_rev, out_h.strip(), "ok"
+
+
+def _collect_artifact_plan(
+    source_linux_dir: Path,
+    home: Path,
+    *,
+    top_bar_mode: Optional[str] = None,
+) -> List[Tuple[Path, Path, int, str, str]]:
+    """Return list of ``(src_path, dst_path, mode, group, rel_label)`` for managed files."""
+    if top_bar_mode is None:
+        top_bar_mode, _ = _read_desktop_modes(home)
+
+    plan: List[Tuple[Path, Path, int, str, str]] = []
+    bin_dir = home / ".local" / "bin"
+    unit_dir = home / ".config" / "systemd" / "user"
+    app_dir = home / ".local" / "share" / "applications"
+    ui_dst_dir = home / ".local" / "share" / "aitherone" / "ui"
+    waybar_dir = home / ".config" / "waybar"
+    hypr_dir = home / ".config" / "hypr"
+    hypr_conf_d_dir = hypr_dir / "conf.d"
+    env_d_dir = home / ".config" / "environment.d"
+    tokens_dir = home / ".config" / "awnix" / "tokens"
+
+    for name in BIN_FILES:
+        src = source_linux_dir / name
+        if src.is_file():
+            plan.append((src, bin_dir / name, 0o755, "bin", f"bin/{name}"))
+
+    fastpath_src = source_linux_dir / "awsh_fast_runner.py"
+    if fastpath_src.is_file():
+        plan.append((
+            fastpath_src,
+            home / ".local" / "lib" / "awnix-awsh-fastpath" / "awsh_fast_runner.py",
+            0o644,
+            "lib",
+            "lib/awnix-awsh-fastpath/awsh_fast_runner.py",
+        ))
+
+    for name in SYSTEMD_USER_FILES:
+        src = source_linux_dir / name
+        if src.is_file():
+            plan.append((src, unit_dir / name, 0o644, "systemd", f"systemd/{name}"))
+
+    for src in sorted(source_linux_dir.glob(DESKTOP_GLOB)):
+        if src.is_file():
+            plan.append((src, app_dir / src.name, 0o644, "desktop", f"desktop/{src.name}"))
+
+    ui_src_dir = source_linux_dir / UI_SUBDIR
+    if ui_src_dir.is_dir():
+        for src in sorted(ui_src_dir.iterdir()):
+            if src.is_file() and not src.name.startswith("."):
+                plan.append((src, ui_dst_dir / src.name, 0o644, "ui", f"ui/{src.name}"))
+
+    for name in WAYBAR_FILES:
+        if name == "config.jsonc" and top_bar_mode == "single":
+            continue
+        src = source_linux_dir / name
+        if src.is_file():
+            plan.append((src, waybar_dir / name, 0o644, "waybar", f"waybar/{name}"))
+            if name == "waybar.jsonc" and top_bar_mode != "single":
+                plan.append((src, waybar_dir / "config.jsonc", 0o644, "waybar", "waybar/config.jsonc"))
+            elif name == "waybar.css":
+                theme_wb = home / ".config" / "awnix" / "theme" / "waybar.css"
+                plan.append((src, theme_wb, 0o644, "waybar", "theme/waybar.css"))
+
+    for name in HYPR_USER_FILES:
+        src = source_linux_dir / name
+        if src.is_file():
+            plan.append((src, hypr_dir / name, 0o644, "hypr", f"hypr/{name}"))
+
+    for subdir, dst_root, grp in (
+        (HYPR_CONF_D_SUBDIR, hypr_conf_d_dir, "hypr-conf.d"),
+        (ENV_D_SUBDIR, env_d_dir, "environment.d"),
+        (TOKENS_SUBDIR, tokens_dir, "tokens"),
+    ):
+        src_sub = source_linux_dir / subdir
+        if src_sub.is_dir():
+            for src in sorted(src_sub.iterdir()):
+                if src.is_file() and not src.name.startswith("."):
+                    plan.append((src, dst_root / src.name, 0o644, grp, f"{grp}/{src.name}"))
+
+    packs_src = source_linux_dir / PACKS_SUBDIR
+    if packs_src.is_dir():
+        packs_dst = home / ".aither" / "packs"
+        for pack_dir in sorted(packs_src.iterdir()):
+            if not pack_dir.is_dir() or pack_dir.name.startswith("."):
+                continue
+            for src in sorted(pack_dir.iterdir()):
+                if src.is_file() and src.name != ".DS_Store":
+                    plan.append((src, packs_dst / pack_dir.name / src.name, 0o644, "packs", f"packs/{pack_dir.name}/{src.name}"))
+
+    return plan
+
+
+def _default_send_heartbeat(url: str, receipt: Dict[str, Any], timeout_s: float = 4.0) -> Tuple[bool, str]:
+    if not url:
+        return False, "not_configured"
+    body = json.dumps(receipt).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json", "User-Agent": "awnix-fleet-checkin/1.0"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return (200 <= resp.status < 300), f"http_{resp.status}"
+    except urllib.error.HTTPError as exc:
+        return False, f"http_{exc.code}"
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+_LEGACY_OMNI_MODULES = frozenset({
+    "custom/vision", "custom/voice", "custom/fairy",
+    "custom/posture", "custom/agent", "custom/hw", "custom/pulse", "pulseaudio",
+    "custom/theme", "bluetooth", "network", "battery", "custom/user",
+})
+
+
+def _migrate_single_bar_omni_pills(live_cfg: Path, unified_src: Path) -> bool:
+    """In-place upgrade of legacy single-bar config.jsonc right-bar modules to the 3 Omni pills
+    (custom/trio, custom/sysops, custom/device) while preserving custom keys, height, and custom/inbox."""
+    if not live_cfg.is_file() or not unified_src.is_file():
+        return False
+    try:
+        cur = json.loads(live_cfg.read_text(encoding="utf-8"))
+        uni = json.loads(unified_src.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(cur, dict) or not isinstance(uni, dict):
+        return False
+    m_right = cur.get("modules-right")
+    if not isinstance(m_right, list):
+        return False
+    has_omni = all(k in m_right for k in ("custom/trio", "custom/sysops", "custom/device"))
+    has_legacy = any(k in _LEGACY_OMNI_MODULES for k in m_right)
+    mode_cfg = cur.get("custom/mode")
+    needs_mode_compact = isinstance(mode_cfg, dict) and (
+        mode_cfg.get("format") == "TOUCHPAD" or "--tab input" in str(mode_cfg.get("on-click") or "")
+    )
+    if (has_omni or not has_legacy) and not needs_mode_compact:
+        return False
+    if has_legacy and not has_omni:
+        new_right: List[str] = []
+        inserted = False
+        for mod in m_right:
+            if mod in _LEGACY_OMNI_MODULES or mod in ("custom/trio", "custom/sysops", "custom/device"):
+                if not inserted:
+                    new_right.extend(["custom/trio", "custom/sysops", "custom/device"])
+                    inserted = True
+                continue
+            new_right.append(mod)
+        cur["modules-right"] = new_right
+        for key in ("custom/trio", "custom/sysops", "custom/device"):
+            if key in uni:
+                cur[key] = uni[key]
+    if needs_mode_compact and "custom/mode" in uni:
+        cur["custom/mode"] = uni["custom/mode"]
+    _atomic_write_bytes(live_cfg, (json.dumps(cur, indent=4) + "\n").encode("utf-8"), 0o644)
+    return True
+
+
+def _microsec_semver_key(version: str) -> Tuple[Any, ...]:
+    parts: List[Any] = []
+    for tok in re.split(r"([0-9]+)", str(version or "")):
+        if tok.isdigit():
+            parts.append((0, int(tok)))
+        elif tok:
+            parts.append((1, tok))
+    return tuple(parts)
+
+
+def sync_microsec_live_rules(
+    home: Path,
+    cfg: Dict[str, Any],
+    *,
+    dry_run: bool = False,
+    approved: bool = False,
+    http_opener: Optional[Any] = None,
+    dest_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Pull-on-wake Ed25519-verified convergence of signed `awpatch.live-rules` bundle."""
+    if cfg.get("microsec_rules_enabled") is False:
+        return {"ok": True, "status": "disabled", "mutated": False}
+
+    ring = str(cfg.get("ring") or "").strip().lower()
+    approval_req = bool(cfg.get("approval_required", False)) or ring == "prod"
+    if approval_req and not approved:
+        return {
+            "ok": True,
+            "status": "awaiting_prod_approval",
+            "mutated": False,
+            "ring": ring or "prod",
+            "approval_required": True,
+        }
+
+    target_dir = (
+        dest_dir
+        if dest_dir is not None
+        else Path(
+            str(cfg.get("microsec_rules_dir") or os.environ.get("AITHER_MICROSEC_RULES_DIR") or DEFAULT_MICROSEC_RULES_DIR)
+        ).expanduser()
+    )
+    mode_dest = target_dir.parent / f"{target_dir.name}.mode.json"
+    idx_url = (
+        str(cfg.get("microsec_repo_index_url") or os.environ.get("AITHER_MICROSEC_REPO_INDEX_URL") or "").strip()
+        or DEFAULT_MICROSEC_REPO_INDEX_URL
+    )
+    outer_key = (
+        str(cfg.get("microsec_outer_pubkey") or os.environ.get("AITHER_PACK_PUBLIC_KEY") or "").strip().lower()
+        or DEFAULT_MICROSEC_OUTER_PUBKEY
+    )
+    inner_key = (
+        str(cfg.get("microsec_inner_pubkey") or os.environ.get("AITHER_MICROSEC_TRUSTED_PUBKEY") or "").strip().lower()
+        or DEFAULT_MICROSEC_INNER_PUBKEY
+    )
+
+    def _fetch(url: str, timeout_s: float = 12.0) -> bytes:
+        req = urllib.request.Request(url, headers={"User-Agent": "awnix-fleet-checkin/1.0"})
+        if http_opener is not None:
+            with http_opener.open(req, timeout=timeout_s) as resp:
+                return resp.read(10_000_000)
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return resp.read(10_000_000)
+
+    try:
+        idx_doc = json.loads(_fetch(idx_url).decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return {"ok": True, "status": "offline", "mutated": False, "error": str(exc)[:220]}
+    except Exception as exc:
+        return {"ok": False, "status": "error", "mutated": False, "error": f"index_parse: {exc}"}
+
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError:
+        return {"ok": False, "status": "error", "mutated": False, "error": "cryptography unavailable (fail-closed)"}
+
+    try:
+        if not isinstance(idx_doc, dict):
+            raise ValueError("repo-index is not a JSON object")
+        idx_pub = str(idx_doc.get("public_key") or "").strip().lower()
+        idx_sig = str(idx_doc.get("signature") or "").strip().lower()
+        if not idx_pub or not idx_sig:
+            raise ValueError("repo-index missing public_key or signature")
+        if outer_key and idx_pub != outer_key:
+            raise ValueError(f"untrusted repo-index key {idx_pub[:16]}")
+        idx_payload = {k: v for k, v in idx_doc.items() if k not in ("signature", "public_key")}
+        idx_canon = json.dumps(idx_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(idx_pub)).verify(bytes.fromhex(idx_sig), idx_canon)
+    except Exception as exc:
+        return {"ok": False, "status": "error", "mutated": False, "error": f"repo_index_verify_failed: {exc}"}
+
+    pkgs = [
+        p
+        for p in (idx_doc.get("packages") or [])
+        if isinstance(p, dict)
+        and str(p.get("name") or p.get("id") or "") == DEFAULT_MICROSEC_PACK_ID
+        and str(p.get("artifact") or p.get("artifact_url") or "").strip()
+    ]
+    if not pkgs:
+        return {"ok": True, "status": "not_published", "mutated": False}
+    pkgs.sort(key=lambda p: _microsec_semver_key(str(p.get("version") or "0.0.0")))
+    latest = pkgs[-1]
+    version = str(latest.get("version") or "")
+    artifact_url = str(latest.get("artifact") or latest.get("artifact_url") or "")
+    expected_tar_sha = str(latest.get("sha256") or "").strip().lower()
+
+    try:
+        tar_bytes = _fetch(artifact_url, timeout_s=20.0)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return {"ok": True, "status": "offline", "mutated": False, "version": version, "error": str(exc)[:220]}
+
+    try:
+        actual_tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+        if expected_tar_sha and actual_tar_sha != expected_tar_sha:
+            raise ValueError(f"awpack sha256 mismatch: {actual_tar_sha[:16]} != {expected_tar_sha[:16]}")
+
+        by_dir: Dict[str, Dict[str, bytes]] = {}
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:*") as tf:
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                norm = Path(member.name)
+                if norm.is_absolute() or ".." in norm.parts:
+                    raise ValueError(f"unsafe tar member: {member.name}")
+                fh = tf.extractfile(member)
+                if fh is not None:
+                    by_dir.setdefault(norm.parent.as_posix(), {})[norm.name] = fh.read()
+
+        pdir = next((k for k, v in by_dir.items() if "awseal.json" in v and "active_rules.json" in v), None)
+        if pdir is None:
+            raise ValueError("awpack missing patches/awseal.json or patches/active_rules.json")
+        raw_map = by_dir[pdir]
+        seal = json.loads(raw_map["awseal.json"].decode("utf-8"))
+        if seal.get("version") != 1:
+            raise ValueError(f"unsupported awseal version {seal.get('version')!r}")
+        pub_hex = str(seal.get("public_key") or "").strip().lower()
+        if not pub_hex or (inner_key and pub_hex != inner_key):
+            raise ValueError(f"untrusted inner awseal key {pub_hex[:16]}")
+        seal_payload = {
+            "version": seal["version"],
+            "tree_digest": seal["tree_digest"],
+            "files": seal["files"],
+            "created": seal["created"],
+            "subject": seal.get("subject", ""),
+            "meta": seal.get("meta") or {},
+        }
+        seal_canon = json.dumps(seal_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex)).verify(
+            bytes.fromhex(str(seal["signature"])), seal_canon
+        )
+
+        files_raw: Dict[str, str] = {}
+        actual_hashes: Dict[str, str] = {}
+        for fname, raw_b in sorted(raw_map.items()):
+            if fname == "awseal.json":
+                continue
+            actual_hashes[fname] = hashlib.sha256(raw_b).hexdigest()
+            files_raw[fname] = raw_b.decode("utf-8")
+        if set(actual_hashes.keys()) != set((seal.get("files") or {}).keys()):
+            raise ValueError("awseal file set mismatch")
+        for fname, exp_h in (seal.get("files") or {}).items():
+            if actual_hashes[fname] != str(exp_h).strip().lower():
+                raise ValueError(f"awseal file digest mismatch: {fname}")
+        tree_digest = hashlib.sha256(
+            json.dumps(actual_hashes, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        if tree_digest != str(seal.get("tree_digest") or "").strip().lower():
+            raise ValueError("awseal tree_digest mismatch")
+
+        rules_doc = json.loads(files_raw["active_rules.json"])
+        rules = rules_doc.get("rules")
+        if not isinstance(rules, list) or not all(isinstance(r, dict) and r.get("verified") is True for r in rules):
+            raise ValueError("unverified rule refused")
+        bundle_id = str(rules_doc.get("bundle_id") or "")
+    except Exception as exc:
+        return {"ok": False, "status": "error", "mutated": False, "version": version, "error": f"awpack_verify_failed: {exc}"}
+
+    cur_seal_tree = ""
+    cur_seal_created = ""
+    cur_mode_tree = ""
+    cur_mode = ""
+    stale_inner = (target_dir / "mode.json").exists()
+    if (target_dir / "awseal.json").is_file():
+        try:
+            cur_seal_obj = json.loads((target_dir / "awseal.json").read_text(encoding="utf-8"))
+            cur_seal_tree = str(cur_seal_obj.get("tree_digest") or "").lower()
+            cur_seal_created = str(cur_seal_obj.get("created") or "")
+        except Exception:
+            pass
+    if mode_dest.is_file():
+        try:
+            md = json.loads(mode_dest.read_text(encoding="utf-8"))
+            cur_mode_tree = str(md.get("awseal_tree_digest") or "").lower()
+            cur_mode = str(md.get("mode") or "").lower()
+        except Exception:
+            pass
+
+    eff_mode = cur_mode if cur_mode in ("audit", "enforce", "disabled") else "enforce"
+    if (
+        cur_seal_tree
+        and cur_seal_tree == cur_mode_tree
+        and cur_mode == eff_mode
+        and not stale_inner
+        and (
+            cur_seal_tree == tree_digest
+            or (cur_seal_created and str(seal.get("created") or "") and cur_seal_created > str(seal.get("created") or ""))
+        )
+    ):
+        return {
+            "ok": True,
+            "status": "up_to_date" if cur_seal_tree == tree_digest else "up_to_date_newer_local",
+            "mutated": False,
+            "verified_ed25519": True,
+            "version": version,
+            "bundle_id": bundle_id,
+            "rules_count": len(rules),
+            "tree_digest": cur_seal_tree,
+            "mode": eff_mode,
+            "dest_dir": str(target_dir),
+        }
+
+    if dry_run:
+        return {
+            "ok": True,
+            "status": "would_converge",
+            "mutated": False,
+            "verified_ed25519": True,
+            "version": version,
+            "bundle_id": bundle_id,
+            "rules_count": len(rules),
+            "tree_digest": tree_digest,
+            "mode": eff_mode,
+            "dest_dir": str(target_dir),
+        }
+
+    deploy_id = f"checkin-microsec-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    mode_doc = {
+        "mode": eff_mode,
+        "deploy_id": deploy_id,
+        "bundle_id": bundle_id,
+        "rules_count": len(rules),
+        "awseal_public_key": pub_hex,
+        "awseal_tree_digest": tree_digest,
+        "awpack_version": version,
+    }
+    all_sealed: Dict[str, str] = dict(files_raw)
+    all_sealed["awseal.json"] = json.dumps(seal, indent=2, sort_keys=True) + "\n"
+    mode_text = json.dumps(mode_doc, indent=2, sort_keys=True) + "\n"
+
+    try:
+        can_direct = False
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            can_direct = os.access(str(target_dir), os.W_OK) and os.access(str(mode_dest.parent), os.W_OK)
+        except OSError:
+            can_direct = False
+
+        if can_direct:
+            keep = set(all_sealed.keys())
+            for existing in list(target_dir.iterdir()):
+                if existing.is_file() and existing.name not in keep:
+                    existing.unlink()
+            for fname, content in all_sealed.items():
+                _atomic_write_bytes(target_dir / fname, content.encode("utf-8"), mode=0o644)
+            _atomic_write_bytes(mode_dest, mode_text.encode("utf-8"), mode=0o644)
+        else:
+            has_chcon = bool(shutil.which("chcon"))
+            with tempfile.TemporaryDirectory(prefix="microsec-checkin-") as td:
+                stage = Path(td)
+                for fname, content in all_sealed.items():
+                    (stage / fname).write_text(content, encoding="utf-8")
+                m_stage = stage.parent / f"{stage.name}.mode.json"
+                m_stage.write_text(mode_text, encoding="utf-8")
+                try:
+                    subprocess.run(["sudo", "-n", "install", "-d", "-m", "0755", str(target_dir)], check=True)
+                    subprocess.run(["sudo", "-n", "rm", "-f", str(target_dir / "mode.json")], check=True)
+                    for p in stage.iterdir():
+                        df = target_dir / p.name
+                        subprocess.run(["sudo", "-n", "install", "-m", "0644", str(p), str(df)], check=True)
+                        if has_chcon:
+                            subprocess.run(
+                                ["sudo", "-n", "chcon", f"--reference={target_dir}", str(df)],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                check=False,
+                            )
+                    subprocess.run(["sudo", "-n", "install", "-m", "0644", str(m_stage), str(mode_dest)], check=True)
+                finally:
+                    if m_stage.exists():
+                        m_stage.unlink()
+    except Exception as exc:
+        return {"ok": False, "status": "error", "mutated": False, "version": version, "error": f"install_failed: {exc}"}
+
+    rec_p = home / ".aither" / "state" / "microsec-patch-receipt.json"
+    _atomic_write_json(
+        rec_p,
+        {
+            "ok": True,
+            "deploy_id": deploy_id,
+            "bundle_id": bundle_id,
+            "mode": eff_mode,
+            "rules_count": len(rules),
+            "awpack_version": version,
+            "awseal_verified": True,
+            "awseal_public_key": pub_hex,
+            "awseal_tree_digest": tree_digest,
+            "dest_dir": str(target_dir),
+            "converged_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        },
+    )
+    return {
+        "ok": True,
+        "status": "converged",
+        "mutated": True,
+        "verified_ed25519": True,
+        "version": version,
+        "bundle_id": bundle_id,
+        "rules_count": len(rules),
+        "tree_digest": tree_digest,
+        "mode": eff_mode,
+        "dest_dir": str(target_dir),
+        "mode_file": str(mode_dest),
+        "receipt_path": str(rec_p),
+    }
+
+
+def run_checkin(
+    *,
+    trigger: str = "timer",
+    source_dir: Optional[Path] = None,
+    dry_run: bool = False,
+    force: bool = False,
+    home: Optional[Path] = None,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    heartbeat_fn: Callable[[str, Dict[str, Any], float], Tuple[bool, str]] = _default_send_heartbeat,
+) -> Tuple[int, Dict[str, Any]]:
+    """Execute one idempotent pull-and-converge checkin pass.
+
+    Returns ``(exit_code, receipt_dict)``.
+    Exit codes: ``0`` converged/up_to_date/disabled, ``2`` offline/unreachable, ``1`` hard error.
+    """
+    h = _home(home)
+    cfg = load_config(h)
+    ts = now_iso()
+    rc_path = receipt_path(h)
+    pack_info = inspect_openaw_pack(h)
+    host = socket.gethostname()
+    user = os.environ.get("USER") or h.name
+
+    if not cfg["enabled"] and not force:
+        receipt: Dict[str, Any] = {
+            "ok": True,
+            "status": "disabled",
+            "trigger": trigger,
+            "hostname": host,
+            "user": user,
+            "timestamp": ts,
+            "repo_url": cfg["repo_url"],
+            "branch": cfg["branch"],
+            "ring": cfg.get("ring", ""),
+            "changed_files": [],
+            "unchanged_count": 0,
+            "reloaded_units": [],
+            "openaw_pack": pack_info,
+        }
+        if not dry_run:
+            _atomic_write_json(rc_path, receipt)
+        return 0, receipt
+
+    prev_rev = ""
+    git_rev = ""
+    if source_dir is not None:
+        repo_root = Path(source_dir).expanduser().resolve()
+        source_linux = repo_root / "desktop" / "linux" if (repo_root / "desktop" / "linux").is_dir() else repo_root
+        if (repo_root / ".git").exists():
+            rc_h, out_h, _ = run_cmd(["git", "-C", str(repo_root), "rev-parse", "HEAD"], timeout=10)
+            if rc_h == 0:
+                git_rev = out_h.strip()
+        git_detail = "local_source"
+    else:
+        cache_dir = Path(cfg["repo_cache_dir"]).expanduser()
+        ok_git, prev_rev, git_rev, git_detail = sync_git_checkout(
+            cfg["repo_url"],
+            cfg["branch"],
+            cache_dir,
+            timeout_s=int(cfg["git_timeout_s"]),
+            run_cmd=run_cmd,
+        )
+        if not ok_git:
+            receipt = {
+                "ok": False,
+                "status": "offline",
+                "trigger": trigger,
+                "hostname": host,
+                "user": user,
+                "timestamp": ts,
+                "repo_url": cfg["repo_url"],
+                "branch": cfg["branch"],
+                "ring": cfg.get("ring", ""),
+                "prev_git_rev": prev_rev,
+                "git_rev": git_rev,
+                "error": git_detail,
+                "changed_files": [],
+                "unchanged_count": 0,
+                "reloaded_units": [],
+                "openaw_pack": pack_info,
+            }
+            if not dry_run:
+                _atomic_write_json(rc_path, receipt)
+            return EXIT_OFFLINE, receipt
+        source_linux = cache_dir / "desktop" / "linux"
+
+    if not source_linux.is_dir():
+        receipt = {
+            "ok": False,
+            "status": "error",
+            "trigger": trigger,
+            "hostname": host,
+            "user": user,
+            "timestamp": ts,
+            "error": f"source desktop/linux dir missing: {source_linux}",
+            "openaw_pack": pack_info,
+        }
+        if not dry_run:
+            _atomic_write_json(rc_path, receipt)
+        return 1, receipt
+
+    if not dry_run:
+        # Best-effort portable Desk settings sync via awsettings (matches Windows fleet-checkin)
+        aw_bin = shutil.which("awsettings")
+        awsettings_pull = "unavailable"
+        if aw_bin:
+            rc_aw, _, _ = run_cmd([aw_bin, "--quiet", "--domain", "desk", "pull"], timeout=12)
+            awsettings_pull = "ok" if rc_aw == 0 else f"error:{rc_aw}"
+    else:
+        awsettings_pull = "skipped"
+
+    top_bar_mode, layout_mode = _read_desktop_modes(h)
+    plan = _collect_artifact_plan(source_linux, h, top_bar_mode=top_bar_mode)
+    awkit_wake_manifest = source_linux.parent.parent / "packages" / "awkit-shell" / "shared" / "voice-wake-manifest.json"
+    if awkit_wake_manifest.is_file():
+        plan.append((
+            awkit_wake_manifest,
+            h / ".config" / "awnix" / "voice-wake-manifest.json",
+            0o644,
+            "awnix-config",
+            "awnix/voice-wake-manifest.json",
+        ))
+    changed_files: List[str] = []
+    changed_names: set[str] = set()
+    unchanged_count = 0
+    systemd_changed = False
+    aither_one_changed = False
+    wake_changed = False
+    hypr_changed = False
+
+    for src, dst, mode, group, rel_label in plan:
+        if dst.name == "config.jsonc" and top_bar_mode == "single":
+            continue
+        src_bytes = _normalize_bytes(src.read_bytes(), src)
+        src_sha = _sha256(src_bytes)
+        dst_matches = False
+        if dst.is_file():
+            try:
+                cur_bytes = dst.read_bytes()
+                cur_mode = dst.stat().st_mode & 0o777
+                if _sha256(cur_bytes) == src_sha and (group != "bin" or (cur_mode & 0o111) != 0):
+                    dst_matches = True
+            except OSError:
+                dst_matches = False
+        if dst_matches:
+            unchanged_count += 1
+            continue
+
+        changed_files.append(rel_label)
+        changed_names.add(dst.name)
+        if group == "systemd":
+            systemd_changed = True
+        if dst.name in AITHER_ONE_RELOAD_TRIGGERS or group == "ui":
+            aither_one_changed = True
+        if dst.name in ("awnix-fleet-checkin", "awnix-fleet-checkin-wake.service"):
+            wake_changed = True
+        if group in ("hypr", "hypr-conf.d"):
+            hypr_changed = True
+
+        if not dry_run:
+            _atomic_write_bytes(dst, src_bytes, mode=mode)
+
+    if top_bar_mode == "single" and not dry_run:
+        if _migrate_single_bar_omni_pills(h / ".config" / "waybar" / "config.jsonc", source_linux / "waybar-unified.jsonc"):
+            changed_files.append("waybar/config.jsonc")
+            changed_names.add("config.jsonc")
+
+    # Remove stale legacy environment.d/awconnect.conf that sorts after 60-awnix.conf
+    # and re-enables WaylandLinuxDrmSyncobj (causing Chromium SIGTRAP crashes on Hyprland).
+    env_d_dir = h / ".config" / "environment.d"
+    legacy_awconnect_env = env_d_dir / "awconnect.conf"
+    canonical_env = env_d_dir / "60-awnix.conf"
+    legacy_env_removed = False
+    if legacy_awconnect_env.is_file() and canonical_env.is_file():
+        if not dry_run:
+            try:
+                legacy_awconnect_env.unlink()
+                legacy_env_removed = True
+                changed_files.append("environment.d/awconnect.conf(removed)")
+            except OSError:
+                pass
+        else:
+            legacy_env_removed = True
+            changed_files.append("environment.d/awconnect.conf(would-remove)")
+
+    reloaded_units: List[str] = []
+    aither_one_active: Optional[bool] = None
+
+    if cfg["manage_services"] and not dry_run and shutil.which("systemctl"):
+        s_env = _systemd_env()
+        if (legacy_env_removed or "60-awnix.conf" in changed_names) and canonical_env.is_file():
+            for line in canonical_env.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("CHROMIUM_USER_FLAGS="):
+                    val = line.split("=", 1)[1].replace("$HOME", str(h))
+                    run_cmd(["systemctl", "--user", "set-environment", f"CHROMIUM_USER_FLAGS={val}"], timeout=10, env=s_env)
+                    break
+        if systemd_changed:
+            rc_dr, _, _ = run_cmd(["systemctl", "--user", "daemon-reload"], timeout=15, env=s_env)
+            if rc_dr == 0:
+                reloaded_units.append("daemon-reload")
+
+        # Check whether aither-one.service is already active; only restart on diff (or start if inactive)
+        rc_act, out_act, _ = run_cmd(["systemctl", "--user", "is-active", "aither-one.service"], timeout=10, env=s_env)
+        was_active = rc_act == 0 and out_act.strip() == "active"
+
+        if aither_one_changed:
+            run_cmd(["systemctl", "--user", "enable", "aither-one.service"], timeout=10, env=s_env)
+            rc_rs, _, _ = run_cmd(["systemctl", "--user", "restart", "aither-one.service"], timeout=15, env=s_env)
+            if rc_rs == 0:
+                reloaded_units.append("aither-one.service")
+                aither_one_active = True
+            else:
+                aither_one_active = False
+        elif not was_active and (h / ".config" / "systemd" / "user" / "aither-one.service").is_file():
+            rc_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", "aither-one.service"], timeout=15, env=s_env)
+            if rc_en == 0:
+                reloaded_units.append("aither-one.service(started)")
+                aither_one_active = True
+            else:
+                aither_one_active = False
+        else:
+            aither_one_active = was_active
+
+        # Auto-enable & start local AitherZeal GPU model on boot/checkin whenever weights exist (unless posture=quiet)
+        awzeal_gguf = h / ".local" / "share" / "awnix" / "models" / "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf"
+        if awzeal_gguf.is_file() and (h / ".config" / "systemd" / "user" / "awzeal-v2-5070.service").is_file():
+            posture_quiet = False
+            try:
+                pp = h / ".config" / "aither" / "active-posture.json"
+                if pp.is_file():
+                    pdoc = json.loads(pp.read_text(encoding="utf-8", errors="replace"))
+                    posture_quiet = str(pdoc.get("posture") or "").lower() == "quiet"
+            except Exception:
+                posture_quiet = False
+            if not posture_quiet:
+                rc_az, out_az, _ = run_cmd(["systemctl", "--user", "is-active", "awzeal-v2-5070.service"], timeout=10, env=s_env)
+                if rc_az != 0 or out_az.strip() != "active":
+                    rc_az_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", "awzeal-v2-5070.service"], timeout=15, env=s_env)
+                    if rc_az_en == 0:
+                        reloaded_units.append("awzeal-v2-5070.service(started)")
+
+        if wake_changed and trigger != "wake":
+            rc_wa, out_wa, _ = run_cmd(["systemctl", "--user", "is-active", "awnix-fleet-checkin-wake.service"], timeout=10, env=s_env)
+            if rc_wa == 0 and out_wa.strip() == "active":
+                run_cmd(["systemctl", "--user", "restart", "awnix-fleet-checkin-wake.service"], timeout=10, env=s_env)
+                reloaded_units.append("awnix-fleet-checkin-wake.service")
+
+        for unit_name, triggers in ACTIVE_UNIT_RESTART_TRIGGERS:
+            if not (changed_names & triggers):
+                continue
+            rc_u, out_u, _ = run_cmd(["systemctl", "--user", "is-active", unit_name], timeout=10, env=s_env)
+            if rc_u == 0 and out_u.strip() == "active":
+                run_cmd(["systemctl", "--user", "restart", unit_name], timeout=15, env=s_env)
+                reloaded_units.append(unit_name)
+
+        if (
+            (changed_names & TASKBAR_RESTART_TRIGGERS)
+            and top_bar_mode != "single"
+            and layout_mode not in ("zen", "minimal")
+        ):
+            rc_tb, out_tb, _ = run_cmd(["systemctl", "--user", "is-active", "awnix-taskbar-top.service"], timeout=10, env=s_env)
+            if rc_tb == 0 and out_tb.strip() == "active":
+                run_cmd(["systemctl", "--user", "restart", "awnix-taskbar-top.service"], timeout=15, env=s_env)
+                reloaded_units.append("awnix-taskbar-top.service")
+
+        if hypr_changed and shutil.which("hyprctl"):
+            h_env = dict(s_env)
+            rt_dir = Path(h_env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+            if not h_env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+                h_root = rt_dir / "hypr"
+                if h_root.is_dir():
+                    sigs = sorted((p for p in h_root.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)
+                    if sigs:
+                        h_env["HYPRLAND_INSTANCE_SIGNATURE"] = sigs[0].name
+            if not h_env.get("WAYLAND_DISPLAY"):
+                w_socks = sorted(p.name for p in rt_dir.glob("wayland-*") if not p.name.endswith(".lock") and p.is_socket())
+                if w_socks:
+                    h_env["WAYLAND_DISPLAY"] = w_socks[0]
+            if h_env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+                rc_hy, _, _ = run_cmd(["hyprctl", "reload"], timeout=8, env=h_env)
+                if rc_hy == 0:
+                    reloaded_units.append("hyprctl-reload")
+
+        # Restart detached long-running daemons (spawned via start_new_session or Hyprland exec-once)
+        # so updated code on disk actually replaces old processes in RAM.
+        detached_restarts = (
+            ("awnix-shell-mode", r"awnix-shell-mode --(bottom-dock|left-rail|right-handle)"),
+            ("awnix-mmo-hotbar", r"awnix-mmo-hotbar($| )"),
+            ("awnix-layout-mode", r"awnix-layout-mode watch"),
+            ("awnix-desktop-scrubber", r"awnix-desktop-scrubber daemon"),
+        )
+        killed_detached = False
+        for bin_name, pat in detached_restarts:
+            if bin_name in changed_names:
+                run_cmd(["pkill", "-TERM", "-f", pat], timeout=5, env=s_env)
+                reloaded_units.append(f"pkill:{bin_name}")
+                killed_detached = True
+        if killed_detached:
+            run_cmd(["systemctl", "--user", "restart", "aither-desktop.service"], timeout=15, env=s_env)
+            if run_cmd is _default_run_cmd:
+                # Ensure bash readline handles bracketed paste (\e[200~) cleanly so foot pastes never leak escape codes.
+                try:
+                    irc = h / ".inputrc"
+                    cur_irc = irc.read_text(encoding="utf-8", errors="replace") if irc.is_file() else ""
+                    if "enable-bracketed-paste" not in cur_irc:
+                        new_irc = (
+                            "$include /etc/inputrc\nset enable-bracketed-paste on\n"
+                            if not cur_irc.strip()
+                            else cur_irc.rstrip("\n") + "\nset enable-bracketed-paste on\n"
+                        )
+                        irc.write_text(new_irc, encoding="utf-8")
+                except Exception:
+                    pass
+                # Close any legacy redundant /embed/taskbar bottom dock unless user explicitly enabled it.
+                if ("aither-desktop" in changed_names or "awnix-shell-mode" in changed_names) and shutil.which("hyprctl"):
+                    try:
+                        dcfg_p = h / ".config" / "awnix" / "desktop.json"
+                        dcfg = json.loads(dcfg_p.read_text(encoding="utf-8")) if dcfg_p.is_file() else {}
+                        if not bool(dcfg.get("bottom_dock_user_enabled")):
+                            h_env2 = dict(s_env)
+                            rt_dir2 = Path(h_env2.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+                            if not h_env2.get("HYPRLAND_INSTANCE_SIGNATURE") and (rt_dir2 / "hypr").is_dir():
+                                sigs2 = sorted((p for p in (rt_dir2 / "hypr").iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)
+                                if sigs2:
+                                    h_env2["HYPRLAND_INSTANCE_SIGNATURE"] = sigs2[0].name
+                            if h_env2.get("HYPRLAND_INSTANCE_SIGNATURE"):
+                                for pat in (
+                                    r"class:^(chrome-127\.0\.0\.1__embed_taskbar.*-Default)$",
+                                    r"class:^(chrome-[a-z0-9.-]+\.aitherium\.com__embed_taskbar.*-Default)$",
+                                ):
+                                    run_cmd(["hyprctl", "dispatch", "closewindow", pat], timeout=5, env=h_env2)
+                    except Exception:
+                        pass
+                if "awnix-layout-mode" in changed_names and (h / ".local" / "bin" / "awnix-layout-mode").is_file():
+                    subprocess.Popen(
+                        [str(h / ".local" / "bin" / "awnix-layout-mode"), "watch"],
+                        env=s_env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                if "awnix-desktop-scrubber" in changed_names and (h / ".local" / "bin" / "awnix-desktop-scrubber").is_file():
+                    subprocess.Popen(
+                        [str(h / ".local" / "bin" / "awnix-desktop-scrubber"), "daemon"],
+                        env=s_env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+
+    lora_sync = sync_awzeal_loras(h, dry_run=dry_run)
+    for lname in lora_sync.get("synced") or []:
+        changed_files.append(f"loras/{lname}")
+
+    microsec_sync = sync_microsec_live_rules(h, cfg, dry_run=dry_run, approved=False)
+
+    status = "converged" if (changed_files or microsec_sync.get("mutated")) else "up_to_date"
+    receipt = {
+        "ok": True,
+        "status": status,
+        "dry_run": dry_run,
+        "trigger": trigger,
+        "hostname": host,
+        "user": user,
+        "timestamp": ts,
+        "repo_url": cfg["repo_url"],
+        "branch": cfg["branch"],
+        "ring": cfg.get("ring", ""),
+        "preserve_top_bar_single": top_bar_mode == "single",
+        "layout_mode": layout_mode,
+        "prev_git_rev": prev_rev,
+        "git_rev": git_rev,
+        "git_detail": git_detail,
+        "changed_files": changed_files,
+        "unchanged_count": unchanged_count,
+        "reloaded_units": reloaded_units,
+        "aither_one_active": aither_one_active,
+        "openaw_pack": pack_info,
+        "microsec_rules": microsec_sync,
+        "awzeal_loras": lora_sync,
+        "awsettings_pull": awsettings_pull,
+    }
+
+    hb_url = str(cfg.get("heartbeat_url") or "").strip()
+    if hb_url and not dry_run:
+        hb_ok, hb_detail = heartbeat_fn(hb_url, receipt, 4.0)
+        receipt["heartbeat"] = {"ok": hb_ok, "detail": hb_detail, "url": hb_url}
+
+    if not dry_run:
+        _atomic_write_json(rc_path, receipt)
+
+    return 0, receipt
+
+
+def watch_wake_loop(
+    *,
+    min_debounce_s: float = 30.0,
+    settle_delay_s: float = 4.0,
+    poll_interval_s: float = 15.0,
+    sleep_jump_threshold_s: float = 20.0,
+    on_trigger: Optional[Callable[[str], None]] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> int:
+    """Watch for resume-from-sleep (logind PrepareForSleep / clock jump) & NetworkManager reconnect."""
+    stop = stop_event or threading.Event()
+    last_trigger_mono = [0.0]
+    trigger_lock = threading.Lock()
+
+    def _fire(reason: str) -> None:
+        now_m = time.monotonic()
+        with trigger_lock:
+            if (now_m - last_trigger_mono[0]) < min_debounce_s:
+                return
+            last_trigger_mono[0] = now_m
+        if settle_delay_s > 0:
+            stop.wait(settle_delay_s)
+        if stop.is_set():
+            return
+        if on_trigger is not None:
+            on_trigger(reason)
+        else:
+            run_checkin(trigger=reason)
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        stop.set()
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_sig)
+        signal.signal(signal.SIGINT, _handle_sig)
+    except ValueError:
+        pass  # non-main thread under pytest
+
+    procs: List[subprocess.Popen[str]] = []
+
+    def _dbus_watcher(rule: str, match_fn: Callable[[str], Optional[str]]) -> None:
+        try:
+            proc = subprocess.Popen(
+                ["dbus-monitor", "--system", rule],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+            procs.append(proc)
+            assert proc.stdout is not None
+            recent: List[str] = []
+            for line in proc.stdout:
+                if stop.is_set():
+                    break
+                recent.append(line.strip())
+                if len(recent) > 6:
+                    recent.pop(0)
+                reason = match_fn("\n".join(recent))
+                if reason:
+                    recent.clear()
+                    threading.Thread(target=_fire, args=(reason,), daemon=True).start()
+        except OSError:
+            return
+
+    if shutil.which("dbus-monitor") and Path("/run/dbus/system_bus_socket").exists():
+        t1 = threading.Thread(
+            target=_dbus_watcher,
+            args=(
+                "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
+                lambda buf: "wake" if ("PrepareForSleep" in buf and "boolean false" in buf) else None,
+            ),
+            daemon=True,
+        )
+        t2 = threading.Thread(
+            target=_dbus_watcher,
+            args=(
+                "type='signal',interface='org.freedesktop.NetworkManager',member='StateChanged'",
+                lambda buf: "network_reconnect" if ("StateChanged" in buf and "uint32 70" in buf) else None,
+            ),
+            daemon=True,
+        )
+        t1.start()
+        t2.start()
+
+    # Fallback monotonic-vs-wallclock sleep-jump detector (works on WSL2 & minimal desktops too)
+    prev_wall = time.time()
+    prev_mono = time.monotonic()
+    try:
+        while not stop.is_set():
+            stop.wait(poll_interval_s)
+            if stop.is_set():
+                break
+            cur_wall = time.time()
+            cur_mono = time.monotonic()
+            drift = (cur_wall - prev_wall) - (cur_mono - prev_mono)
+            prev_wall, prev_mono = cur_wall, cur_mono
+            if drift >= sleep_jump_threshold_s:
+                threading.Thread(target=_fire, args=("wake_clock_jump",), daemon=True).start()
+    finally:
+        for p in procs:
+            try:
+                p.terminate()
+            except OSError:
+                pass
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="awnix-fleet-checkin",
+        description="Pull-based self-checkin & auto-convergence for Aitherium/aitheros-ui.",
+    )
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_run = sub.add_parser("run", help="Pull latest Aitherium/aitheros-ui and converge changed files")
+    p_run.add_argument("--trigger", default="manual", help="Trigger label (boot|timer|wake|network_reconnect|manual)")
+    p_run.add_argument("--source-dir", default="", help="Optional local aitheros-ui checkout instead of git pull")
+    p_run.add_argument("--dry-run", action="store_true", help="Compute diff without modifying disk or restarting units")
+    p_run.add_argument("--force", action="store_true", help="Run even if disabled in settings")
+
+    sub.add_parser("status", help="Show active config and last fleet-checkin receipt")
+    sub.add_parser("enable", help="Enable automatic pull-based fleet checkin")
+    sub.add_parser("disable", help="Disable automatic pull-based fleet checkin")
+    sub.add_parser("watch-wake", help="Stay resident and trigger checkin on sleep wake / network reconnect")
+    p_ms = sub.add_parser("microsec-sync", help="Pull & verify Ed25519 awpatch.live-rules bundle only")
+    p_ms.add_argument("--dry-run", action="store_true", help="Verify without writing files")
+    p_ms.add_argument("--approve", action="store_true", help="Explicitly approve prod/approval-gated convergence")
+
+    args = ap.parse_args(argv)
+    cmd = args.cmd or "run"
+
+    if cmd == "microsec-sync":
+        h = Path.home()
+        cfg = load_config(home=h)
+        res = sync_microsec_live_rules(
+            h,
+            cfg,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            approved=bool(getattr(args, "approve", False)),
+        )
+        print(json.dumps(res, indent=2, sort_keys=True))
+        if res.get("status") == "offline":
+            return EXIT_OFFLINE
+        return 0 if res.get("ok") else 1
+
+    if cmd == "status":
+        out = {
+            "config": load_config(),
+            "receipt_path": str(receipt_path()),
+            "last_receipt": _read_json_dict(receipt_path()) or None,
+            "openaw_pack": inspect_openaw_pack(),
+        }
+        print(json.dumps(out, indent=2, sort_keys=True))
+        return 0
+
+    if cmd == "enable":
+        cfg = set_enabled(True)
+        print(json.dumps({"ok": True, "enabled": cfg["enabled"], "config": str(config_path())}, indent=2))
+        return 0
+
+    if cmd == "disable":
+        cfg = set_enabled(False)
+        print(json.dumps({"ok": True, "enabled": cfg["enabled"], "config": str(config_path())}, indent=2))
+        return 0
+
+    if cmd == "watch-wake":
+        return watch_wake_loop()
+
+    src_arg = Path(args.source_dir) if getattr(args, "source_dir", "") else None
+    code, receipt = run_checkin(
+        trigger=getattr(args, "trigger", "manual"),
+        source_dir=src_arg,
+        dry_run=bool(getattr(args, "dry_run", False)),
+        force=bool(getattr(args, "force", False)),
+    )
+    if (
+        code == 0
+        and not getattr(args, "dry_run", False)
+        and os.environ.get("AWNIX_CHECKIN_REEXEC") != "1"
+        and "bin/awnix-fleet-checkin" in (receipt.get("changed_files") or [])
+    ):
+        updated_bin = Path.home() / ".local" / "bin" / "awnix-fleet-checkin"
+        if updated_bin.is_file():
+            env = dict(os.environ)
+            env["AWNIX_CHECKIN_REEXEC"] = "1"
+            re_argv = [sys.executable, str(updated_bin)] + (list(argv) if argv is not None else sys.argv[1:])
+            os.execve(sys.executable, re_argv, env)
+    print(json.dumps(receipt, indent=2, sort_keys=True))
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

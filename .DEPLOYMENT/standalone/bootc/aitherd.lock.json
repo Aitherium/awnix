@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "layer": "layer-2-oci-lock",
+  "install_path": "/usr/share/aither/aitherd.lock.json",
+  "generator": "AitherOS/dev/tools/gen_aitherd_lock.py",
+  "verification": {
+    "tool": "cosign",
+    "mode": "keyless",
+    "oidc_issuer": "https://token.actions.githubusercontent.com",
+    "rekor_url": "https://rekor.sigstore.dev",
+    "require_digest": true,
+    "forbid_mutable_tags": true
+  },
+  "images": {
+    "aitherd-core": {
+      "id": "aitherd-core",
+      "role": "control-plane-core",
+      "repository": "ghcr.io/aitherium/aitherd-core",
+      "digest": "sha256:076c66210a6f055de208897f09fbcf0b9781963c8aa1425b6c9ca3200e52ec88",
+      "ref": "ghcr.io/aitherium/aitherd-core@sha256:076c66210a6f055de208897f09fbcf0b9781963c8aa1425b6c9ca3200e52ec88",
+      "digest_status": "cosign-verified",
+      "boundary_isolated": false,
+      "network_boundary": "internal-aither-net",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "cosign": {
+        "oidc_issuer": "https://token.actions.githubusercontent.com",
+        "certificate_identity_regexp": "^https://github\\.com/Aitherium/(AitherOS|awnix)/\\.github/workflows/(build-aitherd-core|build-awnix-iso|publish-aitheros-appliance|build-and-publish-images)\\.yml@refs/heads/(develop|main)$"
+      }
+    },
+    "aither-secrets": {
+      "id": "aither-secrets",
+      "role": "vault-identity-boundary",
+      "repository": "ghcr.io/aitherium/aitheros-secrets",
+      "digest": "sha256:8b479babbe210badc76bf4604b54a1a7a26f96b12af56155b326390cc55a5b9b",
+      "ref": "ghcr.io/aitherium/aitheros-secrets@sha256:8b479babbe210badc76bf4604b54a1a7a26f96b12af56155b326390cc55a5b9b",
+      "digest_status": "cosign-verified",
+      "boundary_isolated": true,
+      "network_boundary": "vault-unix-and-internal",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "cosign": {
+        "oidc_issuer": "https://token.actions.githubusercontent.com",
+        "certificate_identity_regexp": "^https://github\\.com/Aitherium/AitherOS/\\.github/workflows/(build-service-images|build-awnix-iso|publish-aitheros-appliance)\\.yml@refs/heads/(develop|main)$"
+      }
+    },
+    "aither-tunnel": {
+      "id": "aither-tunnel",
+      "role": "egress-ingress-tunnel-boundary",
+      "repository": "ghcr.io/aitherium/aitheros-tunnel-service",
+      "digest": "sha256:48d8556f69c80581a58e9e19e93326c59ace0f9ac0a443a098687fdbf9355480",
+      "ref": "ghcr.io/aitherium/aitheros-tunnel-service@sha256:48d8556f69c80581a58e9e19e93326c59ace0f9ac0a443a098687fdbf9355480",
+      "digest_status": "cosign-verified",
+      "boundary_isolated": true,
+      "network_boundary": "egress-isolated",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "cosign": {
+        "oidc_issuer": "https://token.actions.githubusercontent.com",
+        "certificate_identity_regexp": "^https://github\\.com/Aitherium/AitherOS/\\.github/workflows/(build-service-images|build-awnix-iso|publish-aitheros-appliance)\\.yml@refs/heads/(develop|main)$"
+      }
+    },
+    "aither-veil": {
+      "id": "aither-veil",
+      "role": "web-ui-edge-boundary",
+      "repository": "ghcr.io/aitherium/aitheros-veil",
+      "digest": "sha256:b1a9123b6b21cac464bbc544a05f269303324602fcc75b9e2c1bacf8fb0a84f6",
+      "ref": "ghcr.io/aitherium/aitheros-veil@sha256:b1a9123b6b21cac464bbc544a05f269303324602fcc75b9e2c1bacf8fb0a84f6",
+      "digest_status": "cosign-verified",
+      "boundary_isolated": true,
+      "network_boundary": "edge-ui-isolated",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "cosign": {
+        "oidc_issuer": "https://token.actions.githubusercontent.com",
+        "certificate_identity_regexp": "^https://github\\.com/Aitherium/AitherOS/\\.github/workflows/(build-service-images|build-awnix-iso|publish-aitheros-appliance)\\.yml@refs/heads/(develop|main)$"
+      }
+    }
+  },
+  "lock_sha256": "sha256:ecab24c497b76f2e5af89515639e3839e85e06fcc13ec973a301f3a8680bbb58"
+}

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=AitherOne Sheets
+GenericName=Spreadsheets (Excel Replacement)
+Comment=AitherOne Sheets — Multi-tab live formulas (SUMIF, VLOOKUP, INDEX/MATCH), CSV & native Excel .xlsx export/import
+Exec=awnix-aitherone "#sheets"
+Icon=x-office-spreadsheet
+Terminal=false
+Categories=Office;Spreadsheet;
+Keywords=sheets;excel;spreadsheet;csv;xlsx;xls;formulas;aitherone;

@@ -4,7 +4,7 @@
 
 **[Docs](https://aitherium.github.io/awnix/)**  ·  [Source](https://github.com/Aitherium/awnix)  ·  `podman build -t awnix:latest -f Containerfile .`  ·  [The Aither World](https://aitherium.github.io/)
 
-> **The Aither World** is an operating system for agents — a Linux you can hand to one, the runtimes it works in, and the tools it works with. **awnix** is one of its 75 bricks — each installs on its own, runs offline, and needs no account. 22 more are in development and 4 are planned.
+> **The Aither World** is an operating system for agents — a Linux you can hand to one, the runtimes it works in, and the tools it works with. **awnix** is one of its 92 public bricks — each installs on its own, runs offline, and needs no account. 4 more are planned.
 >
 > **Start here:** Boot one throwaway box and try to make a change you cannot reproduce.
 
@@ -27,7 +27,7 @@ There are two images, and they are not the same box:
 
 | | built from | what it is |
 |---|---|---|
-| **the minimal source build** | `awnix/Containerfile` (the command above) | the reference base: 20 `aw` tools, a locked `awnix` service account, loopback-only Cockpit, and a firewall that opens only key-only SSH and DHCPv6-client |
+| **the minimal source build** | `awnix/Containerfile` (the command above) | the reference base: 22 `aw` tools, a locked `awnix` service account, loopback-only Cockpit, and a firewall that opens only key-only SSH and DHCPv6-client |
 | **the released server ISOs** | the bootc Containerfiles in `.DEPLOYMENT/standalone/bootc/` (base: `Containerfile.awnix`) | its own build, carrying the administrator plane: first-boot setup, an admin account **you** name, `man awnix`, the `:9443` web console, `awnix update` / `awnix component`, and greenboot auto-rollback |
 
 Claims below say which image they are about. A sentence that is true of one is not
@@ -81,8 +81,10 @@ base release directly from GitHub Releases, verifies its sha256 against the pinn
 digest, and writes only the whole disk you explicitly name (`--dry-run` shows every step
 without writing):
 
-- On **`x86_64`**, `install.sh` writes a bootable **Anaconda installer ISO** (intended for a
-  **USB stick** such as `/dev/sdX` or a VM boot drive to install onto a machine's internal disk).
+- On **`x86_64`**, `install.sh` writes a bootable **Anaconda installer ISO** to a removable
+  **USB stick** such as `/dev/sdX` (refusing internal non-removable SSDs unless
+  `--allow-nonremovable-iso` is passed), then you boot from USB to install onto the machine's
+  internal disk.
 - On **`aarch64`**, `install.sh` writes a bootable **raw OS disk image** directly onto the
   target disk (such as `/dev/nvme0n1`).
 
@@ -104,7 +106,7 @@ directly:
 | Workflow layer | Containerfile | Base & stack | Verified run |
 |---|---|---|---|
 | `layer=gpu` | `.DEPLOYMENT/standalone/bootc/Containerfile.gpu-nvidia` | Headless CentOS Stream 9 (`bootc` `aarch64`) + NVIDIA `rhel9/sbsa` open kernel modules + CUDA + `nvidia-container-toolkit` | green (run `45759813942`) |
-| `layer=hypr-gpu` | `.DEPLOYMENT/standalone/bootc/Containerfile.awnix-hypr-gpu` | Full Hyprland + AitherOS desktop + NVIDIA GPU on Fedora 42 `bootc` `aarch64` (Linux `6.19.14-101.fc42.aarch64`), NVIDIA `rhel10/sbsa` open kmods `620.70.10` + CUDA 13.5 + `mt7xxx-firmware` / `mt7925e` Wi-Fi 7 + `nvidia-container-toolkit` + `tailscale` + `sshd`; targets NVIDIA DGX Spark GB10 & ARM64 workstations | green (run `45786429191`: `build_exit=0`, `probe_exit=0`; OCI image 6.8 GB + dd-able raw disk 6.76 GB) |
+| `layer=hypr-gpu` | `.DEPLOYMENT/standalone/bootc/Containerfile.awnix-hypr-gpu` | Full Hyprland + AitherOS desktop + NVIDIA GPU on Fedora 42 `bootc` `aarch64` (Linux `6.19.14-101.fc42.aarch64`), NVIDIA `rhel10/sbsa` open kmods `620.70.10` + CUDA 13.5 + `mt7xxx-firmware` / `mt7925e` Wi-Fi 7 + `nvidia-container-toolkit` + `tailscale` + `sshd`; targets NVIDIA SBSA / ARM64 GPU workstations | green (run `45786429191`: `build_exit=0`, `probe_exit=0`; OCI image 6.8 GB + dd-able raw disk 6.76 GB) |
 
 **Windows, without leaving it (WSL2) — one line, zero Docker, no admin:**
 
@@ -188,7 +190,7 @@ the box, and **bootc** atomic updates with a real rollback.
 **The minimal source build** (`sudo podman build -t awnix:latest -f Containerfile .`,
 i.e. `awnix/Containerfile`) adds:
 
-- **the twenty `aw` tools**, preinstalled and importable — the full install set is
+- **the 22 `aw` tools**, preinstalled and importable — the full install set is
   in `awnix/Containerfile`; the table below names the eight the base leans on
 - an unprivileged `awnix` account, **locked**, with NOPASSWD sudo and key-only SSH
 - **Cockpit** on `127.0.0.1:9090` only — reachable through an SSH tunnel, not from
@@ -229,11 +231,13 @@ command-not-found on a machine whose whole pitch is that tooling.
 ## Getting an agent onto it
 
 Neither image needs `pip install` to run an agent: the `awdk` runtime (the `adk`
-CLI) and the `awsh` shell are already on both, with the bundled `aither` identity and
-its packs — including the free **`aither-core` base agent pack**, "the sovereign
-orchestrator". Neither runs an unconfigured workload for you: the minimal source build
-enables `awdk-daemon.service` (`/usr/local/bin/adk up`), which stays inert until you
-configure a backend, and no local model answers until you start or point it at one.
+CLI) and the `@aitherium/awsh` shell (BUSL-1.1) are already on both, with the bundled `aither`
+identity and its packs — including the free **`aither-core` base agent pack**, "the sovereign
+orchestrator". (If you want the standalone MIT Python `awsh-tui` v4.6.7 terminal UI on any
+machine, install it with `curl -fsSL https://a30.sh/awsh | sh`.) Neither runs an unconfigured
+workload for you: the minimal source build enables `awdk-daemon.service` (`/usr/local/bin/adk up`),
+which stays inert until you configure a backend, and no local model answers until you start or
+point it at one.
 
 ```sh
 adk pack list                  # packs bundled in the wheel (aither-core, arc-brainpack, ...)
@@ -409,6 +413,7 @@ See `man awnix-component`.
 
 ## Community
 
+Explore ecosystem quickstarts, packs, and MCP modules at [openaw.org](https://openaw.org/).
 Bugs, questions, and ideas go to [GitHub Issues](https://github.com/Aitherium/awnix/issues)
 (public — no Aitherium account required). Project boards are also hosted at
 https://app.aitherium.com/forum (signing in with an Aitherium account is required to view
@@ -455,7 +460,6 @@ Each installs on its own, works offline, and needs no account.
 | [awtoll](https://github.com/Aitherium/awtoll) | that your tooling is saving you context | the measured token cost of each tool call, and what the alternative cost |
 | [awseal](https://github.com/Aitherium/awseal) | that the artifact came from who you think | an Ed25519 seal — the key that verifies is not the key that forges |
 | [awshare](https://github.com/Aitherium/awshare) | that the download is intact | content-addressed bundles, verified on fetch |
-| [awspace](https://github.com/Aitherium/awspace) | a hosted platform to own your org card and Space runtime | a P-256 signed space.json served straight from your own GitHub Pages repo |
 | [awsuite](https://github.com/Aitherium/awsuite) | that an agent holding your mailbox will not send on its own | every send, draft, upload and create returns a dry-run until confirm is true |
 | [awpermit](https://github.com/Aitherium/awpermit) | that an admitted agent will only do what its owner meant | an Ed25519 permit naming the agent, the principal, the door, the actions and the cap |
 | [awnest](https://github.com/Aitherium/awnest) | that there is a person on the other end | a verdict with evidence, where "we could not tell" is not "yes" |
@@ -477,7 +481,6 @@ Each installs on its own, works offline, and needs no account.
 | [awbeads](https://github.com/Aitherium/awbeads) | that a layout your users built survives the next deploy | the arrangement as data you can read back, diff, and hand to another surface |
 | [awsprite](https://github.com/Aitherium/awsprite) | a chatbot with a face that resets every session | a knowledge base you can list, edit, and watch shape what it becomes |
 | [awbonsai](https://github.com/Aitherium/awbonsai) | that inference always means a request left the machine | a WebGPU model answering on the tab's own GPU, with a consent record logged before it ever loaded |
-| [awasp](https://github.com/Aitherium/awasp) | that a loader which works on a laptop will work on a phone | the peak bytes in flight, and a refusal issued before the first range GET |
 | [gawbbonet](https://github.com/Aitherium/gawbbonet) | the model to keep a 300-message campaign coherent by itself | campaign facts recalled from scoped memory you can list and edit |
 | [aitherkvcache](https://github.com/Aitherium/aitherkvcache) | a vendor's quantisation defaults | sub-byte KV cache kernels you can benchmark yourself |
 | [awrtifact](https://github.com/Aitherium/awrtifact) | a hand-rolled split script and a hand-edited worker manifest | byte-verified parts in a release, served with Range + CORS, sizes asserted by a live gate |
@@ -502,7 +505,6 @@ Each installs on its own, works offline, and needs no account.
 | [awtax](https://github.com/Aitherium/awtax) | a closed tax app's sealed file you can never read again | a plain, provider-neutral schema of every figure, with the page it came from |
 | [awsettings](https://github.com/Aitherium/awsettings) | that you will remember to re-approve the same thing on every box you work from | one profile, unioned rather than overwritten, with the credentials left behind |
 | [awavatar](https://github.com/Aitherium/awavatar) | a cloud 3D vendor's opaque task id | a manifest with a sha256, a licence and a rig-audit verdict per file |
-| [awcode](https://github.com/Aitherium/awcode) | a heavy Electron editor locked to a cloud vendor's telemetry and paid autocomplete | a native Rust GPUI binary running Open VSX extensions with local router priority headers, $0 sovereign fusion policy, and typed Six Pillars telemetry |
 
 **awnix** is the ground floor — A Linux you can hand to an agent — immutable x86_64 & ARM64 (aarch64) base, capabilities included.
 
@@ -529,7 +531,6 @@ Every repository here is public. Each publishes an `aither-manifest.json` beside
 | [awtoll](https://github.com/Aitherium/awtoll) | What every tool call costs you in context, measured from your own transcripts | [docs](https://aitherium.github.io/awtoll/) |
 | [awseal](https://github.com/Aitherium/awseal) | Sign an artifact so a stranger can verify it | [docs](https://aitherium.github.io/awseal/) |
 | [awshare](https://github.com/Aitherium/awshare) | Publish an artifact and fetch it back verified | [docs](https://aitherium.github.io/awshare/) |
-| [awspace](https://github.com/Aitherium/awspace) | Turn any README.md or Space template into a GitHub Pages site and AitherSpaces org/profile card | [docs](https://aitherium.github.io/awspace/) |
 | [awsuite](https://github.com/Aitherium/awsuite) | Your Google Workspace as agent tools, and no write happens without a yes | [docs](https://aitherium.github.io/awsuite/) |
 | [awdit](https://github.com/Aitherium/awdit) | An append-only audit trail whose gaps are DETECTABLE | [docs](https://aitherium.github.io/awdit/) |
 | [awbac](https://github.com/Aitherium/awbac) | Role-based access control that fails closed and explains itself | [docs](https://aitherium.github.io/awbac/) |
@@ -557,7 +558,6 @@ Every repository here is public. Each publishes an `aither-manifest.json` beside
 | [awbeads](https://github.com/Aitherium/awbeads) | A spatial canvas for a page — arrange things, connect them, and keep the arrangement | [docs](https://aitherium.github.io/awbeads/) |
 | [awsprite](https://github.com/Aitherium/awsprite) | Hatch a companion that grows only from what you teach it, then take it home | [docs](https://aitherium.github.io/awsprite/) |
 | [awbonsai](https://github.com/Aitherium/awbonsai) | Run a real model in the visitor's own browser — no server round trip, no upload | [docs](https://aitherium.github.io/awbonsai/) |
-| [awasp](https://github.com/Aitherium/awasp) | Stream a multi-gigabyte model onto a device that cannot hold it all at once | [docs](https://aitherium.github.io/awasp/) |
 | [awknowledge](https://github.com/Aitherium/awknowledge) | How to run a coding agent so the result survives — the laws, with evidence | [docs](https://aitherium.github.io/awknowledge/) |
 | [awbrain](https://github.com/Aitherium/awbrain) | Your history as a wiki of linked markdown — claims pinned to the evidence | [docs](https://aitherium.github.io/awbrain/) |
 | [gawbbonet](https://github.com/Aitherium/gawbbonet) | GobboNet campaigns with a real agent brain — scoped memory, graph recall | [docs](https://aitherium.github.io/gawbbonet/) |
@@ -586,9 +586,8 @@ Every repository here is public. Each publishes an `aither-manifest.json` beside
 | [awflow](https://github.com/Aitherium/awflow) | A deterministic workflow runtime — chain agent calls with journal replay and budget control | [docs](https://aitherium.github.io/awflow/) |
 | [awsettings](https://github.com/Aitherium/awsettings) | Your agent's permissions and config, following you to the next machine | [docs](https://aitherium.github.io/awsettings/) |
 | [awavatar](https://github.com/Aitherium/awavatar) | One character spec in, a rigged, animated, multi-style avatar pack out | [docs](https://aitherium.github.io/awavatar/) |
-| [awcode](https://github.com/Aitherium/awcode) | Native Rust GPUI IDE for AitherOS, awnix & UprizeOS — wired to awrouter, Sovereign Fusion, and persistent agent sessions | [docs](https://aitherium.github.io/awcode/) |
 
-**Built on** [REA (Reverse Engineer Anything)](https://github.com/morluto/rea) · [llama.cpp](https://github.com/ggml-org/llama.cpp) · [vLLM](https://github.com/vllm-project/vllm) · [ComfyUI](https://github.com/comfyanonymous/ComfyUI) · [CentOS Stream](https://www.centos.org/centos-stream/) · [Podman](https://github.com/containers/podman) · [Docker](https://github.com/moby/moby) · [LanceDB](https://github.com/lancedb/lancedb) · [WireGuard](https://www.wireguard.com/) · [FFmpeg](https://ffmpeg.org/) · [Blender + Rigify](https://www.blender.org/) · [headroom](https://github.com/headroomlabs-ai/headroom) · [SANA](https://github.com/NVlabs/Sana) · [Hunyuan3D](https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1) · [repowise](https://github.com/repowise-dev/repowise) · [Playwright](https://github.com/microsoft/playwright) · [Chromium](https://www.chromium.org/) · [Next.js](https://github.com/vercel/next.js) · [React](https://github.com/facebook/react) · [PhotoCraft](https://github.com/storytold/photocraft) · [Discourse](https://github.com/discourse/discourse).
+**Built on** [REA (Reverse Engineer Anything)](https://github.com/morluto/rea) · [llama.cpp](https://github.com/ggml-org/llama.cpp) · [vLLM](https://github.com/vllm-project/vllm) · [ComfyUI](https://github.com/comfyanonymous/ComfyUI) · [CentOS Stream](https://www.centos.org/centos-stream/) · [Podman](https://github.com/containers/podman) · [Docker](https://github.com/moby/moby) · [LanceDB](https://github.com/lancedb/lancedb) · [WireGuard](https://www.wireguard.com/) · [FFmpeg](https://ffmpeg.org/) · [Blender + Rigify](https://www.blender.org/) · [headroom](https://github.com/headroomlabs-ai/headroom) · [SANA](https://github.com/NVlabs/Sana) · [Hunyuan3D](https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1) · [repowise](https://github.com/repowise-dev/repowise) · [Playwright](https://github.com/microsoft/playwright) · [Chromium](https://www.chromium.org/) · [Next.js](https://github.com/vercel/next.js) · [React](https://github.com/facebook/react) · [PhotoCraft](https://github.com/storytold/photocraft).
 
 <!-- aither-ecosystem:end -->
 

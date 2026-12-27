@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=awsh
+GenericName=Agent shell
+Comment=Talk to the agent on this phone
+Exec=kgx -e awsh
+Icon=utilities-terminal
+Categories=System;TerminalEmulator;
+X-Purism-FormFactor=Workstation;Mobile;

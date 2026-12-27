@@ -12,10 +12,10 @@ description: >-
 Use this ladder **before** designing or creating any new app, UI surface, script, or release step.
 
 ## 1. Exploration Order (Cheap & Authoritative First)
-1. **Repo ground truth (read once per session when touching the AitherOS checkout):**
-   - `<repo-root>/AGENTS.md` — standing rules, fleet/deploy reality, tool order, merge guard.
-   - `<repo-root>/.claude/rules/` — domain rules: the aw family, code search, dispatch, dev flow, quality gate and deploy reality.
-   - `<repo-root>/.claude/reference/gate-index.md` — every checker & CI gate.
+1. **Repo ground truth (read once per session when touching the AitherOS repo):**
+   - `AGENTS.md` — standing rules, fleet/deploy reality, tool order, merge guard.
+   - `.claude/rules/` — domain rules: the aw family, code search, dispatch, dev flow, quality gate and deploy reality.
+   - `.claude/reference/gate-index.md` — every checker & CI gate.
 2. **Prior decisions & crystallized briefs:**
    - Call `aither-local` → `recall(query=...)` before re-investigating history.
    - Call `awkno -k <verb|topic>` for existing `aw*` bricks and laws.
@@ -28,9 +28,9 @@ Paths starting `awdk/` are from the repo root. Rows that name the deployment tre
 
 | Surface | Path | Notes |
 | --- | --- | --- |
-| Native Android phone app | `awdk/android/aither/` | Full AitherOS shell + `AssistActivity`, `SettingsActivity`, `DeskLink`, `MeshActivity`, `Updater.java` |
-| Native Wear OS watch app | `awdk/android/aither-wear/` | Standalone watch app (`WearActivity`, `WearApi`, `WearVoice`, `WearTile`, `WearUpdater`) |
-| Wear OS watch face | `awdk/android/aither-watchface/` | Watch Face Format v2 (resources only, no dex) |
+| Native Android phone app | `awmobile/aither/` | Full AitherOS shell + `AssistActivity`, `SettingsActivity`, `DeskLink`, `MeshActivity`, `Updater.java` |
+| Native Wear OS watch app | `awmobile/aither-wear/` | Standalone watch app (`WearActivity`, `WearApi`, `WearVoice`, `WearTile`, `WearUpdater`) |
+| Wear OS watch face | `awmobile/aither-watchface/` | Watch Face Format v2 (resources only, no dex) |
 | Web OS / Portal (Veil) | `apps/AitherVeil/` | Living OS desktop/phone web UI, blog, `/app` download manifest (`public/aither-android.json`) |
 | Core Services | `services/` & `apps/` | Genesis, Security Core / Identity, MicroScheduler, Comet, Pulse, Flux |
 | `aw*` Bricks & Packages | `packages/aw*/` & `awdk/` | `awpool`, `awgit`, `awrise`, `awstorage`, `awvoice`, `adk`, etc. |

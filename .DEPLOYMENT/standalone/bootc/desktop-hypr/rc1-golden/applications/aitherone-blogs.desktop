@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=AitherOne Blogs & Substack
+GenericName=Publishing & Dual-Blog Studio
+Comment=Launch AitherOne Publishing & Substack Studio (:8224)
+Exec=awnix-aitherone "#publish"
+Icon=accessories-text-editor
+Terminal=false
+Categories=Office;
+Keywords=aitherone;blogs;publish;substack;writing;journal;

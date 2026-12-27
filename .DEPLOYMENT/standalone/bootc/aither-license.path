@@ -4,6 +4,7 @@
 # verifies it, moves it to /etc/aither/appliance.lic and deletes the spool file.
 Description=Watch the appliance license spool
 Documentation=man:aitheros(1)
+ConditionPathExists=!/run/aitherd/scheduler.active
 
 [Path]
 # PathChanged only. MakeDirectory= creates the WATCHED path itself as a directory

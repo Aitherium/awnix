@@ -1,5 +1,6 @@
 # awspec-render.service -- render the machine's resolved spec (awspec) into drop-ins,
-# env files and lists before the workloads that read them start.
+# env files, lists, and /run/aither/aitherd.resolved.json before the workloads that
+# read them start.
 #
 # BOOT SAFETY (the aither-attach-fleet-data lesson, ALP005): this unit keeps DEFAULT
 # dependencies, so it runs after sysinit.target/basic.target -- never Before=sysinit --
@@ -8,16 +9,22 @@
 # Leaves order their workloads After= this unit with a drop-in; nothing Requires= it,
 # so a failed render is loud in the journal and never blocks the boot.
 #
-# Skipped on a plain awnix (no leaf layers): ConditionDirectoryNotEmpty.
+# Runs whenever either leaf spec layers exist OR persistent /etc/aither/aitherd-core.yaml
+# exists (systemd `|` prefix = logical OR across conditions).
 [Unit]
-Description=Render the awspec layers into drop-ins and env files
+Description=Render awspec layers and aitherd-core resolved config before platform start
 Documentation=file:///usr/lib/awspec/awspec.py
-ConditionDirectoryNotEmpty=/usr/share/awspec/layers.d
+ConditionDirectoryNotEmpty=|/usr/share/awspec/layers.d
+ConditionPathExists=|/etc/aither/aitherd-core.yaml
 After=local-fs.target
+Before=aitherd-core.service aither-platform.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+RuntimeDirectory=aither
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 ExecStart=/usr/libexec/awspec-render
 TimeoutStartSec=120
 

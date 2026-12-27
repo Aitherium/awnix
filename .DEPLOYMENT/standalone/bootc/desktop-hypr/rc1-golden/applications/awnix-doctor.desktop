@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Fix with Aither / Doctor
+GenericName=Self-Healing Desktop Diagnostics
+Comment=Check Hyprland layers, Chatterbox voice, awsh/awm, Wi-Fi/BT, AitherMesh & snapshots with 1-click fixes
+Exec=awnix-doctor --gui
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;Utility;
+Keywords=doctor;fix;health;diagnostics;aither;aithermesh;voice;hyprland;
+StartupNotify=false

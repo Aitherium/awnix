@@ -1,0 +1,29 @@
+# /usr/lib/systemd/user/aitherd-a2a-tailnet.service -- narrowed Tailnet-only
+# forwarder exposing ONLY /a2a/* from the node's live Tailscale IPv4
+# (100.64.0.0/10) to $XDG_RUNTIME_DIR/aither/user.sock.
+# Never binds 0.0.0.0 and refuses every non-/a2a/* path with HTTP 403; paired
+# with AITHER_A2A_REQUIRE_TRUST=true Ed25519 peer verification inside aitherd user.
+[Unit]
+Description=AitherMesh Tailnet-only /a2a/* forwarder to aitherd user.sock
+ConditionUser=!root
+After=aitherd-user.service network-online.target
+Requires=aitherd-user.service
+ConditionPathExists=/usr/bin/tailscale
+
+[Service]
+Type=simple
+Environment=AITHER_A2A_REQUIRE_TRUST=true
+Environment=PYTHONUSERBASE=/nonexistent
+Environment=PYTHONUNBUFFERED=1
+ExecCondition=/usr/bin/python3.11 -m adk.aitherd.user a2a-tailnet --check
+ExecStart=/usr/bin/python3.11 -m adk.aitherd.user a2a-tailnet
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+SystemCallFilter=~@module @reboot @swap @obsolete:ENOSYS @cpu-emulation @raw-io
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=default.target

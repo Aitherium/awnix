@@ -1,0 +1,24 @@
+[Unit]
+Description=AitherOS per-UID Unix-first user session daemon (aitherd user)
+ConditionUser=!root
+
+[Service]
+Type=notify
+WatchdogSec=30s
+Environment=AITHER_OFFLINE=1
+Environment=AITHER_A2A_REQUIRE_TRUST=true
+Environment=PYTHONUSERBASE=/nonexistent
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-%h/.aither/awsh-agent.env
+ExecStart=/usr/bin/python3 -m adk.aitherd.user serve --host 127.0.0.1
+Restart=on-failure
+RestartSec=5
+OOMScoreAdjust=-100
+NoNewPrivileges=yes
+PrivateTmp=yes
+SystemCallFilter=~@module @reboot @swap @obsolete:ENOSYS @cpu-emulation @raw-io
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=default.target

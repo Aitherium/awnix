@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Share Vault
+GenericName=Secured Shareable Artifacts & NDA Links
+Comment=Publish and manage secured Share Vault links (Public, Signed Link, Email + NDA, AitherIdentity SSO) via share.aitherium.com (:9446/share)
+Exec=awnix-open-app http://127.0.0.1:9446/share
+Icon=emblem-shared
+Terminal=false
+Categories=Network;Office;Utility;
+Keywords=share;vault;nda;link;signed;pitch;deck;artifact;aither;

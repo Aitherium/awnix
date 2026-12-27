@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Screen Recorder
+GenericName=Wayland Screen Recorder
+Comment=Record full screen or region to MP4 (Super+Shift+R)
+Exec=awnix-record
+Icon=media-record
+Terminal=false
+Categories=AudioVideo;Recorder;Utility;
+Keywords=record;screen;video;capture;wf-recorder;mp4;
+StartupNotify=false

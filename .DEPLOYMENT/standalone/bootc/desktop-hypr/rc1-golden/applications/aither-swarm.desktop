@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Aither Swarm Board
+GenericName=Multi-Agent Orchestration & Live Runs
+Comment=Monitor and steer live multi-agent swarms and runs (:9446/swarm)
+Exec=awnix-open-app "http://127.0.0.1:9446/swarm" aither-swarm
+Icon=applications-system
+Terminal=false
+Categories=Development;
+Keywords=swarm;agents;orchestration;runs;awswarm;board;
+StartupWMClass=aither-swarm
+StartupNotify=false

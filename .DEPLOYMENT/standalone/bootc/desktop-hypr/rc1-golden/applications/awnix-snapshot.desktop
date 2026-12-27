@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Live Workspace Snapshot
+GenericName=Universal Autosave & Snapshot
+Comment=Save or restore your entire Hyprland workspace, terminal CWDs, browser tabs & IDE state
+Exec=awnix-snapshot save --reason launcher --flush
+Icon=document-save
+Terminal=false
+Categories=System;Utility;
+Keywords=snapshot;autosave;save;restore;workspace;session;backup;sleep;

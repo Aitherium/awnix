@@ -1,0 +1,25 @@
+# awnix obscura-cdp user service — TEMPLATE
+#
+# Companion loopback-only CDP server for AitherBrowser / Playwright clients
+# (`AITHER_OBSCURA_CDP_URL=ws://127.0.0.1:9222`). Runs the same stealth-enabled
+# Obscura binary as `obscura-mcp.service` with its own private persistent
+# storage directory so CDP and MCP sessions never race on `cookies.json`.
+
+[Unit]
+Description=Obscura CDP browser server (local, loopback only, stealth)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+ExecStartPre=/usr/bin/mkdir -p %h/.local/state/obscura-cdp
+ExecStart=/usr/local/bin/obscura --stealth --platform linux --storage-dir %h/.local/state/obscura-cdp serve --host 127.0.0.1 --port 9222
+Environment=TZ=UTC
+Restart=on-failure
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target default.target

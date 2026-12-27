@@ -1,6 +1,7 @@
 {
   "name": "@aitherium/awsh",
   "version": "2.0.1",
+  "private": true,
   "description": "awsh 2.0 — your agent cockpit & terminal with live multi-protocol avatars (Kitty/Sixel/iTerm2/24-bit half-block). Paired with awdk 4.0.",
   "license": "BUSL-1.1",
   "type": "module",

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=ZeroAuthy Identity
+GenericName=Self-Hosted OIDC & MFA Identity Provider
+Comment=Launch ZeroAuthy self-hosted identity & SSO admin console via native A2UI host
+Exec=awnix-a2ui-host launch --app zeroauthy
+Icon=security-high
+Terminal=false
+Categories=System;Security;
+Keywords=zeroauthy;oidc;sso;mfa;auth;identity;idp;
+StartupWMClass=zeroauthy
+StartupNotify=false

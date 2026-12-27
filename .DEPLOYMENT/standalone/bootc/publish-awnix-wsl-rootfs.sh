@@ -39,13 +39,13 @@ PY="${PYTHON:-$(command -v python3 || command -v python || true)}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --image) IMAGE="$2"; shift 2 ;;
-    --layer) LAYER="$2"; shift 2 ;;
-    --tag) TAG="$2"; shift 2 ;;
-    --repo) REPO="$2"; shift 2 ;;
-    --out) OUT="$2"; shift 2 ;;
-    --from-tar) FROM_TAR="$2"; shift 2 ;;
-    --part-bytes) PART_BYTES="$2"; shift 2 ;;
+    --image) [ $# -ge 2 ] || die "$1 requires a value"; IMAGE="$2"; shift 2 ;;
+    --layer) [ $# -ge 2 ] || die "$1 requires a value"; LAYER="$2"; shift 2 ;;
+    --tag) [ $# -ge 2 ] || die "$1 requires a value"; TAG="$2"; shift 2 ;;
+    --repo) [ $# -ge 2 ] || die "$1 requires a value"; REPO="$2"; shift 2 ;;
+    --out) [ $# -ge 2 ] || die "$1 requires a value"; OUT="$2"; shift 2 ;;
+    --from-tar) [ $# -ge 2 ] || die "$1 requires a value"; FROM_TAR="$2"; shift 2 ;;
+    --part-bytes) [ $# -ge 2 ] || die "$1 requires a value"; PART_BYTES="$2"; shift 2 ;;
     --dry-run) DRY=1; shift ;;
     --self-test) SELFTEST=1; shift ;;
     -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
@@ -105,7 +105,10 @@ PY
 }
 
 is_systemd_root() {  # is_systemd_root TARBALL -> exit 0 when it carries usr/lib/systemd/systemd
-  tar -tzf - < "$1" 2>/dev/null | grep -qE '^(\./)?usr/lib/systemd/systemd$'
+  # Do not use `grep -q` under `set -o pipefail`: on a real multi-GB rootfs with 100k+
+  # entries, `grep -q` closes the pipe on the first match and causes `tar -tzf` to exit
+  # 141 (SIGPIPE), falsely reporting a valid rootfs as missing systemd.
+  tar -tzf - < "$1" 2>/dev/null | grep -E '^(\./)?usr/lib/systemd/systemd$' >/dev/null
 }
 
 split_parts() {  # split_parts TARBALL STEM DIR
@@ -134,12 +137,30 @@ if [ "$SELFTEST" = "1" ]; then
   ( cd "$T/bare" && tar -czf "$T/bare.tar.gz" . )
   is_systemd_root "$T/bare.tar.gz"; chk "$?" 1 "a tarball without systemd is refused"
 
+  "$PY" - "$T/out/large.tar.gz" <<'PY'
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w:gz", compresslevel=1) as tf:
+    ti = tarfile.TarInfo("./usr/lib/systemd/systemd")
+    ti.size = 1
+    tf.addfile(ti, io.BytesIO(b"x"))
+    for i in range(2500):
+        name = f"./usr/share/doc/awnix-pipe-buffer-padding-entry-{i:05d}/README.txt"
+        ti = tarfile.TarInfo(name)
+        ti.size = 0
+        tf.addfile(ti, io.BytesIO(b""))
+PY
+  is_systemd_root "$T/out/large.tar.gz"; chk "$?" 0 "large (>2000 entries) tarball with systemd never hits SIGPIPE"
+
   PART_BYTES=100000
   STEM="$(stem_for base)"; cp "$T/out/fake.tar.gz" "$T/out/$STEM"
   split_parts "$STEM" "$STEM" "$T/out"
-  NP=$(ls "$T/out/$STEM".part[0-9][0-9] | wc -l | tr -d ' ')
+  ST_PARTS=()
+  while IFS= read -r _p; do
+    [ -n "$_p" ] && ST_PARTS+=("$_p")
+  done < <(printf '%s\n' "$T/out/$STEM".part[0-9][0-9] | sort)
+  NP="${#ST_PARTS[@]}"
   [ "$NP" -ge 3 ] && chk ok ok "the tarball splits into $NP parts" || chk "$NP" ">=3" "the tarball splits"
-  write_manifest "$T/out/awnix-wsl.json" "$T/out/$STEM" base awnix-wsl-base-2026.11.15 img $(ls "$T/out/$STEM".part[0-9][0-9] | sort)
+  write_manifest "$T/out/awnix-wsl.json" "$T/out/$STEM" base awnix-wsl-base-2026.11.15 img "${ST_PARTS[@]}"
   chk "$?" 0 "manifest written"
   verify_join "$T/out/awnix-wsl.json" "$T/out"; chk "$?" 0 "parts rejoin to the whole sha256"
   chk "$("$PY" -c 'import json,sys;m=json.load(open(sys.argv[1]));print(m["kind"], m["layer"], len(m["parts"])==int(sys.argv[2]), sum(p["size"] for p in m["parts"])==m["total"])' "$T/out/awnix-wsl.json" "$NP")" \
@@ -163,14 +184,37 @@ rm -f -- "$TARBALL" "$OUT/$STEM".part[0-9][0-9] "$OUT/awnix-wsl.json" "$OUT/SHA2
 if [ -n "$FROM_TAR" ]; then
   cp -- "$FROM_TAR" "$TARBALL" || die "cannot copy $FROM_TAR"
 else
-  SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo -n"
+  ENGINE="${CONTAINER_ENGINE:-}"
+  if [ -z "$ENGINE" ]; then
+    if command -v podman >/dev/null 2>&1; then
+      ENGINE="podman"
+    elif command -v docker >/dev/null 2>&1; then
+      ENGINE="docker"
+    else
+      die "neither podman nor docker is on PATH"
+    fi
+  fi
+  SUDO=""
+  if [ "$(id -u)" != 0 ]; then
+    if [ "$ENGINE" = "podman" ]; then
+      SUDO="sudo -n"
+    elif ! "$ENGINE" info >/dev/null 2>&1; then
+      SUDO="sudo -n"
+    fi
+  fi
   GZ="gzip -9"; command -v pigz >/dev/null 2>&1 && GZ="pigz -9"
-  echo "  exporting $IMAGE ($GZ)"
-  CID="$($SUDO podman create --entrypoint /bin/true "$IMAGE")" || die "podman create failed for $IMAGE"
-  $SUDO podman export "$CID" | $GZ > "$TARBALL"
+  echo "  exporting $IMAGE via $ENGINE ($GZ)"
+  if [ "$ENGINE" = "docker" ]; then
+    CID="$($SUDO "$ENGINE" create --platform linux/amd64 --entrypoint /bin/true "$IMAGE")" \
+      || die "$ENGINE create failed for $IMAGE"
+  else
+    CID="$($SUDO "$ENGINE" create --entrypoint /bin/true "$IMAGE")" \
+      || die "$ENGINE create failed for $IMAGE"
+  fi
+  $SUDO "$ENGINE" export "$CID" | $GZ > "$TARBALL"
   rc=("${PIPESTATUS[@]}")
-  $SUDO podman rm "$CID" >/dev/null 2>&1 || true
-  [ "${rc[0]}" = 0 ] && [ "${rc[1]}" = 0 ] || die "export failed (podman ${rc[0]}, gzip ${rc[1]})"
+  $SUDO "$ENGINE" rm "$CID" >/dev/null 2>&1 || true
+  [ "${rc[0]}" = 0 ] && [ "${rc[1]}" = 0 ] || die "export failed ($ENGINE ${rc[0]}, gzip ${rc[1]})"
 fi
 SIZE=$(wc -c < "$TARBALL" | tr -d ' ')
 [ "$SIZE" -ge "$MIN_BYTES" ] || [ -n "$FROM_TAR" ] || die "the tarball is only $SIZE bytes -- not a rootfs"
@@ -178,12 +222,19 @@ is_systemd_root "$TARBALL" || die "the tarball has no usr/lib/systemd/systemd --
 echo "  rootfs: $TARBALL ($SIZE bytes)"
 
 split_parts "$STEM" "$STEM" "$OUT" || die "split failed"
-PARTS=$(cd "$OUT" && ls "$STEM".part[0-9][0-9] | sort)
+PART_FILES=()
+PART_NAMES=()
+while IFS= read -r _p; do
+  [ -n "$_p" ] || continue
+  PART_NAMES+=("$_p")
+  PART_FILES+=("$OUT/$_p")
+done < <(cd "$OUT" && printf '%s\n' "$STEM".part[0-9][0-9] | sort)
+[ "${#PART_FILES[@]}" -gt 0 ] || die "split produced no part files"
 write_manifest "$OUT/awnix-wsl.json" "$TARBALL" "$LAYER" "$TAG" "${IMAGE:-from-tar}" \
-  $(for p in $PARTS; do echo "$OUT/$p"; done) || die "could not write awnix-wsl.json"
+  "${PART_FILES[@]}" || die "could not write awnix-wsl.json"
 verify_join "$OUT/awnix-wsl.json" "$OUT" || die "the parts do NOT rejoin to the tarball -- refusing to publish"
-( cd "$OUT" && sha256sum "$STEM" $PARTS > SHA256SUMS ) || die "sha256sum failed"
-echo "  parts: $(echo $PARTS | wc -w | tr -d ' '), join verified"
+( cd "$OUT" && sha256sum "$STEM" "${PART_NAMES[@]}" > SHA256SUMS ) || die "sha256sum failed"
+echo "  parts: ${#PART_FILES[@]}, join verified"
 
 if [ "$DRY" = 1 ]; then echo "  dry-run: not creating a release ($OUT)"; exit 0; fi
 command -v gh >/dev/null 2>&1 || die "gh not on PATH"
@@ -195,16 +246,16 @@ if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
     --notes "Prebuilt awnix root filesystem for Windows. Install: run install-aither-windows.ps1 (it picks the newest of these). Parts rejoin to awnix-wsl.json's sha256." \
     || die "release create failed"
 fi
-for p in $PARTS; do
+for p in "${PART_NAMES[@]}"; do
   echo "  uploading $p"
   gh release upload "$TAG" --repo "$REPO" --clobber "$OUT/$p" || die "upload failed on $p -- re-run to finish"
 done
 gh release upload "$TAG" --repo "$REPO" --clobber "$OUT/SHA256SUMS" "$OUT/awnix-wsl.json" \
   || die "parts uploaded but the manifest did not -- re-run"
-WANT=$(echo $PARTS | wc -w | tr -d ' ')
+WANT="${#PART_NAMES[@]}"
 GOT=$(gh release view "$TAG" --repo "$REPO" --json assets \
       -q "[.assets[] | select(.size > 0) | select(.name | test(\"[.]part[0-9][0-9]\$\"))] | length" 2>/dev/null || echo 0)
 [ "${GOT:-0}" -eq "$WANT" ] || die "uploaded $GOT of $WANT parts -- the release is INCOMPLETE, re-run"
 echo "  verified: $GOT/$WANT parts + awnix-wsl.json on $REPO $TAG"
-rm -f -- "$TARBALL" "$OUT/$STEM".part[0-9][0-9]
+rm -f -- "$TARBALL" "${PART_FILES[@]}"
 exit 0

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Living Manual
+GenericName=AitherOS & awnix Reference Manual
+Comment=Searchable interactive guide to keybindings, planes, voice, snapshots, power & AitherMesh
+Exec=awnix-manual
+Icon=help-contents
+Terminal=false
+Categories=System;Documentation;Utility;
+Keywords=manual;help;guide;docs;shortcuts;voice;snapshots;aithermesh;
+StartupNotify=false

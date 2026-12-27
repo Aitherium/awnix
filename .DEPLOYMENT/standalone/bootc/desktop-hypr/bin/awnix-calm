@@ -1,0 +1,1048 @@
+#!/usr/bin/python3.11
+"""awnix-calm -- focus-aware background CPU & I/O calming daemon for awnix (Hyprland).
+
+Keeps the foreground app snappy without killing or freezing (SIGSTOP) any process:
+  - Listens to Hyprland IPC (.socket2.sock) for instant focus transitions (zero polling).
+  - Demotes non-exempt background CPU/I/O hogs to nice +10 / ionice idle (class 3)
+    when the system is busy, on battery, warm, or under RAM/zram pressure.
+  - Instantly restores the foreground window's full process tree on focus.
+  - Hard-exempts active PipeWire playback/capture/call PIDs and protected compositor /
+    GPU-inference processes (never SIGSTOPs any CUDA/GPU/inference workload).
+  - Restores every calmed PID cleanly on SIGTERM / disable.
+
+CLI:
+  awnix-calm daemon [--interval 10]
+  awnix-calm status [--json | --waybar]
+  awnix-calm toggle | enable | disable
+  awnix-calm exempt list | add <name> | remove <name>
+  awnix-calm --self-test
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import resource
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "enabled": True,
+    "calm_nice": 10,
+    "cpu_threshold_pct": 15.0,
+    "load_ratio_trigger": 0.75,
+    "thermal_trigger_c": 75.0,
+    "zram_warn_pct": 80.0,
+    "ram_warn_pct": 85.0,
+    "tick_seconds": 10.0,
+    "exempt_comms": [],
+}
+
+# Hard-protected compositor, audio, remote-access, and local GPU/inference processes.
+# Never demoted and NEVER sent SIGSTOP.
+HARD_EXEMPT_COMMS: frozenset[str] = frozenset({
+    "hyprland",
+    "waybar",
+    "mako",
+    "swaybg",
+    "swayidle",
+    "swaylock",
+    "pipewire",
+    "pipewire-pulse",
+    "wireplumber",
+    "xdg-desktop-por",
+    "xdg-desktop-portal",
+    "xdg-desktop-portal-hyprland",
+    "awzeal-serve",
+    "llama-server",
+    "ggml-rpc-server",
+    "ollama",
+    "comfyui",
+    "vllm",
+    "awnix-voice",
+    "awnix-calm",
+    "awnix-clipboard",
+    "awnix-vision",
+    "awdesk",
+    "sshd",
+    "sshd-session",
+    "systemd",
+    "dbus-broker",
+    "dbus-daemon",
+    "polkit-mate-aut",
+    "foot",
+})
+
+_WPCTL_PID_RE = re.compile(r"\[[^\]]*pid:(\d+)[^\]]*\]")
+
+
+def config_path(override: Optional[Path] = None) -> Path:
+    if override is not None:
+        return Path(override)
+    env = os.environ.get("AWNIX_CALM_CONFIG", "").strip()
+    if env:
+        return Path(env)
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / "awnix" / "calm.json"
+
+
+def state_path(override: Optional[Path] = None) -> Path:
+    if override is not None:
+        return Path(override)
+    env = os.environ.get("AWNIX_CALM_STATE", "").strip()
+    if env:
+        return Path(env)
+    rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if rt and Path(rt).is_dir():
+        return Path(rt) / "awnix-calm.json"
+    return Path(tempfile.gettempdir()) / f"awnix-calm-{os.getuid()}.json"
+
+
+def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, str(path))
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
+    target = config_path(path)
+    cfg = dict(DEFAULT_CONFIG)
+    cfg["exempt_comms"] = []
+    if not target.is_file():
+        return cfg
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return cfg
+    if not isinstance(raw, dict):
+        return cfg
+    if isinstance(raw.get("enabled"), bool):
+        cfg["enabled"] = raw["enabled"]
+    for key, lo, hi in (
+        ("calm_nice", 1, 19),
+    ):
+        val = raw.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and lo <= val <= hi:
+            cfg[key] = val
+    for key, lo, hi in (
+        ("cpu_threshold_pct", 1.0, 400.0),
+        ("load_ratio_trigger", 0.1, 8.0),
+        ("thermal_trigger_c", 45.0, 105.0),
+        ("zram_warn_pct", 30.0, 99.0),
+        ("ram_warn_pct", 40.0, 99.0),
+        ("tick_seconds", 2.0, 120.0),
+    ):
+        val = raw.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and lo <= float(val) <= hi:
+            cfg[key] = float(val)
+    ex = raw.get("exempt_comms")
+    if isinstance(ex, list):
+        cfg["exempt_comms"] = sorted({str(x).strip().lower() for x in ex if str(x).strip()})
+    return cfg
+
+
+def save_config(cfg: Dict[str, Any], path: Optional[Path] = None) -> Dict[str, Any]:
+    target = config_path(path)
+    merged = load_config(target)
+    merged.update(cfg)
+    _atomic_write_json(target, merged)
+    return merged
+
+
+def read_memory_pressure(proc_root: Path = Path("/proc")) -> Dict[str, Any]:
+    """Read RAM and swap/zram percentages directly from /proc/meminfo and /proc/swaps."""
+    meminfo: Dict[str, int] = {}
+    try:
+        for line in (proc_root / "meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split(":")
+            if len(parts) < 2:
+                continue
+            nums = parts[1].strip().split()
+            if nums and nums[0].isdigit():
+                meminfo[parts[0].strip()] = int(nums[0]) * 1024  # kB -> bytes
+    except OSError:
+        pass
+
+    total = meminfo.get("MemTotal", 0)
+    avail = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+    used = max(0, total - avail)
+    ram_pct = round((used / total) * 100.0, 1) if total > 0 else 0.0
+
+    swap_total = meminfo.get("SwapTotal", 0)
+    swap_free = meminfo.get("SwapFree", 0)
+    swap_used = max(0, swap_total - swap_free)
+    swap_pct = round((swap_used / swap_total) * 100.0, 1) if swap_total > 0 else 0.0
+
+    zram_total = 0
+    zram_used = 0
+    try:
+        lines = (proc_root / "swaps").read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in lines[1:]:
+            cols = line.split()
+            if len(cols) >= 4 and "zram" in cols[0]:
+                zram_total += int(cols[2]) * 1024
+                zram_used += int(cols[3]) * 1024
+    except (OSError, ValueError):
+        pass
+    zram_pct = round((zram_used / zram_total) * 100.0, 1) if zram_total > 0 else swap_pct
+
+    return {
+        "ram_total_bytes": total,
+        "ram_used_bytes": used,
+        "ram_avail_bytes": avail,
+        "ram_used_pct": ram_pct,
+        "swap_total_bytes": swap_total,
+        "swap_used_bytes": swap_used,
+        "swap_used_pct": swap_pct,
+        "zram_used_pct": zram_pct,
+    }
+
+
+def read_on_battery(psu_dir: Path = Path("/sys/class/power_supply")) -> bool:
+    """Return True when a battery is present and no AC mains supply reports online=1."""
+    if not psu_dir.is_dir():
+        return False
+    saw_battery = False
+    try:
+        for entry in psu_dir.iterdir():
+            if not entry.is_dir():
+                continue
+            try:
+                ptype = (entry / "type").read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            if ptype in ("Mains", "USB", "USB_PD", "USB_C"):
+                try:
+                    if (entry / "online").read_text(encoding="utf-8").strip() == "1":
+                        return False
+                except OSError:
+                    continue
+            elif ptype == "Battery":
+                saw_battery = True
+    except OSError:
+        return False
+    return saw_battery
+
+
+def read_max_temp_c(thermal_dir: Path = Path("/sys/class/thermal")) -> Optional[float]:
+    if not thermal_dir.is_dir():
+        return None
+    best: Optional[float] = None
+    try:
+        for zone in thermal_dir.glob("thermal_zone*"):
+            try:
+                raw = (zone / "temp").read_text(encoding="utf-8").strip()
+                val = int(raw) / 1000.0
+                if 5.0 <= val <= 130.0:
+                    best = val if best is None else max(best, val)
+            except (OSError, ValueError):
+                continue
+    except OSError:
+        return None
+    return round(best, 1) if best is not None else None
+
+
+def read_load_ratio(proc_root: Path = Path("/proc"), nproc: Optional[int] = None) -> Tuple[float, float]:
+    cpus = max(1, nproc or (os.cpu_count() or 1))
+    try:
+        raw = (proc_root / "loadavg").read_text(encoding="utf-8").strip().split()
+        load1 = float(raw[0])
+    except (OSError, ValueError, IndexError):
+        load1 = 0.0
+    return round(load1, 2), round(load1 / cpus, 3)
+
+
+def _run_cmd(argv: Sequence[str], timeout: float = 3.0) -> Tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            list(argv),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 127, "", str(exc)
+
+
+def parse_pipewire_active_pids(pw_dump_json: str = "", wpctl_text: str = "") -> Set[int]:
+    """Extract PIDs of PipeWire clients that currently hold active audio/video streams."""
+    pids: Set[int] = set()
+    if pw_dump_json.strip():
+        try:
+            objs = json.loads(pw_dump_json)
+        except ValueError:
+            objs = []
+        if isinstance(objs, list):
+            for obj in objs:
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("type") != "PipeWire:Interface:Node":
+                    continue
+                info = obj.get("info") or {}
+                state = str(info.get("state") or "").lower()
+                props = info.get("props") or {}
+                mclass = str(props.get("media.class") or "")
+                if state in ("running", "idle") and (
+                    mclass.startswith("Stream/") or "Audio" in mclass or "Video/Source" in mclass
+                ):
+                    raw_pid = props.get("application.process.id")
+                    if raw_pid is not None:
+                        try:
+                            pid_int = int(raw_pid)
+                            if pid_int > 1:
+                                pids.add(pid_int)
+                        except (TypeError, ValueError):
+                            pass
+    if not pids and wpctl_text:
+        for match in _WPCTL_PID_RE.finditer(wpctl_text):
+            pid_int = int(match.group(1))
+            if pid_int > 1:
+                pids.add(pid_int)
+    return pids
+
+
+def detect_pipewire_pids(
+    run_cmd: Callable[[Sequence[str], float], Tuple[int, str, str]] = _run_cmd,
+) -> Set[int]:
+    if shutil.which("pw-dump"):
+        rc, out, _ = run_cmd(["pw-dump"], 3.0)
+        if rc == 0 and out.strip():
+            return parse_pipewire_active_pids(pw_dump_json=out)
+    if shutil.which("wpctl"):
+        rc, out, _ = run_cmd(["wpctl", "status"], 3.0)
+        if rc == 0 and out.strip():
+            return parse_pipewire_active_pids(wpctl_text=out)
+    return set()
+
+
+def detect_foreground_window(
+    run_cmd: Callable[[Sequence[str], float], Tuple[int, str, str]] = _run_cmd,
+) -> Dict[str, Any]:
+    """Query Hyprland activewindow JSON; returns empty dict if outside Hyprland."""
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and run_cmd is _run_cmd:
+        return {}
+    rc, out, _ = run_cmd(["hyprctl", "activewindow", "-j"], 2.0)
+    if rc != 0 or not out.strip():
+        return {}
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def scan_user_processes(
+    proc_root: Path = Path("/proc"),
+    uid: Optional[int] = None,
+) -> Dict[int, Dict[str, Any]]:
+    """Read current user's processes from /proc/<pid>/stat with (pid, starttime) identity."""
+    target_uid = os.getuid() if uid is None else uid
+    out: Dict[int, Dict[str, Any]] = {}
+    my_pid = os.getpid()
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return out
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid <= 1 or pid == my_pid:
+            continue
+        try:
+            st = entry.stat()
+            if st.st_uid != target_uid:
+                continue
+            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        lparen = stat_text.find("(")
+        rparen = stat_text.rfind(")")
+        if lparen < 0 or rparen <= lparen:
+            continue
+        comm = stat_text[lparen + 1 : rparen]
+        fields = stat_text[rparen + 2 :].split()
+        # fields[0]=state, [1]=ppid, [11]=utime, [12]=stime, [16]=nice, [19]=starttime
+        if len(fields) < 20:
+            continue
+        try:
+            ppid = int(fields[1])
+            cpu_ticks = int(fields[11]) + int(fields[12])
+            nice_val = int(fields[16])
+            starttime = int(fields[19])
+        except ValueError:
+            continue
+        out[pid] = {
+            "pid": pid,
+            "ppid": ppid,
+            "comm": comm,
+            "comm_lower": comm.lower(),
+            "cpu_ticks": cpu_ticks,
+            "nice": nice_val,
+            "starttime": starttime,
+            "identity": f"{pid}:{starttime}",
+        }
+    return out
+
+
+def expand_process_tree(seed_pids: Iterable[int], procs: Dict[int, Dict[str, Any]]) -> Set[int]:
+    """Return all descendants of seed_pids plus seed_pids themselves (bounded BFS)."""
+    children: Dict[int, List[int]] = {}
+    for pid, info in procs.items():
+        children.setdefault(int(info.get("ppid", 0)), []).append(pid)
+    tree: Set[int] = set()
+    queue: List[int] = [int(p) for p in seed_pids if int(p) > 1]
+    while queue:
+        cur = queue.pop()
+        if cur in tree:
+            continue
+        tree.add(cur)
+        for child in children.get(cur, ()):
+            if child not in tree:
+                queue.append(child)
+    return tree
+
+
+def can_restore_nice() -> bool:
+    """Return True only when this process is allowed to lower nice back to 0 (reversible)."""
+    if os.geteuid() == 0:
+        return True
+    try:
+        soft, _hard = resource.getrlimit(resource.RLIMIT_NICE)
+        # Linux RLIMIT_NICE maps 20 -> nice 0 (ceiling = 20 - rlim).
+        return soft >= 20
+    except (OSError, ValueError):
+        return False
+
+
+def read_user_app_unit(pid: int, proc_root: Path = Path("/proc")) -> Optional[str]:
+    """Return systemd user app scope/service name for pid if eligible for reversible cgroup weights."""
+    try:
+        cg = (proc_root / str(pid) / "cgroup").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    m = re.search(r"/user@\d+\.service/(?:app\.slice|background\.slice)/([A-Za-z0-9_.@:-]+\.(?:scope|service))\b", cg)
+    if not m:
+        return None
+    unit = m.group(1)
+    if unit.startswith(("init.scope", "session-", "user@", "dbus-", "pipewire", "wireplumber", "xdg-desktop-portal")):
+        return None
+    return unit
+
+
+class PriorityActuator:
+    """Applies reversible scheduler/I/O calming (cgroup v2 CPUWeight/IOWeight + ionice,
+    plus nice ONLY when RLIMIT_NICE/euid allows restoring back to 0). NEVER calls SIGSTOP."""
+
+    def __init__(
+        self,
+        set_nice_fn: Optional[Callable[[int, int], None]] = None,
+        run_cmd: Callable[[Sequence[str], float], Tuple[int, str, str]] = _run_cmd,
+        can_nice_fn: Optional[Callable[[], bool]] = None,
+        unit_lookup_fn: Optional[Callable[[int], Optional[str]]] = None,
+    ) -> None:
+        self._set_nice = set_nice_fn or (lambda pid, val: os.setpriority(os.PRIO_PROCESS, pid, val))
+        self._run_cmd = run_cmd
+        self._can_nice = can_nice_fn or can_restore_nice
+        self._unit_lookup = unit_lookup_fn or read_user_app_unit
+        self._has_ionice = shutil.which("ionice") is not None
+        self._has_systemctl = shutil.which("systemctl") is not None
+        self._calmed_units: Dict[int, str] = {}
+
+    def calm(self, pid: int, nice_val: int) -> bool:
+        did_any = False
+        unit = self._unit_lookup(pid)
+        if unit and self._has_systemctl:
+            rc, _, _ = self._run_cmd(
+                ["systemctl", "--user", "set-property", "--runtime", unit, "CPUWeight=20", "IOWeight=20"],
+                2.0,
+            )
+            if rc == 0:
+                self._calmed_units[pid] = unit
+                did_any = True
+        if self._has_ionice:
+            rc, _, _ = self._run_cmd(["ionice", "-c", "3", "-p", str(pid)], 2.0)
+            if rc == 0:
+                did_any = True
+        if self._can_nice():
+            try:
+                self._set_nice(pid, int(nice_val))
+                did_any = True
+            except OSError:
+                pass
+        return did_any
+
+    def restore(self, pid: int, orig_nice: int = 0) -> bool:
+        did_any = False
+        unit = self._calmed_units.pop(pid, None) or self._unit_lookup(pid)
+        if unit and self._has_systemctl:
+            rc, _, _ = self._run_cmd(
+                ["systemctl", "--user", "set-property", "--runtime", unit, "CPUWeight=100", "IOWeight=100"],
+                2.0,
+            )
+            if rc == 0:
+                did_any = True
+        if self._has_ionice:
+            rc, _, _ = self._run_cmd(["ionice", "-c", "2", "-n", "4", "-p", str(pid)], 2.0)
+            if rc == 0:
+                did_any = True
+        if self._can_nice():
+            try:
+                self._set_nice(pid, int(orig_nice))
+                did_any = True
+            except OSError:
+                pass
+        return did_any
+
+
+class CalmEngine:
+    """Stateful, testable coordinator for focus-aware background CPU/I/O calming."""
+
+    def __init__(
+        self,
+        *,
+        cfg_path: Optional[Path] = None,
+        st_path: Optional[Path] = None,
+        proc_root: Path = Path("/proc"),
+        psu_dir: Path = Path("/sys/class/power_supply"),
+        thermal_dir: Path = Path("/sys/class/thermal"),
+        actuator: Optional[PriorityActuator] = None,
+        run_cmd: Callable[[Sequence[str], float], Tuple[int, str, str]] = _run_cmd,
+        clk_tck: Optional[int] = None,
+        nproc: Optional[int] = None,
+        uid: Optional[int] = None,
+    ) -> None:
+        self.cfg_path = cfg_path
+        self.st_path = st_path
+        self.proc_root = proc_root
+        self.psu_dir = psu_dir
+        self.thermal_dir = thermal_dir
+        self.actuator = actuator or PriorityActuator(run_cmd=run_cmd)
+        self.run_cmd = run_cmd
+        self.clk_tck = clk_tck or int(os.sysconf("SC_CLK_TCK"))
+        self.nproc = nproc or (os.cpu_count() or 1)
+        self.uid = uid
+        # pid -> {"identity", "comm", "orig_nice", "calmed_at"}
+        self.calmed: Dict[int, Dict[str, Any]] = {}
+        # identity -> (cpu_ticks, sample_ts)
+        self._prev_samples: Dict[str, Tuple[int, float]] = {}
+
+    def _exempt_comms(self, cfg: Dict[str, Any]) -> Set[str]:
+        return set(HARD_EXEMPT_COMMS) | {str(x).lower() for x in cfg.get("exempt_comms", ())}
+
+    def restore_all(self) -> int:
+        restored = 0
+        for pid, meta in list(self.calmed.items()):
+            if self.actuator.restore(pid, int(meta.get("orig_nice", 0))):
+                restored += 1
+            self.calmed.pop(pid, None)
+        return restored
+
+    def on_focus_change(self, fg_pid: int, fg_class: str = "") -> List[int]:
+        """Instantly restore foreground process tree when Hyprland focus changes."""
+        procs = scan_user_processes(self.proc_root, uid=self.uid)
+        restored: List[int] = []
+        if fg_pid > 1:
+            fg_tree = expand_process_tree([fg_pid], procs)
+            for pid in fg_tree:
+                if pid in self.calmed:
+                    meta = self.calmed.pop(pid)
+                    self.actuator.restore(pid, int(meta.get("orig_nice", 0)))
+                    restored.append(pid)
+        if fg_class and shutil.which("awnix-clipboard"):
+            # Delegate secret-on-clipboard focus warning to awnix-clipboard (fail-soft).
+            self.run_cmd(["awnix-clipboard", "check-focus", fg_class], 2.0)
+        return restored
+
+    def tick(
+        self,
+        *,
+        now: Optional[float] = None,
+        fg_window: Optional[Dict[str, Any]] = None,
+        pipewire_pids: Optional[Set[int]] = None,
+        procs_override: Optional[Dict[int, Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        ts = time.monotonic() if now is None else now
+        cfg = load_config(self.cfg_path)
+        mem = read_memory_pressure(self.proc_root)
+        on_battery = read_on_battery(self.psu_dir)
+        temp_c = read_max_temp_c(self.thermal_dir)
+        load1, load_ratio = read_load_ratio(self.proc_root, nproc=self.nproc)
+
+        if not cfg["enabled"]:
+            self.restore_all()
+            snapshot = self._build_snapshot(
+                cfg=cfg,
+                mem=mem,
+                on_battery=on_battery,
+                temp_c=temp_c,
+                load1=load1,
+                load_ratio=load_ratio,
+                fg_pid=0,
+                fg_class="",
+                active_calming=False,
+                reason="disabled",
+            )
+            _atomic_write_json(state_path(self.st_path), snapshot)
+            return snapshot
+
+        fg = fg_window if fg_window is not None else detect_foreground_window(self.run_cmd)
+        fg_pid = int(fg.get("pid") or 0)
+        fg_class = str(fg.get("class") or fg.get("initialClass") or "")
+        pw_pids = pipewire_pids if pipewire_pids is not None else detect_pipewire_pids(self.run_cmd)
+        procs = procs_override if procs_override is not None else scan_user_processes(self.proc_root, uid=self.uid)
+
+        exempt_pids = expand_process_tree([p for p in ([fg_pid] + list(pw_pids)) if p > 1], procs)
+        exempt_comms = self._exempt_comms(cfg)
+
+        # Clean dead or recycled PIDs, and immediately restore anything newly exempt.
+        for pid, meta in list(self.calmed.items()):
+            cur = procs.get(pid)
+            if cur is None or cur["identity"] != meta["identity"]:
+                self.calmed.pop(pid, None)
+                continue
+            if pid in exempt_pids or cur["comm_lower"] in exempt_comms:
+                self.actuator.restore(pid, int(meta.get("orig_nice", 0)))
+                self.calmed.pop(pid, None)
+
+        pressure_reasons: List[str] = []
+        if load_ratio >= cfg["load_ratio_trigger"]:
+            pressure_reasons.append(f"load {load1:.2f}")
+        if on_battery:
+            pressure_reasons.append("battery")
+        if temp_c is not None and temp_c >= cfg["thermal_trigger_c"]:
+            pressure_reasons.append(f"temp {temp_c:.0f}C")
+        if mem["ram_used_pct"] >= cfg["ram_warn_pct"]:
+            pressure_reasons.append(f"ram {mem['ram_used_pct']:.0f}%")
+        if mem["zram_used_pct"] >= cfg["zram_warn_pct"]:
+            pressure_reasons.append(f"zram {mem['zram_used_pct']:.0f}%")
+
+        calming_active = bool(pressure_reasons)
+        next_samples: Dict[str, Tuple[int, float]] = {}
+
+        for pid, info in procs.items():
+            ident = info["identity"]
+            ticks = int(info["cpu_ticks"])
+            next_samples[ident] = (ticks, ts)
+            prev = self._prev_samples.get(ident)
+            cpu_pct = 0.0
+            if prev is not None and ts > prev[1] and ticks >= prev[0]:
+                dt = ts - prev[1]
+                cpu_pct = ((ticks - prev[0]) / float(self.clk_tck)) / dt * 100.0
+            info["cpu_pct"] = round(cpu_pct, 1)
+
+            if not calming_active:
+                continue
+            if pid in exempt_pids or info["comm_lower"] in exempt_comms:
+                continue
+            if cpu_pct >= cfg["cpu_threshold_pct"]:
+                if pid not in self.calmed and int(info["nice"]) < cfg["calm_nice"]:
+                    if self.actuator.calm(pid, cfg["calm_nice"]):
+                        self.calmed[pid] = {
+                            "pid": pid,
+                            "identity": ident,
+                            "comm": info["comm"],
+                            "orig_nice": int(info["nice"]),
+                            "cpu_pct": info["cpu_pct"],
+                            "calmed_at": time.time(),
+                        }
+            elif pid in self.calmed and cpu_pct < max(2.0, cfg["cpu_threshold_pct"] * 0.25):
+                meta = self.calmed.pop(pid)
+                self.actuator.restore(pid, int(meta.get("orig_nice", 0)))
+
+        if not calming_active and self.calmed:
+            self.restore_all()
+
+        self._prev_samples = next_samples
+        snapshot = self._build_snapshot(
+            cfg=cfg,
+            mem=mem,
+            on_battery=on_battery,
+            temp_c=temp_c,
+            load1=load1,
+            load_ratio=load_ratio,
+            fg_pid=fg_pid,
+            fg_class=fg_class,
+            active_calming=calming_active,
+            reason=", ".join(pressure_reasons) if pressure_reasons else "smooth",
+        )
+        _atomic_write_json(state_path(self.st_path), snapshot)
+        return snapshot
+
+    def _build_snapshot(
+        self,
+        *,
+        cfg: Dict[str, Any],
+        mem: Dict[str, Any],
+        on_battery: bool,
+        temp_c: Optional[float],
+        load1: float,
+        load_ratio: float,
+        fg_pid: int,
+        fg_class: str,
+        active_calming: bool,
+        reason: str,
+    ) -> Dict[str, Any]:
+        return {
+            "enabled": bool(cfg["enabled"]),
+            "active_calming": active_calming,
+            "reason": reason,
+            "updated_at": time.time(),
+            "foreground": {"pid": fg_pid, "class": fg_class},
+            "load1": load1,
+            "load_ratio": load_ratio,
+            "on_battery": on_battery,
+            "temp_c": temp_c,
+            "memory": mem,
+            "calmed_count": len(self.calmed),
+            "calmed": sorted(
+                (
+                    {"pid": m["pid"], "comm": m["comm"], "orig_nice": m["orig_nice"], "cpu_pct": m.get("cpu_pct", 0.0)}
+                    for m in self.calmed.values()
+                ),
+                key=lambda x: x["cpu_pct"],
+                reverse=True,
+            )[:12],
+        }
+
+
+def collect_status(cfg_p: Optional[Path] = None, st_p: Optional[Path] = None) -> Dict[str, Any]:
+    """Return latest daemon snapshot merged with live memory/load metrics (works even if daemon stopped)."""
+    cfg = load_config(cfg_p)
+    sp = state_path(st_p)
+    stored: Dict[str, Any] = {}
+    if sp.is_file():
+        try:
+            raw = json.loads(sp.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                stored = raw
+        except (OSError, ValueError):
+            stored = {}
+    age_s = time.time() - float(stored.get("updated_at") or 0.0)
+    daemon_fresh = bool(stored) and age_s < 45.0
+    mem = read_memory_pressure()
+    load1, load_ratio = read_load_ratio()
+    temp_c = read_max_temp_c()
+    on_battery = read_on_battery()
+
+    calmed = stored.get("calmed", []) if daemon_fresh else []
+    calmed_count = len(calmed) if isinstance(calmed, list) else 0
+    return {
+        "enabled": bool(cfg["enabled"]),
+        "daemon_running": daemon_fresh,
+        "active_calming": bool(stored.get("active_calming")) if daemon_fresh else False,
+        "reason": str(stored.get("reason") or ("smooth" if cfg["enabled"] else "disabled")),
+        "memory": mem,
+        "load1": load1,
+        "load_ratio": load_ratio,
+        "temp_c": temp_c,
+        "on_battery": on_battery,
+        "calmed_count": calmed_count,
+        "calmed": calmed,
+        "exempt_comms": cfg.get("exempt_comms", []),
+    }
+
+
+def format_waybar(status: Dict[str, Any]) -> Dict[str, str]:
+    mem = status.get("memory") or {}
+    ram_pct = float(mem.get("ram_used_pct") or 0.0)
+    zram_pct = float(mem.get("zram_used_pct") or 0.0)
+    calmed_count = int(status.get("calmed_count") or 0)
+    enabled = bool(status.get("enabled", True))
+    load1 = float(status.get("load1") or 0.0)
+    temp_c = status.get("temp_c")
+
+    if not enabled:
+        cls = "off"
+        icon = "\uf204"  # toggle-off
+        text = f"{icon} {ram_pct:.0f}%"
+    elif zram_pct >= 90.0 or ram_pct >= 90.0:
+        cls = "pressure"
+        icon = "\uf0e7"
+        text = f"{icon} {ram_pct:.0f}%·z{zram_pct:.0f}%"
+    elif calmed_count > 0:
+        cls = "calm"
+        icon = "\uf186"  # moon/calm
+        text = f"{icon} {calmed_count} calm · {ram_pct:.0f}%"
+    elif zram_pct >= 80.0 or ram_pct >= 80.0:
+        cls = "warn"
+        icon = "\uf2db"
+        text = f"{icon} {ram_pct:.0f}%"
+    else:
+        cls = "ok"
+        icon = "\uf00c"
+        text = f"{icon} {ram_pct:.0f}%"
+
+    lines = [
+        f"Calm Mode: {'on' if enabled else 'off'} ({status.get('reason', 'smooth')})",
+        f"RAM: {ram_pct:.1f}%  ·  zram/swap: {zram_pct:.1f}%  ·  load: {load1:.2f}",
+    ]
+    if temp_c is not None:
+        lines.append(f"Thermal peak: {temp_c:.0f}°C")
+    if calmed_count > 0:
+        names = ", ".join(str(x.get("comm", "?")) for x in (status.get("calmed") or [])[:5])
+        lines.append(f"Calmed background apps ({calmed_count}): {names}")
+    lines.append("Left-click: System Care · Right-click: Toggle Calm Mode")
+    return {"text": text, "tooltip": "\n".join(lines), "class": cls}
+
+
+def _hypr_socket2_path() -> Optional[Path]:
+    rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "").strip()
+    if not rt or not sig:
+        return None
+    sock = Path(rt) / "hypr" / sig / ".socket2.sock"
+    return sock if sock.exists() else None
+
+
+def run_daemon(interval_override: Optional[float] = None) -> int:
+    engine = CalmEngine()
+    stop_flag = {"stop": False}
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        stop_flag["stop"] = True
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    sock_path = _hypr_socket2_path()
+    sock: Optional[socket.socket] = None
+    if sock_path is not None:
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.connect(str(sock_path))
+            sock.settimeout(1.0)
+        except OSError:
+            if sock is not None:
+                sock.close()
+            sock = None
+
+    buf = ""
+    last_tick = 0.0
+    try:
+        while not stop_flag["stop"]:
+            cfg = load_config()
+            interval = float(interval_override or cfg.get("tick_seconds", 10.0))
+            now = time.monotonic()
+            if now - last_tick >= interval:
+                engine.tick(now=now)
+                last_tick = now
+
+            if sock is not None:
+                try:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        sock.close()
+                        sock = None
+                        continue
+                    buf += chunk.decode("utf-8", errors="replace")
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        if line.startswith("activewindowv2>>") or line.startswith("activewindow>>"):
+                            fg = detect_foreground_window()
+                            engine.on_focus_change(
+                                int(fg.get("pid") or 0),
+                                str(fg.get("class") or fg.get("initialClass") or ""),
+                            )
+                except socket.timeout:
+                    pass
+                except OSError:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    sock = None
+            else:
+                time.sleep(1.0)
+    finally:
+        engine.restore_all()
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return 0
+
+
+def self_test() -> int:
+    with tempfile.TemporaryDirectory(prefix="awnix-calm-test-") as td:
+        tmp = Path(td)
+        proc = tmp / "proc"
+        proc.mkdir()
+        (proc / "meminfo").write_text(
+            "MemTotal:       32000000 kB\n"
+            "MemAvailable:    3200000 kB\n"
+            "SwapTotal:       8000000 kB\n"
+            "SwapFree:         400000 kB\n",
+            encoding="utf-8",
+        )
+        (proc / "swaps").write_text(
+            "Filename\tType\tSize\tUsed\tPriority\n"
+            "/dev/zram0\tpartition\t8000000\t7600000\t100\n",
+            encoding="utf-8",
+        )
+        (proc / "loadavg").write_text("6.40 5.10 4.20 3/400 9999\n", encoding="utf-8")
+
+        applied: List[Tuple[str, int, int]] = []
+
+        class _FakeActuator(PriorityActuator):
+            def __init__(self) -> None:
+                super().__init__(set_nice_fn=lambda p, v: None)
+                self._has_ionice = False
+
+            def calm(self, pid: int, nice_val: int) -> bool:
+                applied.append(("calm", pid, nice_val))
+                return True
+
+            def restore(self, pid: int, orig_nice: int = 0) -> bool:
+                applied.append(("restore", pid, orig_nice))
+                return True
+
+        eng = CalmEngine(
+            cfg_path=tmp / "calm.json",
+            st_path=tmp / "state.json",
+            proc_root=proc,
+            psu_dir=tmp / "psu",
+            thermal_dir=tmp / "thermal",
+            actuator=_FakeActuator(),
+            clk_tck=100,
+            nproc=4,
+        )
+
+        # Fake process snapshots: 100=fg editor, 200=bg node hog, 300=audio player, 400=awzeal-serve
+        base_procs = {
+            100: {"pid": 100, "ppid": 1, "comm": "antigravity", "comm_lower": "antigravity", "cpu_ticks": 100, "nice": 0, "starttime": 10, "identity": "100:10"},
+            200: {"pid": 200, "ppid": 1, "comm": "node", "comm_lower": "node", "cpu_ticks": 100, "nice": 0, "starttime": 20, "identity": "200:20"},
+            300: {"pid": 300, "ppid": 1, "comm": "mpv", "comm_lower": "mpv", "cpu_ticks": 100, "nice": 0, "starttime": 30, "identity": "300:30"},
+            400: {"pid": 400, "ppid": 1, "comm": "awzeal-serve", "comm_lower": "awzeal-serve", "cpu_ticks": 100, "nice": 0, "starttime": 40, "identity": "400:40"},
+        }
+        eng.tick(now=10.0, fg_window={"pid": 100, "class": "antigravity"}, pipewire_pids={300}, procs_override=base_procs)
+        hot_procs = {k: dict(v) for k, v in base_procs.items()}
+        for k in (100, 200, 300, 400):
+            hot_procs[k]["cpu_ticks"] = 500  # +400 ticks over 5s = 80% CPU each
+
+        snap = eng.tick(now=15.0, fg_window={"pid": 100, "class": "antigravity"}, pipewire_pids={300}, procs_override=hot_procs)
+        assert snap["calmed_count"] == 1, f"expected only pid 200 calmed, got {snap['calmed']}"
+        assert snap["calmed"][0]["pid"] == 200
+        assert ("calm", 200, 10) in applied
+        assert all(pid not in (100, 300, 400) for _, pid, _ in applied)
+
+        # Switching focus to pid 200 restores it immediately.
+        snap2 = eng.tick(now=20.0, fg_window={"pid": 200, "class": "node"}, pipewire_pids={300}, procs_override=hot_procs)
+        assert snap2["calmed_count"] == 0, f"expected pid 200 restored on focus, got {snap2['calmed']}"
+        assert ("restore", 200, 0) in applied
+
+        # Waybar payload sanity
+        wb = format_waybar(snap)
+        assert wb["class"] in ("ok", "calm", "warn", "pressure", "off")
+        assert "RAM:" in wb["tooltip"]
+
+        # PipeWire parser sanity
+        pw_pids = parse_pipewire_active_pids(
+            pw_dump_json=json.dumps([
+                {"type": "PipeWire:Interface:Node", "info": {"state": "running", "props": {"media.class": "Stream/Output/Audio", "application.process.id": 777}}}
+            ])
+        )
+        assert 777 in pw_pids
+
+    print("awnix-calm self-test: PASS")
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="awnix-calm", description="Focus-aware background CPU/I/O calming for awnix")
+    ap.add_argument("--self-test", action="store_true", help="Run hermetic fixture self-tests")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_d = sub.add_parser("daemon", help="Run Hyprland IPC + periodic calming daemon")
+    p_d.add_argument("--interval", type=float, default=None)
+
+    p_s = sub.add_parser("status", help="Show Calm Mode & resource pressure status")
+    p_s.add_argument("--json", action="store_true")
+    p_s.add_argument("--waybar", action="store_true")
+
+    sub.add_parser("toggle", help="Toggle Calm Mode on/off")
+    sub.add_parser("enable", help="Enable Calm Mode")
+    sub.add_parser("disable", help="Disable Calm Mode")
+
+    p_ex = sub.add_parser("exempt", help="Manage user-exempt process names")
+    p_ex.add_argument("action", choices=("list", "add", "remove"))
+    p_ex.add_argument("name", nargs="?")
+
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return self_test()
+
+    cmd = args.cmd or "status"
+    if cmd == "daemon":
+        return run_daemon(interval_override=args.interval)
+
+    if cmd == "status":
+        st = collect_status()
+        if args.waybar:
+            print(json.dumps(format_waybar(st), ensure_ascii=False))
+        elif args.json:
+            print(json.dumps(st, indent=2, sort_keys=True))
+        else:
+            mem = st["memory"]
+            print(
+                f"Calm Mode: {'on' if st['enabled'] else 'off'} ({st['reason']}) | "
+                f"RAM {mem['ram_used_pct']:.1f}% | zram {mem['zram_used_pct']:.1f}% | "
+                f"load {st['load1']:.2f} | calmed {st['calmed_count']}"
+            )
+        return 0
+
+    if cmd in ("toggle", "enable", "disable"):
+        cfg = load_config()
+        new_state = (not cfg["enabled"]) if cmd == "toggle" else (cmd == "enable")
+        save_config({"enabled": new_state})
+        print(json.dumps({"enabled": new_state}))
+        return 0
+
+    if cmd == "exempt":
+        cfg = load_config()
+        cur = set(cfg.get("exempt_comms", []))
+        if args.action == "list":
+            print(json.dumps({"hard_exempt": sorted(HARD_EXEMPT_COMMS), "user_exempt": sorted(cur)}, indent=2))
+            return 0
+        if not args.name or not args.name.strip():
+            print("awnix-calm exempt: process name required", file=sys.stderr)
+            return 2
+        key = args.name.strip().lower()
+        if args.action == "add":
+            cur.add(key)
+        else:
+            cur.discard(key)
+        save_config({"exempt_comms": sorted(cur)})
+        print(json.dumps({"user_exempt": sorted(cur)}))
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,159 @@
+# Product: Core-8 Enterprise Appliance Blueprint (aitherspec/v1).
+#
+# Generalizes aither-spec-product-gargbot.yaml into the canonical, reusable
+# single-box / enterprise-server appliance product specification covering all
+# 8 Core Pillars + Native AI stack, encrypted sync fabric, audit, RBAC, and a
+# pluggable Company Brain & Ontology Pack (company-brain-pack.template.yaml).
+#
+# Strict aitherspec/v1 contract: validates cleanly against awspec.schema.json and
+# resolves/renders cleanly via awspec.py (zero non-loopback host IPs, zero
+# plaintext secrets). Host facts belong in site layers (SPEC002); credentials
+# come exclusively from the sealed-file awseal root vault (SPEC004).
+#
+# Posture modes:
+#   - air-gap (default): local-only $0/mo inference, cloud_fallback=false,
+#     posture & air_gap locked when rendered via `--mode air-gap`.
+#   - hybrid: local-first with opt-in BYOK/Fusion via vault references only
+#     (never plaintext secrets) and hard daily/monthly USD spend caps.
+schema: aitherspec/v1
+layer: product
+description: >-
+  Canonical Core-8 Enterprise Appliance Blueprint generalizing GargBot into a
+  reusable sovereign enterprise stack (OS, Browser, AitherOne Docs, AitherStrata
+  Files+Sync, Calendar/Time, AitherMail, AitherRoom Messenger, AitherNexus
+  Company Brain/Ontology, and Native AI awdk/awsh/awcopilot) with awseal
+  sealed-file vault, awdit audit, awbac access control, optional cloud_link,
+  and air-gap ($0) or hybrid BYOK/Fusion postures.
+
+tls:
+  enabled: true
+
+product:
+  name: core8-enterprise
+  mode: appliance
+  packs:
+    - pillar.os
+    - pillar.browser
+    - pillar.docs
+    - pillar.files
+    - pillar.calendar
+    - pillar.mail
+    - pillar.messenger
+    - pillar.ai_brain
+    - sync.awnest
+    - sync.awshare
+    - crypto.awseal
+    - audit.awdit
+    - rbac.awbac
+    - brain.company_ontology
+    - ai.awdk
+    - ai.awsh
+    - ai.awcopilot
+  # TLS and sealed-file vault roots are always product-locked. Air-gap renders
+  # additionally lock air_gap and posture (matching aither-spec-product-gargbot.yaml).
+  locked: [tls, secrets]
+
+posture:
+  name: air-gap
+  locked: false
+
+air_gap:
+  enabled: true
+  cloud_fallback: false
+
+secrets:
+  # awseal sealed-file root key; zero plaintext secrets are ever rendered.
+  master_key_source: sealed-file
+
+endpoints:
+  # All Core-8 pillars and native AI daemons bind strictly on loopback (127.0.0.1).
+  # Loopback is product-invariant across every enterprise appliance (SPEC002).
+  os: {url: "http://127.0.0.1:47931", kind: awdesk-bridge}
+  browser: {url: "http://127.0.0.1:3000", kind: aither-veil}
+  docs: {url: "http://127.0.0.1:8224", kind: aither-one}
+  files: {url: "http://127.0.0.1:9445", kind: aither-strata}
+  calendar: {url: "http://127.0.0.1:8001", kind: aither-calendar}
+  mail: {url: "http://127.0.0.1:8205", kind: aither-mail}
+  messenger: {url: "http://127.0.0.1:8350", kind: aither-room}
+  ai_brain: {url: "http://127.0.0.1:8225", kind: aither-nexus}
+  harness: {url: "http://127.0.0.1:8362", kind: awsh-harness}
+  orchestrator: {url: "http://127.0.0.1:10000", kind: awzeal, model: local-default}
+  fusion_router: {url: "http://127.0.0.1:8150", kind: microscheduler-fusion}
+
+env_aliases:
+  os:
+    url:
+      core8: [AITHER_OS_BRIDGE_URL, AWDESK_BRIDGE_URL]
+  browser:
+    url:
+      core8: [AITHER_BROWSER_URL, AITHER_VEIL_URL]
+  docs:
+    url:
+      core8: [AITHER_DOCS_URL, AITHER_ONE_URL]
+  files:
+    url:
+      core8: [AITHER_FILES_URL, AITHER_STRATA_URL]
+  calendar:
+    url:
+      core8: [AITHER_CALENDAR_URL, AITHER_GENESIS_URL]
+  mail:
+    url:
+      core8: [AITHER_MAIL_URL, AITHER_RELAY_URL]
+  messenger:
+    url:
+      core8: [AITHER_MESSENGER_URL, AITHER_ROOM_URL]
+  ai_brain:
+    url:
+      core8: [AITHER_BRAIN_URL, AITHER_NEXUS_URL]
+  harness:
+    url:
+      core8: [AITHER_HARNESS_URL]
+  orchestrator:
+    url:
+      core8: [AITHER_LOCAL_LLM_URL, AWZEAL_URL]
+    model:
+      core8: [AITHER_LLM_MODEL]
+    kind:
+      core8: [AITHER_LLM_PROVIDER]
+  fusion_router:
+    url:
+      core8: [AITHER_FUSION_ROUTER_URL, AITHER_MICROSCHEDULER_URL]
+
+outputs:
+  - name: core8-enterprise
+    kind: env
+    consumer: core8
+    file: core8.env
+    roles:
+      - os
+      - browser
+      - docs
+      - files
+      - calendar
+      - mail
+      - messenger
+      - ai_brain
+      - harness
+      - orchestrator
+      - fusion_router
+    values:
+      AITHER_PRODUCT: "${product.name}"
+      AITHER_DEPLOYMENT_MODE: "${product.mode}"
+      AITHER_DOMAIN: "${domain}"
+      AITHER_POSTURE: "${posture.name}"
+      AITHER_AIR_GAP_ENABLED: "${air_gap.enabled}"
+      AITHER_CLOUD_FALLBACK: "${air_gap.cloud_fallback}"
+      AITHER_CLOUD_LINK: optional
+      AITHER_VAULT_SEAL_MODE: "${secrets.master_key_source}"
+      AITHER_CORE8_PILLARS: "os,browser,docs,files,calendar,mail,messenger,ai_brain"
+      AITHER_SYNC_FABRIC: "awnest,awshare,awseal"
+      AITHER_AUDIT_ENGINE: awdit
+      AITHER_ACCESS_CONTROL: awbac
+      AITHER_BRAIN_ENGINES: "aither-nexus,awbrain,awgraph"
+      AITHER_NATIVE_AI_STACK: "awdk,awsh,awcopilot"
+      AITHER_POSTURE_MODES: "air-gap,hybrid"
+      AITHER_AIR_GAP_COST_USD: "0"
+      AITHER_HYBRID_BYOK_MODE: disabled
+      AITHER_HYBRID_SPEND_CAP_USD_DAILY: "0"
+      AITHER_HYBRID_SPEND_CAP_USD_MONTHLY: "0"
+      AITHER_COMPANY_BRAIN_PACK: /etc/aither/core8/company-brain.yaml

@@ -1,0 +1,11 @@
+[Unit]
+Description=Reset wedged nvidia_uvm and restore awnix-rpc.service after system sleep
+DefaultDependencies=no
+After=systemd-suspend.service systemd-hibernate.service systemd-hybrid-sleep.service systemd-suspend-then-hibernate.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'if [ -x /usr/libexec/awnix/awnix-rpc-sleep-guard ]; then exec /usr/libexec/awnix/awnix-rpc-sleep-guard post suspend; elif [ -x /etc/systemd/system-sleep/50-awnix-rpc-gpu-guard ]; then exec /etc/systemd/system-sleep/50-awnix-rpc-gpu-guard post suspend; fi'
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

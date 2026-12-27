@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=awnix Game Mode (SteamOS / Gamescope)
+Comment=Steam Big Picture Game Mode on Gamescope with AitherOS dGPU handoff
+Exec=/usr/libexec/awnix/awnix-gamemode-session
+Type=Application
+DesktopNames=gamescope

@@ -9,11 +9,15 @@
 # two people's model servers never fight over one port. Loopback only.
 [Unit]
 Description=awnix local model (llama-server on this user's loopback port)
+ConditionUser=!root
 ConditionPathExists=%h/.local/share/awnix/models/current.gguf
 ConditionEnvironment=AWNIX_MODEL_PORT
 
 [Service]
 Type=simple
+Slice=aither-ai.slice
+OOMScoreAdjust=500
+MemorySwapMax=0
 ExecStart=/usr/bin/awnix-model-serve
 Restart=on-failure
 RestartSec=10

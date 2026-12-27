@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Power & Wake-on-LAN
+GenericName=Power Management & WoL
+Comment=Configure power button, lid close, sleep/hibernate timers, lockscreen & Wake-on-LAN
+Exec=awnix-power settings
+Icon=preferences-system-power
+Terminal=false
+Categories=Settings;System;Utility;
+Keywords=power;sleep;suspend;hibernate;lock;timers;wol;wake;
+StartupNotify=false

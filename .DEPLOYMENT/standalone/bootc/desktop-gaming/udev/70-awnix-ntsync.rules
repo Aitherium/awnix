@@ -1,0 +1,2 @@
+# Grant active desktop sessions direct access to /dev/ntsync for Proton/Wine.
+KERNEL=="ntsync", MODE="0660", TAG+="uaccess"

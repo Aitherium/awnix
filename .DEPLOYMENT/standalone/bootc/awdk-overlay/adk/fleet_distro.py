@@ -142,8 +142,10 @@ _ROOT_DEFAULTS: Dict[str, Dict[str, str]] = {
     "linux": {"deploy_root": os.environ.get("AITHER_DEPLOY_ROOT", "/var/lib/aither/src"),
               "library_root": os.environ.get("AITHER_LIBRARY_ROOT", "/var/lib/aither/Library"),
               "hf_cache": "/var/lib/aither/hf-cache", "auth_file": DEFAULT_AUTH_FILE},
-    "machine": {"deploy_root": "/Users/{user}/AitherOS",
-                "library_root": "/Users/{user}/AitherOS-Library",
+    "machine": {"deploy_root": os.environ.get("AITHER_DEPLOY_ROOT", "/Users/{user}/AitherOS"),
+                "library_root": os.environ.get(
+                    "AITHER_LIBRARY_ROOT", "/Users/{user}/.local/share/aither/Library"
+                ),
                 "hf_cache": "/Users/{user}/.cache/huggingface",
                 "auth_file": DEFAULT_AUTH_FILE},
 }

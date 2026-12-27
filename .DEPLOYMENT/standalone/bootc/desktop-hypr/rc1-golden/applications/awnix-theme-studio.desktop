@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=AitherOS Theme Studio
+GenericName=Theme & Wallpaper Studio
+Comment=1-Click 12-Theme & Wallpaper Studio with Live Preview
+Exec=awnix-theme-studio
+Icon=preferences-desktop-theme
+Terminal=false
+Categories=Settings;DesktopSettings;GTK;
+Keywords=theme;wallpaper;obsidian;colors;darkglass;tokyo;catppuccin;gruvbox;nord;
+StartupNotify=false

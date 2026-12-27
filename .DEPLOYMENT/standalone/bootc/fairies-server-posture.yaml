@@ -1,0 +1,275 @@
+# FAIRIES Server OS — Declarative Posture Manifest
+# Baked into Containerfile.awnix-server at /etc/aither/fairies-server-posture.yaml
+# Defines the canonical 4-edition OS matrix, required systemd/quadlet units,
+# canonical port assignments, and the sovereign aw* trust chain.
+
+schema: aitherspec/v1
+kind: server-posture
+edition: fairies
+image: awnix-server
+registry_image: ghcr.io/aitherium/awnix-server
+base_image: awnix-ai-full
+ci_workflow: .github/workflows/build-awnix-fleet.yml
+role: server-os
+title: "FAIRIES Server OS (Enterprise Control Plane + GPU/Compute Cluster OS)"
+
+# Canonical 4-Edition OS Matrix over one shared substrate (awdk, awsh, AitherMesh, awzeal, awfind)
+editions:
+  homeos:
+    name: HomeOS
+    codename: Hearth
+    audience: Families
+    summary: >-
+      Calm personal and family companion OS with zero terminal required,
+      private local memory, and multi-channel household automation.
+    entrypoints:
+      cli: "adk home"
+      web: "https://hearth.aitherium.com"
+    workstation_class: consumer-family
+    bootc_variant: awnix-desktop
+
+  aitheros:
+    name: AitherOS
+    codename: AitherOS
+    audience: Developers
+    summary: >-
+      Local-first developer workstation OS with coding harnesses, full aw*
+      brick toolkit, awdk/awsh agent runtime, Studio, and Media Forge.
+    entrypoints:
+      cli: "awsh"
+      web: "https://aitherium.io"
+      app: "https://app.aitherium.com"
+    workstation_class: developer
+    bootc_variant: awnix-full
+
+  uprizeos:
+    name: UprizeOS
+    codename: UprizeOS
+    audience: "Enterprise Workstation OS"
+    summary: >-
+      Managed enterprise workstation OS with full WorkOS parity (SSO, SCIM
+      Directory Sync, Domain Verification, Admin Portal, Vault, Audit Log
+      Streams, AuthKit, Radar, RBAC/FGA) backed by local sovereign bricks
+      (awiam, awdit, awseal, awshare, awbac, awpermit) bridged to FAIRIES
+      Server OS via awnix-uprize-desktop, plus spatial 3D BeadSpace and
+      Living Globe.
+    entrypoints:
+      web: "https://uprize.aitherium.com"
+      local_bridge: "http://127.0.0.1:47940/api/workos"
+    workstation_class: enterprise-workstation
+    workos_parity: true
+    bootc_variant: awnix-hypr
+
+  fairies:
+    name: FAIRIES
+    codename: FAIRIES
+    audience: "Server OS"
+    summary: >-
+      Enterprise control plane and GPU/compute cluster OS hosting production
+      AitherVeil Server Console, AitherGenesis, AitherIdentity (WorkOS-parity
+      IdP/SCIM/RBAC/Admin Portal), AitherSecrets, ModelForge, awzeal-core and
+      awzeal-3fs tiered KV inference, awboot PXE bare-metal provisioning, and
+      the awshare signed artifact hub.
+    entrypoints:
+      web: "https://fairies.space"
+      console: "http://127.0.0.1:3000"
+      control_plane: "http://127.0.0.1:8001"
+      workos_api: "http://127.0.0.1:8115/v1/workos"
+    workstation_class: server-cluster
+    workos_parity: true
+    bootc_variant: awnix-server
+
+# Required host systemd units (baked into awnix-server)
+systemd_units:
+  - name: podman.socket
+    scope: system
+    required: true
+    purpose: "Rootful container engine socket driving deploy-time service quadlets."
+  - name: aither-pxe-server.service
+    scope: system
+    required: true
+    condition: "/etc/aither/pxe-server.env"
+    purpose: "awboot PXE / iPXE / UEFI HTTP bare-metal cluster node provisioning."
+  - name: awnix-bonsai.service
+    scope: system
+    required: false
+    purpose: "Local fallback PrismML llama.cpp inference daemon when GPU cluster lane is idle."
+  - name: awdk-local.service
+    scope: system
+    required: true
+    purpose: "Local awdk agent runtime loopback daemon for server automation."
+  - name: aither-node-agent.service
+    scope: system
+    required: true
+    purpose: "AitherMesh fleet placement and telemetry agent."
+
+# Required deploy-time quadlet units rendered into /etc/containers/systemd
+quadlet_units:
+  - name: aitheros-veil.container
+    service: AitherVeil
+    role: server-console
+    port: 3000
+    protocol: tcp
+    health: "http://127.0.0.1:3000/api/health"
+    required: true
+  - name: aitheros-genesis.container
+    service: AitherGenesis
+    role: control-plane
+    port: 8001
+    protocol: tcp
+    health: "https://127.0.0.1:8001/health"
+    required: true
+  - name: aitheros-security-core.container
+    service: AitherIdentity
+    aliases: [SecurityCore, Identity, RBAC]
+    role: identity-workos-rbac
+    port: 8115
+    protocol: tcp
+    health: "http://127.0.0.1:8115/health"
+    workos_prefix: "/v1/workos"
+    required: true
+  - name: aitheros-secrets.container
+    service: AitherSecrets
+    role: secrets-vault
+    port: 8111
+    protocol: tcp
+    health: "http://127.0.0.1:8111/health/detail"
+    required: true
+  - name: aither-modelforge.container
+    service: ModelForge
+    role: model-registry-training
+    port: 8242
+    protocol: tcp
+    health: "http://127.0.0.1:8242/health"
+    required: true
+  - name: aither-awzeal.container
+    service: awzeal-core
+    role: gpu-cluster-inference
+    port: 8098
+    protocol: tcp
+    health: "http://127.0.0.1:8098/health"
+    tiered_kv:
+      engine: awzeal-3fs
+      mount: /var/lib/awzeal/3fs
+    required: true
+
+# Canonical port table for firewall / nftables & reverse-proxy posture
+ports:
+  - port: 3000
+    protocol: tcp
+    service: AitherVeil
+    exposure: tailnet-and-ingress
+    description: "Production AitherVeil Server Console"
+  - port: 8001
+    protocol: tcp
+    service: AitherGenesis
+    exposure: tailnet
+    description: "AitherGenesis control-plane orchestrator and cluster API"
+  - port: 8115
+    protocol: tcp
+    service: AitherIdentity
+    exposure: tailnet-and-ingress
+    description: "WorkOS-parity IdP, SSO, SCIM Directory Sync, Admin Portal, and RBAC/FGA"
+  - port: 8111
+    protocol: tcp
+    service: AitherSecrets
+    exposure: tailnet
+    description: "Encrypted secrets vault and key lockbox"
+  - port: 8242
+    protocol: tcp
+    service: ModelForge
+    exposure: tailnet
+    description: "ModelForge artifact registry and certified MoLoRA training pipeline"
+  - port: 8098
+    protocol: tcp
+    service: awzeal-core
+    exposure: tailnet
+    description: "awzeal-core / awzeal-3fs distributed GPU inference and tiered KV cache"
+  - port: 8088
+    protocol: tcp
+    service: awboot
+    exposure: lan-provisioning
+    description: "UEFI HTTP / iPXE boot artifact server for bare-metal rack nodes"
+  - port: 69
+    protocol: udp
+    service: awboot-tftp
+    exposure: lan-provisioning
+    description: "TFTP bootstrap for PXE cluster imaging"
+
+# Sovereign trust chain connecting FAIRIES Server OS <-> UprizeOS Enterprise Workstations
+trust_chain:
+  authority:
+    identity_service: "AitherIdentity (:8115 /v1/workos/*)"
+    secrets_service: "AitherSecrets (:8111)"
+    rbac_policy: "SecurityCore RBAC + WorkOS FGA ReBAC warrants"
+    workstation_bridge: "awnix-uprize-desktop (:47940 /api/workos/*)"
+  bricks:
+    awiam:
+      role: identity-principals
+      purpose: >-
+        Local principal directory and short-lived credential issuer synced with
+        AitherIdentity SCIM directory snapshots for disconnected workstation survival.
+      server_endpoints:
+        - "/v1/workos/directory-sync/directories"
+        - "/v1/workos/sso/connections"
+        - "/v1/workos/organizations/{tenant_id}/domains"
+    awdit:
+      role: tamper-evident-audit
+      purpose: >-
+        Hash-chained local audit log emitted by servers and workstations and
+        forwarded to SIEM destinations via WorkOS Audit Log Streams (OCSF/CEF).
+      log_dir: /var/log/aither/audit
+      server_endpoints:
+        - "/v1/workos/audit/log-streams"
+    awseal:
+      role: cryptographic-sealing
+      purpose: >-
+        Envelope encryption and cryptographic attestation of secrets, configs,
+        and workload bundles anchored to AitherSecrets.
+      state_dir: /var/lib/aither/secrets
+    awshare:
+      role: signed-artifact-hub
+      purpose: >-
+        Signed distribution hub for bootc images, model weights, skill packs,
+        and enterprise configuration bundles verified before activation.
+      hub_dir: /var/lib/aither/awshare
+    awbac:
+      role: authorization-policy
+      purpose: >-
+        Local RBAC/ABAC policy enforcement synchronized with FAIRIES FGA warrants.
+      server_endpoints:
+        - "/v1/workos/fga/warrants"
+        - "/v1/workos/fga/check"
+    awpermit:
+      role: capability-grants
+      purpose: >-
+        Scoped capability permits gating privileged operator and agent actions.
+
+# Canonical 4-Domain Ownership Defaults (Owner Directive)
+domain_ownership:
+  default_ai_inference_tier: fairies
+  fairies:
+    owns: "ALL LLM, AI, inference, model serving, training, QAT/GKD, LoRA forging, benchmarking, and mesh GPU compute (default for AI/LLM/inference)"
+  uprizeos:
+    owns: "Enterprise services and apps (WorkOS parity SSO/SCIM/RBAC/Audit/Vault, Company Brain, Auto-Ontology, LyraWiki, Nexus, Strata, SOC)"
+  aitheros:
+    owns: "Developer services and apps, awdk (adk), awsh, coding harnesses, ForgeIDE, CodeGraph, awdive, and aw* developer bricks"
+  homeos:
+    owns: "Personal services and apps, families (Hearth companion, household devices, personal vault, smart-home automations, kid-safe apps)"
+
+# FAIRIES VRAM-Tiered Mesh Training & Sharded Eval Scheduler
+mesh_training_scheduler:
+  module: AitherOS/lib/training/fairies_mesh_scheduler.py
+  owner_tier: fairies
+  cli: "adk fairies {domains|catalog|plan|shard-bench|status}"
+  domains_endpoint: "/api/fairies/domains"
+  api_prefix: "/api/fairies/mesh"
+  api_aliases:
+    - "/api/forge/mesh"
+  default_cloud_spend_usd: 0.0
+  b2_spend_gate_required_for_cloud: true
+  lanes:
+    - edge_12gb
+    - workstation_32gb
+    - supernode_128gb
+    - hpc_pool_192gb_plus

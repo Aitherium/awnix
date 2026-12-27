@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Aither Support & Bug Report
+GenericName=Bug Report, Feedback & Live Support Assist
+Comment=File bugs, send feedback, attach live screenshots/recordings, and grant 15-min revocable Support Assist
+Exec=awnix-support
+Icon=dialog-question
+Terminal=false
+Categories=System;Utility;
+Keywords=bug;support;feedback;report;issue;ticket;assist;remote;help;
+StartupNotify=false

@@ -10,13 +10,14 @@
 #   out_of_scope  iso:true variants these docs do not cover yet, each with a debt id
 version: 1
 
-variants: [awnix, awnix-ai, awnix-full, awnix-ai-full, gobbonet-appliance, garg-appliance, aitheros, aitheros-cloud, awnix-hypr]
+variants: [awnix, awnix-ai, awnix-full, awnix-ai-full, awnix-ai-offline, awnix-hypr-gpu, gobbonet-appliance, garg-appliance, aitheros, aitheros-cloud, awnix-hypr]
 
-public: [awnix, awnix-ai, awnix-full, awnix-ai-full]
+public: [awnix, awnix-ai, awnix-full, awnix-ai-full, awnix-ai-offline, awnix-hypr-gpu]
 
 out_of_scope:
   awnix-desktop: D-2697
   awnix-desktop-open: D-2697
+  maya-inkling-appliance: D-2697
 
 chapters:
   - guide/01-install.md

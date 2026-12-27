@@ -100,9 +100,10 @@ def _builtin_steps() -> list[dict]:
              {"name": "password", "label": "Password (optional)", "kind": "secret"},
          ]},
         comp,
-        {"id": "link", "title": "Link to your Aitherium fleet",
-         "why": "Optional. Skipping leaves a fully working standalone box; you can link "
-                "later with `awnix setup`.",
+        {"id": "link", "title": "Link to your Aitherium / OpenAW workspace",
+         "why": "Optional. Connects this appliance to your Aitherium or OpenAW workspace "
+                "via device sign-in; skipping leaves a fully working standalone box "
+                "(you can link later with `awnix setup`).",
          "kind": "toggle"},
     ]
 

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Install App / Runtime
+GenericName=Unified User-Space Installer
+Comment=Install GUI apps (Flatpak), dev runtimes (mise/uv/GitHub), AI packs (adk), web apps & Podman Quadlets
+Exec=awnix-install --gui
+Icon=system-software-install
+Terminal=false
+Categories=System;PackageManager;Utility;
+Keywords=install;apps;flatpak;mise;uv;btop;lazygit;lazydocker;quadlet;pack;
+StartupNotify=false

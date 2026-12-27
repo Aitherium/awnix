@@ -1,13 +1,19 @@
 [Unit]
 Description=AitherOS Click-Through Particle Materialize/Dematerialize Window FX Daemon
+ConditionUser=!root
+ConditionEnvironment=WAYLAND_DISPLAY
+ConditionPathExists=!/usr/bin/awnix-shell-ui
+PartOf=graphical-session.target
 After=graphical-session.target
+Conflicts=awnix-shell-ui.service
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/awnix-window-fx
+ExecStart=/usr/bin/awnix-window-fx
 Restart=always
 RestartSec=2
 Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=yes
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target

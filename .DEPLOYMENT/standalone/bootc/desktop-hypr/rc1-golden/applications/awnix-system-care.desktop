@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=System Care & Calm Mode
+GenericName=System Health, Security Posture & App Hygiene
+Comment=Live Calm Mode cgroup softener, honest 3-state security posture, app orphan scanner, and Reduce Motion controls (:9443/#/care)
+Exec=awnix-settings --tab care
+Icon=preferences-system
+Terminal=false
+Categories=System;Settings;Monitor;
+Keywords=care;calm;health;security;orphans;clean;motion;puremac;system;awnix;

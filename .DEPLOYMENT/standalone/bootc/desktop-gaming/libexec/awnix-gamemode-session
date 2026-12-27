@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# awnix-gamemode-session -- SteamOS-style Gamescope + Steam Game Mode launcher.
+#
+# Works in two modes automatically:
+#   1. Standalone Wayland session (launched from greetd / tuigreet):
+#      Starts gamescope with Steam integration (-e) and Steam Big Picture (-gamepadui).
+#   2. Nested inside Hyprland (launched via `awnix-gamemode` / Control Center / Super+Alt+7):
+#      Auto-detects hybrid AMD/Intel iGPU + NVIDIA dGPU so gamescope composites cleanly
+#      on the display iGPU (--backend wayland --prefer-vk-device <igpu>) instead of
+#      hitting vkCreateDevice(-7) on nvidia-drm modeset=0, while Proton games inside
+#      Steam offload 100% to the NVIDIA dGPU with NVAPI/DLSS, /dev/ntsync, and
+#      Feral GameMode AitherOS VRAM handoff.
+set -euo pipefail
+
+# Hybrid AMD+NVIDIA PRIME offload for Proton/Vulkan games inside Steam
+if [ -e /dev/nvidiactl ]; then
+    export __NV_PRIME_RENDER_OFFLOAD=1
+    export __NV_PRIME_RENDER_OFFLOAD_PROVIDER=NVIDIA-G0
+    export __GLX_VENDOR_LIBRARY_NAME=nvidia
+    export __VK_LAYER_NV_optimus=NVIDIA_only
+    export PROTON_ENABLE_NVAPI=1
+    export PROTON_ENABLE_NGX_UPDATER=1
+fi
+
+export ENABLE_GAMESCOPE_WSI=1
+export STEAM_FORCE_DESKTOPUI_SCALING="${STEAM_FORCE_DESKTOPUI_SCALING:-1}"
+
+# Resolve Steam launcher: native RPM or Flatpak (user/system).
+STEAM_CMD=()
+if command -v steam >/dev/null 2>&1; then
+    STEAM_CMD=(steam)
+elif command -v flatpak >/dev/null 2>&1 && flatpak info com.valvesoftware.Steam >/dev/null 2>&1; then
+    STEAM_CMD=(flatpak run com.valvesoftware.Steam)
+else
+    echo "awnix-gamemode: Steam is not installed (install via: awnix-apps install com.valvesoftware.Steam)." >&2
+    exit 1
+fi
+
+# Wrap with gamemoderun when available so AitherOS VRAM handoff fires automatically.
+RUN_PREFIX=()
+if command -v gamemoderun >/dev/null 2>&1; then
+    RUN_PREFIX=(gamemoderun)
+fi
+
+WIDTH="${AWNIX_GAME_WIDTH:-1920}"
+HEIGHT="${AWNIX_GAME_HEIGHT:-1080}"
+REFRESH="${AWNIX_GAME_REFRESH:-120}"
+
+# Detect non-NVIDIA display iGPU (AMD 0x1002 or Intel 0x8086) for nested Wayland compositing.
+detect_display_igpu_vk() {
+    local card v d
+    for card in /sys/class/drm/card[0-9]*/device; do
+        [ -r "${card}/vendor" ] && [ -r "${card}/device" ] || continue
+        v="$(cat "${card}/vendor" 2>/dev/null | sed 's/^0x//')"
+        d="$(cat "${card}/device" 2>/dev/null | sed 's/^0x//')"
+        if [ "${v}" = "1002" ] || [ "${v}" = "8086" ]; then
+            printf '%s:%s' "${v}" "${d}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# If invoked from an already-running Wayland compositor (Hyprland), run nested.
+if [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+    if command -v gamescope >/dev/null 2>&1; then
+        GAMESCOPE_ARGS=(--backend wayland -e -f -W "${WIDTH}" -H "${HEIGHT}" -r "${REFRESH}")
+        if [ -e /dev/nvidiactl ]; then
+            IGPU_VK="$(detect_display_igpu_vk || true)"
+            if [ -n "${IGPU_VK}" ]; then
+                GAMESCOPE_ARGS+=(--prefer-vk-device "${IGPU_VK}")
+            fi
+        fi
+        # Unset NVIDIA-only Vulkan filter for the gamescope compositor process itself;
+        # Flatpak Steam's user overrides re-apply RTX 5070 offload inside the sandbox.
+        exec env -u __VK_LAYER_NV_optimus -u __GLX_VENDOR_LIBRARY_NAME -u __NV_PRIME_RENDER_OFFLOAD \
+            "${RUN_PREFIX[@]}" gamescope "${GAMESCOPE_ARGS[@]}" -- \
+            "${STEAM_CMD[@]}" -gamepadui -steamos3 -steampal -steamdeck "$@"
+    fi
+    exec "${RUN_PREFIX[@]}" "${STEAM_CMD[@]}" -gamepadui "$@"
+fi
+
+# Standalone greetd Wayland session: gamescope owns the DRM output.
+if command -v gamescope >/dev/null 2>&1; then
+    exec "${RUN_PREFIX[@]}" gamescope -e -f -W "${WIDTH}" -H "${HEIGHT}" -r "${REFRESH}" --adaptive-sync -- \
+        "${STEAM_CMD[@]}" -gamepadui -steamos3 -steampal -steamdeck "$@"
+fi
+
+echo "awnix-gamemode: gamescope is required for standalone Game Mode session." >&2
+exit 1

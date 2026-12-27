@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=awnode · aw* Stack
+GenericName=Local Hardware MCP Gateway & aw* Bricks
+Comment=Inspect awnode (:10003), awsh-agent (:10001), awsh-harness (:8362), and native aw* bricks
+Exec=foot --app-id=awnix-awnode --title="awnode · aw* Stack" -e bash -lc "awnix-agent-status; echo; awnode --help; echo; exec bash"
+Icon=network-server
+Terminal=false
+Categories=System;Development;
+Keywords=awnode;awstack;awm;awgit;awrise;awrun;awkno;mcp;gateway;aither;
+StartupWMClass=awnix-awnode

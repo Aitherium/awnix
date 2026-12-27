@@ -9,8 +9,6 @@ You need a Windows 10 or Windows 11 laptop or PC, an internet connection, and ab
 1. Press the **Windows key** and the **R** key at the same time. A small box called
    **Run** opens.
 
-   > [screenshot: the Run box]
-
 2. Copy this line, paste it into the box, and press **Enter**:
 
    ```powershell
@@ -31,15 +29,11 @@ and double-click it (it runs `irm https://a30.run/goodbye | iex`). Windows may s
 **"Windows protected your PC"**, because the file is not signed. Click **More info**,
 then **Run anyway**.
 
-> [screenshot: "Windows protected your PC" with "More info" and "Run anyway"]
-
 ## What you will see
 
 **Step 1 of 5: Checking this computer.** This takes a few seconds. Your web browser then
 opens the Aitherium page. **You can start making things there straight away**, for example
 your first AI video. You do not have to wait for the rest of the install.
-
-> [screenshot: the Aitherium page in the browser]
 
 **Step 2 of 5: Turning on Windows Subsystem for Linux.** Most computers need this only
 once. Windows asks **"Do you want to allow this app to make changes to your device?"**
@@ -49,8 +43,6 @@ Click **Yes**. The installer then asks to restart the computer **one time**:
 - Type **Y** and press **Enter** to restart now, or restart later yourself.
 - After the restart, sign in as usual. **The blue window comes back by itself** and
   carries on.
-
-> [screenshot: the restart question]
 
 If you are sharing your screen, the restart ends the call. Join again after you sign in.
 
@@ -110,9 +102,10 @@ Running the same line again is always safe. It skips what is already done.
 2. **Guided reboot-resuming installer (`install-aither-windows.ps1`)**:
    turns on WSL2 with automatic post-reboot `RunOnce` resume; checks for
    `awnix-wsl-<edition>-<date>` releases on `Aitherium/awnix` first, and automatically
-   falls back to **Windows Goodbye** (`https://a30.run/goodbye`) for the `base` edition
-   when no `awnix-wsl-*` release is published yet. Supports `-DryRun`, `-NoBrowser`, and
-   `-SelfTest`.
+   falls back to **Windows Goodbye** (`Aitherium/windowsgoodbye` / `https://a30.run/goodbye`)
+   for the `base` edition when no `awnix-wsl-*` release is published yet. Supports
+   `-Edition full|ai-full`, `-DryRun`, `-NoBrowser`, and `-SelfTest`. Keeps timing state
+   in `%LOCALAPPDATA%\Aither`.
 3. **Advanced OCI variant export (`install-awnix-wsl.ps1`)**:
    for users with Docker Desktop or podman who want the larger OCI variants (`awnix-full`
    or `awnix-ai-full`), e.g.:

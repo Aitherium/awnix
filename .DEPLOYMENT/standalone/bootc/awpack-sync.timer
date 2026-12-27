@@ -1,5 +1,6 @@
 [Unit]
 Description=AitherOS awpack: periodic & wake-resilient repository sync and update check
+ConditionPathExists=!/run/aitherd/scheduler.active
 
 [Timer]
 OnBootSec=1min

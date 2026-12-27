@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Capture & Vision HUD
+GenericName=Screenshot, OCR, Color Picker & Screen Recorder
+Comment=Capture region/window/screen, annotate, OCR, pick color, record audio+video, or Ask Aither Vision
+Exec=awnix-capture bar
+Icon=camera-photo
+Terminal=false
+Categories=Utility;Graphics;
+Keywords=screenshot;capture;ocr;color;record;vision;snip;
+StartupNotify=false

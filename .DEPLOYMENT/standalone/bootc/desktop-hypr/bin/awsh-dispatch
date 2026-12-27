@@ -1,0 +1,10 @@
+#!/bin/sh
+# Unified /usr/bin/awsh launcher: prefer user/system Python awsh-tui when installed,
+# falling back cleanly to the baked Node awsh CLI (/usr/lib/awsh-npm/node_modules/.bin/awsh).
+if [ -n "${HOME:-}" ] && [ -x "${HOME}/.local/bin/awsh" ] && [ "${HOME}/.local/bin/awsh" != "/usr/bin/awsh" ]; then
+    exec "${HOME}/.local/bin/awsh" "$@"
+fi
+if [ -x /opt/awsh-tui/bin/awsh ]; then
+    exec /opt/awsh-tui/bin/awsh "$@"
+fi
+exec /usr/lib/awsh-npm/node_modules/.bin/awsh "$@"

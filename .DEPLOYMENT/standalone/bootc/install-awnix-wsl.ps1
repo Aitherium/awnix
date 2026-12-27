@@ -56,6 +56,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+try {
+    [Net.ServicePointManager]::SecurityProtocol = (
+        [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    )
+} catch { }
 $MinFreeBytes = [int64](10GB)   # download + tarball + import growth
 $MinTarBytes  = [int64](50MB)   # a rootfs smaller than this is not an OS
 
@@ -68,6 +73,18 @@ function Test-AwnixWslName {
     param([string]$Candidate)
     if (-not $Candidate) { return $false }
     return [bool]($Candidate -match '^[A-Za-z0-9][A-Za-z0-9._-]*$')
+}
+
+function Test-OciImageRef {
+    param([string]$Candidate)
+    if (-not $Candidate) { return $false }
+    if ($Candidate -match '\.\.') { return $false }
+    return [bool]($Candidate -match '^[A-Za-z0-9][A-Za-z0-9._/@:-]{1,255}$')
+}
+
+function ConvertTo-ShSingleQuoted {
+    param([string]$Value)
+    return "'" + ($Value -replace "'", "'`"'`"'") + "'"
 }
 
 function ConvertTo-WslPath {
@@ -141,7 +158,11 @@ function Get-DriveFreeBytes {
 
 function Get-WslListRaw {
     <# A listing that cannot be read is a refusal: "could not look" is not "clear". #>
-    $raw = (& wsl.exe -l -v 2>&1 | Out-String) -replace "`0", ''
+    $oldEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $raw = (& wsl.exe -l -v 2>&1 | Out-String) -replace '[\x00\uFEFF\uFFFD]', ''
+    } finally { $ErrorActionPreference = $oldEap }
     if ($raw -match 'atastrophic failure|E_UNEXPECTED' -or -not $raw.Trim()) {
         Die "could not read 'wsl -l -v' (a wedged WSL returns an empty list). Run 'wsl --shutdown' and retry."
     }
@@ -152,24 +173,28 @@ function New-RootfsTarViaDocker {
     <# $true when Docker (Desktop) exported the tarball; $false to fall through. #>
     param([string]$Image, [string]$Tar)
     if (-not (Get-Command docker.exe -ErrorAction SilentlyContinue)) { return $false }
-    & docker.exe version --format '{{.Server.Version}}' *> $null
-    if ($LASTEXITCODE -ne 0) {
-        Say 'Docker is on PATH but its daemon is not answering - using the WSL podman lane instead'
-        return $false
-    }
-    Say "pulling $Image (Docker)"
-    & docker.exe pull $Image
-    if ($LASTEXITCODE -ne 0) { Die "docker pull failed for $Image" }
-    $cid = (& docker.exe create $Image).Trim()
-    if (-not $cid) { Die 'docker create produced no container id' }
+    $oldEap = $ErrorActionPreference
     try {
-        Say "exporting rootfs to $Tar (this is the slow part)"
-        if (Test-Path -LiteralPath $Tar) { Remove-Item -LiteralPath $Tar -Force }
-        & docker.exe export $cid -o $Tar
-        if ($LASTEXITCODE -ne 0) { Die 'docker export failed' }
-    } finally {
-        & docker.exe rm $cid *> $null
-    }
+        $ErrorActionPreference = 'Continue'
+        & docker.exe version --format '{{.Server.Version}}' *> $null
+        if ($LASTEXITCODE -ne 0) {
+            Say 'Docker is on PATH but its daemon is not answering - using the WSL podman lane instead'
+            return $false
+        }
+        Say "pulling $Image (Docker)"
+        & docker.exe pull $Image
+        if ($LASTEXITCODE -ne 0) { Die "docker pull failed for $Image" }
+        $cid = (& docker.exe create $Image).Trim()
+        if (-not $cid) { Die 'docker create produced no container id' }
+        try {
+            Say "exporting rootfs to $Tar (this is the slow part)"
+            if (Test-Path -LiteralPath $Tar) { Remove-Item -LiteralPath $Tar -Force }
+            & docker.exe export $cid -o $Tar
+            if ($LASTEXITCODE -ne 0) { Die 'docker export failed' }
+        } finally {
+            & docker.exe rm $cid *> $null
+        }
+    } finally { $ErrorActionPreference = $oldEap }
     return $true
 }
 
@@ -177,6 +202,7 @@ function New-RootfsTarViaWsl {
     <# podman inside a WSL distro. The sh script travels base64-encoded so no
        quoting layer (PowerShell 5.1, wsl.exe, sh) can corrupt it. #>
     param([string]$Image, [string]$Tar, [string]$ExportDistro, [string]$DistroListRaw)
+    if (-not (Test-OciImageRef $Image)) { Die "invalid -Image '$Image'" }
     $list = ConvertFrom-WslList $DistroListRaw
     $d = $ExportDistro
     if (-not $d) {
@@ -188,8 +214,9 @@ function New-RootfsTarViaWsl {
         Die "no WSL distro to export from - pass -ExportDistro <name> (one that has, or can install, podman), or install Docker Desktop"
     }
     Say "starting '$d' to export in"
-    & wsl.exe -d $d -u root -- true *> $null
     $tarWsl = ConvertTo-WslPath $Tar
+    $imgQ = ConvertTo-ShSingleQuoted $Image
+    $tarQ = ConvertTo-ShSingleQuoted $tarWsl
     $sh = @'
 set -e
 if ! command -v podman >/dev/null 2>&1; then
@@ -206,27 +233,39 @@ if ! command -v podman >/dev/null 2>&1; then
     exit 1
   fi
 fi
-echo "  pulling __IMAGE__"
-podman pull __IMAGE__
-cid=$(podman create __IMAGE__)
-rm -f __TAR__
+IMG=__IMAGE__
+TAR=__TAR__
+printf '  pulling %s\n' "$IMG"
+podman pull "$IMG"
+cid=$(podman create "$IMG")
+rm -f -- "$TAR"
 echo "  exporting rootfs (this is the slow part)"
-podman export $cid -o __TAR__
-podman rm $cid >/dev/null
+podman export "$cid" -o "$TAR"
+podman rm "$cid" >/dev/null
 '@
-    $sh = $sh.Replace('__IMAGE__', $Image).Replace('__TAR__', $tarWsl)
+    $sh = ($sh -replace "`r", '').Replace('__IMAGE__', $imgQ).Replace('__TAR__', $tarQ)
     $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($sh))
-    & wsl.exe -d $d -u root -- sh -c "echo $b64 | base64 -d | sh"
-    if ($LASTEXITCODE -ne 0) { Die "the export inside '$d' failed (exit $LASTEXITCODE)" }
+    $oldEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & wsl.exe -d $d -u root -- true *> $null
+        & wsl.exe -d $d -u root -- sh -c "echo $b64 | base64 -d | sh"
+        $rc = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $oldEap }
+    if ($rc -ne 0) { Die "the export inside '$d' failed (exit $rc)" }
 }
 
 function Install-WslDistro {
     param([string]$Name, [string]$StageDir, [string]$Tar)
     Say "importing as WSL2 distro '$Name'"
-    & wsl.exe --import $Name (Join-Path $StageDir $Name) $Tar --version 2
-    if ($LASTEXITCODE -ne 0) { Die "wsl --import failed (exit $LASTEXITCODE)" }
-    # VERIFY: "import returned 0" and "the distro is registered" are different facts.
-    $listed = (& wsl.exe -l -q 2>&1) -replace "`0", ''
+    $oldEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & wsl.exe --import $Name (Join-Path $StageDir $Name) $Tar --version 2
+        if ($LASTEXITCODE -ne 0) { Die "wsl --import failed (exit $LASTEXITCODE)" }
+        # VERIFY: "import returned 0" and "the distro is registered" are different facts.
+        $listed = (& wsl.exe -l -q 2>&1) -replace '[\x00\uFEFF\uFFFD]', ''
+    } finally { $ErrorActionPreference = $oldEap }
     $names = @($listed | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     if ($names -notcontains $Name) { Die "'$Name' imported but is not listed by wsl -l -q" }
 }
@@ -236,7 +275,11 @@ function Set-DistroWslConf {
        hand-edited content. Returns $true when the file changed. #>
     param([string]$Name)
     $cur = ''
-    try { $cur = ((& wsl.exe -d $Name -u root -- cat /etc/wsl.conf 2>$null) | Out-String) } catch { $cur = '' }
+    $oldEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $cur = ((& wsl.exe -d $Name -u root -- cat /etc/wsl.conf 2>$null) | Out-String)
+    } catch { $cur = '' } finally { $ErrorActionPreference = $oldEap }
     $cur = $cur -replace "`r", ''
     $new = Merge-IniKey $cur 'boot' 'systemd' 'true'
     $new = Merge-IniKey $new 'user' 'default' 'root'
@@ -246,8 +289,13 @@ function Set-DistroWslConf {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ('awnixwsl-' + [Guid]::NewGuid().ToString('N') + '.conf')
     [IO.File]::WriteAllText($tmp, $new)
     try {
-        & wsl.exe -d $Name -u root -- cp (ConvertTo-WslPath $tmp) /etc/wsl.conf
-        if ($LASTEXITCODE -ne 0) { Die 'could not write /etc/wsl.conf inside the distro' }
+        $oldEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & wsl.exe -d $Name -u root -- cp (ConvertTo-WslPath $tmp) /etc/wsl.conf
+            $rc = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $oldEap }
+        if ($rc -ne 0) { Die 'could not write /etc/wsl.conf inside the distro' }
     } finally {
         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
     }
@@ -273,23 +321,33 @@ function Backup-WslUserData {
     <# Archive persistent user data & credentials out of an existing WSL distro before replacing its rootfs. #>
     param([string]$Name, [string]$BackupTar)
     $tarWsl = ConvertTo-WslPath $BackupTar
+    $tarQ = ConvertTo-ShSingleQuoted $tarWsl
+    $nameQ = ConvertTo-ShSingleQuoted $Name
     $paths = (Get-WslPreservePaths) -join ' '
-    $sh = @"
+    $sh = @'
 set -e
+NAME=__NAME__
+TAR=__TAR__
 existing=""
-for p in $paths; do
-  if [ -e "`$p" ]; then existing="`$existing `$p"; fi
+for p in __PATHS__; do
+  if [ -e "$p" ]; then existing="$existing $p"; fi
 done
-if [ -z "`$existing" ]; then
-  echo "  no persistent user paths found in '$Name'"
+if [ -z "$existing" ]; then
+  printf "  no persistent user paths found in '%s'\n" "$NAME"
   exit 0
 fi
-mkdir -p "`$(dirname '$tarWsl')"
-tar --ignore-failed-read --warning=no-file-changed -czf '$tarWsl' `$existing 2>/dev/null || [ -s '$tarWsl' ]
-"@
+mkdir -p "$(dirname "$TAR")"
+tar --ignore-failed-read --warning=no-file-changed -czf "$TAR" $existing 2>/dev/null || [ -s "$TAR" ]
+'@
+    $sh = ($sh -replace "`r", '').Replace('__NAME__', $nameQ).Replace('__TAR__', $tarQ).Replace('__PATHS__', $paths)
     $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($sh))
-    & wsl.exe -d $Name -u root -- sh -c "echo $b64 | base64 -d | sh"
-    if ($LASTEXITCODE -ne 0) { Die "could not back up user data from '$Name' before upgrade - refusing to unregister (pass -WipeData to force a destructive wipe)" }
+    $oldEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & wsl.exe -d $Name -u root -- sh -c "echo $b64 | base64 -d | sh"
+        $rc = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $oldEap }
+    if ($rc -ne 0) { Die "could not back up user data from '$Name' before upgrade - refusing to unregister (pass -WipeData to force a destructive wipe)" }
     return (Test-Path -LiteralPath $BackupTar)
 }
 
@@ -298,8 +356,13 @@ function Restore-WslUserData {
     if (-not (Test-Path -LiteralPath $BackupTar)) { return $false }
     $tarWsl = ConvertTo-WslPath $BackupTar
     Say "restoring preserved user data & logins into '$Name'"
-    & wsl.exe -d $Name -u root -- tar -xzpf $tarWsl -C /
-    if ($LASTEXITCODE -ne 0) { Die "failed to restore user data backup ($BackupTar) into '$Name' - backup kept on disk" }
+    $oldEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & wsl.exe -d $Name -u root -- tar -xzpf $tarWsl -C /
+        $rc = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $oldEap }
+    if ($rc -ne 0) { Die "failed to restore user data backup ($BackupTar) into '$Name' - backup kept on disk" }
     return $true
 }
 
@@ -307,14 +370,18 @@ function Confirm-Systemd {
     <# Restart the distro and prove systemd is PID 1 -- the only fact that says
        the services (and first-boot setup) will actually run. #>
     param([string]$Name)
-    & wsl.exe --terminate $Name *> $null
-    for ($i = 0; $i -lt 20; $i++) {
+    $oldEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & wsl.exe --terminate $Name *> $null
+        for ($i = 0; $i -lt 20; $i++) {
+            $comm = ((& wsl.exe -d $Name -u root -- cat /proc/1/comm 2>$null) | Out-String).Trim()
+            if ($comm -eq 'systemd') { return $true }
+            Start-Sleep -Seconds 2
+        }
         $comm = ((& wsl.exe -d $Name -u root -- cat /proc/1/comm 2>$null) | Out-String).Trim()
-        if ($comm -eq 'systemd') { return $true }
-        Start-Sleep -Seconds 2
-    }
-    $comm = ((& wsl.exe -d $Name -u root -- cat /proc/1/comm 2>$null) | Out-String).Trim()
-    $conf = ((& wsl.exe -d $Name -u root -- cat /etc/wsl.conf 2>$null) | Out-String).Trim()
+        $conf = ((& wsl.exe -d $Name -u root -- cat /etc/wsl.conf 2>$null) | Out-String).Trim()
+    } finally { $ErrorActionPreference = $oldEap }
     Write-Host "  /proc/1/comm: '$comm'"
     Write-Host '  /etc/wsl.conf:'
     Write-Host $conf
@@ -344,7 +411,7 @@ function Invoke-SelfTest {
     Ck 'wsl list parses the default row' ($lv['awnix'].State -eq 'Running')
     Ck 'wsl list parses other rows' ($lv['Ubuntu'].State -eq 'Stopped')
 
-    Ck 'windows path maps to /mnt form' ((ConvertTo-WslPath 'C:\Users\x\awnix') -eq '/mnt/c/Users/x/awnix')
+    Ck 'windows path maps to /mnt form' ((ConvertTo-WslPath 'C:\Users\<u>\awnix') -eq '/mnt/c/Users/<u>/awnix')
     Ck 'good distro names pass' ((Test-AwnixWslName 'awnix') -and (Test-AwnixWslName 'awnix-wsl'))
     Ck 'bad distro names refused' ((-not (Test-AwnixWslName '')) -and (-not (Test-AwnixWslName 'a b')) -and (-not (Test-AwnixWslName '-x')))
 
@@ -378,6 +445,7 @@ if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
     Die 'WSL is not installed on this machine (wsl.exe not found). Run:  wsl --install'
 }
 if (-not (Test-AwnixWslName $Name)) { Die "invalid -Name '$Name' (letters, digits, dot, dash, underscore)" }
+if (-not (Test-OciImageRef $Image)) { Die "invalid -Image '$Image' (must be a safe OCI image reference)" }
 
 Say "awnix in WSL2 as '$Name', from $Image"
 $raw = Get-WslListRaw
@@ -419,9 +487,14 @@ Say ('exported {0:N2} GB' -f ($size / 1GB))
 
 if ($replaceMode -in @('preserve-upgrade', 'wipe')) {
     Say "replacing existing distro '$Name' ($replaceMode)"
-    & wsl.exe --terminate $Name *> $null
-    & wsl.exe --unregister $Name
-    if ($LASTEXITCODE -ne 0) { Die "wsl --unregister $Name failed" }
+    $oldEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & wsl.exe --terminate $Name *> $null
+        & wsl.exe --unregister $Name
+        $rc = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $oldEap }
+    if ($rc -ne 0) { Die "wsl --unregister $Name failed" }
 }
 
 Install-WslDistro -Name $Name -StageDir $StageDir -Tar $tar

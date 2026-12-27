@@ -27,6 +27,7 @@ console|AWNIX console status --json
 setup|AWNIX setup --status --json
 renewal|AWNIX renewal status --json
 offline|AWNIX offline-update status --json
+security|AWNIX security doctor --json
 ops|AWNIX ops-doctor --json'
 
 # Strip anything shaped like a credential before it leaves the box.
@@ -34,6 +35,7 @@ redact() {
     sed -e 's/AITHER1\.[A-Za-z0-9_=-]*\.[A-Za-z0-9_=-]*/AITHER1.<redacted>/g' \
         -e 's/gh[pousr]_[A-Za-z0-9]\{20,\}/<redacted-token>/g' \
         -e 's/x-access-token:[^"[:space:]]*/x-access-token:<redacted>/g' \
+        -e 's/\(PROTON_PASS_[A-Z_]*TOKEN\)=[^"[:space:]]*/\1=<redacted>/g' \
         -e 's/"\(auth\|token\|password\|secret\)"[[:space:]]*:[[:space:]]*"[^"]*"/"\1": "<redacted>"/g'
 }
 
@@ -86,6 +88,111 @@ json_str() {
     printf '"%s"' "$(printf '%s' "$1" | tr '\n\r\t' '   ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
 }
 
+# Non-blocking Proton Sovereign Vault & Escrow diagnostic check.
+# Inspects CLI readiness, GPG-backed pass store + PROTON_DRIVE_CREDENTIALS_STORE=pass,
+# and Mirror vs Breakglass vault separation. Never reads or prints secret values.
+check_proton_vault() {
+    pcli="${AWNIX_DOCTOR_PASS_CLI:-$(command -v pass-cli 2>/dev/null || true)}"
+    pdrv="${AWNIX_DOCTOR_PROTON_DRIVE:-$(command -v proton-drive 2>/dev/null || true)}"
+    pbin="${AWNIX_DOCTOR_PASS:-$(command -v pass 2>/dev/null || true)}"
+    pstore_dir="${AWNIX_DOCTOR_PASSWORD_STORE_DIR:-${PASSWORD_STORE_DIR:-${HOME:-/nonexistent}/.password-store}}"
+    ptimeo="${AWNIX_DOCTOR_PROTON_TIMEOUT:-5}"
+    PROTON_MIRROR_VAULT="${PROTON_PASS_MIRROR_VAULT:-AitherSecrets-Mirror}"
+    PROTON_BREAKGLASS_VAULT="${PROTON_PASS_BREAKGLASS_VAULT:-Aither-Breakglass}"
+
+    # 1. pass-cli installed & session active (status only; discard stdout/stderr)
+    if [ -n "$pcli" ] && [ -x "$pcli" ]; then
+        if have_timeout; then
+            timeout "$ptimeo" "$pcli" info >/dev/null 2>&1
+        else
+            "$pcli" info >/dev/null 2>&1
+        fi
+        prc=$?
+        if [ "$prc" = 0 ]; then
+            PROTON_PASS_CLI_STATE="active"
+        elif [ "$prc" = 124 ]; then
+            PROTON_PASS_CLI_STATE="timeout"
+        else
+            PROTON_PASS_CLI_STATE="inactive"
+        fi
+    else
+        PROTON_PASS_CLI_STATE="absent"
+    fi
+
+    # 2. proton-drive installed
+    if [ -n "$pdrv" ] && [ -x "$pdrv" ]; then
+        PROTON_DRIVE_STATE="installed"
+    else
+        PROTON_DRIVE_STATE="absent"
+    fi
+
+    # 3. pass store + PROTON_DRIVE_CREDENTIALS_STORE=pass
+    if [ -z "$pbin" ] || [ ! -x "$pbin" ]; then
+        PROTON_PASS_STORE_STATE="pass-absent"
+    elif [ -f "${pstore_dir%/}/.gpg-id" ]; then
+        PROTON_PASS_STORE_STATE="ready"
+    else
+        PROTON_PASS_STORE_STATE="uninitialized"
+    fi
+
+    PROTON_CREDS_STORE="${PROTON_DRIVE_CREDENTIALS_STORE:-}"
+    if [ -z "$PROTON_CREDS_STORE" ] && [ "${AWNIX_DOCTOR_PROTON_IGNORE_CONFIG:-0}" != "1" ]; then
+        for cfg in \
+            "${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/environment.d/65-proton-cli.conf" \
+            /etc/environment.d/65-proton-cli.conf \
+            /etc/profile.d/65-proton-cli.sh; do
+            if [ -r "$cfg" ] && grep -Eq 'PROTON_DRIVE_CREDENTIALS_STORE=.*pass' "$cfg" 2>/dev/null; then
+                PROTON_CREDS_STORE="pass(config)"
+                break
+            fi
+        done
+    fi
+    [ -z "$PROTON_CREDS_STORE" ] && PROTON_CREDS_STORE="unset"
+
+    # 4. Vault separation (AitherSecrets-Mirror vs Aither-Breakglass SoD invariant)
+    m_lc=$(printf '%s' "$PROTON_MIRROR_VAULT" | tr '[:upper:]' '[:lower:]')
+    b_lc=$(printf '%s' "$PROTON_BREAKGLASS_VAULT" | tr '[:upper:]' '[:lower:]')
+    if [ -z "$m_lc" ] || [ -z "$b_lc" ] || [ "$m_lc" = "$b_lc" ]; then
+        PROTON_SOD_STATE="collision"
+    else
+        PROTON_SOD_STATE="ok"
+        if [ "$PROTON_PASS_CLI_STATE" = "active" ]; then
+            if have_timeout; then
+                vlist=$(timeout "$ptimeo" "$pcli" vault list 2>/dev/null || true)
+            else
+                vlist=$("$pcli" vault list 2>/dev/null || true)
+            fi
+            if [ -n "$vlist" ]; then
+                if printf '%s\n' "$vlist" | grep -Fq "$PROTON_MIRROR_VAULT" \
+                    && printf '%s\n' "$vlist" | grep -Fq "$PROTON_BREAKGLASS_VAULT"; then
+                    PROTON_SOD_STATE="ok(vaults-verified)"
+                else
+                    PROTON_SOD_STATE="ok(vaults-incomplete)"
+                fi
+            fi
+        fi
+    fi
+
+    # Advisory verdict (strictly non-blocking; never bumps doctor's $worst)
+    if [ "$PROTON_SOD_STATE" = "collision" ]; then
+        PROTON_VERDICT="sod-collision"
+    elif [ "$PROTON_PASS_CLI_STATE" = "absent" ] && [ "$PROTON_DRIVE_STATE" = "absent" ]; then
+        PROTON_VERDICT="absent"
+    elif [ "$PROTON_PASS_CLI_STATE" = "active" ] \
+        && [ "$PROTON_DRIVE_STATE" = "installed" ] \
+        && [ "$PROTON_PASS_STORE_STATE" = "ready" ] \
+        && { [ "$PROTON_CREDS_STORE" = "pass" ] || [ "$PROTON_CREDS_STORE" = "pass(config)" ]; } \
+        && { [ "$PROTON_SOD_STATE" = "ok" ] || [ "$PROTON_SOD_STATE" = "ok(vaults-verified)" ]; }; then
+        PROTON_VERDICT="ok"
+    else
+        PROTON_VERDICT="warn"
+    fi
+
+    PROTON_DETAIL=$(printf 'pass-cli=%s proton-drive=%s pass=%s store=%s sod=%s (non-blocking)' \
+        "$PROTON_PASS_CLI_STATE" "$PROTON_DRIVE_STATE" "$PROTON_PASS_STORE_STATE" \
+        "$PROTON_CREDS_STORE" "$PROTON_SOD_STATE" | redact | cut -c1-120)
+}
+
 doctor() {
     as_json=$1
     bundle=$2
@@ -127,8 +234,27 @@ doctor() {
 '
     done
     IFS=$old_ifs
+    check_proton_vault
     if [ "$as_json" = 1 ]; then
-        printf '], "exit": %s}\n' "$worst"
+        printf '], "proton": {"blocking": false, "verdict": %s, "pass_cli": %s, "proton_drive": %s, "pass_store": %s, "credentials_store": %s, "vault_separation": %s, "mirror_vault": %s, "breakglass_vault": %s, "detail": %s}, "exit": %s}\n' \
+            "$(json_str "$PROTON_VERDICT")" \
+            "$(json_str "$PROTON_PASS_CLI_STATE")" \
+            "$(json_str "$PROTON_DRIVE_STATE")" \
+            "$(json_str "$PROTON_PASS_STORE_STATE")" \
+            "$(json_str "$PROTON_CREDS_STORE")" \
+            "$(json_str "$PROTON_SOD_STATE")" \
+            "$(json_str "$PROTON_MIRROR_VAULT")" \
+            "$(json_str "$PROTON_BREAKGLASS_VAULT")" \
+            "$(json_str "$PROTON_DETAIL")" \
+            "$worst"
+    else
+        printf '%-12s %-16s %s\n' "proton" "$PROTON_VERDICT" "$PROTON_DETAIL"
+    fi
+    if [ -n "$work" ]; then
+        printf 'verdict=%s\npass_cli=%s\nproton_drive=%s\npass_store=%s\ncredentials_store=%s\nvault_separation=%s\nmirror_vault=%s\nbreakglass_vault=%s\n' \
+            "$PROTON_VERDICT" "$PROTON_PASS_CLI_STATE" "$PROTON_DRIVE_STATE" \
+            "$PROTON_PASS_STORE_STATE" "$PROTON_CREDS_STORE" "$PROTON_SOD_STATE" \
+            "$PROTON_MIRROR_VAULT" "$PROTON_BREAKGLASS_VAULT" | redact > "$work/proton.txt"
     fi
     if [ -n "$work" ]; then
         {
@@ -178,13 +304,17 @@ STUB
     self="$0"
     env_run() {
         AWNIX_DOCTOR_AWNIX="$tmp/awnix" AWNIX_DOCTOR_AITHEROS="$tmp/no-aitheros" \
-            AWNIX_DOCTOR_BUNDLE_DIR="$tmp" sh "$self" "$@"
+            AWNIX_DOCTOR_BUNDLE_DIR="$tmp" \
+            AWNIX_DOCTOR_PASS_CLI="$tmp/no-pass-cli" AWNIX_DOCTOR_PROTON_DRIVE="$tmp/no-proton-drive" \
+            AWNIX_DOCTOR_PASS="$tmp/no-pass" AWNIX_DOCTOR_PROTON_IGNORE_CONFIG=1 \
+            sh "$self" "$@"
     }
     out=$(env_run); rc=$?
     t "a FAILED plane makes the exit 1" 1 "$rc"
     t "absent license CLI is 'absent'" 1 "$(printf '%s\n' "$out" | grep -c '^license *absent')"
     t "endpoints verb missing from the dispatcher is 'absent'" 1 \
         "$(printf '%s\n' "$out" | grep -c '^endpoints *absent')"
+    t "proton row is present and non-blocking" 1 "$(printf '%s\n' "$out" | grep -c '^proton *absent.*non-blocking')"
     t "table redacts envelopes and tokens" 0 "$(printf '%s\n' "$out" | grep -c 'AITHER1\.abc\|ghp_abc')"
     json=$(env_run --json)
     t "--json is one document with exit 1" 1 "$(printf '%s' "$json" | grep -c '"exit": 1}$')"

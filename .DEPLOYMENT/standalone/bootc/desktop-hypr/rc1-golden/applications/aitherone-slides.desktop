@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=AitherOne Slides
+GenericName=Presentations (PowerPoint Replacement)
+Comment=AitherOne Slides — Obsidian slide builder, Presenter Mode, native PowerPoint .pptx & HTML/PDF export
+Exec=awnix-aitherone "#slides"
+Icon=x-office-presentation
+Terminal=false
+Categories=Office;Presentation;
+Keywords=slides;powerpoint;pptx;presentation;deck;presenter;aitherone;

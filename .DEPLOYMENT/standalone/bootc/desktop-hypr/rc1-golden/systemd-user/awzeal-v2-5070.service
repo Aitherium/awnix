@@ -1,0 +1,36 @@
+[Unit]
+Description=AitherZeal-35B v2 256E + 1207 MTP + Vision + 256 MiB SSD-LRU PLE on RTX 5070 (awzeal sm120, loopback :10000)
+ConditionUser=!root
+Conflicts=awzeal-orchestrator.service awnix-model.service
+ConditionPathExists=%h/.local/share/awnix/models/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf
+
+[Service]
+Type=simple
+Slice=aither-ai.slice
+OOMScoreAdjust=500
+MemorySwapMax=0
+NoNewPrivileges=yes
+Environment=LD_LIBRARY_PATH=/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib:%h/awzeal-dyn/out-bonsai
+Environment=AWZEAL_SPEC_DRAFTER=mtp
+Environment=AWZEAL_MMPROJ_Q8_RESIDENT=1
+Environment=AWZEAL_PKV_MAX_ENTRIES=2
+ExecStart=/usr/bin/python3 -u %h/awzeal-dyn/awzeal_qwen4_v2_serve.py \
+  --gguf %h/.local/share/awnix/models/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf \
+  --mtp-gguf %h/.local/share/awnix/models/AitherZeal-35B-v2-MTP-v2-blk40-1207-PTQ1_0.mtp.gguf \
+  --mmproj %h/.local/share/awnix/models/mmproj-Qwen4-35B-A3B-Q8_0.gguf \
+  --lib %h/awzeal-dyn/out-bonsai/libawzeal_qwen4_v2.so \
+  --model-id aitherzeal-35b-5070 \
+  --extra-aliases aitherzeal-35b,aitherzeal-35b-v2,aitherzeal-35b-v2-256e,qwen4-35b-a3b-ptq1-mote,aither-zeal-35b,bonsai2.5-27b-5070,bonsai-selfhost,default \
+  --host 127.0.0.1 \
+  --port 10000 \
+  --max-ctx 16384 \
+  --n-slots 2 \
+  --kv-quant tq2 \
+  --ple-mode ssd-lru \
+  --ple-cache-mb 256 \
+  --vram-headroom-gib 1.1
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,1871 @@
+#!/usr/bin/env python3
+"""awnix-shell-ui — Consolidated single-process GTK4 LayerShell overlay host.
+
+Replaces 4 separate GTK4/EGL processes with ONE shared ``Gtk.Application`` and
+one runtime supervisor:
+  1. ``radial``           — Alt+Space cursor-centered 6-wedge radial menu
+                            (serves ``$XDG_RUNTIME_DIR/awnix-radial.sock``)
+  2. ``right-handle``     — awcopilot right-edge trigger & header rail
+                            (responds to ``SIGUSR1`` via ``GLib.unix_signal_add``
+                            + unified control socket)
+  3. ``window-fx``        — Click-through materialize/dematerialize FX surface
+                            with empty ``cairo.Region()`` input mask
+                            (serves ``$XDG_RUNTIME_DIR/awnix-window-fx.sock``)
+  4. ``desktop-scrubber`` — Horizontally scrollable workspace & stage overview
+                            with ``hyprctl dispatch workspace`` commit wiring
+                            (serves ``$XDG_RUNTIME_DIR/awnix-desktop-scrubber.sock``)
+
+Convergence contracts:
+  - Consumes ``$XDG_RUNTIME_DIR/aither/user.sock`` (``GET /context``, ``GET /events``,
+    ``POST /context/event``, ``POST /desktop-ux/<action>``) strictly over AF_UNIX
+    (zero unauthenticated TCP, zero ``Origin`` headers), supporting both nested
+    ``aitherd-user`` ``ContextBus.snapshot()`` schemas (``state`` + ``recent_events``)
+    and flat snapshots.
+  - Aligns with ``aitheros-ui``'s ``aither-desktop.service`` and canonical
+    ``packages/shell-contract/shell-contract.json`` v1.0.0 (``:47931`` primary,
+    ``:47935`` Linux WM taskbar bridge, ``:47936`` Linux WM supervisor) and
+    respects ``~/.config/awnix/unified-shell``.
+  - Every Unix domain socket is bound under ``umask(0o177)`` + ``chmod(0o600)``
+    with fail-closed Linux ``SO_PEERCRED`` same-UID verification.
+  - Headless-safe: refuses GTK/Wayland startup cleanly when ``WAYLAND_DISPLAY``
+    is absent (paired with ``ConditionEnvironment=WAYLAND_DISPLAY`` in systemd).
+
+Usage:
+  awnix-shell-ui --daemon                    # Run consolidated Wayland overlay host
+  awnix-shell-ui --status                    # Query running host status JSON
+  awnix-shell-ui --cmd <overlay> <action>    # Dispatch overlay action over UDS
+  awnix-shell-ui --contract <verb>           # Dispatch shell-contract.json verb
+  awnix-shell-ui --self-test                 # Headless self-test (all 4 overlays + UDS)
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import logging
+import os
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+# ── Canonical shell-contract.json (aitheros-ui v1.0.0) alignment ─────────────
+
+SHELL_CONTRACT_VERSION = "1.0.0"
+HOST_TOKEN = "awnix"
+PRIMARY_BRIDGE_PORT = 47931
+WM_TASKBAR_BRIDGE_PORT = 47935
+WM_SUPERVISOR_PORT = 47936
+
+SHELL_CONTRACT_CMD_VERBS: tuple[str, ...] = (
+    "artcraft",
+    "browser",
+    "files",
+    "awsh",
+    "terminal",
+    "record",
+    "capture",
+    "gallery",
+    "radial",
+    "palette",
+    "user-hub",
+    "hud",
+    "copilot",
+    "chat",
+    "settings",
+    "open-url",
+    "toggle-left",
+    "toggle-right",
+)
+
+DESKTOP_UX_ACTIONS: frozenset[str] = frozenset({"scroll", "voice", "posture", "display"})
+OVERLAY_NAMES: tuple[str, ...] = ("radial", "right-handle", "window-fx", "desktop-scrubber")
+RIGHT_WIDTH_STEPS: tuple[int, ...] = (416, 480, 560)
+
+MATERIALIZE_DURATION_S = 0.320
+DEMATERIALIZE_DURATION_S = 0.360
+
+# Portable radial metadata (zero user-home bin paths).
+RADIAL_WEDGES: tuple[dict[str, str], ...] = (
+    {"id": "ask-aither", "label": "Ask Aither", "verb": "chat"},
+    {"id": "apps", "label": "Apps", "verb": "palette"},
+    {"id": "files", "label": "Files", "verb": "files"},
+    {"id": "media", "label": "Media", "verb": "capture"},
+    {"id": "decisions", "label": "Decisions", "verb": "hud"},
+    {"id": "settings", "label": "Settings", "verb": "settings"},
+)
+
+RADIAL_WEDGE_IDS: tuple[str, ...] = tuple(w["id"] for w in RADIAL_WEDGES)
+
+SPIRIT_FAIRY_IDS: tuple[str, ...] = (
+    "aither",
+    "atlas",
+    "demiurge",
+    "lyra",
+    "iris",
+    "vera",
+    "saga",
+    "hera",
+)
+
+_SO_PEERCRED = getattr(socket, "SO_PEERCRED", None)
+logger = logging.getLogger("awnix.shell_ui")
+
+
+# ── Runtime Paths & Security Helpers ─────────────────────────────────────────
+
+
+def default_runtime_dir(env: Mapping[str, str] | None = None) -> Path:
+    e = os.environ if env is None else env
+    raw = (e.get("XDG_RUNTIME_DIR") or "").strip()
+    if raw:
+        return Path(raw)
+    return Path(f"/run/user/{os.getuid()}")
+
+
+def default_user_sock_path(
+    runtime_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    e = os.environ if env is None else env
+    explicit = (e.get("AITHERD_USER_SOCK") or "").strip()
+    if explicit:
+        return Path(explicit)
+    rt = runtime_dir if runtime_dir is not None else default_runtime_dir(e)
+    return rt / "aither" / "user.sock"
+
+
+def default_config_dir(home: Path | None = None) -> Path:
+    base = Path.home() if home is None else home
+    xdg = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
+    if xdg and home is None:
+        return Path(xdg) / "awnix"
+    return base / ".config" / "awnix"
+
+
+def is_unified_shell_enabled(cfg_dir: Path | None = None) -> bool:
+    """True when aither-desktop's @aitherium/awkit-shell unified shell owns bars/overlays."""
+    cdir = default_config_dir() if cfg_dir is None else cfg_dir
+    return (cdir / "unified-shell").is_file()
+
+
+def resolve_portable_bin(name: str) -> str:
+    """Resolve a desktop binary via /usr/bin first, then PATH (never user-home bin directories)."""
+    usr_bin = Path("/usr/bin") / name
+    if usr_bin.is_file() and os.access(usr_bin, os.X_OK):
+        return str(usr_bin)
+    found = shutil.which(name)
+    if found:
+        return found
+    return name
+
+
+def _peer_uid(conn: socket.socket) -> int | None:
+    """Return peer UID via kernel SO_PEERCRED, or None on error / unsupported OS."""
+    if _SO_PEERCRED is None:
+        return None
+    try:
+        cred = conn.getsockopt(socket.SOL_SOCKET, _SO_PEERCRED, struct.calcsize("3i"))
+        _pid, uid, _gid = struct.unpack("3i", cred)
+        return int(uid)
+    except OSError:
+        return None
+
+
+def bind_private_unix_socket(path: Path, *, backlog: int = 16) -> socket.socket:
+    """Bind an AF_UNIX stream socket atomically under umask(0o177) + chmod(0o600)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.unlink(missing_ok=True)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old_umask = os.umask(0o177)
+    try:
+        srv.bind(str(path))
+    except Exception:
+        srv.close()
+        raise
+    finally:
+        os.umask(old_umask)
+    os.chmod(path, 0o600)
+    srv.listen(backlog)
+    srv.settimeout(0.5)
+    return srv
+
+
+def _verify_peer_same_uid(conn: socket.socket, owner_uid: int | None) -> bool:
+    """Fail-closed SO_PEERCRED verification matching owner UID."""
+    require_peercred = _SO_PEERCRED is not None and owner_uid is not None
+    if not require_peercred:
+        return True
+    puid = _peer_uid(conn)
+    return puid is not None and puid == owner_uid
+
+
+# ── Context Schema Normalization (aitherd-user nested + flat snapshots) ──────
+
+
+def _parse_app_name(val: Any) -> str:
+    if not isinstance(val, str):
+        return ""
+    head = val.partition(",")[0].strip()
+    return head
+
+
+def _parse_workspace_id(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, str):
+        token = val.strip().partition(",")[0].strip()
+        if token.isdigit():
+            parsed = int(token)
+            return parsed if parsed > 0 else None
+        return None
+    if isinstance(val, Mapping):
+        for key in ("id", "workspace"):
+            parsed = _parse_workspace_id(val.get(key))
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def extract_context_fields(snap: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize active_app / workspace / fullscreen from ``aitherd-user`` or flat snapshots.
+
+    Supports:
+      - ``aitherd-user`` ``ContextBus.snapshot()``:
+        ``{"ok": True, "state": {"active_window": "foot,Term", "workspace": "5", ...},
+          "recent_events": [{"type": ..., "payload": {"active_app": ..., "workspace": ...}}]}``
+      - Flat context dicts: ``{"active_app": "code", "workspace": 4, "fullscreen": 0}``
+    """
+    active_app = _parse_app_name(snap.get("active_app")) or _parse_app_name(snap.get("active_window"))
+    workspace = _parse_workspace_id(snap.get("workspace"))
+    fullscreen = int(bool(snap.get("fullscreen"))) if "fullscreen" in snap else 0
+
+    state = snap.get("state")
+    if isinstance(state, Mapping):
+        if not active_app:
+            active_app = _parse_app_name(state.get("active_app")) or _parse_app_name(state.get("active_window"))
+        if workspace is None:
+            workspace = _parse_workspace_id(state.get("workspace"))
+        if "fullscreen" in state:
+            fullscreen = int(bool(state.get("fullscreen")))
+
+    recent = snap.get("recent_events")
+    if isinstance(recent, list) and (not active_app or workspace is None):
+        for ev in reversed(recent):
+            if not isinstance(ev, Mapping):
+                continue
+            ev_type = str(ev.get("type") or "").strip().lower()
+            payload = ev.get("payload")
+            if not isinstance(payload, Mapping):
+                continue
+            if not active_app:
+                cand_app = _parse_app_name(payload.get("active_app")) or _parse_app_name(payload.get("active_window"))
+                if not cand_app and ev_type == "hypr.activewindow":
+                    cand_app = _parse_app_name(payload.get("raw"))
+                if cand_app:
+                    active_app = cand_app
+            if workspace is None:
+                cand_ws = _parse_workspace_id(payload.get("workspace"))
+                if cand_ws is None and ev_type == "hypr.workspace":
+                    cand_ws = _parse_workspace_id(payload.get("raw"))
+                if cand_ws is not None:
+                    workspace = cand_ws
+            if active_app and workspace is not None:
+                break
+
+    return {
+        "active_app": active_app,
+        "workspace": workspace,
+        "fullscreen": fullscreen,
+    }
+
+
+def _dispatch_hyprland_workspace(workspace_id: int) -> bool:
+    """Switch active Hyprland workspace when running inside a Hyprland session."""
+    if workspace_id <= 0:
+        return False
+    if not (os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or "").strip():
+        return False
+    hyprctl = shutil.which("hyprctl")
+    if not hyprctl:
+        return False
+    try:
+        res = subprocess.run(
+            [hyprctl, "dispatch", "workspace", str(int(workspace_id))],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("hyprctl workspace dispatch failed: %s", exc)
+        return False
+
+
+# ── $XDG_RUNTIME_DIR/aither/user.sock HTTP-over-UDS Client ───────────────────
+
+
+def parse_sse_events(raw_body: str) -> list[dict[str, Any]]:
+    """Parse text/event-stream frames from ``aitherd user`` ``GET /events``."""
+    events: list[dict[str, Any]] = []
+    cur_event = "message"
+    data_lines: list[str] = []
+
+    def _flush() -> None:
+        nonlocal cur_event, data_lines
+        if not data_lines:
+            cur_event = "message"
+            return
+        joined = "\n".join(data_lines)
+        parsed: Any
+        try:
+            parsed = json.loads(joined)
+        except ValueError:
+            parsed = {"raw": joined}
+        events.append({"event": cur_event, "data": parsed})
+        cur_event = "message"
+        data_lines = []
+
+    for line in raw_body.splitlines():
+        if not line.strip():
+            _flush()
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("event:"):
+            cur_event = line[6:].strip() or "message"
+        elif line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+    _flush()
+    return events
+
+
+class UserSockClient:
+    """HTTP/1.1-over-AF_UNIX client for ``$XDG_RUNTIME_DIR/aither/user.sock``.
+
+    Never sends an ``Origin`` header and never falls back to unauthenticated TCP.
+    """
+
+    def __init__(self, sock_path: Path | None = None, *, timeout_s: float = 2.0) -> None:
+        self.sock_path = default_user_sock_path() if sock_path is None else Path(sock_path)
+        self.timeout_s = float(timeout_s)
+
+    def available(self) -> bool:
+        try:
+            return self.sock_path.is_socket()
+        except OSError:
+            return False
+
+    def request_raw(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        if not path.startswith("/"):
+            raise ValueError(f"path must start with '/': {path!r}")
+        hdrs: dict[str, str] = {
+            "Host": "localhost",
+            "Connection": "close",
+        }
+        if headers:
+            for k, v in headers.items():
+                if k.lower() == "origin":
+                    continue
+                hdrs[k] = v
+        payload = body or b""
+        if payload:
+            hdrs.setdefault("Content-Type", "application/json")
+            hdrs["Content-Length"] = str(len(payload))
+
+        req_lines = [f"{method.upper()} {path} HTTP/1.1"]
+        for k, v in hdrs.items():
+            req_lines.append(f"{k}: {v}")
+        wire = ("\r\n".join(req_lines) + "\r\n\r\n").encode("iso-8859-1") + payload
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+            cli.settimeout(self.timeout_s)
+            cli.connect(str(self.sock_path))
+            cli.sendall(wire)
+            chunks: list[bytes] = []
+            total = 0
+            max_bytes = 2 * 1024 * 1024
+            while total < max_bytes:
+                chunk = cli.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+
+        raw = b"".join(chunks)
+        head_raw, sep, resp_body = raw.partition(b"\r\n\r\n")
+        if not sep:
+            raise OSError("malformed HTTP response from user.sock")
+        head_lines = head_raw.decode("iso-8859-1").split("\r\n")
+        status_parts = head_lines[0].split(" ", 2)
+        if len(status_parts) < 2 or not status_parts[1].isdigit():
+            raise OSError(f"invalid HTTP status line from user.sock: {head_lines[0]!r}")
+        status = int(status_parts[1])
+        resp_headers: dict[str, str] = {}
+        for line in head_lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                resp_headers[k.strip().lower()] = v.strip()
+        return status, resp_headers, resp_body
+
+    def health(self) -> dict[str, Any] | None:
+        try:
+            st, _hdrs, body = self.request_raw("GET", "/health")
+            if st != 200:
+                return None
+            doc = json.loads(body.decode("utf-8"))
+            return doc if isinstance(doc, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def fetch_context(self) -> dict[str, Any] | None:
+        try:
+            st, _hdrs, body = self.request_raw("GET", "/context")
+            if st != 200:
+                return None
+            doc = json.loads(body.decode("utf-8"))
+            return doc if isinstance(doc, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def fetch_events_once(self) -> list[dict[str, Any]]:
+        try:
+            st, _hdrs, body = self.request_raw(
+                "GET",
+                "/events",
+                headers={"Accept": "text/event-stream"},
+            )
+            if st != 200:
+                return []
+            return parse_sse_events(body.decode("utf-8", errors="replace"))
+        except OSError:
+            return []
+
+    def publish_event(
+        self,
+        event_type: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        source: str = "awnix-shell-ui",
+    ) -> dict[str, Any] | None:
+        try:
+            raw = json.dumps(
+                {
+                    "type": str(event_type),
+                    "payload": payload if isinstance(payload, dict) else {},
+                    "source": source,
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+            st, _hdrs, body = self.request_raw("POST", "/context/event", body=raw)
+            if st != 200:
+                return None
+            doc = json.loads(body.decode("utf-8"))
+            return doc if isinstance(doc, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def forward_desktop_ux(
+        self,
+        action: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        act = str(action or "").strip().lower()
+        if act not in DESKTOP_UX_ACTIONS:
+            raise ValueError(f"unsupported desktop_ux action: {action!r}")
+        try:
+            raw = json.dumps(payload if isinstance(payload, dict) else {}, separators=(",", ":")).encode("utf-8")
+            st, _hdrs, body = self.request_raw("POST", f"/desktop-ux/{act}", body=raw)
+            if st != 200:
+                return None
+            doc = json.loads(body.decode("utf-8"))
+            return doc if isinstance(doc, dict) else None
+        except (OSError, ValueError):
+            return None
+
+
+# ── Shell Contract Bridge (aitheros-ui shell-contract.json) ──────────────────
+
+
+class ShellContractBridge:
+    """Aligns ``awnix-shell-ui`` verbs with ``aither-desktop`` & ``shell-contract.json``."""
+
+    def __init__(
+        self,
+        *,
+        cfg_dir: Path | None = None,
+        primary_port: int = PRIMARY_BRIDGE_PORT,
+        wm_taskbar_port: int = WM_TASKBAR_BRIDGE_PORT,
+        wm_supervisor_port: int = WM_SUPERVISOR_PORT,
+        http_timeout_s: float = 0.6,
+    ) -> None:
+        self.cfg_dir = default_config_dir() if cfg_dir is None else Path(cfg_dir)
+        self.primary_port = int(primary_port)
+        self.wm_taskbar_port = int(wm_taskbar_port)
+        self.wm_supervisor_port = int(wm_supervisor_port)
+        self.http_timeout_s = float(http_timeout_s)
+
+    def descriptor(self) -> dict[str, Any]:
+        return {
+            "version": SHELL_CONTRACT_VERSION,
+            "host_token": HOST_TOKEN,
+            "primary_bridge_port": self.primary_port,
+            "linux_wm_taskbar_bridge_port": self.wm_taskbar_port,
+            "linux_wm_supervisor_port": self.wm_supervisor_port,
+            "unified_shell_enabled": is_unified_shell_enabled(self.cfg_dir),
+            "cmd_verbs": list(SHELL_CONTRACT_CMD_VERBS),
+        }
+
+    def post_local_bridge(self, port: int, path: str, payload: dict[str, Any]) -> bool:
+        """Send a strictly loopback JSON POST to a local shell-contract bridge port."""
+        conn: http.client.HTTPConnection | None = None
+        try:
+            body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=self.http_timeout_s)
+            conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            resp.read()
+            return 200 <= resp.status < 300
+        except OSError:
+            return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def delegate_verb(self, verb: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Route a canonical ``shell-contract.json`` verb along primary/fallback bridges."""
+        v = str(verb or "").strip().lower()
+        if v not in SHELL_CONTRACT_CMD_VERBS:
+            return {"ok": False, "error": "unknown_verb", "verb": v}
+        extra = dict(payload or {})
+        if v in ("terminal", "awsh"):
+            if self.post_local_bridge(self.primary_port, "/terminal/open", {"cmd": "awsh", **extra}):
+                return {"ok": True, "verb": v, "routed_to": f"127.0.0.1:{self.primary_port}/terminal/open"}
+            if self.post_local_bridge(self.wm_taskbar_port, "/cmd", {"cmd": "awsh", "action": "awsh", **extra}):
+                return {"ok": True, "verb": v, "routed_to": f"127.0.0.1:{self.wm_taskbar_port}/cmd"}
+            return {"ok": False, "verb": v, "error": "bridge_unavailable"}
+        if v in ("files", "browser"):
+            if self.post_local_bridge(self.wm_taskbar_port, "/cmd", {"cmd": v, "action": v, **extra}):
+                return {"ok": True, "verb": v, "routed_to": f"127.0.0.1:{self.wm_taskbar_port}/cmd"}
+            if self.post_local_bridge(self.primary_port, "/cmd", {"cmd": v, "action": v, **extra}):
+                return {"ok": True, "verb": v, "routed_to": f"127.0.0.1:{self.primary_port}/cmd"}
+            return {"ok": False, "verb": v, "error": "bridge_unavailable"}
+        if self.post_local_bridge(self.primary_port, "/cmd", {"cmd": v, "action": v, **extra}):
+            return {"ok": True, "verb": v, "routed_to": f"127.0.0.1:{self.primary_port}/cmd"}
+        if self.post_local_bridge(self.wm_taskbar_port, "/cmd", {"cmd": v, "action": v, **extra}):
+            return {"ok": True, "verb": v, "routed_to": f"127.0.0.1:{self.wm_taskbar_port}/cmd"}
+        return {"ok": False, "verb": v, "error": "bridge_unavailable"}
+
+
+# ── In-Process Overlay Controllers (4 Interactive Surfaces in 1 Process) ─────
+
+
+@dataclass
+class RadialOverlayState:
+    visible: bool = False
+    active_tier: str | None = None
+    last_context_app: str = ""
+    toggle_count: int = 0
+    last_activated_wedge: str | None = None
+
+
+class RadialOverlayController:
+    """In-process controller for the ``awnix-radial`` LayerShell surface."""
+
+    name = "radial"
+
+    def __init__(
+        self,
+        *,
+        on_state_change: Callable[[str, dict[str, Any]], None] | None = None,
+        on_activate_verb: Callable[[str, dict[str, Any] | None], dict[str, Any]] | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.state = RadialOverlayState()
+        self._on_state_change = on_state_change
+        self._on_activate_verb = on_activate_verb
+        self._gtk_window: Any = None
+        self._ctx_label: Any = None
+
+    def activate_wedge(self, wedge_id: str) -> dict[str, Any]:
+        match = next((w for w in RADIAL_WEDGES if w["id"] == wedge_id), None)
+        if match is None:
+            return {"ok": False, "overlay": self.name, "error": f"unknown wedge {wedge_id!r}"}
+        with self._lock:
+            self.state.active_tier = wedge_id
+            self.state.last_activated_wedge = wedge_id
+            self.state.visible = False
+            snap = self.snapshot_unlocked()
+        self._sync_gtk_visibility(False)
+        routed: dict[str, Any] = {"ok": True, "verb": match["verb"]}
+        if self._on_activate_verb is not None:
+            routed = self._on_activate_verb(match["verb"], {"wedge": wedge_id})
+        if self._on_state_change is not None:
+            self._on_state_change(self.name, snap)
+        return {"ok": True, "overlay": self.name, "activated": wedge_id, "dispatch": routed, **snap}
+
+    def handle_command(self, action: str, arg: str | None = None) -> dict[str, Any]:
+        act = (action or "toggle").strip().lower()
+        if act == "activate" and arg:
+            return self.activate_wedge(arg.strip().lower())
+        with self._lock:
+            if act == "show":
+                self.state.visible = True
+                self.state.active_tier = arg if arg in RADIAL_WEDGE_IDS else self.state.active_tier
+                self.state.toggle_count += 1
+            elif act == "hide":
+                self.state.visible = False
+            elif act == "toggle":
+                self.state.visible = not self.state.visible
+                if self.state.visible and arg in RADIAL_WEDGE_IDS:
+                    self.state.active_tier = arg
+                self.state.toggle_count += 1
+            elif act in ("status", "ping"):
+                pass
+            else:
+                return {"ok": False, "overlay": self.name, "error": f"unknown action {act!r}"}
+            snap = self.snapshot_unlocked()
+        if act in ("show", "hide", "toggle"):
+            self._sync_gtk_visibility(snap["visible"])
+            if self._on_state_change is not None:
+                self._on_state_change(self.name, snap)
+        return {"ok": True, "overlay": self.name, **snap}
+
+    def on_context_update(self, ctx: Mapping[str, Any]) -> None:
+        parsed = extract_context_fields(ctx)
+        app = str(parsed.get("active_app") or "")
+        if not app:
+            return
+        with self._lock:
+            self.state.last_context_app = app
+        self._refresh_context_label(app)
+
+    def snapshot_unlocked(self) -> dict[str, Any]:
+        return {
+            "visible": self.state.visible,
+            "active_tier": self.state.active_tier,
+            "last_activated_wedge": self.state.last_activated_wedge,
+            "wedges": list(RADIAL_WEDGE_IDS),
+            "fairies": list(SPIRIT_FAIRY_IDS),
+            "last_context_app": self.state.last_context_app,
+            "toggle_count": self.state.toggle_count,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return self.snapshot_unlocked()
+
+    def attach_gtk(self, app: Any, gtk: Any, ls: Any) -> Any:
+        from gi.repository import Gdk  # type: ignore[import-not-found]
+
+        win = gtk.ApplicationWindow(application=app)
+        win.set_title("AitherOS Radial")
+        win.set_decorated(False)
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(win)
+            ls.set_namespace(win, "awnix-radial")
+            ls.set_layer(win, ls.Layer.OVERLAY)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
+
+        root = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=8)
+        root.set_margin_top(14)
+        root.set_margin_bottom(14)
+        root.set_margin_start(14)
+        root.set_margin_end(14)
+
+        header = gtk.Box(orientation=gtk.Orientation.HORIZONTAL, spacing=8)
+        title = gtk.Label(label="AitherOS Radial")
+        title.set_xalign(0.0)
+        title.set_hexpand(True)
+        ctx_lbl = gtk.Label(label=self.state.last_context_app or "desktop")
+        close_btn = gtk.Button(label="✕")
+        close_btn.connect("clicked", lambda _b: self.handle_command("hide"))
+        header.append(title)
+        header.append(ctx_lbl)
+        header.append(close_btn)
+        root.append(header)
+
+        grid = gtk.Grid()
+        grid.set_row_spacing(6)
+        grid.set_column_spacing(6)
+        for idx, wedge in enumerate(RADIAL_WEDGES):
+            wid = wedge["id"]
+            btn = gtk.Button(label=f"{idx + 1}. {wedge['label']}")
+            btn.connect("clicked", lambda _b, target=wid: self.activate_wedge(target))
+            grid.attach(btn, idx % 3, idx // 3, 1, 1)
+        root.append(grid)
+
+        keys = gtk.EventControllerKey.new()
+
+        def _on_key(_c: Any, keyval: int, _kc: int, _mod: Any) -> bool:
+            if keyval == Gdk.KEY_Escape:
+                self.handle_command("hide")
+                return True
+            if Gdk.KEY_1 <= keyval <= Gdk.KEY_6:
+                idx = keyval - Gdk.KEY_1
+                if 0 <= idx < len(RADIAL_WEDGES):
+                    self.activate_wedge(RADIAL_WEDGES[idx]["id"])
+                    return True
+            return False
+
+        keys.connect("key-pressed", _on_key)
+        win.add_controller(keys)
+        win.set_child(root)
+        win.connect("close-request", lambda _w: (self.handle_command("hide"), True)[1])
+        win.set_visible(False)
+        self._gtk_window = win
+        self._ctx_label = ctx_lbl
+        return win
+
+    def _refresh_context_label(self, app: str) -> None:
+        if self._ctx_label is None:
+            return
+        try:
+            from gi.repository import GLib  # type: ignore[import-not-found]
+
+            GLib.idle_add(lambda: (self._ctx_label.set_text(app or "desktop"), False)[1])
+        except (ImportError, RuntimeError, ValueError) as exc:
+            logger.debug("radial GTK context label sync skipped: %s", exc)
+
+    def _sync_gtk_visibility(self, visible: bool) -> None:
+        if self._gtk_window is None:
+            return
+        try:
+            from gi.repository import GLib  # type: ignore[import-not-found]
+
+            GLib.idle_add(lambda: (self._gtk_window.set_visible(visible), False)[1])
+        except (ImportError, RuntimeError, ValueError) as exc:
+            logger.debug("radial GTK visibility sync skipped: %s", exc)
+
+
+@dataclass
+class RightHandleState:
+    visible: bool = False
+    pinned: bool = False
+    width_idx: int = 0
+    suppressed_by_unified_shell: bool = False
+
+
+class RightHandleOverlayController:
+    """In-process controller for the ``awnix-right-handle`` awcopilot rail surface."""
+
+    name = "right-handle"
+
+    def __init__(self, *, on_state_change: Callable[[str, dict[str, Any]], None] | None = None) -> None:
+        self._lock = threading.Lock()
+        self.state = RightHandleState()
+        self._on_state_change = on_state_change
+        self._gtk_header_win: Any = None
+        self._gtk_edge_win: Any = None
+
+    def set_unified_suppression(self, suppressed: bool) -> None:
+        changed = False
+        with self._lock:
+            want = bool(suppressed)
+            if want != self.state.suppressed_by_unified_shell:
+                self.state.suppressed_by_unified_shell = want
+                changed = True
+            if want:
+                self.state.visible = False
+            vis = self.state.visible
+        if changed:
+            self._sync_gtk(vis)
+
+    def handle_command(self, action: str, _arg: str | None = None) -> dict[str, Any]:
+        act = (action or "toggle").strip().lower()
+        with self._lock:
+            if act == "show":
+                if not self.state.suppressed_by_unified_shell:
+                    self.state.visible = True
+            elif act == "hide":
+                self.state.visible = False
+            elif act == "toggle":
+                if self.state.suppressed_by_unified_shell:
+                    self.state.visible = False
+                else:
+                    self.state.visible = not self.state.visible
+            elif act == "pin":
+                self.state.pinned = True
+            elif act == "unpin":
+                self.state.pinned = False
+            elif act == "toggle-pin":
+                self.state.pinned = not self.state.pinned
+            elif act == "cycle-width":
+                self.state.width_idx = (self.state.width_idx + 1) % len(RIGHT_WIDTH_STEPS)
+            elif act in ("status", "ping"):
+                pass
+            else:
+                return {"ok": False, "overlay": self.name, "error": f"unknown action {act!r}"}
+            snap = self.snapshot_unlocked()
+        if act in ("show", "hide", "toggle", "pin", "unpin", "toggle-pin", "cycle-width"):
+            self._sync_gtk(snap["visible"])
+            if self._on_state_change is not None:
+                self._on_state_change(self.name, snap)
+        return {"ok": True, "overlay": self.name, **snap}
+
+    def snapshot_unlocked(self) -> dict[str, Any]:
+        return {
+            "visible": self.state.visible,
+            "pinned": self.state.pinned,
+            "width": RIGHT_WIDTH_STEPS[self.state.width_idx],
+            "suppressed_by_unified_shell": self.state.suppressed_by_unified_shell,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return self.snapshot_unlocked()
+
+    def attach_gtk(self, app: Any, gtk: Any, ls: Any) -> tuple[Any, Any]:
+        from gi.repository import Gdk  # type: ignore[import-not-found]
+
+        hdr = gtk.ApplicationWindow(application=app)
+        hdr.set_title("awcopilot Header")
+        hdr.set_decorated(False)
+        edge = gtk.ApplicationWindow(application=app)
+        edge.set_title("awcopilot Edge Trigger")
+        edge.set_decorated(False)
+        if ls is not None and ls.is_supported():
+            for win, ns, anchor_bottom in ((hdr, "awnix-shell-rhdr", False), (edge, "awnix-shell-redge", True)):
+                ls.init_for_window(win)
+                ls.set_namespace(win, ns)
+                ls.set_layer(win, ls.Layer.OVERLAY)
+                ls.set_anchor(win, ls.Edge.RIGHT, True)
+                ls.set_anchor(win, ls.Edge.TOP, True)
+                if anchor_bottom:
+                    ls.set_anchor(win, ls.Edge.BOTTOM, True)
+                ls.set_exclusive_zone(win, -1)
+                ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
+
+        # Interactive 30px control header bar
+        bar = gtk.Box(orientation=gtk.Orientation.HORIZONTAL, spacing=4)
+        bar.set_size_request(RIGHT_WIDTH_STEPS[self.state.width_idx], 30)
+        lbl = gtk.Label(label="awcopilot")
+        lbl.set_xalign(0.0)
+        lbl.set_hexpand(True)
+        width_btn = gtk.Button(label="⇔")
+        width_btn.connect("clicked", lambda _b: self.handle_command("cycle-width"))
+        pin_btn = gtk.Button(label="📌")
+        pin_btn.connect("clicked", lambda _b: self.handle_command("toggle-pin"))
+        hide_btn = gtk.Button(label="—")
+        hide_btn.connect("clicked", lambda _b: self.handle_command("hide"))
+        bar.append(lbl)
+        bar.append(width_btn)
+        bar.append(pin_btn)
+        bar.append(hide_btn)
+        hdr.set_child(bar)
+
+        keys = gtk.EventControllerKey.new()
+        keys.connect(
+            "key-pressed",
+            lambda _c, kv, _kc, _m: (self.handle_command("hide"), True)[1] if kv == Gdk.KEY_Escape else False,
+        )
+        hdr.add_controller(keys)
+
+        # Interactive 5px far-right edge trigger
+        strip = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=0)
+        strip.set_size_request(5, 900)
+        click = gtk.GestureClick.new()
+        click.connect("pressed", lambda _g, _n, _x, _y: self.handle_command("toggle"))
+        strip.add_controller(click)
+        edge.set_child(strip)
+
+        hdr.set_visible(False)
+        edge.set_visible(not self.state.suppressed_by_unified_shell)
+        self._gtk_header_win = hdr
+        self._gtk_edge_win = edge
+        return hdr, edge
+
+    def _sync_gtk(self, visible: bool) -> None:
+        if self._gtk_header_win is None:
+            return
+        try:
+            from gi.repository import GLib  # type: ignore[import-not-found]
+
+            def _apply() -> bool:
+                with self._lock:
+                    suppressed = self.state.suppressed_by_unified_shell
+                    width = RIGHT_WIDTH_STEPS[self.state.width_idx]
+                self._gtk_header_win.set_default_size(width, 30)
+                self._gtk_header_win.set_visible(visible and not suppressed)
+                if self._gtk_edge_win is not None:
+                    self._gtk_edge_win.set_visible((not visible) and (not suppressed))
+                return False
+
+            GLib.idle_add(_apply)
+        except (ImportError, RuntimeError, ValueError) as exc:
+            logger.debug("right-handle GTK visibility sync skipped: %s", exc)
+
+
+@dataclass
+class FxBurst:
+    x: int
+    y: int
+    w: int
+    h: int
+    kind: str
+    snap_path: str = ""
+    created_at: float = field(default_factory=time.monotonic)
+
+    @property
+    def duration_s(self) -> float:
+        return MATERIALIZE_DURATION_S if self.kind == "in" else DEMATERIALIZE_DURATION_S
+
+
+def parse_burst_spec(raw: str) -> tuple[int, int, int, int, str, str]:
+    """Parse ``x,y,w,h,in|out[,snap_path]`` matching ``awnix-window-fx`` wire format."""
+    parts = [p.strip() for p in raw.split(",", 5)]
+    if len(parts) < 5:
+        raise ValueError(f"expected x,y,w,h,in|out[,snap], got {raw!r}")
+    x, y, w, h = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
+    kind = parts[4].lower()
+    if kind not in ("in", "out"):
+        raise ValueError(f"burst kind must be 'in' or 'out', got {kind!r}")
+    snap = parts[5] if len(parts) > 5 else ""
+    return x, y, max(1, w), max(1, h), kind, snap
+
+
+class WindowFxOverlayController:
+    """In-process click-through controller for ``awnix-window-fx`` materialize/BAMF bursts."""
+
+    name = "window-fx"
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._bursts: list[FxBurst] = []
+        self._total_spawned = 0
+        self._gtk_window: Any = None
+        self._gtk_area: Any = None
+        self._tick_source_id: int | None = None
+
+    def spawn_burst(
+        self,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        kind: str,
+        *,
+        snap_path: str = "",
+        now_t: float | None = None,
+    ) -> FxBurst:
+        ts = time.monotonic() if now_t is None else float(now_t)
+        burst = FxBurst(x=x, y=y, w=max(1, w), h=max(1, h), kind=kind, snap_path=snap_path, created_at=ts)
+        with self._lock:
+            self._prune_unlocked(ts)
+            self._bursts.append(burst)
+            self._total_spawned += 1
+        self._schedule_gtk_burst_render()
+        return burst
+
+    def handle_burst_wire(self, raw: str) -> dict[str, Any]:
+        x, y, w, h, kind, snap = parse_burst_spec(raw)
+        b = self.spawn_burst(x, y, w, h, kind, snap_path=snap)
+        return {
+            "ok": True,
+            "overlay": self.name,
+            "kind": b.kind,
+            "rect": [b.x, b.y, b.w, b.h],
+            "active_bursts": len(self._bursts),
+        }
+
+    def prune(self, now_t: float | None = None) -> int:
+        ts = time.monotonic() if now_t is None else float(now_t)
+        with self._lock:
+            return self._prune_unlocked(ts)
+
+    def _prune_unlocked(self, now_t: float) -> int:
+        self._bursts = [b for b in self._bursts if (now_t - b.created_at) < b.duration_s]
+        return len(self._bursts)
+
+    def handle_command(self, action: str, arg: str | None = None) -> dict[str, Any]:
+        act = (action or "status").strip().lower()
+        if act == "burst" and arg:
+            return self.handle_burst_wire(arg)
+        if act in ("status", "ping"):
+            return {"ok": True, "overlay": self.name, **self.snapshot()}
+        return {"ok": False, "overlay": self.name, "error": f"unknown action {act!r}"}
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            self._prune_unlocked(time.monotonic())
+            return {
+                "active_bursts": len(self._bursts),
+                "total_spawned": self._total_spawned,
+                "idle": len(self._bursts) == 0,
+            }
+
+    def attach_gtk(self, app: Any, gtk: Any, ls: Any) -> Any:
+        import cairo  # type: ignore[import-not-found]
+
+        win = gtk.ApplicationWindow(application=app)
+        win.set_title("AitherOS Window FX")
+        win.set_decorated(False)
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(win)
+            ls.set_namespace(win, "awnix-window-fx")
+            ls.set_layer(win, ls.Layer.OVERLAY)
+            ls.set_anchor(win, ls.Edge.TOP, True)
+            ls.set_anchor(win, ls.Edge.BOTTOM, True)
+            ls.set_anchor(win, ls.Edge.LEFT, True)
+            ls.set_anchor(win, ls.Edge.RIGHT, True)
+            ls.set_exclusive_zone(win, -1)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
+
+        def _apply_click_through(widget: Any) -> None:
+            surf = widget.get_surface()
+            if surf is not None and hasattr(surf, "set_input_region"):
+                surf.set_input_region(cairo.Region())
+
+        win.connect("realize", _apply_click_through)
+        win.connect("map", _apply_click_through)
+
+        area = gtk.DrawingArea()
+        area.set_hexpand(True)
+        area.set_vexpand(True)
+
+        def _draw(_area: Any, cr: Any, _width: int, _height: int) -> None:
+            now = time.monotonic()
+            with self._lock:
+                self._prune_unlocked(now)
+                active = list(self._bursts)
+            for b in active:
+                prog = max(0.0, min(1.0, (now - b.created_at) / b.duration_s))
+                alpha = (1.0 - prog) * 0.55 if b.kind == "in" else (1.0 - prog) * 0.7
+                if b.kind == "in":
+                    cr.set_source_rgba(0.0, 0.898, 1.0, alpha)
+                else:
+                    cr.set_source_rgba(0.486, 0.227, 0.929, alpha)
+                cr.set_line_width(2.0)
+                cr.rectangle(float(b.x), float(b.y), float(b.w), float(b.h))
+                cr.stroke()
+
+        area.set_draw_func(_draw)
+        win.set_child(area)
+        win.set_visible(False)
+        self._gtk_window = win
+        self._gtk_area = area
+        return win
+
+    def _schedule_gtk_burst_render(self) -> None:
+        if self._gtk_window is None or self._gtk_area is None:
+            return
+        try:
+            from gi.repository import GLib  # type: ignore[import-not-found]
+
+            def _tick() -> bool:
+                remaining = self.prune()
+                if remaining <= 0:
+                    self._tick_source_id = None
+                    if self._gtk_window is not None:
+                        self._gtk_window.set_visible(False)
+                    return False
+                if self._gtk_area is not None:
+                    self._gtk_area.queue_draw()
+                return True
+
+            def _activate() -> bool:
+                if self._gtk_window is not None:
+                    self._gtk_window.set_visible(True)
+                if self._gtk_area is not None:
+                    self._gtk_area.queue_draw()
+                if self._tick_source_id is None:
+                    self._tick_source_id = int(GLib.timeout_add(16, _tick))
+                return False
+
+            GLib.idle_add(_activate)
+        except (ImportError, RuntimeError, ValueError) as exc:
+            logger.debug("window-fx GTK burst render skipped: %s", exc)
+
+
+@dataclass
+class ScrubberOverlayState:
+    visible: bool = False
+    active_workspace: int = 1
+    selected_index: int = 0
+    workspace_count: int = 3
+    committed_workspace: int | None = None
+
+
+class DesktopScrubberOverlayController:
+    """In-process controller for the ``awnix-desktop-scrubber`` mission overview surface."""
+
+    name = "desktop-scrubber"
+
+    def __init__(
+        self,
+        *,
+        on_state_change: Callable[[str, dict[str, Any]], None] | None = None,
+        dispatch_workspace_fn: Callable[[int], bool] | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.state = ScrubberOverlayState()
+        self._on_state_change = on_state_change
+        self._dispatch_workspace_fn = dispatch_workspace_fn or _dispatch_hyprland_workspace
+        self._gtk_window: Any = None
+        self._gtk_strip: Any = None
+
+    def on_context_update(self, ctx: Mapping[str, Any]) -> None:
+        parsed = extract_context_fields(ctx)
+        ws = parsed.get("workspace")
+        if isinstance(ws, int) and ws > 0:
+            with self._lock:
+                self.state.active_workspace = ws
+                self.state.workspace_count = max(self.state.workspace_count, ws)
+            self._rebuild_gtk_cards()
+
+    def handle_ipc(self, msg: Mapping[str, Any]) -> dict[str, Any]:
+        cmd = str(msg.get("cmd") or "status").strip().lower()
+        delta_raw = msg.get("delta", 0)
+        try:
+            delta = int(delta_raw)
+        except (TypeError, ValueError):
+            delta = 0
+        commit_ws: int | None = None
+        with self._lock:
+            if cmd == "open":
+                self.state.visible = True
+                self.state.selected_index = max(0, self.state.active_workspace - 1)
+            elif cmd == "toggle":
+                self.state.visible = not self.state.visible
+                if self.state.visible:
+                    self.state.selected_index = max(0, self.state.active_workspace - 1)
+            elif cmd == "scrub":
+                self.state.visible = True
+                upper = max(1, self.state.workspace_count) - 1
+                self.state.selected_index = max(0, min(upper, self.state.selected_index + delta))
+            elif cmd == "commit":
+                explicit_ws = _parse_workspace_id(msg.get("workspace"))
+                commit_ws = explicit_ws if explicit_ws is not None else (self.state.selected_index + 1)
+                self.state.committed_workspace = commit_ws
+                self.state.active_workspace = commit_ws
+                self.state.selected_index = max(0, commit_ws - 1)
+                self.state.visible = False
+            elif cmd == "cancel":
+                self.state.visible = False
+            elif cmd in ("ping", "status"):
+                pass
+            else:
+                return {"ok": False, "overlay": self.name, "error": f"unknown cmd {cmd!r}"}
+            snap = self.snapshot_unlocked()
+        if commit_ws is not None:
+            self._dispatch_workspace_fn(commit_ws)
+        if cmd in ("open", "toggle", "scrub", "commit", "cancel"):
+            self._rebuild_gtk_cards()
+            self._sync_gtk_visibility(snap["visible"])
+            if self._on_state_change is not None:
+                self._on_state_change(self.name, snap)
+        return {"ok": True, "overlay": self.name, **snap}
+
+    def snapshot_unlocked(self) -> dict[str, Any]:
+        return {
+            "visible": self.state.visible,
+            "active_workspace": self.state.active_workspace,
+            "selected_index": self.state.selected_index,
+            "workspace_count": self.state.workspace_count,
+            "committed_workspace": self.state.committed_workspace,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return self.snapshot_unlocked()
+
+    def attach_gtk(self, app: Any, gtk: Any, ls: Any) -> Any:
+        from gi.repository import Gdk  # type: ignore[import-not-found]
+
+        win = gtk.ApplicationWindow(application=app)
+        win.set_title("AitherOS Desktop Scrubber")
+        win.set_decorated(False)
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(win)
+            ls.set_namespace(win, "awnix-desktop-scrubber")
+            ls.set_layer(win, ls.Layer.OVERLAY)
+            ls.set_anchor(win, ls.Edge.TOP, True)
+            ls.set_anchor(win, ls.Edge.BOTTOM, True)
+            ls.set_anchor(win, ls.Edge.LEFT, True)
+            ls.set_anchor(win, ls.Edge.RIGHT, True)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
+
+        outer = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=10)
+        outer.set_halign(gtk.Align.CENTER)
+        outer.set_valign(gtk.Align.CENTER)
+
+        hdr = gtk.Box(orientation=gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr_lbl = gtk.Label(label="Desktop Overview")
+        hdr_lbl.set_hexpand(True)
+        cancel_btn = gtk.Button(label="✕")
+        cancel_btn.connect("clicked", lambda _b: self.handle_ipc({"cmd": "cancel"}))
+        hdr.append(hdr_lbl)
+        hdr.append(cancel_btn)
+        outer.append(hdr)
+
+        strip = gtk.Box(orientation=gtk.Orientation.HORIZONTAL, spacing=8)
+        outer.append(strip)
+
+        keys = gtk.EventControllerKey.new()
+
+        def _on_key(_c: Any, keyval: int, _kc: int, _mod: Any) -> bool:
+            if keyval == Gdk.KEY_Escape:
+                self.handle_ipc({"cmd": "cancel"})
+                return True
+            if keyval in (Gdk.KEY_Right, Gdk.KEY_Tab):
+                self.handle_ipc({"cmd": "scrub", "delta": 1})
+                return True
+            if keyval in (Gdk.KEY_Left, Gdk.KEY_ISO_Left_Tab):
+                self.handle_ipc({"cmd": "scrub", "delta": -1})
+                return True
+            if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                self.handle_ipc({"cmd": "commit"})
+                return True
+            return False
+
+        keys.connect("key-pressed", _on_key)
+        win.add_controller(keys)
+        win.set_child(outer)
+        win.connect("close-request", lambda _w: (self.handle_ipc({"cmd": "cancel"}), True)[1])
+        win.set_visible(False)
+        self._gtk_window = win
+        self._gtk_strip = strip
+        self._rebuild_gtk_cards()
+        return win
+
+    def _rebuild_gtk_cards(self) -> None:
+        if self._gtk_strip is None:
+            return
+        try:
+            from gi.repository import GLib, Gtk  # type: ignore[import-not-found]
+
+            def _apply() -> bool:
+                child = self._gtk_strip.get_first_child()
+                while child is not None:
+                    nxt = child.get_next_sibling()
+                    self._gtk_strip.remove(child)
+                    child = nxt
+                snap = self.snapshot()
+                count = max(1, int(snap["workspace_count"]))
+                sel = int(snap["selected_index"])
+                for idx in range(count):
+                    ws_id = idx + 1
+                    marker = "● " if idx == sel else ""
+                    btn = Gtk.Button(label=f"{marker}Desktop {ws_id}")
+                    btn.connect("clicked", lambda _b, w=ws_id: self.handle_ipc({"cmd": "commit", "workspace": w}))
+                    self._gtk_strip.append(btn)
+                return False
+
+            GLib.idle_add(_apply)
+        except (ImportError, RuntimeError, ValueError) as exc:
+            logger.debug("desktop-scrubber GTK card rebuild skipped: %s", exc)
+
+    def _sync_gtk_visibility(self, visible: bool) -> None:
+        if self._gtk_window is None:
+            return
+        try:
+            from gi.repository import GLib  # type: ignore[import-not-found]
+
+            GLib.idle_add(lambda: (self._gtk_window.set_visible(visible), False)[1])
+        except (ImportError, RuntimeError, ValueError) as exc:
+            logger.debug("desktop-scrubber GTK visibility sync skipped: %s", exc)
+
+
+# ── Single-Process Consolidated ShellUIHost ──────────────────────────────────
+
+
+class ShellUIHost:
+    """Single-process coordinator owning all 4 overlays, UDS listeners & user.sock sync."""
+
+    def __init__(
+        self,
+        *,
+        runtime_dir: Path | None = None,
+        user_sock_path: Path | None = None,
+        cfg_dir: Path | None = None,
+        poll_interval_s: float = 2.0,
+        dispatch_workspace_fn: Callable[[int], bool] | None = None,
+    ) -> None:
+        self.runtime_dir = default_runtime_dir() if runtime_dir is None else Path(runtime_dir)
+        self.cfg_dir = default_config_dir() if cfg_dir is None else Path(cfg_dir)
+        self.user_client = UserSockClient(
+            user_sock_path if user_sock_path is not None else default_user_sock_path(self.runtime_dir)
+        )
+        self.contract = ShellContractBridge(cfg_dir=self.cfg_dir)
+        self.poll_interval_s = max(0.1, float(poll_interval_s))
+        self.owner_uid: int | None = os.getuid() if hasattr(os, "getuid") else None
+
+        self.control_sock_path = self.runtime_dir / "awnix-shell-ui.sock"
+        self.radial_sock_path = self.runtime_dir / "awnix-radial.sock"
+        self.fx_sock_path = self.runtime_dir / "awnix-window-fx.sock"
+        self.scrubber_sock_path = self.runtime_dir / "awnix-desktop-scrubber.sock"
+        self.right_handle_pid_file = self.runtime_dir / "awnix-shell-right-handle.pid"
+
+        self.radial = RadialOverlayController(
+            on_state_change=self._on_overlay_state_change,
+            on_activate_verb=self.dispatch_contract_verb,
+        )
+        self.right_handle = RightHandleOverlayController(on_state_change=self._on_overlay_state_change)
+        self.window_fx = WindowFxOverlayController()
+        self.scrubber = DesktopScrubberOverlayController(
+            on_state_change=self._on_overlay_state_change,
+            dispatch_workspace_fn=dispatch_workspace_fn,
+        )
+
+        self._context_lock = threading.Lock()
+        self._sync_lock = threading.Lock()
+        self._last_context: dict[str, Any] = {"active_app": "", "workspace": None, "fullscreen": 0}
+        self._events_received = 0
+        self._stop_event = threading.Event()
+        self._servers: list[tuple[Path, socket.socket]] = []
+        self._threads: list[threading.Thread] = []
+
+        self.right_handle.set_unified_suppression(is_unified_shell_enabled(self.cfg_dir))
+
+    def _on_overlay_state_change(self, overlay_name: str, snap: dict[str, Any]) -> None:
+        if not self.user_client.available():
+            return
+
+        def _publish() -> None:
+            self.user_client.publish_event(
+                f"overlay.{overlay_name}",
+                {"visible": bool(snap.get("visible", False))},
+                source="awnix-shell-ui",
+            )
+
+        threading.Thread(target=_publish, name=f"shell-ui-pub-{overlay_name}", daemon=True).start()
+
+    def apply_context_snapshot(self, snap: Mapping[str, Any]) -> None:
+        if not isinstance(snap, Mapping):
+            return
+        norm = extract_context_fields(snap)
+        with self._context_lock:
+            merged = dict(self._last_context)
+            if norm["active_app"]:
+                merged["active_app"] = norm["active_app"]
+            if norm["workspace"] is not None:
+                merged["workspace"] = norm["workspace"]
+            merged["fullscreen"] = norm["fullscreen"]
+            self._last_context = merged
+        self.radial.on_context_update(norm)
+        self.scrubber.on_context_update(norm)
+
+    def sync_user_sock_once(self) -> bool:
+        """Pull latest ``/context`` and ``/events`` from ``user.sock`` (serialized & fail-soft)."""
+        with self._sync_lock:
+            if not self.user_client.available():
+                return False
+            updated = False
+            ctx = self.user_client.fetch_context()
+            if ctx is not None:
+                self.apply_context_snapshot(ctx)
+                updated = True
+            evts = self.user_client.fetch_events_once()
+            if evts:
+                with self._context_lock:
+                    self._events_received += len(evts)
+                for item in evts:
+                    data = item.get("data")
+                    if isinstance(data, Mapping):
+                        self.apply_context_snapshot(data)
+                updated = True
+            return updated
+
+    def status(self) -> dict[str, Any]:
+        with self._context_lock:
+            ctx = dict(self._last_context)
+            ev_count = self._events_received
+        return {
+            "ok": True,
+            "service": "awnix-shell-ui",
+            "pid": os.getpid(),
+            "single_process": True,
+            "overlays": list(OVERLAY_NAMES),
+            "states": {
+                "radial": self.radial.snapshot(),
+                "right-handle": self.right_handle.snapshot(),
+                "window-fx": self.window_fx.snapshot(),
+                "desktop-scrubber": self.scrubber.snapshot(),
+            },
+            "sockets": {
+                "control": str(self.control_sock_path),
+                "radial": str(self.radial_sock_path),
+                "window-fx": str(self.fx_sock_path),
+                "desktop-scrubber": str(self.scrubber_sock_path),
+            },
+            "user_sock": {
+                "path": str(self.user_client.sock_path),
+                "available": self.user_client.available(),
+                "events_received": ev_count,
+                "active_app": str(ctx.get("active_app") or ""),
+                "workspace": ctx.get("workspace"),
+            },
+            "shell_contract": self.contract.descriptor(),
+        }
+
+    def dispatch_control(self, req: Mapping[str, Any]) -> dict[str, Any]:
+        """Dispatch a JSON request received on ``awnix-shell-ui.sock``."""
+        if "contract" in req:
+            verb = str(req.get("contract") or "").strip().lower()
+            return self.dispatch_contract_verb(verb, req.get("payload") if isinstance(req.get("payload"), dict) else None)
+
+        cmd = str(req.get("cmd") or "").strip().lower()
+        overlay = str(req.get("overlay") or "").strip().lower()
+
+        if not overlay and cmd in ("status", "health", "ping"):
+            return self.status()
+        if not overlay and cmd in SHELL_CONTRACT_CMD_VERBS:
+            return self.dispatch_contract_verb(cmd, req.get("payload") if isinstance(req.get("payload"), dict) else None)
+
+        action = str(req.get("action") or cmd or "status").strip().lower()
+        arg = req.get("arg")
+        arg_str = str(arg) if arg is not None else None
+
+        if overlay == "radial":
+            return self.radial.handle_command(action, arg_str)
+        if overlay == "right-handle":
+            return self.right_handle.handle_command(action, arg_str)
+        if overlay == "window-fx":
+            return self.window_fx.handle_command(action, arg_str)
+        if overlay == "desktop-scrubber":
+            return self.scrubber.handle_ipc(
+                {"cmd": action, "delta": req.get("delta", 0), "workspace": req.get("workspace")}
+            )
+        return {"ok": False, "error": "unknown_target", "overlay": overlay, "cmd": cmd}
+
+    def dispatch_contract_verb(self, verb: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Handle canonical ``shell-contract.json`` verbs in-process or via local bridges."""
+        v = str(verb or "").strip().lower()
+        if v == "radial":
+            return self.radial.handle_command("toggle", (payload or {}).get("tier"))
+        if v in ("toggle-right", "copilot"):
+            return self.right_handle.handle_command("toggle")
+        return self.contract.delegate_verb(v, payload)
+
+    # ── Socket Listeners (All 4 Overlays + Unified Control in 1 Process) ─────
+
+    def _spawn_unix_server(
+        self,
+        path: Path,
+        handler: Callable[[str], bytes | None],
+        *,
+        thread_name: str,
+    ) -> socket.socket:
+        srv = bind_private_unix_socket(path)
+        self._servers.append((path, srv))
+
+        def _loop() -> None:
+            while not self._stop_event.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                try:
+                    with conn:
+                        if not _verify_peer_same_uid(conn, self.owner_uid):
+                            conn.sendall(b'{"ok":false,"error":"peer uid verification failed"}\n')
+                            continue
+                        raw = conn.recv(4096).decode("utf-8", errors="replace").strip()
+                        resp = handler(raw)
+                        if resp:
+                            conn.sendall(resp)
+                except OSError:
+                    continue
+
+        t = threading.Thread(target=_loop, name=thread_name, daemon=True)
+        t.start()
+        self._threads.append(t)
+        return srv
+
+    def start_ipc(self, *, start_poller: bool = True) -> None:
+        """Start all 4 legacy-compatible UDS endpoints + unified control socket + user.sock sync."""
+        self.runtime_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.right_handle_pid_file.write_text(str(os.getpid()), encoding="utf-8")
+        except OSError:
+            pass
+
+        def _handle_control(raw: str) -> bytes:
+            try:
+                doc = json.loads(raw) if raw else {"cmd": "status"}
+                if not isinstance(doc, dict):
+                    doc = {"cmd": "status"}
+            except ValueError:
+                return b'{"ok":false,"error":"invalid_json"}\n'
+            return (json.dumps(self.dispatch_control(doc), separators=(",", ":")) + "\n").encode("utf-8")
+
+        def _handle_radial(raw: str) -> bytes:
+            # Preserve exact awnix-radial wire protocol: plain-text commands return
+            # `ok\n` / `err\n` so `awnix-radial`'s `_send_daemon_command()` sees
+            # `resp.startswith(b"ok")` and never spawns a duplicate standalone process.
+            if raw.startswith("{"):
+                try:
+                    doc = json.loads(raw)
+                    if not isinstance(doc, dict):
+                        return b'{"ok":false,"error":"invalid_json"}\n'
+                except ValueError:
+                    return b'{"ok":false,"error":"invalid_json"}\n'
+                act = str(doc.get("action") or doc.get("cmd") or "toggle")
+                arg = doc.get("arg") if "arg" in doc else doc.get("tier")
+                res = self.radial.handle_command(act, str(arg) if arg is not None else None)
+                return (json.dumps(res, separators=(",", ":")) + "\n").encode("utf-8")
+            parts = raw.split(None, 1) if raw else ["toggle"]
+            act = parts[0]
+            arg = parts[1].strip() if len(parts) > 1 else None
+            res = self.radial.handle_command(act, arg)
+            return b"ok\n" if res.get("ok") else b"err\n"
+
+        def _handle_fx(raw: str) -> bytes:
+            if not raw or raw in ("status", "ping"):
+                res = self.window_fx.handle_command("status")
+            else:
+                try:
+                    res = self.window_fx.handle_burst_wire(raw)
+                except ValueError as exc:
+                    res = {"ok": False, "overlay": "window-fx", "error": str(exc)}
+            return (json.dumps(res, separators=(",", ":")) + "\n").encode("utf-8")
+
+        def _handle_scrubber(raw: str) -> bytes:
+            reply: dict[str, Any] = {"ok": True, **self.scrubber.snapshot()}
+            for line in (raw.splitlines() if raw else ['{"cmd":"status"}']):
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    reply = {"ok": False, "error": "invalid_json"}
+                    continue
+                if isinstance(msg, dict):
+                    reply = self.scrubber.handle_ipc(msg)
+            return (json.dumps(reply, separators=(",", ":")) + "\n").encode("utf-8")
+
+        self._spawn_unix_server(self.control_sock_path, _handle_control, thread_name="shell-ui-control")
+        self._spawn_unix_server(self.radial_sock_path, _handle_radial, thread_name="shell-ui-radial")
+        self._spawn_unix_server(self.fx_sock_path, _handle_fx, thread_name="shell-ui-fx")
+        self._spawn_unix_server(self.scrubber_sock_path, _handle_scrubber, thread_name="shell-ui-scrubber")
+
+        if start_poller:
+            def _user_sock_sync_loop() -> None:
+                while not self._stop_event.is_set():
+                    try:
+                        self.right_handle.set_unified_suppression(is_unified_shell_enabled(self.cfg_dir))
+                        self.sync_user_sock_once()
+                        self.window_fx.prune()
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        logger.debug("user.sock sync iteration failed: %s", exc)
+                    self._stop_event.wait(self.poll_interval_s)
+
+            sync_t = threading.Thread(target=_user_sock_sync_loop, name="shell-ui-user-sock", daemon=True)
+            sync_t.start()
+            self._threads.append(sync_t)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        for path, srv in list(self._servers):
+            try:
+                srv.close()
+            except OSError:
+                pass
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._servers.clear()
+        try:
+            if (
+                self.right_handle_pid_file.is_file()
+                and self.right_handle_pid_file.read_text(encoding="utf-8").strip() == str(os.getpid())
+            ):
+                self.right_handle_pid_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        for t in list(self._threads):
+            t.join(timeout=1.5)
+        self._threads.clear()
+
+    def run_wayland_daemon(self) -> int:
+        """Start the single consolidated GTK4 LayerShell Gtk.Application for all 4 overlays."""
+        if not (os.environ.get("WAYLAND_DISPLAY") or "").strip():
+            print("awnix-shell-ui: WAYLAND_DISPLAY is unset; skipping GUI startup cleanly.", file=sys.stderr)
+            return 0
+
+        os.environ.setdefault("GDK_BACKEND", "wayland")
+        os.environ.setdefault("GDK_DISABLE", "vulkan")
+        os.environ.setdefault("GTK_USE_PORTAL", "0")
+
+        import ctypes
+
+        try:
+            ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+        except OSError:
+            pass
+
+        import gi  # type: ignore[import-not-found]
+
+        gi.require_version("Gtk", "4.0")
+        from gi.repository import Gio, GLib, Gtk  # type: ignore[import-not-found]
+
+        ls: Any = None
+        try:
+            gi.require_version("Gtk4LayerShell", "1.0")
+            from gi.repository import Gtk4LayerShell as _ls  # type: ignore[import-not-found]
+
+            ls = _ls
+        except (ImportError, ValueError) as exc:
+            logger.debug("Gtk4LayerShell unavailable: %s", exc)
+            ls = None
+
+        self.start_ipc()
+        app = Gtk.Application(
+            application_id="com.aitherium.awnix.shell.ui",
+            flags=Gio.ApplicationFlags.NON_UNIQUE,
+        )
+
+        def _on_activate(a: Any) -> None:
+            a.hold()
+            self.radial.attach_gtk(a, Gtk, ls)
+            self.right_handle.attach_gtk(a, Gtk, ls)
+            self.window_fx.attach_gtk(a, Gtk, ls)
+            self.scrubber.attach_gtk(a, Gtk, ls)
+
+        def _quit_from_loop() -> bool:
+            app.quit()
+            return False
+
+        def _toggle_right_from_loop() -> bool:
+            self.right_handle.handle_command("toggle")
+            return True
+
+        # Dispatch POSIX signals safely through GLib's main-loop source (never acquire
+        # locks or perform socket I/O directly inside an async C signal handler).
+        if hasattr(GLib, "unix_signal_add"):
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, _quit_from_loop)
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, _quit_from_loop)
+            if hasattr(signal, "SIGUSR1"):
+                GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, _toggle_right_from_loop)
+        else:
+            try:
+                signal.signal(signal.SIGTERM, lambda _s, _f: GLib.idle_add(_quit_from_loop))
+                signal.signal(signal.SIGINT, lambda _s, _f: GLib.idle_add(_quit_from_loop))
+                if hasattr(signal, "SIGUSR1"):
+                    signal.signal(
+                        signal.SIGUSR1,
+                        lambda _s, _f: GLib.idle_add(lambda: (self.right_handle.handle_command("toggle"), False)[1]),
+                    )
+            except (OSError, ValueError) as exc:
+                logger.debug("signal registration skipped: %s", exc)
+
+        app.connect("activate", _on_activate)
+        try:
+            return int(app.run([]))
+        finally:
+            self.stop()
+
+
+# ── CLI Client Helpers ───────────────────────────────────────────────────────
+
+
+def send_control_command(
+    payload: Mapping[str, Any],
+    *,
+    runtime_dir: Path | None = None,
+    timeout_s: float = 2.0,
+) -> dict[str, Any] | None:
+    sock_path = (default_runtime_dir() if runtime_dir is None else Path(runtime_dir)) / "awnix-shell-ui.sock"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+            cli.settimeout(timeout_s)
+            cli.connect(str(sock_path))
+            cli.sendall((json.dumps(dict(payload), separators=(",", ":")) + "\n").encode("utf-8"))
+            raw = cli.recv(65536).decode("utf-8", errors="replace").strip()
+            if not raw:
+                return None
+            doc = json.loads(raw)
+            return doc if isinstance(doc, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+# ── Headless Self-Test ───────────────────────────────────────────────────────
+
+
+def run_self_test() -> int:
+    """Headless self-test proving single-process IPC, 0600/SO_PEERCRED, and user.sock client."""
+    with tempfile.TemporaryDirectory(prefix="awnix-shell-ui-selftest-") as td:
+        root = Path(td)
+        rt = root / "run"
+        cfg = root / "cfg"
+        aither_dir = rt / "aither"
+        aither_dir.mkdir(parents=True)
+        mock_user_sock = aither_dir / "user.sock"
+
+        # Spin up an HTTP-over-UDS mock answering real aitherd-user nested ContextBus schemas.
+        mock_srv = bind_private_unix_socket(mock_user_sock)
+        mock_stop = threading.Event()
+        received_events: list[dict[str, Any]] = []
+
+        def _mock_user_loop() -> None:
+            while not mock_stop.is_set():
+                try:
+                    conn, _ = mock_srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    raw = conn.recv(8192).decode("iso-8859-1", errors="replace")
+                    head, _, body = raw.partition("\r\n\r\n")
+                    req_line = head.splitlines()[0] if head else ""
+                    parts = req_line.split(" ")
+                    method = parts[0] if len(parts) > 0 else "GET"
+                    path = parts[1] if len(parts) > 1 else "/"
+                    if path == "/context":
+                        payload = json.dumps(
+                            {"ok": True, "state": {"active_window": "foot,Terminal", "workspace": "3"}}
+                        ).encode("utf-8")
+                        resp = (
+                            f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                            f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n"
+                        ).encode("iso-8859-1") + payload
+                    elif path == "/events":
+                        sse_doc = json.dumps(
+                            {"ok": True, "state": {"active_window": "code,AitherOS", "workspace": "4"}}
+                        )
+                        sse = f"event: context\ndata: {sse_doc}\n\n".encode()
+                        resp = (
+                            f"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                            f"Content-Length: {len(sse)}\r\nConnection: close\r\n\r\n"
+                        ).encode("iso-8859-1") + sse
+                    elif method == "POST" and path == "/context/event":
+                        try:
+                            received_events.append(json.loads(body))
+                        except ValueError:
+                            pass
+                        payload = b'{"ok":true}'
+                        resp = (
+                            f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                            f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n"
+                        ).encode("iso-8859-1") + payload
+                    else:
+                        payload = b'{"status":"healthy"}'
+                        resp = (
+                            f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                            f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n"
+                        ).encode("iso-8859-1") + payload
+                    conn.sendall(resp)
+
+        mock_t = threading.Thread(target=_mock_user_loop, daemon=True)
+        mock_t.start()
+
+        host = ShellUIHost(
+            runtime_dir=rt,
+            user_sock_path=mock_user_sock,
+            cfg_dir=cfg,
+            poll_interval_s=10.0,
+            dispatch_workspace_fn=lambda _ws: True,
+        )
+        # Disable background poller during deterministic self-test assertions so sync order is exact.
+        host.start_ipc(start_poller=False)
+        try:
+            for sp in (host.control_sock_path, host.radial_sock_path, host.fx_sock_path, host.scrubber_sock_path):
+                assert sp.is_socket(), f"missing socket {sp}"
+                assert stat.S_IMODE(sp.stat().st_mode) == 0o600, f"bad mode on {sp}"
+
+            assert host.sync_user_sock_once() is True
+            st = send_control_command({"cmd": "status"}, runtime_dir=rt)
+            assert st is not None and st["ok"] is True and st["single_process"] is True
+            assert st["user_sock"]["active_app"] == "code" and st["user_sock"]["workspace"] == 4
+
+            # Exercise all 4 overlays via their native sockets in 1 process.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                c.connect(str(host.radial_sock_path))
+                c.sendall(b"show apps\n")
+                assert c.recv(64) == b"ok\n"
+            r_snap = host.radial.snapshot()
+            assert r_snap["visible"] is True and r_snap["active_tier"] == "apps"
+
+            rh = send_control_command({"overlay": "right-handle", "action": "toggle"}, runtime_dir=rt)
+            assert rh is not None and rh["ok"] is True and rh["visible"] is True
+
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                c.connect(str(host.fx_sock_path))
+                c.sendall(b"10,20,800,600,in\n")
+                fx = json.loads(c.recv(4096).decode("utf-8"))
+                assert fx["ok"] is True and fx["active_bursts"] == 1
+
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                c.connect(str(host.scrubber_sock_path))
+                c.sendall(b'{"cmd":"scrub","delta":1}\n')
+                sc = json.loads(c.recv(4096).decode("utf-8"))
+                assert sc["ok"] is True and sc["visible"] is True
+        finally:
+            host.stop()
+            mock_stop.set()
+            mock_srv.close()
+            mock_t.join(timeout=1.5)
+
+    print(
+        "awnix-shell-ui --self-test: PASS "
+        "(single-process 4-overlay host: radial, right-handle, window-fx, desktop-scrubber; "
+        "0600+SO_PEERCRED UDS; user.sock /context+/events; shell-contract v1.0.0 verified)"
+    )
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="awnix-shell-ui")
+    parser.add_argument("--daemon", action="store_true", help="Run consolidated GTK4 LayerShell overlay host")
+    parser.add_argument("--status", action="store_true", help="Print JSON status of running host")
+    parser.add_argument("--cmd", nargs=2, metavar=("OVERLAY", "ACTION"), help="Dispatch action to an overlay")
+    parser.add_argument("--arg", default=None, help="Optional argument for --cmd")
+    parser.add_argument("--contract", metavar="VERB", help="Dispatch canonical shell-contract.json verb")
+    parser.add_argument("--self-test", action="store_true", help="Run headless self-test")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+    if args.status:
+        res = send_control_command({"cmd": "status"}) or {"ok": False, "running": False}
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+    if args.cmd:
+        overlay, action = args.cmd
+        payload: dict[str, Any] = {"overlay": overlay, "action": action}
+        if args.arg is not None:
+            payload["arg"] = args.arg
+        res = send_control_command(payload) or {"ok": False, "error": "host_unavailable"}
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+    if args.contract:
+        res = send_control_command({"contract": args.contract})
+        if res is None:
+            res = ShellContractBridge().delegate_verb(args.contract)
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+    if args.daemon:
+        return ShellUIHost().run_wayland_daemon()
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

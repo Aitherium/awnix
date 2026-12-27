@@ -1,34 +1,42 @@
 #!/bin/sh
-# 60-awnix-ports -- THIS user's own loopback ports for the awnix desktop's daemons.
+# 60-awnix-ports -- THIS user's own loopback ports and Unix sockets for awnix desktop daemons.
 #
 # Installed as /usr/lib/systemd/user-environment-generators/60-awnix-ports: the user
 # manager runs it (as the user) and every user unit inherits what it prints. The
 # session (awnix-session) and login shells (/etc/profile.d/awnix-user-ports.sh) read
-# the same lines, so awsh, waybar and the units agree on one port per daemon per uid.
+# the same lines, so awsh, waybar and the units agree on one port block per uid.
 #
 # Why per uid: the units are enabled for every user. On fixed ports a second person
 # logged in at the same time could not bind, and their awsh and their bar talked to
-# the FIRST person's daemons. Each uid in 1000..5999 gets its own block of four ports
-# below the kernel's ephemeral range (32768+):
-#     base = 10000 + (uid - 1000) * 4      model base, agent +1, harness +2, hub +3
-# Any other uid gets nothing; the units are conditioned on these variables and are
-# skipped, never started on somebody else's port. awnix_desktop/awstack.py carries the
-# same formula and a test holds the two together.
+# the FIRST person's daemons. Phase 3 Unix-first consolidation shrinks the per-uid
+# loopback stride from 4 -> 2 (eliminating UID 1001's legacy :10004 collision while
+# awnix-stt moves to $XDG_RUNTIME_DIR/aither/stt.sock):
+#     base = 10000 + (uid - 1000) * 2
+#     base+0  AWNIX_MODEL_PORT  (local model server)
+#     base+1  AWNIX_USER_PORT   (aitherd-user single loopback compat port; primary is user.sock)
+# Legacy AWNIX_AGENT_PORT / AWNIX_HARNESS_PORT / AWNIX_HUB_PORT / AW_HUB_PORT alias base+1
+# for drop-in and client transition. Any other uid gets nothing; the units are conditioned
+# on these variables and are skipped. awnix_desktop/awstack.py carries the same formula
+# and a test holds the two together.
 uid=$(id -u) || exit 0
 if [ "$uid" -lt 1000 ] || [ "$uid" -ge 6000 ]; then
     exit 0
 fi
-base=$((10000 + (uid - 1000) * 4))
+runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$uid}"
+base=$((10000 + (uid - 1000) * 2))
 echo "AWNIX_MODEL_PORT=$base"
+echo "AWNIX_USER_PORT=$((base + 1))"
 echo "AWNIX_AGENT_PORT=$((base + 1))"
-echo "AWNIX_HARNESS_PORT=$((base + 2))"
-echo "AWNIX_HUB_PORT=$((base + 3))"
-echo "AW_HUB_PORT=$((base + 3))"
+echo "AWNIX_HARNESS_PORT=$((base + 1))"
+echo "AWNIX_HUB_PORT=$((base + 1))"
+echo "AW_HUB_PORT=$((base + 1))"
+echo "AITHERD_USER_SOCK=$runtime_dir/aither/user.sock"
+echo "AWNIX_STT_SOCK=$runtime_dir/aither/stt.sock"
 echo "AITHER_LLM_URL=http://127.0.0.1:$base/v1"
-echo "AITHER_HARNESS_URL=http://127.0.0.1:$((base + 2))"
+echo "AITHER_HARNESS_URL=http://127.0.0.1:$((base + 1))/harness"
 echo "ADK_DAEMON_URL=http://127.0.0.1:$((base + 1))"
 echo "AITHER_ADK_URL=http://127.0.0.1:$((base + 1))"
 echo "AITHER_CLOUD_URL=http://127.0.0.1:$((base + 1))"
-echo "AITHER_CLOUD_MCP_URL=http://127.0.0.1:$((base + 1))/mcp"
+echo "AITHER_CLOUD_MCP_URL=http://127.0.0.1:$((base + 1))/hub/mcp"
 # The units own the daemons: awsh must not start a second one on a default port.
 echo "AITHERSHELL_AUTOSTART_ADK=0"

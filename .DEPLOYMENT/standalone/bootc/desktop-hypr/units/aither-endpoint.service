@@ -1,5 +1,6 @@
 [Unit]
 Description=AitherOS Endpoint Management Daemon (device heartbeat + remote support)
+ConditionPathExists=!/run/aitherd/fleet.active
 After=network-online.target
 Wants=network-online.target
 

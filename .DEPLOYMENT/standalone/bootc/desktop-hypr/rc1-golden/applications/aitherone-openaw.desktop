@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=AitherOne on openAW
+GenericName=Cloud-Synced AitherOne Workspace
+Comment=Open AitherOne on openAW.org in standalone app window
+Exec=awnix-open-app "https://www.openaw.org/one?project=aitherium" aitherone-openaw
+Icon=openaw
+Terminal=false
+Categories=Office;Network;
+Keywords=aitherone;openaw;docs;sheets;slides;workspace;cloud;

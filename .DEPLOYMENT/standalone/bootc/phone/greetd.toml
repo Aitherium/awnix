@@ -1,0 +1,10 @@
+[terminal]
+vt = 1
+
+[initial_session]
+command = "awnix-phone-session"
+user = "phone"
+
+[default_session]
+command = "tuigreet --time --remember --cmd awnix-phone-session"
+user = "greetd"

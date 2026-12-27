@@ -1375,45 +1375,61 @@ class TestT5C903Rc1GoldenLocalDaemonHardening(unittest.TestCase):
         self.assertNotIn("if want and got == want:", desktop_src)
         compile(desktop_src, "aither-desktop", "exec")
 
-        # Verify sibling awnix-contextd blocks spoofed Host, cross-site Origin, and text/plain POST
+        # Verify sibling awnix-contextd blocks spoofed Host, cross-site Origin, text/plain POST, and unauthenticated POST
         ctx_mod = self._load_script_with_env(
             "awnix_contextd_t5_c9_03",
             BOOTC_DIR / "desktop-hypr" / "rc1-golden" / "bin" / "awnix-contextd",
             {},
         )
-        bus = ctx_mod.ContextBus()
-        ctx_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ctx_mod._make_handler(bus))
-        ctx_port = ctx_srv.server_address[1]
-        ctx_th = threading.Thread(target=ctx_srv.serve_forever, daemon=True)
-        ctx_th.start()
-        try:
-            st, _, _ = self._raw_http(
-                ctx_port, "POST", "/event",
-                {"Host": f"attacker.evil:{ctx_port}", "Content-Type": "application/json"},
-                b'{"type":"test"}',
+        with tempfile.TemporaryDirectory() as ctx_td:
+            ctx_tok_path = Path(ctx_td) / "contextd.token"
+            ctx_tok = ctx_mod.ensure_local_token(ctx_tok_path)
+            bus = ctx_mod.ContextBus()
+            ctx_srv = http.server.ThreadingHTTPServer(
+                ("127.0.0.1", 0),
+                ctx_mod._make_handler(bus, tok_path=ctx_tok_path),
             )
-            self.assertEqual(st, 403)
-            st, _, _ = self._raw_http(
-                ctx_port, "POST", "/event",
-                {"Host": f"127.0.0.1:{ctx_port}", "Origin": "https://evil.example", "Content-Type": "application/json"},
-                b'{"type":"test"}',
-            )
-            self.assertEqual(st, 403)
-            st, _, _ = self._raw_http(
-                ctx_port, "POST", "/event",
-                {"Host": f"127.0.0.1:{ctx_port}", "Content-Type": "text/plain"},
-                b'{"type":"test"}',
-            )
-            self.assertEqual(st, 415)
-            st, _, _ = self._raw_http(
-                ctx_port, "POST", "/event",
-                {"Host": f"127.0.0.1:{ctx_port}", "Content-Type": "application/json"},
-                b'{"type":"test.ok"}',
-            )
-            self.assertEqual(st, 200)
-        finally:
-            ctx_srv.shutdown()
-            ctx_srv.server_close()
+            ctx_port = ctx_srv.server_address[1]
+            ctx_th = threading.Thread(target=ctx_srv.serve_forever, daemon=True)
+            ctx_th.start()
+            try:
+                st, _, _ = self._raw_http(
+                    ctx_port, "POST", "/event",
+                    {"Host": f"attacker.evil:{ctx_port}", "Content-Type": "application/json"},
+                    b'{"type":"test"}',
+                )
+                self.assertEqual(st, 403)
+                st, _, _ = self._raw_http(
+                    ctx_port, "POST", "/event",
+                    {"Host": f"127.0.0.1:{ctx_port}", "Origin": "https://evil.example", "Content-Type": "application/json"},
+                    b'{"type":"test"}',
+                )
+                self.assertEqual(st, 403)
+                st, _, _ = self._raw_http(
+                    ctx_port, "POST", "/event",
+                    {"Host": f"127.0.0.1:{ctx_port}", "Content-Type": "text/plain"},
+                    b'{"type":"test"}',
+                )
+                self.assertEqual(st, 415)
+                st, _, _ = self._raw_http(
+                    ctx_port, "POST", "/event",
+                    {"Host": f"127.0.0.1:{ctx_port}", "Content-Type": "application/json"},
+                    b'{"type":"test.unauth"}',
+                )
+                self.assertEqual(st, 401)
+                st, _, _ = self._raw_http(
+                    ctx_port, "POST", "/event",
+                    {
+                        "Host": f"127.0.0.1:{ctx_port}",
+                        "Content-Type": "application/json",
+                        ctx_mod.TOKEN_HEADER: ctx_tok,
+                    },
+                    b'{"type":"test.ok"}',
+                )
+                self.assertEqual(st, 200)
+            finally:
+                ctx_srv.shutdown()
+                ctx_srv.server_close()
 
     def test_t5_c9_03_window_bridge_live_loopback_both_shell_mode_scripts(self):
         import http.server

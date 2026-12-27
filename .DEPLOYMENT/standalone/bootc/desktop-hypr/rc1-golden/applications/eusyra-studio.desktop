@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Eusyra Studio
+GenericName=Creator Film, Image & Audio Studio
+Comment=Open local Eusyra & Iris Media Studio (:9446/studio)
+Exec=awnix-open-app "http://127.0.0.1:9446/studio" eusyra-studio
+Icon=applications-multimedia
+Terminal=false
+Categories=AudioVideo;Graphics;
+Keywords=eusyra;studio;film;video;music;image;iris;creator;
+StartupWMClass=eusyra-studio
+StartupNotify=false

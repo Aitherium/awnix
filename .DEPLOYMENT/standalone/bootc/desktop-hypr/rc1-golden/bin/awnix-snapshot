@@ -1,0 +1,1278 @@
+#!/usr/bin/env python3
+"""awnix-snapshot — AitherOS Universal Live Workspace Snapshot & Autosave System.
+
+Subcommands:
+  awnix-snapshot daemon                              Continuous autosave + Hyprland debounce + logind PrepareForSleep inhibitor + boot auto-restore
+  awnix-snapshot save [--reason R] [--name N] [--flush] [--json]
+  awnix-snapshot restore [id|latest] [--dry-run] [--json]
+  awnix-snapshot list [--json]
+  awnix-snapshot status [--json]
+  awnix-snapshot delete <id> [--json]
+  awnix-snapshot --self-test
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+STATE_DIR = Path.home() / ".local/state/awnix/snapshots"
+LATEST_FILE = STATE_DIR / "latest.json"
+ALIVE_LOCK_FILE = STATE_DIR / "session-alive.lock"
+CHROMIUM_BACKUP_ROOT = STATE_DIR / "chromium-sessions"
+POWER_CONFIG_FILE = Path.home() / ".config/aither/power.json"
+CHROMIUM_SESSIONS_DIR = Path.home() / ".config/chromium/Default/Sessions"
+HARNESS_TOKEN_FILE = Path.home() / ".aither/harness_token"
+
+TERMINAL_CLASSES = {"foot", "kitty", "alacritty", "wezterm", "org.wezfurlong.wezterm", "gnome-terminal"}
+BROWSER_CLASSES = {"chromium", "chromium-browser", "google-chrome", "firefox", "brave-browser"}
+IDE_CLASSES = {"code", "cursor", "antigravity", "codium", "code-oss", "neovide"}
+OVERLAY_CLASS_SUBSTRINGS = (
+    "waybar",
+    "mmo-hotbar",
+    "awnix-shell",
+    "awnix-radial",
+    "awnix-palette",
+    "awnix-power",
+    "awnix-stratagem",
+    "awnix-window-fx",
+    "awnix-fairy",
+    "polkit",
+    "embed_taskbar",
+    "sidepanel.html",
+)
+OVERLAY_EXACT_CLASSES = {"desk", "wofi", "fuzzel", "rofi", "swaylock"}
+
+
+def _ensure_wayland_hypr_env() -> None:
+    rt_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        for cand in sorted(rt_dir.glob("wayland-*")):
+            if cand.name.endswith(".lock"):
+                continue
+            os.environ["WAYLAND_DISPLAY"] = cand.name
+            break
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr_dir = rt_dir / "hypr"
+        if hypr_dir.is_dir():
+            for cand in sorted(hypr_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                if cand.is_dir() and (cand / ".socket.sock").exists():
+                    os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = cand.name
+                    break
+
+
+def load_snapshot_settings(power_cfg_path: Optional[Path] = None) -> Dict[str, Any]:
+    defaults = {
+        "autosave_interval_s": 60,
+        "auto_restore_on_boot": True,
+        "max_snapshots": 30,
+    }
+    p = power_cfg_path or POWER_CONFIG_FILE
+    if p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            snap = raw.get("snapshot") if isinstance(raw, dict) else None
+            if isinstance(snap, dict):
+                if "autosave_interval_s" in snap:
+                    defaults["autosave_interval_s"] = max(15, int(snap["autosave_interval_s"]))
+                if "auto_restore_on_boot" in snap:
+                    defaults["auto_restore_on_boot"] = bool(snap["auto_restore_on_boot"])
+                if "max_snapshots" in snap:
+                    defaults["max_snapshots"] = max(5, int(snap["max_snapshots"]))
+        except Exception:
+            pass
+    return defaults
+
+
+def _hypr_json(args: List[str], timeout: float = 2.5) -> Any:
+    _ensure_wayland_hypr_env()
+    try:
+        out = subprocess.check_output(
+            ["hyprctl", *args, "-j"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+        return json.loads(out)
+    except Exception:
+        return None
+
+
+def is_overlay_window(client: Dict[str, Any]) -> bool:
+    cls = str(client.get("class") or client.get("initialClass") or "").strip().lower()
+    title = str(client.get("title") or "").strip().lower()
+    if not cls:
+        return True
+    if cls in OVERLAY_EXACT_CLASSES:
+        return True
+    for sub in OVERLAY_CLASS_SUBSTRINGS:
+        if sub in cls:
+            return True
+    if title in ("aither spirit", "aither taskbar"):
+        return True
+    return False
+
+
+def read_proc_cmdline(pid: int, proc_root: Path = Path("/proc")) -> List[str]:
+    if pid <= 0:
+        return []
+    try:
+        raw = (proc_root / str(pid) / "cmdline").read_bytes()
+        return [s for s in raw.decode("utf-8", errors="replace").split("\x00") if s]
+    except Exception:
+        return []
+
+
+def read_proc_cwd(pid: int, proc_root: Path = Path("/proc")) -> str:
+    if pid <= 0:
+        return ""
+    try:
+        return os.readlink(proc_root / str(pid) / "cwd")
+    except Exception:
+        return ""
+
+
+def _build_ppid_map(proc_root: Path = Path("/proc")) -> Dict[int, List[int]]:
+    children: Dict[int, List[int]] = {}
+    if not proc_root.is_dir():
+        return children
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat_txt = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+            rparen = stat_txt.rfind(")")
+            if rparen < 0:
+                continue
+            fields = stat_txt[rparen + 2 :].split()
+            if len(fields) >= 2:
+                ppid = int(fields[1])
+                children.setdefault(ppid, []).append(pid)
+        except Exception:
+            continue
+    return children
+
+
+def resolve_deepest_child_cwd(
+    root_pid: int,
+    ppid_map: Optional[Dict[int, List[int]]] = None,
+    proc_root: Path = Path("/proc"),
+) -> str:
+    """Walk descendant processes of a terminal PID to find the active shell/foreground CWD."""
+    if root_pid <= 0:
+        return ""
+    if ppid_map is None:
+        ppid_map = _build_ppid_map(proc_root)
+
+    best_cwd = read_proc_cwd(root_pid, proc_root)
+    best_depth = 0
+    queue: List[Tuple[int, int]] = [(root_pid, 0)]
+    seen = {root_pid}
+    while queue:
+        pid, depth = queue.pop(0)
+        for child in ppid_map.get(pid, []):
+            if child in seen:
+                continue
+            seen.add(child)
+            cwd = read_proc_cwd(child, proc_root)
+            if cwd and (depth + 1) >= best_depth:
+                best_cwd = cwd
+                best_depth = depth + 1
+            queue.append((child, depth + 1))
+    return best_cwd
+
+
+def capture_tmux_sessions() -> List[str]:
+    if not shutil.which("tmux"):
+        return []
+    try:
+        out = subprocess.check_output(
+            ["tmux", "list-sessions", "-F", "#{session_name}:#{session_windows}"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        )
+        return [line.strip() for line in out.splitlines() if line.strip()]
+    except Exception:
+        return []
+
+
+def capture_cdp_tabs(port: int = 9222, timeout: float = 0.6) -> List[Dict[str, str]]:
+    tabs: List[Dict[str, str]] = []
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/json", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            items = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if isinstance(items, list):
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                if it.get("type") != "page":
+                    continue
+                url = str(it.get("url") or "").strip()
+                if not url or url.startswith("devtools://") or url == "about:blank":
+                    continue
+                tabs.append({
+                    "title": str(it.get("title") or "")[:140],
+                    "url": url,
+                })
+    except Exception:
+        pass
+    return tabs
+
+
+def snapshot_chromium_sessions(
+    snap_id: str,
+    src_dir: Path = CHROMIUM_SESSIONS_DIR,
+    backup_root: Path = CHROMIUM_BACKUP_ROOT,
+) -> Dict[str, Any]:
+    """Safely copy Chromium Default/Sessions (Session_*, Tabs_*) so tabs survive hard battery death."""
+    if not src_dir.is_dir():
+        return {"copied": 0, "backup_dir": ""}
+    dst = backup_root / snap_id
+    copied = 0
+    try:
+        dst.mkdir(parents=True, exist_ok=True)
+        for p in sorted(src_dir.iterdir()):
+            if p.is_file() and (p.name.startswith("Session_") or p.name.startswith("Tabs_")):
+                shutil.copy2(p, dst / p.name)
+                copied += 1
+        if copied == 0:
+            shutil.rmtree(dst, ignore_errors=True)
+            return {"copied": 0, "backup_dir": ""}
+        return {"copied": copied, "backup_dir": str(dst)}
+    except Exception as exc:
+        return {"copied": copied, "backup_dir": str(dst), "error": str(exc)}
+
+
+def _extract_ide_workspaces(cmdline: List[str], cwd: str) -> List[str]:
+    paths: List[str] = []
+    for arg in cmdline[1:]:
+        if not arg or arg.startswith("-"):
+            continue
+        p = Path(arg).expanduser()
+        if p.exists() and str(p) not in paths:
+            paths.append(str(p))
+    if not paths and cwd and Path(cwd).is_dir() and cwd != str(Path.home()):
+        paths.append(cwd)
+    return paths[:6]
+
+
+def _gentle_flush_nvim_sockets() -> int:
+    if not shutil.which("nvim"):
+        return 0
+    rt_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    flushed = 0
+    for sock in sorted(rt_dir.glob("nvim.*.0")):
+        try:
+            subprocess.run(
+                ["nvim", "--server", str(sock), "--remote-send", "<Esc>:wa<CR>"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=0.5,
+                check=False,
+            )
+            flushed += 1
+        except Exception:
+            continue
+    return flushed
+
+
+def capture_awsh_sessions(timeout: float = 0.6) -> List[str]:
+    headers: Dict[str, str] = {}
+    if HARNESS_TOKEN_FILE.is_file():
+        try:
+            tok = HARNESS_TOKEN_FILE.read_text(encoding="utf-8").strip()
+            if tok:
+                headers["Authorization"] = f"Bearer {tok}"
+        except Exception:
+            pass
+    for port in (8362, 10002):
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/sessions", headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            items = data.get("sessions") if isinstance(data, dict) else data
+            if isinstance(items, list):
+                return [
+                    str(s.get("id") or s.get("session_id") or "")
+                    for s in items
+                    if isinstance(s, dict) and (s.get("id") or s.get("session_id"))
+                ][:20]
+        except Exception:
+            continue
+    return []
+
+
+def capture_clipboard(max_bytes: int = 65536) -> str:
+    if not shutil.which("wl-paste"):
+        return ""
+    try:
+        out = subprocess.check_output(
+            ["wl-paste", "--no-newline", "--type", "text/plain"],
+            stderr=subprocess.DEVNULL,
+            timeout=0.8,
+        )
+        return out[:max_bytes].decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
+def _detect_dirty_git_repos(cwds: List[str]) -> List[str]:
+    if not shutil.which("git"):
+        return []
+    dirty: List[str] = []
+    seen_roots: set[str] = set()
+    for d in cwds:
+        if not d or not Path(d).is_dir():
+            continue
+        try:
+            root = subprocess.check_output(
+                ["git", "-C", d, "rev-parse", "--show-toplevel"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=0.8,
+            ).strip()
+            if not root or root in seen_roots:
+                continue
+            seen_roots.add(root)
+            st = subprocess.check_output(
+                ["git", "-C", root, "status", "--porcelain"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=0.8,
+            ).strip()
+            if st:
+                dirty.append(root)
+        except Exception:
+            continue
+    return dirty
+
+
+def resolve_launch_cmd(win: Dict[str, Any]) -> str:
+    """Resolve a clean portable Hyprland launch command for a captured window."""
+    cls = str(win.get("class") or win.get("initialClass") or "").strip()
+    cls_low = cls.lower()
+    cwd = str(win.get("cwd") or "").strip()
+    cmdline = win.get("cmdline") or []
+
+    if cls_low == "foot":
+        return f"foot -D {json.dumps(cwd)}" if cwd and Path(cwd).is_dir() else "foot"
+    if cls_low == "kitty":
+        return f"kitty --directory {json.dumps(cwd)}" if cwd and Path(cwd).is_dir() else "kitty"
+    if cls_low == "alacritty":
+        return f"alacritty --working-directory {json.dumps(cwd)}" if cwd and Path(cwd).is_dir() else "alacritty"
+    if cls_low in ("wezterm", "org.wezfurlong.wezterm"):
+        return f"wezterm start --cwd {json.dumps(cwd)}" if cwd and Path(cwd).is_dir() else "wezterm"
+    if cls_low in ("chromium", "chromium-browser", "google-chrome"):
+        return str(Path.home() / ".local/bin/awnix-open-browser")
+    if cls_low.startswith("chrome-"):
+        # Chromium --app PWA window (e.g. chrome-127.0.0.1__9446-Default or similar)
+        for arg in cmdline:
+            if isinstance(arg, str) and arg.startswith("--app="):
+                url = arg.split("=", 1)[1]
+                return f"{Path.home() / '.local/bin/awnix-open-app'} {json.dumps(url)}"
+        return ""
+    if cls_low == "firefox":
+        return "firefox"
+    if cls_low in IDE_CLASSES:
+        ws_paths = win.get("ide_workspaces") or []
+        exe = cls_low if shutil.which(cls_low) else (cmdline[0] if cmdline else cls_low)
+        if ws_paths:
+            return f"{exe} {json.dumps(ws_paths[0])}"
+        return str(exe)
+    if cmdline:
+        exe = str(cmdline[0])
+        if exe and Path(exe).name not in ("python3", "python3.11", "bash", "sh"):
+            return exe
+    if cls and shutil.which(cls_low):
+        return cls_low
+    return ""
+
+
+def _notify(title: str, body: str, urgency: str = "normal") -> None:
+    if shutil.which("notify-send"):
+        try:
+            subprocess.Popen(
+                ["notify-send", "-u", urgency, "-a", "Aither Snapshot", title, body],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:
+            pass
+
+
+def _prune_old_snapshots(
+    state_dir: Path = STATE_DIR,
+    max_keep: int = 30,
+    backup_root: Path = CHROMIUM_BACKUP_ROOT,
+) -> int:
+    snaps = sorted(
+        [
+            p
+            for p in state_dir.glob("*.json")
+            if p.name != "latest.json" and not p.name.endswith(".tmp")
+        ],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    removed = 0
+    kept_unpinned = 0
+    kept_nonempty = False
+    for p in snaps:
+        pinned = False
+        has_windows = False
+        snap_id = p.stem
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            pinned = bool(data.get("pinned", False))
+            has_windows = len(data.get("windows") or []) > 0
+            snap_id = str(data.get("id") or p.stem)
+        except Exception:
+            pass
+        if pinned:
+            if has_windows:
+                kept_nonempty = True
+            continue
+        if has_windows and not kept_nonempty:
+            # Never prune the newest non-empty snapshot even if empty snapshots accumulated above it
+            kept_nonempty = True
+            kept_unpinned += 1
+            continue
+        kept_unpinned += 1
+        if kept_unpinned > max_keep:
+            try:
+                p.unlink()
+                shutil.rmtree(backup_root / snap_id, ignore_errors=True)
+                removed += 1
+            except Exception:
+                pass
+    return removed
+
+
+def _read_existing_latest_nonempty(state_dir: Path) -> Optional[Dict[str, Any]]:
+    """Return existing latest.json dict only if it contains >= 1 captured user window."""
+    latest_path = state_dir / "latest.json"
+    if not latest_path.is_file():
+        return None
+    try:
+        prev = json.loads(latest_path.read_text(encoding="utf-8"))
+        if isinstance(prev, dict) and len(prev.get("windows") or []) > 0:
+            return prev
+    except Exception:
+        pass
+    return None
+
+
+def save_snapshot(
+    reason: str = "manual",
+    name: str = "",
+    flush: bool = False,
+    state_dir: Optional[Path] = None,
+    clients_override: Optional[List[Dict[str, Any]]] = None,
+    active_ws_override: Optional[Dict[str, Any]] = None,
+    allow_empty_latest: bool = False,
+) -> Dict[str, Any]:
+    """Atomically capture full desktop topology, terminal CWDs, browser tabs, IDE workspaces & AitherOS context."""
+    sdir = state_dir or STATE_DIR
+    sdir.mkdir(parents=True, exist_ok=True)
+    backup_root = sdir / "chromium-sessions"
+
+    now = datetime.now(timezone.utc)
+    safe_reason = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in (reason or "manual"))[:32] or "manual"
+    snap_id = f"{now.strftime('%Y%m%dT%H%M%SZ')}-{safe_reason}"
+
+    clients = clients_override if clients_override is not None else (_hypr_json(["clients"]) or [])
+    active_ws = active_ws_override if active_ws_override is not None else (_hypr_json(["activeworkspace"]) or {})
+    workspaces = _hypr_json(["workspaces"]) if clients_override is None else []
+    monitors = _hypr_json(["monitors"]) if clients_override is None else []
+
+    ppid_map = _build_ppid_map()
+    minimized_homes: Dict[str, Dict[str, Any]] = {}
+    try:
+        mh_p = Path.home() / ".local/state/awnix/minimized-homes.json"
+        if mh_p.is_file():
+            raw_mh = json.loads(mh_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw_mh, dict):
+                minimized_homes = {str(k).strip().lower(): v for k, v in raw_mh.items() if isinstance(v, dict)}
+    except Exception:
+        minimized_homes = {}
+    windows: List[Dict[str, Any]] = []
+    cwds_seen: List[str] = []
+
+    for c in clients:
+        if not isinstance(c, dict) or not c.get("mapped", True):
+            continue
+        if is_overlay_window(c):
+            continue
+        pid = int(c.get("pid") or 0)
+        cls = str(c.get("class") or c.get("initialClass") or "")
+        cls_low = cls.lower()
+        cmdline = read_proc_cmdline(pid) if pid > 0 else []
+        cwd = (
+            resolve_deepest_child_cwd(pid, ppid_map=ppid_map)
+            if cls_low in TERMINAL_CLASSES and pid > 0
+            else (read_proc_cwd(pid) if pid > 0 else "")
+        )
+        if cwd:
+            cwds_seen.append(cwd)
+        ws_obj = c.get("workspace") or {}
+        ws_id = int(ws_obj.get("id") or 1)
+        ws_name = str(ws_obj.get("name") or ws_id)
+        addr_raw = str(c.get("address") or "")
+        addr_norm = addr_raw.strip().lower()
+        if addr_norm and not addr_norm.startswith("0x"):
+            addr_norm = f"0x{addr_norm}"
+        is_min_or_staged = ws_name in ("special:hotbar", "special:minimized") or ws_name.startswith("special:stage-")
+        if is_min_or_staged:
+            home_ws = 0
+            if ws_name.startswith("special:stage-"):
+                try:
+                    home_ws = int(ws_name.split("special:stage-", 1)[1])
+                except ValueError:
+                    home_ws = 0
+            if home_ws <= 0:
+                try:
+                    home_ws = int((minimized_homes.get(addr_norm) or {}).get("home_ws") or 0)
+                except (TypeError, ValueError):
+                    home_ws = 0
+            if home_ws > 0:
+                ws_id = home_ws
+                ws_name = str(home_ws)
+
+        win_rec: Dict[str, Any] = {
+            "address": addr_raw,
+            "class": cls,
+            "initialClass": str(c.get("initialClass") or cls),
+            "title": str(c.get("title") or "")[:180],
+            "workspace_id": ws_id,
+            "workspace_name": ws_name,
+            "minimized": bool(is_min_or_staged),
+            "at": list(c.get("at") or [0, 0]),
+            "size": list(c.get("size") or [0, 0]),
+            "floating": bool(c.get("floating", False)),
+            "pinned": bool(c.get("pinned", False)),
+            "fullscreen": bool(c.get("fullscreen", False)),
+            "pid": pid,
+            "cmdline": cmdline[:12],
+            "cwd": cwd,
+        }
+        if cls_low in IDE_CLASSES:
+            win_rec["ide_workspaces"] = _extract_ide_workspaces(cmdline, cwd)
+            cwds_seen.extend(win_rec["ide_workspaces"])
+        win_rec["launch_cmd"] = resolve_launch_cmd(win_rec)
+        windows.append(win_rec)
+
+    if flush:
+        _gentle_flush_nvim_sockets()
+
+    cdp_tabs = capture_cdp_tabs() if clients_override is None else []
+    chromium_sess = (
+        snapshot_chromium_sessions(snap_id, backup_root=backup_root)
+        if clients_override is None
+        else {"copied": 0, "backup_dir": ""}
+    )
+    tmux_sessions = capture_tmux_sessions() if clients_override is None else []
+    awsh_sessions = capture_awsh_sessions() if clients_override is None else []
+    clipboard_txt = capture_clipboard() if clients_override is None else ""
+    dirty_repos = _detect_dirty_git_repos(cwds_seen) if clients_override is None else []
+
+    snapshot: Dict[str, Any] = {
+        "schema": 1,
+        "id": snap_id,
+        "name": name or snap_id,
+        "reason": safe_reason,
+        "pinned": bool(name),
+        "created_at": now.isoformat(),
+        "created_epoch": int(now.timestamp()),
+        "active_workspace_id": int(active_ws.get("id") or 1),
+        "active_workspace_name": str(active_ws.get("name") or "1"),
+        "windows": windows,
+        "workspaces_count": len({w["workspace_name"] for w in windows}),
+        "monitors": [
+            {"name": m.get("name"), "width": m.get("width"), "height": m.get("height")}
+            for m in (monitors or [])
+            if isinstance(m, dict)
+        ],
+        "tmux_sessions": tmux_sessions,
+        "browser": {
+            "cdp_tabs": cdp_tabs,
+            "chromium_sessions": chromium_sess,
+        },
+        "aither": {
+            "awsh_sessions": awsh_sessions,
+            "clipboard_len": len(clipboard_txt),
+            "clipboard_preview": clipboard_txt[:256],
+            "dirty_git_repos": dirty_repos,
+        },
+        "workspaces_raw": [
+            {"id": w.get("id"), "name": w.get("name")}
+            for w in (workspaces or [])
+            if isinstance(w, dict)
+        ],
+    }
+
+    prev_nonempty = _read_existing_latest_nonempty(sdir)
+    if len(windows) == 0 and not allow_empty_latest and prev_nonempty is not None:
+        # Guard against shutdown/boot race where Hyprland exits before SIGTERM hits awnix-snapshot
+        # (hyprctl returns []), which would otherwise clobber latest.json with windows=[].
+        if flush:
+            try:
+                os.sync()
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "id": str(prev_nonempty.get("id") or snap_id),
+            "path": str(sdir / "latest.json"),
+            "reason": safe_reason,
+            "windows": 0,
+            "workspaces": 0,
+            "cdp_tabs": len(cdp_tabs),
+            "chromium_session_files": chromium_sess.get("copied", 0),
+            "tmux_sessions": len(tmux_sessions),
+            "flushed": flush,
+            "pruned": 0,
+            "preserved_previous_latest": True,
+            "skipped_empty": True,
+            "created_at": str(prev_nonempty.get("created_at") or snapshot["created_at"]),
+        }
+
+    target = sdir / f"{snap_id}.json"
+    tmp = sdir / f".{snap_id}.json.tmp"
+    payload_str = json.dumps(snapshot, indent=2) + "\n"
+    tmp.write_text(payload_str, encoding="utf-8")
+    tmp.replace(target)
+
+    latest_tmp = sdir / ".latest.json.tmp"
+    latest_tmp.write_text(payload_str, encoding="utf-8")
+    latest_tmp.replace(sdir / "latest.json")
+
+    settings = load_snapshot_settings()
+    pruned = _prune_old_snapshots(sdir, max_keep=settings["max_snapshots"], backup_root=backup_root)
+
+    if flush:
+        try:
+            os.sync()
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "id": snap_id,
+        "path": str(target),
+        "reason": safe_reason,
+        "windows": len(windows),
+        "workspaces": snapshot["workspaces_count"],
+        "cdp_tabs": len(cdp_tabs),
+        "chromium_session_files": chromium_sess.get("copied", 0),
+        "tmux_sessions": len(tmux_sessions),
+        "flushed": flush,
+        "pruned": pruned,
+        "preserved_previous_latest": False,
+        "skipped_empty": False,
+        "created_at": snapshot["created_at"],
+    }
+
+
+def list_snapshots(state_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+    sdir = state_dir or STATE_DIR
+    if not sdir.is_dir():
+        return []
+    out: List[Dict[str, Any]] = []
+    files = sorted(
+        [p for p in sdir.glob("*.json") if p.name != "latest.json" and not p.name.endswith(".tmp")],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for p in files:
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            out.append({
+                "id": str(d.get("id") or p.stem),
+                "name": str(d.get("name") or p.stem),
+                "reason": str(d.get("reason") or ""),
+                "created_at": str(d.get("created_at") or ""),
+                "windows": len(d.get("windows") or []),
+                "workspaces": int(d.get("workspaces_count") or 0),
+                "cdp_tabs": len(((d.get("browser") or {}).get("cdp_tabs")) or []),
+                "pinned": bool(d.get("pinned", False)),
+                "path": str(p),
+            })
+        except Exception:
+            continue
+    return out
+
+
+def load_snapshot(snapshot_ref: str = "latest", state_dir: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    sdir = state_dir or STATE_DIR
+    ref = (snapshot_ref or "latest").strip()
+    p = (sdir / "latest.json") if ref == "latest" else (sdir / f"{ref}.json")
+    loaded: Optional[Dict[str, Any]] = None
+    if p.is_file():
+        try:
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            loaded = None
+    if ref == "latest":
+        if isinstance(loaded, dict) and len(loaded.get("windows") or []) > 0:
+            return loaded
+        # Fall back to the newest historical snapshot that actually captured user windows
+        for item in list_snapshots(state_dir=sdir):
+            if int(item.get("windows") or 0) > 0:
+                cand_path = Path(str(item.get("path") or ""))
+                if cand_path.is_file():
+                    try:
+                        cand = json.loads(cand_path.read_text(encoding="utf-8"))
+                        if isinstance(cand, dict) and len(cand.get("windows") or []) > 0:
+                            return cand
+                    except Exception:
+                        continue
+    return loaded
+
+
+def build_restore_plan(
+    snapshot: Dict[str, Any],
+    live_clients: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Build an idempotent restore plan skipping apps already open on their target workspace."""
+    live_by_ws_class: set[Tuple[str, str]] = set()
+    browser_running = False
+    for c in live_clients:
+        if not isinstance(c, dict) or not c.get("mapped", True):
+            continue
+        cls = str(c.get("class") or c.get("initialClass") or "").strip().lower()
+        ws = str((c.get("workspace") or {}).get("name") or (c.get("workspace") or {}).get("id") or "1")
+        if cls:
+            live_by_ws_class.add((ws, cls))
+        if cls in BROWSER_CLASSES:
+            browser_running = True
+
+    plan: List[Dict[str, Any]] = []
+    launched_browser = browser_running
+    for w in snapshot.get("windows") or []:
+        cls = str(w.get("class") or "").strip()
+        cls_low = cls.lower()
+        ws_name = str(w.get("workspace_name") or w.get("workspace_id") or "1")
+        if ws_name.startswith("special:stage-"):
+            ws_suffix = ws_name.split("special:stage-", 1)[1].strip()
+            ws_name = ws_suffix if ws_suffix.isdigit() and int(ws_suffix) > 0 else "1"
+        elif ws_name.startswith("special:") or ws_name.startswith("-"):
+            ws_name = "1"
+        cmd = str(w.get("launch_cmd") or "").strip()
+        if not cmd:
+            continue
+        if (ws_name, cls_low) in live_by_ws_class:
+            plan.append({
+                "action": "skip",
+                "reason": "already_running",
+                "class": cls,
+                "workspace": ws_name,
+                "cmd": cmd,
+            })
+            continue
+        if cls_low in BROWSER_CLASSES and launched_browser:
+            plan.append({
+                "action": "skip",
+                "reason": "browser_already_restored",
+                "class": cls,
+                "workspace": ws_name,
+                "cmd": cmd,
+            })
+            continue
+        if cls_low in BROWSER_CLASSES:
+            launched_browser = True
+
+        rules = [f"workspace {ws_name} silent"]
+        if w.get("floating"):
+            rules.append("float")
+            at = w.get("at") or []
+            sz = w.get("size") or []
+            if len(at) == 2 and int(at[0]) >= 0 and int(at[1]) >= 0:
+                rules.append(f"move {int(at[0])} {int(at[1])}")
+            if len(sz) == 2 and int(sz[0]) >= 120 and int(sz[1]) >= 80:
+                rules.append(f"size {int(sz[0])} {int(sz[1])}")
+        plan.append({
+            "action": "launch",
+            "class": cls,
+            "workspace": ws_name,
+            "cwd": str(w.get("cwd") or ""),
+            "rules": "; ".join(rules),
+            "cmd": cmd,
+        })
+    return plan
+
+
+def restore_snapshot(
+    snapshot_ref: str = "latest",
+    dry_run: bool = False,
+    state_dir: Optional[Path] = None,
+    live_clients_override: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    snap = load_snapshot(snapshot_ref, state_dir=state_dir)
+    if not snap:
+        return {"ok": False, "error": f"Snapshot not found: {snapshot_ref}"}
+
+    live_clients = (
+        live_clients_override
+        if live_clients_override is not None
+        else (_hypr_json(["clients"]) or [])
+    )
+    plan = build_restore_plan(snap, live_clients)
+    to_launch = [p for p in plan if p["action"] == "launch"]
+    skipped = [p for p in plan if p["action"] == "skip"]
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "snapshot_id": snap.get("id"),
+            "active_workspace": snap.get("active_workspace_name", "1"),
+            "to_launch": len(to_launch),
+            "skipped": len(skipped),
+            "plan": plan,
+        }
+
+    # Restore Chromium session backup if Chromium is not running and backup exists
+    browser_running = any(
+        str(c.get("class") or "").lower() in BROWSER_CLASSES for c in live_clients
+    )
+    sess_info = ((snap.get("browser") or {}).get("chromium_sessions")) or {}
+    backup_dir = Path(str(sess_info.get("backup_dir") or ""))
+    restored_chromium_files = 0
+    if not browser_running and backup_dir.is_dir() and CHROMIUM_SESSIONS_DIR.parent.is_dir():
+        try:
+            CHROMIUM_SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+            for p in backup_dir.iterdir():
+                if p.is_file():
+                    shutil.copy2(p, CHROMIUM_SESSIONS_DIR / p.name)
+                    restored_chromium_files += 1
+        except Exception:
+            pass
+
+    _ensure_wayland_hypr_env()
+    launched = 0
+    for item in to_launch:
+        exec_spec = f"[{item['rules']}] {item['cmd']}"
+        r = subprocess.run(
+            ["hyprctl", "dispatch", "exec", exec_spec],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if r.returncode == 0:
+            launched += 1
+        time.sleep(0.08)
+
+    active_ws = str(snap.get("active_workspace_name") or snap.get("active_workspace_id") or "1")
+    if active_ws and not active_ws.startswith("special:"):
+        subprocess.run(
+            ["hyprctl", "dispatch", "workspace", active_ws],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+
+    ws_count = len({p["workspace"] for p in to_launch}) or 1
+    if launched > 0:
+        _notify("✦ Live Snapshot Restored", f"Restored {launched} windows across {ws_count} workspaces")
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "snapshot_id": snap.get("id"),
+        "launched": launched,
+        "skipped": len(skipped),
+        "restored_chromium_files": restored_chromium_files,
+        "active_workspace": active_ws,
+    }
+
+
+def _read_boot_id() -> str:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except Exception:
+        return "unknown"
+
+
+def _read_uptime_s() -> float:
+    try:
+        return float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+    except Exception:
+        return 9999.0
+
+
+def should_auto_restore_on_start(
+    lock_file: Path = ALIVE_LOCK_FILE,
+    latest_file: Path = LATEST_FILE,
+    current_boot_id: Optional[str] = None,
+    uptime_s: Optional[float] = None,
+    user_window_count: Optional[int] = None,
+    auto_restore_enabled: bool = True,
+) -> Tuple[bool, str]:
+    """Detect unclean power loss (stale lock from previous boot) or fresh boot with empty desktop."""
+    if not auto_restore_enabled or not latest_file.is_file():
+        return (False, "disabled_or_no_snapshot")
+    boot_id = current_boot_id if current_boot_id is not None else _read_boot_id()
+    up = uptime_s if uptime_s is not None else _read_uptime_s()
+    win_cnt = user_window_count
+    if win_cnt is None:
+        clients = _hypr_json(["clients"]) or []
+        win_cnt = sum(1 for c in clients if c.get("mapped", True) and not is_overlay_window(c))
+    if win_cnt > 0:
+        return (False, "desktop_already_has_windows")
+    if lock_file.is_file():
+        try:
+            lock_data = json.loads(lock_file.read_text(encoding="utf-8"))
+            if str(lock_data.get("boot_id") or "") != boot_id:
+                return (True, "unclean_power_loss_detected")
+        except Exception:
+            return (True, "corrupt_lock_detected")
+    if up <= 300.0:
+        return (True, "fresh_boot_auto_restore")
+    return (False, "not_fresh_boot")
+
+
+def _write_alive_lock(lock_file: Path = ALIVE_LOCK_FILE) -> None:
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_file.write_text(
+        json.dumps({"boot_id": _read_boot_id(), "pid": os.getpid(), "started_at": time.time()}) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _clear_alive_lock(lock_file: Path = ALIVE_LOCK_FILE) -> None:
+    try:
+        lock_file.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _run_daemon() -> int:
+    """Continuous autosave + Hyprland event debounce + systemd-logind PrepareForSleep delay inhibitor."""
+    _ensure_wayland_hypr_env()
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    settings = load_snapshot_settings()
+
+    # Check if we just woke from a dead battery / reboot and should auto-restore
+    do_restore, restore_reason = should_auto_restore_on_start(
+        auto_restore_enabled=settings["auto_restore_on_boot"]
+    )
+    if do_restore:
+        print(f"[awnix-snapshot] auto-restoring latest snapshot ({restore_reason})", flush=True)
+        restore_snapshot("latest", dry_run=False)
+
+    _write_alive_lock()
+
+    stop_evt = threading.Event()
+    dirty_evt = threading.Event()
+    last_save_ts = [time.monotonic()]
+    save_lock = threading.Lock()
+
+    def _safe_save(reason: str, flush: bool = False) -> None:
+        with save_lock:
+            try:
+                res = save_snapshot(reason=reason, flush=flush)
+                last_save_ts[0] = time.monotonic()
+                print(
+                    f"[awnix-snapshot] saved id={res['id']} windows={res['windows']} flush={flush}"
+                    f" preserved_previous_latest={res.get('preserved_previous_latest', False)}",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[awnix-snapshot] save error ({reason}): {exc}", file=sys.stderr, flush=True)
+
+    # 1. Hyprland socket2 debounced event watcher
+    def _hypr_watcher() -> None:
+        rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+        while not stop_evt.is_set():
+            _ensure_wayland_hypr_env()
+            sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or ""
+            sock_path = rt / "hypr" / sig / ".socket2.sock"
+            if not sig or not sock_path.exists():
+                stop_evt.wait(3.0)
+                continue
+            try:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(5.0)
+                s.connect(str(sock_path))
+                buf = ""
+                while not stop_evt.is_set():
+                    try:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk.decode("utf-8", errors="replace")
+                        while "\n" in buf:
+                            line, buf = buf.split("\n", 1)
+                            ev = line.split(">>", 1)[0]
+                            if ev in ("openwindow", "closewindow", "movewindow", "movewindowv2", "workspace"):
+                                dirty_evt.set()
+                    except socket.timeout:
+                        continue
+                s.close()
+            except Exception:
+                stop_evt.wait(3.0)
+
+    # 2. systemd-logind PrepareForSleep D-Bus delay inhibitor thread
+    def _logind_inhibitor() -> None:
+        try:
+            import gi
+            from gi.repository import Gio, GLib
+        except Exception:
+            print("[awnix-snapshot] Gio unavailable; skipping logind D-Bus inhibitor", flush=True)
+            return
+
+        loop = GLib.MainLoop()
+        inhibit_fd: List[Optional[int]] = [None]
+
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        except Exception as exc:
+            print(f"[awnix-snapshot] system D-Bus unavailable: {exc}", flush=True)
+            return
+
+        def _acquire_lock() -> None:
+            if inhibit_fd[0] is not None:
+                return
+            try:
+                params = GLib.Variant(
+                    "(ssss)",
+                    ("sleep", "awnix-snapshot", "Saving live workspace snapshot before sleep", "delay"),
+                )
+                res, fd_list = bus.call_with_unix_fd_list_sync(
+                    "org.freedesktop.login1",
+                    "/org/freedesktop/login1",
+                    "org.freedesktop.login1.Manager",
+                    "Inhibit",
+                    params,
+                    GLib.VariantType.new("(h)"),
+                    Gio.DBusCallFlags.NONE,
+                    3000,
+                    None,
+                    None,
+                )
+                if fd_list is not None and fd_list.get_length() > 0:
+                    inhibit_fd[0] = fd_list.get(0)
+                    print("[awnix-snapshot] acquired logind sleep delay inhibitor", flush=True)
+            except Exception as exc:
+                print(f"[awnix-snapshot] inhibit lock failed: {exc}", flush=True)
+
+        def _release_lock() -> None:
+            fd = inhibit_fd[0]
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                inhibit_fd[0] = None
+
+        def _on_prepare_for_sleep(_conn, _sender, _path, _iface, _sig, params) -> None:
+            going_to_sleep = bool(params.unpack()[0])
+            if going_to_sleep:
+                print("[awnix-snapshot] PrepareForSleep(true) -> flushing snapshot before sleep", flush=True)
+                _safe_save("prepare-for-sleep", flush=True)
+                _release_lock()
+            else:
+                print("[awnix-snapshot] PrepareForSleep(false) -> woke from sleep, re-acquiring inhibitor", flush=True)
+                _acquire_lock()
+
+        _acquire_lock()
+        sub_id = bus.signal_subscribe(
+            "org.freedesktop.login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            "/org/freedesktop/login1",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            _on_prepare_for_sleep,
+        )
+
+        def _check_stop() -> bool:
+            if stop_evt.is_set():
+                loop.quit()
+                return False
+            return True
+
+        GLib.timeout_add(500, _check_stop)
+        try:
+            loop.run()
+        finally:
+            try:
+                bus.signal_unsubscribe(sub_id)
+            except Exception:
+                pass
+            _release_lock()
+
+    def _on_term(_signum: int, _frame: Any) -> None:
+        stop_evt.set()
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
+
+    t_hypr = threading.Thread(target=_hypr_watcher, daemon=True)
+    t_dbus = threading.Thread(target=_logind_inhibitor, daemon=True)
+    t_hypr.start()
+    t_dbus.start()
+
+    # Initial startup snapshot
+    _safe_save("daemon-start", flush=False)
+
+    while not stop_evt.is_set():
+        stop_evt.wait(2.0)
+        if stop_evt.is_set():
+            break
+        interval = load_snapshot_settings()["autosave_interval_s"]
+        now_m = time.monotonic()
+        if dirty_evt.is_set() and (now_m - last_save_ts[0]) >= 10.0:
+            dirty_evt.clear()
+            _safe_save("autosave-event", flush=False)
+        elif (now_m - last_save_ts[0]) >= float(interval):
+            dirty_evt.clear()
+            _safe_save("autosave-timer", flush=False)
+
+    # Graceful shutdown flush + remove alive lock
+    _safe_save("shutdown", flush=True)
+    _clear_alive_lock()
+    return 0
+
+
+def _self_test() -> int:
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="awnix-snap-test-") as td:
+        sdir = Path(td)
+        fake_clients = [
+            {
+                "address": "0x1",
+                "class": "foot",
+                "initialClass": "foot",
+                "title": "foot",
+                "workspace": {"id": 1, "name": "1"},
+                "at": [20, 80],
+                "size": [900, 600],
+                "floating": True,
+                "pinned": False,
+                "fullscreen": False,
+                "mapped": True,
+                "pid": 0,
+            },
+            {
+                "address": "0x2",
+                "class": "Desk",
+                "title": "Aither spirit",
+                "workspace": {"id": 1, "name": "1"},
+                "mapped": True,
+                "pid": 0,
+            },
+        ]
+        res = save_snapshot(
+            reason="selftest",
+            flush=False,
+            state_dir=sdir,
+            clients_override=fake_clients,
+            active_ws_override={"id": 1, "name": "1"},
+        )
+        assert res["ok"] is True and res["windows"] == 1
+        assert (sdir / "latest.json").is_file()
+
+        dry = restore_snapshot("latest", dry_run=True, state_dir=sdir, live_clients_override=[])
+        assert dry["ok"] is True and dry["to_launch"] == 1
+        dry_idem = restore_snapshot("latest", dry_run=True, state_dir=sdir, live_clients_override=fake_clients)
+        assert dry_idem["ok"] is True and dry_idem["to_launch"] == 0 and dry_idem["skipped"] == 1
+
+    print("awnix-snapshot --self-test: PASS (atomic save, overlay filter, idempotent restore plan verified)")
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    if "--self-test" in argv:
+        return _self_test()
+    cmd = argv[1].lower() if len(argv) > 1 else "status"
+    as_json = "--json" in argv
+
+    if cmd == "daemon":
+        return _run_daemon()
+    if cmd == "save":
+        reason = "manual"
+        name = ""
+        flush = "--flush" in argv
+        for i, a in enumerate(argv[2:], start=2):
+            if a == "--reason" and i + 1 < len(argv):
+                reason = argv[i + 1]
+            elif a == "--name" and i + 1 < len(argv):
+                name = argv[i + 1]
+        res = save_snapshot(reason=reason, name=name, flush=flush)
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Saved snapshot {res['id']} ({res['windows']} windows, {res['cdp_tabs']} tabs)")
+        return 0 if res.get("ok") else 1
+    if cmd == "restore":
+        ref = "latest"
+        dry = "--dry-run" in argv
+        for a in argv[2:]:
+            if not a.startswith("-"):
+                ref = a
+                break
+        res = restore_snapshot(ref, dry_run=dry)
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+    if cmd == "list":
+        items = list_snapshots()
+        if as_json:
+            print(json.dumps(items, indent=2))
+        else:
+            for it in items[:20]:
+                print(f"{it['id']}  {it['windows']}w/{it['workspaces']}ws  {it['reason']}  {it['created_at']}")
+        return 0
+    if cmd == "delete":
+        if len(argv) < 3:
+            print("Usage: awnix-snapshot delete <id>", file=sys.stderr)
+            return 2
+        snap_id = argv[2].strip()
+        p = STATE_DIR / f"{snap_id}.json"
+        ok = False
+        if p.is_file():
+            p.unlink()
+            shutil.rmtree(CHROMIUM_BACKUP_ROOT / snap_id, ignore_errors=True)
+            ok = True
+        if as_json:
+            print(json.dumps({"ok": ok, "deleted": snap_id}))
+        return 0 if ok else 1
+    if cmd == "status":
+        snaps = list_snapshots()
+        latest = snaps[0] if snaps else None
+        payload = {
+            "state_dir": str(STATE_DIR),
+            "settings": load_snapshot_settings(),
+            "count": len(snaps),
+            "latest": latest,
+            "alive_lock": ALIVE_LOCK_FILE.is_file(),
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(f"Unknown awnix-snapshot command: {cmd}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
