@@ -1,0 +1,15 @@
+[Unit]
+Description=AitherOS Sovereign Browser Screen Viewer & Remote Control (awbeam :9449, AitherMesh-only)
+ConditionUser=!root
+After=graphical-session.target network-online.target tailscaled.service
+
+[Service]
+Type=simple
+Environment=AWNIX_REMOTE_BIND=tailscale0
+ExecStart=/bin/sh -c 'if [ -x "$HOME/.local/bin/awnix-remote" ]; then exec "$HOME/.local/bin/awnix-remote" serve --port "${AWNIX_REMOTE_PORT:-9449}"; fi; exec /usr/bin/awnix-remote serve --port "${AWNIX_REMOTE_PORT:-9449}"'
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

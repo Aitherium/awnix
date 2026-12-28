@@ -1447,8 +1447,26 @@ def run_checkin(
         else:
             aither_one_active = was_active
 
+        # Pre-ship security hygiene: never leave legacy unauthenticated :50052 RPC units running.
+        unauth_rpc_unit = h / ".config" / "systemd" / "user" / "garg-vulkan-rpc.service"
+        if unauth_rpc_unit.is_file():
+            run_cmd(["systemctl", "--user", "disable", "--now", "garg-vulkan-rpc.service"], timeout=10, env=s_env)
+            try:
+                unauth_rpc_unit.unlink()
+                reloaded_units.append("garg-vulkan-rpc.service(removed)")
+            except OSError:
+                pass
+
         # Auto-enable & start local AitherZeal GPU model on boot/checkin whenever weights exist (unless posture=quiet)
-        awzeal_gguf = h / ".local" / "share" / "awnix" / "models" / "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf"
+        awzeal_models_dir = h / ".local" / "share" / "awnix" / "models"
+        awzeal_gguf = next(
+            (
+                awzeal_models_dir / fname
+                for fname in ("AitherZeal-35B-v3-PTQ1_0-MoTE.gguf", "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf")
+                if (awzeal_models_dir / fname).is_file()
+            ),
+            awzeal_models_dir / "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf",
+        )
         if awzeal_gguf.is_file() and (h / ".config" / "systemd" / "user" / "awzeal-v2-5070.service").is_file():
             posture_quiet = False
             try:

@@ -90,6 +90,30 @@ defaults:
   # test on the other copy stays green.
   headroom_divisor: 2
 
+# ── per-model-family sampling profiles (consumed by awnix-model-serve & awnix-model-select) ─
+# Qwen / Bonsai / AitherZeal / AitherBits / Loyal families use crisp low temperature (0.2)
+# with presence_penalty 1.0 to eliminate repetition drift; DeepSeek families use temp 0.7
+# with presence_penalty 0.0. Consumed by awnix-model-serve (and overridable via
+# active-model.json or AWNIX_TEMP / AWNIX_PRESENCE_PENALTY).
+sampling_profiles:
+  qwen_bonsai:
+    temp: 0.2
+    presence_penalty: 1.0
+    top_p: 0.95
+    top_k: 40
+    families: [qwen, bonsai, aitherzeal, aitherbits, loyal]
+  deepseek:
+    temp: 0.7
+    presence_penalty: 0.0
+    top_p: 0.95
+    top_k: 40
+    families: [deepseek]
+  default:
+    temp: 0.2
+    presence_penalty: 1.0
+    top_p: 0.95
+    top_k: 40
+
 models:
   bonsai-1.7b:
     source: huggingface
@@ -258,6 +282,7 @@ models:
     size_bytes: 7253354848
     sha256: "103a11c94324029d8bae3f8152f30bba414730064cfb77438f8589db72e1aa85"
     quant: PQ2_0
+    sampling_profile: qwen_bonsai
     requires: prism-llama.cpp
     runtime: awzeal-bonsai
     min_vram_mb: 7600
@@ -471,6 +496,7 @@ models:
     size_bytes: 23550832512
     sha256: "100ba4d5f1bcc919d419416a03ae137d26d902785e11f52207d28cbfbf97c637"
     quant: PTQ1_0
+    sampling_profile: qwen_bonsai
     requires: awzeal
     runtime: awzeal-qwen4-v2
     min_vram_mb: 10500
@@ -561,6 +587,7 @@ models:
     parts: 12
     size_mb: 21732
     quant: UD-IQ2_M
+    sampling_profile: deepseek
     opt_in: true
     note: >-
       Sharded 00001-of-00003 .. 00003-of-00003, and the middle shard is itself split

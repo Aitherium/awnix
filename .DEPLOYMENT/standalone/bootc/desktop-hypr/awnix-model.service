@@ -8,16 +8,19 @@
 # fallback for a shell outside the desktop). Without a port block it is skipped, so
 # two people's model servers never fight over one port. Loopback only.
 [Unit]
-Description=awnix local model (llama-server on this user's loopback port)
+Description=awnix local model (llama-server / awzeal on loopback or optional tailscale0)
 ConditionUser=!root
 ConditionPathExists=%h/.local/share/awnix/models/current.gguf
 ConditionEnvironment=AWNIX_MODEL_PORT
+After=network-online.target tailscaled.service
 
 [Service]
 Type=simple
 Slice=aither-ai.slice
 OOMScoreAdjust=500
 MemorySwapMax=0
+EnvironmentFile=-/etc/awnix/model-serve.env
+EnvironmentFile=-%h/.config/awnix/model-serve.env
 ExecStart=/usr/bin/awnix-model-serve
 Restart=on-failure
 RestartSec=10

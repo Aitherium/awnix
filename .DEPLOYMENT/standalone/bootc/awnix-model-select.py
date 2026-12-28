@@ -131,6 +131,8 @@ def _scalar(v: str):
         return v == "true"
     if re.fullmatch(r"-?\d+", v):
         return int(v)
+    if re.fullmatch(r"-?\d+\.\d+", v):
+        return float(v)
     return v
 
 
@@ -663,6 +665,52 @@ def _engine_build(tag):
     m = re.match(r"prism-b(\d+)", str(tag or ""))
     return int(m.group(1)) if m else None
 
+
+def sampling_profile_for(cfg: dict, model_hint: str) -> dict:
+    """Resolve per-model-family sampling parameters (temp, presence_penalty, top_p, top_k).
+
+    Lookup order:
+      1. Explicit `models[model_hint].sampling_profile` in awnix-models.yaml
+      2. Family prefix/substring match against `sampling_profiles.<name>.families`
+      3. `sampling_profiles.default` (Qwen/Bonsai safe defaults: temp=0.2, pp=1.0)
+    """
+    profiles = cfg.get("sampling_profiles") or {}
+    models = cfg.get("models") or {}
+    hint = str(model_hint or "").strip()
+    low = hint.lower()
+
+    profile_name = ""
+    entry = models.get(hint) if isinstance(models, dict) else None
+    if isinstance(entry, dict) and entry.get("sampling_profile"):
+        profile_name = str(entry["sampling_profile"]).strip()
+    if not profile_name and isinstance(profiles, dict):
+        for pname, pspec in profiles.items():
+            if not isinstance(pspec, dict):
+                continue
+            fams = pspec.get("families") or []
+            if any(str(f).lower() in low for f in fams if f):
+                profile_name = str(pname)
+                break
+    if not profile_name:
+        if "deepseek" in low:
+            profile_name = "deepseek"
+        else:
+            profile_name = "qwen_bonsai" if "qwen_bonsai" in profiles else "default"
+
+    spec = profiles.get(profile_name) if isinstance(profiles, dict) else None
+    if not isinstance(spec, dict):
+        spec = profiles.get("default") if isinstance(profiles, dict) else None
+    if not isinstance(spec, dict):
+        spec = {"temp": 0.7, "presence_penalty": 0.0} if profile_name == "deepseek" else {"temp": 0.2, "presence_penalty": 1.0}
+
+    return {
+        "profile": profile_name,
+        "temp": float(spec.get("temp", 0.2)),
+        "presence_penalty": float(spec.get("presence_penalty", 1.0)),
+        "top_p": float(spec.get("top_p", 0.95)),
+        "top_k": int(spec.get("top_k", 40)),
+    }
+
 def self_test() -> int:
     fails = 0
 
@@ -829,6 +877,25 @@ def self_test() -> int:
         fit_matrix(_mini, {"gpu_name": "RTX 5070", "vram_mb": 12231, "ram_mb": 30720, "free_disk_mb": 100000, "unified": False}),
         "fit_matrix matches identically under PyYAML and _mini_yaml")
 
+    # Per-model-family sampling profiles parity (Qwen/Bonsai vs DeepSeek).
+    sp_qwen = sampling_profile_for(cfg, "aitherzeal-35b-v2")
+    sp_qwen_mini = sampling_profile_for(_mini, "aitherzeal-35b-v2")
+    sp_bonsai = sampling_profile_for(cfg, "Ternary-Bonsai-2.5-27B-PQ2_0.gguf")
+    sp_ds = sampling_profile_for(cfg, "deepseek-v4-flash")
+    sp_ds_mini = sampling_profile_for(_mini, "DeepSeek-V4-Flash.gguf")
+    chk(
+        sp_qwen == sp_qwen_mini and sp_qwen["temp"] == 0.2 and sp_qwen["presence_penalty"] == 1.0,
+        "sampling_profile_for(aitherzeal-35b-v2) == temp=0.2 pp=1.0 under PyYAML and _mini_yaml",
+    )
+    chk(
+        sp_bonsai["profile"] == "qwen_bonsai" and sp_bonsai["temp"] == 0.2 and sp_bonsai["presence_penalty"] == 1.0,
+        "sampling_profile_for(Bonsai GGUF) == qwen_bonsai (temp=0.2 pp=1.0)",
+    )
+    chk(
+        sp_ds == sp_ds_mini and sp_ds["profile"] == "deepseek" and sp_ds["temp"] == 0.7 and sp_ds["presence_penalty"] == 0.0,
+        "sampling_profile_for(DeepSeek) == deepseek (temp=0.7 pp=0.0) under PyYAML and _mini_yaml",
+    )
+
     try:
         plan(cfg, "nope")
         chk(False, "an unknown model is refused")
@@ -890,6 +957,8 @@ def main() -> int:
                     help="emit download plan for all default companions (voice STT/TTS + Sana image)")
     ap.add_argument("--vision-plan", action="store_true",
                     help="emit download plan for the multimodal vision projector (--mmproj)")
+    ap.add_argument("--sampling-profile", default=None,
+                    help="emit per-model-family sampling profile (temp, presence_penalty) as JSON")
     ap.add_argument(
         "--os-tier",
         default=None,
@@ -952,6 +1021,9 @@ def main() -> int:
             return 0
         if a.vision_plan:
             print(json.dumps(vision_plan(cfg), indent=2))
+            return 0
+        if a.sampling_profile:
+            print(json.dumps(sampling_profile_for(cfg, a.sampling_profile), indent=2))
             return 0
         if a.list:
             if a.json:
