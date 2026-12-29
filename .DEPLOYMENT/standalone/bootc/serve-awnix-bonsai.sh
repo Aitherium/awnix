@@ -104,7 +104,7 @@ MODEL_FILE=$(echo "$PLAN" | jq -r .file)
 # AWNIX_OFFLINE=1 (awnix-ai-offline): never download. When the model this machine could
 # fit is not baked, serve the largest baked rung of the ladder that is no bigger.
 if [ "${AWNIX_OFFLINE:-0}" = "1" ] && [ ! -s "$(model_path "$MODEL_FILE")" ]; then
-  for _cand in bonsai2-27b bonsai2-9b bonsai-8b bonsai2-4b bonsai-4b bonsai2-2b bonsai-1.7b; do
+  for _cand in bonsai2-27b bonsai-27b bonsai2-9b bonsai2-4b bonsai-4b bonsai2-2b bonsai-1.7b; do  # adk AUTO_ORDER; never bonsai-8b
     _p=$("$SELECT" --model "$_cand" --plan 2>/dev/null) || continue
     _f=$(echo "$_p" | jq -r .file)
     [ -s "$(model_path "$_f")" ] || continue
