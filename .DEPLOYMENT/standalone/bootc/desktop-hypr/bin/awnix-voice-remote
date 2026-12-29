@@ -683,6 +683,92 @@ def _ask_local_llm(prompt: str, *, thread_context: str = "") -> str:
     return f"Local model on {tel['node_id']} did not answer ({last_err})."
 
 
+def _companion_local_chat(
+    system_prompt: str,
+    messages: list[dict[str, str]],
+    *,
+    temperature: float = 0.7,
+    max_tokens: int = 512,
+) -> tuple[bool, str, str]:
+    """Run private companion chat strictly on local/LAN GPU endpoints — ZERO cloud egress, ZERO prompt logging."""
+    candidates: list[tuple[str, str]] = []
+    env_url = os.environ.get("AWNIX_LLM_URL", "").strip()
+    env_model = os.environ.get("AWNIX_LLM_MODEL", "aitherzeal-35b").strip()
+    if env_url:
+        candidates.append((env_url, env_model))
+    # Prefer local 5090 AitherZeal-35B (:8126), then local model port (:10000), then Spark (:8124)
+    for url, mdl in (
+        ("http://127.0.0.1:8126/v1/chat/completions", "aitherzeal-35b"),
+        (f"http://127.0.0.1:{os.environ.get('AWNIX_MODEL_PORT', '10000')}/v1/chat/completions", env_model),
+        ("http://100.64.0.1:8124/v1/chat/completions", "aitherzeal-35b-dgx"),
+    ):
+        if all(u != url for u, _ in candidates):
+            candidates.append((url, mdl))
+
+    chat_msgs: list[dict[str, str]] = []
+    if system_prompt.strip():
+        chat_msgs.append({"role": "system", "content": system_prompt.strip()})
+    for m in messages[-20:]:
+        role = str(m.get("role") or "user").strip().lower()
+        if role not in ("user", "assistant"):
+            continue
+        content = str(m.get("content") or "").strip()
+        if content:
+            chat_msgs.append({"role": role, "content": content})
+    if not chat_msgs:
+        return False, "", "empty messages"
+
+    last_err = "No local GPU model answered."
+    for url, mdl in candidates:
+        payload = {
+            "model": mdl,
+            "messages": chat_msgs,
+            "max_tokens": max(64, min(int(max_tokens), 1024)),
+            "temperature": max(0.0, min(float(temperature), 1.5)),
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        code, d = _http_json(url, method="POST", payload=payload, timeout=45.0)
+        if code == 200:
+            msg = (d.get("choices") or [{}])[0].get("message") or {}
+            text = str(msg.get("content") or "").strip()
+            if text:
+                used_mdl = str(d.get("model") or mdl)
+                return True, text, used_mdl
+        last_err = f"{url} -> {d.get('error', f'HTTP {code}')}"
+    return False, "", last_err
+
+
+def _read_pocket_bridge_token() -> str:
+    """Read local Pocket Mesh Bridge bearer token without ever logging it."""
+    env_tok = os.environ.get("POCKET_BRIDGE_TOKEN", "").strip()
+    if len(env_tok) >= 24:
+        return env_tok
+    candidates = [
+        Path(os.environ.get("POCKET_BRIDGE_TOKEN_FILE", "")),
+        Path.home() / ".aither" / "pocket-bridge.token",
+        Path("/root/.aither/pocket-bridge.token"),
+    ]
+    for p in candidates:
+        try:
+            if str(p) and p.is_file():
+                tok = p.read_text(encoding="utf-8").strip()
+                if len(tok) >= 24:
+                    return tok
+        except OSError:
+            continue
+    return ""
+
+
+def _proxy_aithersafety(method: str, sub_path: str, payload: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+    """Proxy authenticated safety requests to local AitherSafety (cognition-core:8097/safety/*)."""
+    base = os.environ.get("AITHER_SAFETY_URL", "https://127.0.0.1:8097/safety").rstrip("/")
+    clean = "/" + sub_path.lstrip("/")
+    code, data = _http_json(f"{base}{clean}", method=method, payload=payload, timeout=5.0)
+    if code == 200:
+        return 200, data
+    return 503, {"ok": False, "online": False, "error": data.get("error", f"AitherSafety HTTP {code}")}
+
+
 def _default_ask(prompt: str, *, thread_context: str = "") -> str:
     # Prefer awnix-voice on awnix-hypr desktops for deterministic Hyprland/posture OS intents;
     # when hydrated cross-device thread context is present on conversational queries, route through
@@ -1377,6 +1463,77 @@ def make_handler(
                 ]
                 self._send_json(200, {"node_id": node_id, "nodes": nodes_rows})
                 return
+            if parsed.path == "/api/pocket-bridge-token":
+                pb_tok = _read_pocket_bridge_token()
+                if not pb_tok and not (self.headers.get("X-Awnix-Forwarded") == "1"):
+                    for pid in ("pc", "desktop", "desktop-wsl"):
+                        if pid in peer_map:
+                            code, resp = _http_json(
+                                f"{peer_map[pid]['url']}/api/pocket-bridge-token",
+                                headers={"Authorization": f"Bearer {token}", "X-Awnix-Forwarded": "1"},
+                                timeout=4.0,
+                            )
+                            if code == 200 and resp.get("token"):
+                                pb_tok = str(resp["token"]).strip()
+                                break
+                if not pb_tok:
+                    self._send_json(404, {"ok": False, "error": "pocket-bridge.token not found on mesh hub"})
+                    return
+                raw_pb = json.dumps({
+                    "ok": True,
+                    "relay_url": os.environ.get("POCKET_BRIDGE_RELAY_URL", "wss://bridge.a30.services/tcp"),
+                    "token": pb_tok,
+                    "port": 8487,
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw_pb)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw_pb)
+                return
+            if parsed.path in ("/api/safety/status", "/api/safety/level", "/api/safety/dashboard"):
+                sub = parsed.path[len("/api/safety"):]
+                code, resp = _proxy_aithersafety("GET", "/dashboard" if sub == "/status" else sub)
+                if code != 200 and not (self.headers.get("X-Awnix-Forwarded") == "1"):
+                    for pid in ("pc", "desktop", "desktop-wsl"):
+                        if pid in peer_map:
+                            c2, r2 = _http_json(
+                                f"{peer_map[pid]['url']}{parsed.path}",
+                                headers={"Authorization": f"Bearer {token}", "X-Awnix-Forwarded": "1"},
+                                timeout=4.0,
+                            )
+                            if c2 == 200:
+                                code, resp = c2, r2
+                                break
+                self._send_json(code, resp)
+                return
+            if parsed.path.startswith("/api/safety/context/"):
+                ctx_name = urllib.parse.unquote(parsed.path[len("/api/safety/context/"):]).strip()
+                if not ctx_name or "/" in ctx_name or ".." in ctx_name:
+                    self._send_json(400, {"ok": False, "error": "invalid context name"})
+                    return
+                code, resp = _proxy_aithersafety("GET", f"/context-safety/{urllib.parse.quote(ctx_name, safe='')}")
+                self._send_json(code, resp)
+                return
+            if parsed.path == "/api/beadspace/c2":
+                mux_url = os.environ.get("AWZEAL_MUX_URL", "http://127.0.0.1:8127").rstrip("/")
+                code, resp = _http_json(f"{mux_url}/v1/c2/snapshot", timeout=12.0)
+                if code != 200:
+                    code, resp = _http_json(f"{mux_url}/health", timeout=4.0)
+                self._send_json(code if code > 0 else 503, resp)
+                return
+            if parsed.path == "/api/beadspace/graph":
+                gen_url = os.environ.get("GENESIS_URL", "https://127.0.0.1:8001").rstrip("/")
+                max_n = (qs.get("max_nodes") or ["80"])[0]
+                code, resp = _http_json(f"{gen_url}/beadspace/graph?view=public&max_nodes={urllib.parse.quote(max_n)}", timeout=12.0)
+                self._send_json(code if code > 0 else 503, resp)
+                return
+            if parsed.path == "/api/avatars":
+                gen_url = os.environ.get("GENESIS_URL", "https://127.0.0.1:8001").rstrip("/")
+                code, resp = _http_json(f"{gen_url}/avatars", timeout=8.0)
+                self._send_json(code if code > 0 else 503, resp)
+                return
             if parsed.path == "/api/thread/primary":
                 limit = (qs.get("limit") or ["30"])[0]
                 code, resp = _proxy_genesis_json("GET", f"/conversation/primary?limit={urllib.parse.quote(limit)}&include_errands=true", timeout=8.0)
@@ -1506,6 +1663,90 @@ def make_handler(
                     })
                 else:
                     self._send_json(200, {"target": used_target, "prompt": prompt, "reply": reply, "audio_wav_b64": wav_b64})
+                return
+
+            if parsed.path == "/api/companion/chat":
+                try:
+                    data = json.loads(body.decode("utf-8"))
+                except Exception:
+                    self._send_json(400, {"ok": False, "error": "invalid json"})
+                    return
+                if not isinstance(data, dict):
+                    self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
+                    return
+                sys_prompt = str(data.get("system_prompt") or "")
+                raw_msgs = data.get("messages")
+                if not isinstance(raw_msgs, list) or not raw_msgs:
+                    prompt_one = str(data.get("prompt") or data.get("message") or "").strip()
+                    raw_msgs = [{"role": "user", "content": prompt_one}] if prompt_one else []
+                if not raw_msgs:
+                    self._send_json(400, {"ok": False, "error": "messages or prompt required"})
+                    return
+                target = str(data.get("node") or data.get("target") or "auto").strip()
+                resolved = resolve_peer_id(target, peer_map, node_id)
+                if resolved and resolved != "self" and not forwarded and resolved in peer_map:
+                    code, resp = _http_json(
+                        f"{peer_map[resolved]['url']}/api/companion/chat",
+                        method="POST",
+                        payload=data,
+                        headers={"Authorization": f"Bearer {token}", "X-Awnix-Forwarded": "1"},
+                        timeout=60.0,
+                    )
+                    self._send_json(code if code > 0 else 502, resp)
+                    return
+                temp = float(data.get("temperature", 0.7) or 0.7)
+                max_toks = int(data.get("max_tokens", 512) or 512)
+                ok, reply_txt, mdl = _companion_local_chat(
+                    sys_prompt, raw_msgs, temperature=temp, max_tokens=max_toks
+                )
+                if ok:
+                    self._send_json(200, {
+                        "ok": True,
+                        "node": node_id,
+                        "model": mdl,
+                        "reply": reply_txt,
+                        "local_only": True,
+                    })
+                else:
+                    self._send_json(502, {"ok": False, "node": node_id, "error": mdl})
+                return
+
+            if parsed.path in ("/api/safety/level", "/api/safety/filter", "/api/safety/context"):
+                try:
+                    data = json.loads(body.decode("utf-8"))
+                except Exception:
+                    self._send_json(400, {"ok": False, "error": "invalid json"})
+                    return
+                if not isinstance(data, dict):
+                    self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
+                    return
+                sub = "/context-safety" if parsed.path == "/api/safety/context" else parsed.path[len("/api/safety"):]
+                code, resp = _proxy_aithersafety("POST", sub, payload=data)
+                if code != 200 and not forwarded:
+                    for pid in ("pc", "desktop", "desktop-wsl"):
+                        if pid in peer_map:
+                            c2, r2 = _http_json(
+                                f"{peer_map[pid]['url']}{parsed.path}",
+                                method="POST",
+                                payload=data,
+                                headers={"Authorization": f"Bearer {token}", "X-Awnix-Forwarded": "1"},
+                                timeout=5.0,
+                            )
+                            if c2 == 200:
+                                code, resp = c2, r2
+                                break
+                self._send_json(code, resp)
+                return
+
+            if parsed.path == "/api/beadspace/beads":
+                try:
+                    data = json.loads(body.decode("utf-8"))
+                except Exception:
+                    self._send_json(400, {"ok": False, "error": "invalid json"})
+                    return
+                gen_url = os.environ.get("GENESIS_URL", "https://127.0.0.1:8001").rstrip("/")
+                code, resp = _http_json(f"{gen_url}/beadspace/beads", method="POST", payload=data, timeout=10.0)
+                self._send_json(code if code > 0 else 503, resp)
                 return
 
             if parsed.path == "/api/posture":
