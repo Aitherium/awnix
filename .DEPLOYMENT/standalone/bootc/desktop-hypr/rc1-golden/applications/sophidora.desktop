@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Sophidora Wiki
+GenericName=Open-Source Sovereign Team Wiki & Knowledge Base
+Comment=Launch Sophidora Team Wiki & Knowledge Base via native A2UI host
+Exec=awnix-a2ui-host launch --app sophidora
+Icon=accessories-dictionary
+Terminal=false
+Categories=Office;Documentation;
+Keywords=sophidora;wiki;knowledge;kb;docs;confluence;occupysaas;
+StartupWMClass=sophidora
+StartupNotify=false

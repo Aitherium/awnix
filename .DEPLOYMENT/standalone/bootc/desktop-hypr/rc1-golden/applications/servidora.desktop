@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Servidora ITSM
+GenericName=Open-Source Sovereign ITSM & Service Desk
+Comment=Launch Servidora ITSM, Service Catalog, SLAs & Flows via native A2UI host
+Exec=awnix-a2ui-host launch --app servidora
+Icon=system-help
+Terminal=false
+Categories=Office;
+Keywords=servidora;itsm;incidents;service-desk;sla;catalog;servicenow;occupysaas;
+StartupWMClass=servidora
+StartupNotify=false
