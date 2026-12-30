@@ -1,0 +1,28 @@
+{
+  "deploy": [
+    "Trustd",
+    "Lockbox"
+  ],
+  "dropped_binds": {},
+  "dropped_env": {},
+  "host_dirs": [
+    "/run/aither-secrets",
+    "/var/lib/aither-secrets",
+    "/var/lib/aitheros/AitherOS/Library/Data/tls"
+  ],
+  "note": "UprizeOS sovereign enterprise role unit templates for secure-secrets — STRICT PLANE 2 BOUNDARY (aither-trustd, AitherSecrets broker, AitherLockbox AES-256-GCM envelope encryption, key rotation, 0600 ephemeral injection, zero plaintext leakage, never shares address space with Plane 1 inference).",
+  "plane": "plane2-isolated",
+  "plane_isolation": {
+    "forbidden_colocation": [
+      "inference",
+      "MicroScheduler",
+      "VLLM",
+      "Ollama"
+    ],
+    "plane": "plane2",
+    "shared_address_space": false
+  },
+  "role": "secure-secrets",
+  "state_volumes": [],
+  "volume_base": "/var/lib/aitheros"
+}

@@ -1,0 +1,64 @@
+# UprizeOS Sovereign Role (container): AI Governance Control Plane
+[Unit]
+Description=UprizeOS Role (container): AI Governance (T0/T1/T2, awzeal_microsec, awseal, HydraOpsOrchestrator)
+After=aither-network.service aither-securitycore.service aither-trustd.service
+Wants=aither-securitycore.service aither-trustd.service aither-threatintel.service
+
+[Container]
+ContainerName=aitheros-aigovernance
+Image=ghcr.io/aitherium/aitheros-aigovernance:latest
+User=1000:1000
+PublishPort=127.0.0.1:8242:8242
+Environment=AITHER_SERVICE=ai_governance
+Environment=AITHER_PORT=8242
+Environment=AITHER_SECURITY_PLANE=plane1-governance
+Environment=AITHER_TRUST_TIERS=T0,T1,T2
+Environment=AITHER_DEFAULT_TRUST_TIER=T1
+Environment=AITHER_MICROSEC_ENABLED=true
+Environment=AITHER_MICROSEC_RUNTIME=awzeal_microsec
+Environment=AITHER_AWSEAL_ALGORITHM=ed25519
+Environment=AITHER_AWSEAL_RECEIPTS_DIR=/data/receipts
+Environment=AITHER_EGRESS_BUDGET_USD=0
+Environment=AITHER_SOVEREIGN_EGRESS_POLICY=zero_cost_fail_closed
+Environment=AITHER_HYDRA_DECISION_CARDS=enforce
+Environment=AITHER_THREAT_INTEL_URL=https://aither-threatintel:8240
+Environment=AITHER_SECRETS_SOCK=/run/aither-secrets/vault.sock
+Environment=AITHER_INTERSERVICE_TLS=true
+Environment=AITHER_CA_BUNDLE=/app/AitherOS/Library/Data/tls/ca-chain.pem
+Environment=AITHER_PHONEHOME_ENABLED=false
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-/etc/aither/aitheros-aigovernance.env
+Volume=/run/aither-secrets:/run/aither-secrets:ro
+Volume=/var/lib/aitheros/AitherOS/Library/Data/tls:/app/AitherOS/Library/Data/tls:ro,Z
+Volume=aither-aigov-receipts:/data/receipts
+Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m
+Tmpfs=/run/aigovernance:rw,noexec,nosuid,nodev,size=16m
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+Network=aither-network.network
+NetworkAlias=aither-aigovernance
+NetworkAlias=aitheros-aigovernance
+NetworkAlias=ai-governance
+HealthCmd=healthcheck.sh 8242 /health
+HealthInterval=15s
+HealthTimeout=10s
+HealthStartPeriod=60s
+HealthRetries=3
+Label=autoheal=true
+Label=uprizeos.role=ai-governance
+Label=uprizeos.plane=plane1-governance
+PodmanArgs=--memory=2g
+PodmanArgs=--cpus=2
+StopTimeout=30
+
+[Service]
+Slice=aither.slice
+Restart=always
+RestartSec=5
+TimeoutStartSec=120
+ExecStartPre=/usr/libexec/aither/role-entitlement-check AiGovernance addon:security-plus
+
+[Install]
+WantedBy=aither-platform.target

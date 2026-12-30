@@ -1,0 +1,18 @@
+{
+  "deploy": [
+    "AiGovernance",
+    "ThreatIntel"
+  ],
+  "dropped_binds": {},
+  "dropped_env": {},
+  "host_dirs": [
+    "/run/aither-secrets",
+    "/var/lib/aitheros/AitherOS/Library/Data/tls",
+    "/var/lib/aitheros/data/ai-governance"
+  ],
+  "note": "UprizeOS sovereign enterprise role unit templates for ai-governance (T0/T1/T2 trust tiers, awzeal_microsec, STIX :8240, awseal Ed25519 receipts, $0 egress policy, HydraOpsOrchestrator Decision Card gates).",
+  "plane": "plane1-governance",
+  "role": "ai-governance",
+  "state_volumes": [],
+  "volume_base": "/var/lib/aitheros"
+}

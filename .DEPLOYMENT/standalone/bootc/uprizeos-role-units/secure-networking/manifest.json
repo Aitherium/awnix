@@ -1,0 +1,18 @@
+{
+  "deploy": [
+    "MeshGuard",
+    "RevocationBus"
+  ],
+  "dropped_binds": {},
+  "dropped_env": {},
+  "host_dirs": [
+    "/run/aither-secrets",
+    "/var/lib/aitheros/AitherOS/Library/Data/tls",
+    "/var/lib/aitheros/data/secure-networking"
+  ],
+  "note": "UprizeOS sovereign enterprise role unit templates for secure-networking (AitherMesh WireGuard/Headscale, awwall fail-closed egress allowlist, internal-CA mTLS, zero-exposed-ports ingress, ZeroAuthy OIDC back-channel logout revocation bus).",
+  "plane": "plane1-network-boundary",
+  "role": "secure-networking",
+  "state_volumes": [],
+  "volume_base": "/var/lib/aitheros"
+}

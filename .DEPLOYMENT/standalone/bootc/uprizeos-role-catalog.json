@@ -1,0 +1,1143 @@
+{
+  "note": "UprizeOS Sovereign Enterprise role catalog (awnix_role.py-compatible). Extends the base awnix role catalog with the 4 sovereign roles (ai-governance, secure-networking, secure-storage, secure-secrets) and composite uprizeos-sovereign-hydra profile without mutating the generated awnix-role-catalog.json (ROLE014/ROLE017 clean).",
+  "policy": {
+    "addons": [
+      "agent-roster",
+      "automation",
+      "business",
+      "creative",
+      "gpu-inference",
+      "memory-plus",
+      "mesh",
+      "perception",
+      "security-plus",
+      "training"
+    ],
+    "factory_tier_map": {
+      "entry": "standard",
+      "full": "sovereign",
+      "lite": "free",
+      "pro": "professional",
+      "pro-reasoning": "sovereign"
+    },
+    "saas_tier_map": {
+      "business": "sovereign",
+      "developer": "standard",
+      "enterprise": "sovereign",
+      "explorer": "free",
+      "free": "free",
+      "platform": "sovereign",
+      "pro": "professional",
+      "starter": "standard",
+      "team": "professional"
+    },
+    "tiers": {
+      "free": [],
+      "professional": [
+        "automation",
+        "business",
+        "gpu-inference",
+        "memory-plus",
+        "mesh",
+        "perception"
+      ],
+      "sovereign": [
+        "automation",
+        "business",
+        "creative",
+        "gpu-inference",
+        "memory-plus",
+        "mesh",
+        "perception",
+        "security-plus",
+        "training"
+      ],
+      "standard": [
+        "automation",
+        "business",
+        "memory-plus"
+      ]
+    }
+  },
+  "profiles": {
+    "uprizeos-sovereign-hydra": {
+      "description": "Composite sovereign enterprise deployment profile for UprizeOS / OccupySaaS combining AI Governance, Secure Networking, Secure Storage, and Plane 2 Secure Secrets.",
+      "egress_policy": "zero_cost_fail_closed",
+      "entitlement": [
+        "addon:mesh",
+        "addon:security-plus"
+      ],
+      "plane_isolation": {
+        "plane1_inference_roles": [
+          "inference"
+        ],
+        "plane2_secrets_roles": [
+          "secure-secrets"
+        ],
+        "shared_address_space": false
+      },
+      "product": "uprizeos",
+      "roles": [
+        "identity",
+        "storage",
+        "secure-secrets",
+        "ai-governance",
+        "secure-networking",
+        "secure-storage"
+      ],
+      "sovereign_roles": [
+        "ai-governance",
+        "secure-networking",
+        "secure-storage",
+        "secure-secrets"
+      ],
+      "title": "UprizeOS Sovereign Hydra"
+    }
+  },
+  "roles": {
+    "ai-governance": {
+      "config": {
+        "AITHER_AWSEAL_ALGORITHM": {
+          "default": "ed25519",
+          "description": "Cryptographic signature algorithm for awseal decision and action receipts.",
+          "type": "enum",
+          "values": [
+            "ed25519"
+          ]
+        },
+        "AITHER_DEFAULT_TRUST_TIER": {
+          "default": "T1",
+          "description": "Default autonomous action trust tier (T0 auto, T1 batched morning-brief approval, T2 explicit Decision Card gate).",
+          "type": "enum",
+          "values": [
+            "T0",
+            "T1",
+            "T2"
+          ]
+        },
+        "AITHER_EGRESS_BUDGET_USD": {
+          "default": 0,
+          "description": "Maximum daily external API egress spend in USD (0 enforces sovereign $0 fail-closed egress).",
+          "type": "int"
+        },
+        "AITHER_HYDRA_DECISION_CARDS": {
+          "default": "enforce",
+          "description": "HydraOpsOrchestrator Decision Card gate enforcement mode.",
+          "type": "enum",
+          "values": [
+            "enforce",
+            "audit"
+          ]
+        },
+        "AITHER_MICROSEC_ENABLED": {
+          "default": true,
+          "description": "Enable zero-libc awzeal_microsec policy gate and STIX :8240 IOC evaluation.",
+          "type": "bool"
+        }
+      },
+      "data_volumes": [
+        "aither-aigov-receipts",
+        "aither-threatintel-stix"
+      ],
+      "deploy": [
+        "AiGovernance",
+        "ThreatIntel"
+      ],
+      "entitlement": [
+        "addon:security-plus"
+      ],
+      "hooks": {
+        "backup": {
+          "volumes": "export"
+        },
+        "replicate": {
+          "none": "Governance receipts and STIX bundles sync via signed offline awseal exports across sovereign peers."
+        },
+        "restore": {
+          "note": "stop aither-aigovernance and aither-threatintel first; --param from=<backup_dir>/ai-governance/<ts>",
+          "volumes": "import"
+        }
+      },
+      "plane": "plane1-governance",
+      "removable": true,
+      "requires_roles": [
+        "identity",
+        "secure-secrets"
+      ],
+      "ring": "feature",
+      "runtime": "legacy",
+      "services": [
+        "AiGovernance",
+        "ThreatIntel"
+      ],
+      "title": "AI Governance (T0/T1/T2, MicroSec, STIX :8240, awseal)"
+    },
+    "backup": {
+      "config": {
+        "AITHER_BACKUP_DIR": {
+          "default": "/data/backups",
+          "description": "Where Recover writes backup sets (inside the container).",
+          "type": "string"
+        },
+        "AITHER_PG_DUMP_DIR": {
+          "description": "Staging directory for Postgres dumps.",
+          "type": "string"
+        }
+      },
+      "data_volumes": [
+        "backups"
+      ],
+      "deploy": [],
+      "entitlement": [
+        "core"
+      ],
+      "hooks": {
+        "backup": {
+          "http": "POST /recover/backup/now",
+          "service": "Recover"
+        },
+        "replicate": {
+          "none": "Recover's backup already carries its GitHub/R2 legs; awrtifact offsite copies are an owner-host tool, not on the box"
+        },
+        "restore": {
+          "http": "POST /recover/restore/now",
+          "service": "Recover"
+        }
+      },
+      "removable": true,
+      "requires_roles": [
+        "identity",
+        "storage"
+      ],
+      "ring": "feature",
+      "runtime": "aitherd",
+      "services": [
+        "Recover"
+      ],
+      "title": "Backup & Recovery"
+    },
+    "identity": {
+      "config": {
+        "AITHER_DEVICE_VERIFICATION_URL": {
+          "description": "Public URL of the device-code verification page served by Identity.",
+          "type": "string"
+        },
+        "AITHER_FRONTEND_URL": {
+          "description": "Portal URL Identity puts in login and verification redirects.",
+          "type": "string"
+        },
+        "AITHER_MASTER_KEY": {
+          "description": "Master key Identity reads; the value lives in the vault, never in the env file.",
+          "required": true,
+          "secret_ref": "AITHER_MASTER_KEY",
+          "type": "secret"
+        }
+      },
+      "data_volumes": [
+        "Library/Data/secrets",
+        "Library/Data/identity",
+        "data/aither-data/directory"
+      ],
+      "deploy": [
+        "SecurityCore",
+        "Directory",
+        "Secrets"
+      ],
+      "entitlement": [
+        "core"
+      ],
+      "hooks": {
+        "backup": {
+          "steps": [
+            {
+              "auth": "api-key",
+              "expect": {
+                "success": true
+              },
+              "http": "POST /backup",
+              "service": "Secrets"
+            },
+            {
+              "http": "GET /directory/platform/backup/sqlite",
+              "save_to": "{backup_dir}/identity/{ts}/directory.db",
+              "service": "Directory"
+            }
+          ]
+        },
+        "replicate": {
+          "none": "Directory DIT replication is Postgres physical streaming, disabled in services.yaml replication.directory_dit (0 rows streaming); no on-demand route exists"
+        },
+        "restore": {
+          "auth": "api-key",
+          "expect": {
+            "success": true
+          },
+          "http": "POST /restore?source={source}",
+          "note": "vault from lockbox|strata|vault (--param source=auto). The DIT is restored by POST /recover/backup/sets/restore into an EMPTY scratch dir and proven by /recover/backup/sets/identity-drill; moving it into place is a human act by design.",
+          "service": "Secrets"
+        }
+      },
+      "removable": false,
+      "requires_roles": [],
+      "ring": "platform",
+      "runtime": "aitherd",
+      "services": [
+        "SecurityCore",
+        "Identity",
+        "Directory",
+        "Secrets"
+      ],
+      "title": "Identity & Directory"
+    },
+    "inference": {
+      "config": {
+        "AITHER_DEFAULT_MODEL": {
+          "default": "aither-orchestrator",
+          "description": "Model alias requests route to when none is named. WHICH weights serve it is the model posture (config/model-postures.yaml `active`), changed only through `awmodels use`, never by this role.",
+          "type": "string"
+        }
+      },
+      "data_volumes": [
+        "aither-llm-traces"
+      ],
+      "deploy": [
+        "MicroScheduler"
+      ],
+      "entitlement": [
+        "core"
+      ],
+      "hooks": {
+        "backup": {
+          "none": "stateless router: which weights serve is config/model-postures.yaml (awmodels); aither-llm-traces is diagnostic only"
+        },
+        "replicate": {
+          "none": "stateless router -- nothing to replicate"
+        },
+        "restore": {
+          "none": "stateless router -- nothing to restore; re-apply the posture with awmodels use"
+        }
+      },
+      "removable": true,
+      "requires_roles": [],
+      "ring": "feature",
+      "runtime": "aitherd",
+      "services": [
+        "MicroScheduler"
+      ],
+      "title": "Inference Routing"
+    },
+    "intel-feeds": {
+      "config": {
+        "AITHER_FEEDS_DATA_DIR": {
+          "default": "/data/intel-feeds",
+          "description": "Directory holding the quarantined/verified intelligence feeds SQLite WAL ledger.",
+          "type": "string"
+        },
+        "AITHER_FEEDS_MAX_BYTES": {
+          "default": 268435456,
+          "description": "Hard byte cap across all 6 feeds (default 256 MiB for 12 GiB laptops).",
+          "type": "int"
+        },
+        "AITHER_FEEDS_VISIBILITY": {
+          "default": "public_appliance",
+          "description": "Maximum feed visibility tier permitted on this box (customer appliances stay public_appliance).",
+          "type": "enum",
+          "values": [
+            "public_appliance",
+            "operator_only"
+          ]
+        }
+      },
+      "data_volumes": [
+        "aither-intel-feeds-data"
+      ],
+      "deploy": [
+        "IntelFeeds"
+      ],
+      "entitlement": [
+        "core"
+      ],
+      "hooks": {
+        "backup": {
+          "http": "GET /feeds/backup/sqlite",
+          "save_to": "{backup_dir}/intel-feeds/{ts}/feeds.db",
+          "service": "IntelFeeds"
+        },
+        "replicate": {
+          "none": "Intelligence feeds sync independently per node or via signed offline .feedpack bundles."
+        },
+        "restore": {
+          "http": "POST /feeds/compact",
+          "note": "Restore feeds.db into AITHER_FEEDS_DATA_DIR offline, then run POST /feeds/compact.",
+          "service": "IntelFeeds"
+        }
+      },
+      "removable": true,
+      "requires_roles": [],
+      "ring": "feature",
+      "runtime": "aitherd",
+      "services": [
+        "IntelFeeds"
+      ],
+      "title": "Intelligence Feeds"
+    },
+    "mail": {
+      "config": {
+        "AITHER_ADMIN_EMAIL": {
+          "description": "Where operator mail is addressed.",
+          "type": "string"
+        },
+        "AITHER_SMTP_HOST": {
+          "description": "Outbound SMTP relay host AitherMail hands mail to.",
+          "required": true,
+          "type": "string"
+        }
+      },
+      "data_volumes": [
+        "Library/Data/mail"
+      ],
+      "deploy": [
+        "MailCore"
+      ],
+      "entitlement": [
+        "addon:business"
+      ],
+      "hooks": {
+        "backup": {
+          "body": {
+            "backup_dir": "/data/backups",
+            "backup_id": "role-mail-{ts}",
+            "include_github": false,
+            "include_strata": false,
+            "paths": [
+              "/app/AitherOS/Library/Data/mail"
+            ]
+          },
+          "http": "POST /recover/local/backup/now",
+          "service": "SecurityCore"
+        },
+        "replicate": {
+          "none": "mail is a single-box relay with no peer copy; off-box copies are the backup role's job"
+        },
+        "restore": {
+          "http": "POST /recover/local/restore?backup_id={backup_id}",
+          "note": "--param backup_id=role-mail-<ts> (GET /recover/local/backups lists them)",
+          "service": "SecurityCore"
+        }
+      },
+      "removable": true,
+      "requires_roles": [
+        "identity"
+      ],
+      "ring": "feature",
+      "runtime": "aitherd",
+      "services": [
+        "MailCore",
+        "Mail"
+      ],
+      "title": "Mail"
+    },
+    "platform": {
+      "config": {},
+      "data_volumes": [
+        "aither-factory-workspace",
+        "aither-pack-data",
+        "business-pilot-data",
+        "calibration-data",
+        "marketplace-data",
+        "plans-db",
+        "saga-data",
+        "selfserve-shop-data"
+      ],
+      "deploy": [
+        "Genesis"
+      ],
+      "entitlement": [
+        "core"
+      ],
+      "hooks": {
+        "backup": {
+          "volumes": "export"
+        },
+        "replicate": {
+          "none": "HA is the genesis/genesis-standby pair (a second unit), not a data copy a hook can trigger"
+        },
+        "restore": {
+          "note": "stop aither-genesis first; --param from=<backup_dir>/platform/<ts>",
+          "volumes": "import"
+        }
+      },
+      "removable": false,
+      "requires_roles": [],
+      "ring": "kernel",
+      "runtime": "aitherd",
+      "services": [
+        "Genesis"
+      ],
+      "title": "Platform Orchestration"
+    },
+    "replication-partner": {
+      "config": {
+        "AITHER_REPLICATION_DB_DIR": {
+          "default": "/data/replication",
+          "description": "Where replication job state is persisted.",
+          "type": "string"
+        },
+        "MESH_REPL_WHOLE_FILE_CONCURRENCY": {
+          "default": 1,
+          "description": "Whole-file replication transfers run in parallel.",
+          "type": "int"
+        }
+      },
+      "data_volumes": [
+        "aither-strata-mesh-repl-state"
+      ],
+      "deploy": [
+        "StrataMeshReplicationTrigger"
+      ],
+      "entitlement": [
+        "addon:mesh"
+      ],
+      "hooks": {
+        "backup": {
+          "volumes": "export"
+        },
+        "replicate": {
+          "body": {
+            "path": "{path}"
+          },
+          "http": "POST /strata/mesh/replicate",
+          "note": "--param path=aither://...",
+          "service": "Strata"
+        },
+        "restore": {
+          "note": "stop aither-stratameshreplicationtrigger first; --param from=<backup_dir>/replication-partner/<ts>",
+          "volumes": "import"
+        }
+      },
+      "removable": true,
+      "requires_roles": [
+        "storage"
+      ],
+      "ring": "feature",
+      "runtime": "aitherd",
+      "services": [
+        "StrataMeshReplicationTrigger"
+      ],
+      "title": "Replication Partner"
+    },
+    "secure-networking": {
+      "config": {
+        "AITHER_AWWALL_DEFAULT_POLICY": {
+          "default": "drop",
+          "description": "Fail-closed default egress firewall posture for awwall allowlist enforcement.",
+          "type": "enum",
+          "values": [
+            "drop"
+          ]
+        },
+        "AITHER_MTLS_REQUIRED": {
+          "default": true,
+          "description": "Require internal-CA mutual TLS on all inter-service and mesh RPC traffic.",
+          "type": "bool"
+        },
+        "AITHER_OIDC_BACKCHANNEL_LOGOUT": {
+          "default": "enforce",
+          "description": "ZeroAuthy OIDC back-channel logout and session revocation bus mode.",
+          "type": "enum",
+          "values": [
+            "enforce",
+            "audit"
+          ]
+        },
+        "AITHER_WG_SUBNET": {
+          "default": "10.66.0.0/24",
+          "description": "AitherMesh WireGuard/Headscale private overlay CIDR.",
+          "type": "string"
+        },
+        "AITHER_ZERO_EXPOSED_PORTS": {
+          "default": true,
+          "description": "Enforce zero public/0.0.0.0 exposed ports; all ingress traverses AitherMesh or loopback tunnels.",
+          "type": "bool"
+        }
+      },
+      "data_volumes": [
+        "aither-meshguard-state",
+        "aither-revocation-bus-data"
+      ],
+      "deploy": [
+        "MeshGuard",
+        "RevocationBus"
+      ],
+      "entitlement": [
+        "addon:mesh",
+        "addon:security-plus"
+      ],
+      "hooks": {
+        "backup": {
+          "volumes": "export"
+        },
+        "replicate": {
+          "none": "WireGuard peer keys and internal-CA leaf certs are node-local; revocation events fan out live over AitherMesh."
+        },
+        "restore": {
+          "note": "stop aither-meshguard and aither-revocationbus first; --param from=<backup_dir>/secure-networking/<ts>",
+          "volumes": "import"
+        }
+      },
+      "plane": "plane1-network-boundary",
+      "removable": true,
+      "requires_roles": [
+        "identity",
+        "secure-secrets"
+      ],
+      "ring": "feature",
+      "runtime": "legacy",
+      "services": [
+        "MeshGuard",
+        "RevocationBus"
+      ],
+      "title": "Secure Networking (AitherMesh, awwall, mTLS, ZeroAuthy Revocation)"
+    },
+    "secure-secrets": {
+      "config": {
+        "AITHER_ENVELOPE_CIPHER": {
+          "default": "aes-256-gcm",
+          "description": "AEAD cipher for AitherLockbox envelope encryption.",
+          "type": "enum",
+          "values": [
+            "aes-256-gcm"
+          ]
+        },
+        "AITHER_EPHEMERAL_FILE_MODE": {
+          "default": "0600",
+          "description": "POSIX file mode enforced on ephemeral secret projections.",
+          "type": "enum",
+          "values": [
+            "0600"
+          ]
+        },
+        "AITHER_KEY_ROTATION_DAYS": {
+          "default": 30,
+          "description": "Automatic data encryption key rotation cadence in days.",
+          "type": "int"
+        },
+        "AITHER_LOCKBOX_MASTER_SEAL": {
+          "description": "Root sealing key reference managed strictly inside Plane 2 vault storage; never written to env files.",
+          "secret_ref": "AITHER_LOCKBOX_MASTER_SEAL",
+          "type": "secret"
+        },
+        "AITHER_ZERO_PLAINTEXT_LEAKAGE": {
+          "default": true,
+          "description": "Forbid plaintext secret logging, env echoing, or Plane 1 shared memory exposure.",
+          "type": "bool"
+        }
+      },
+      "data_volumes": [
+        "aither-trustd-sealed",
+        "aither-lockbox-envelopes"
+      ],
+      "deploy": [
+        "Trustd",
+        "Lockbox"
+      ],
+      "entitlement": [
+        "core"
+      ],
+      "hooks": {
+        "backup": {
+          "volumes": "export"
+        },
+        "replicate": {
+          "none": "Plane 2 secret envelopes replicate only via explicit Lockbox quorum escrow, never automatic mesh sync."
+        },
+        "restore": {
+          "note": "stop aither-trustd and aither-lockbox first; --param from=<backup_dir>/secure-secrets/<ts>",
+          "volumes": "import"
+        }
+      },
+      "plane": "plane2-isolated",
+      "plane_isolation": {
+        "forbidden_colocation": [
+          "inference",
+          "MicroScheduler",
+          "VLLM",
+          "Ollama"
+        ],
+        "plane": "plane2",
+        "shared_address_space": false
+      },
+      "removable": true,
+      "requires_roles": [
+        "identity"
+      ],
+      "ring": "feature",
+      "runtime": "legacy",
+      "services": [
+        "Trustd",
+        "Lockbox"
+      ],
+      "title": "Secure Secrets (Plane 2: aither-trustd, AitherSecrets, AitherLockbox)"
+    },
+    "secure-storage": {
+      "config": {
+        "AITHER_ADA_VAULT_ISOLATION": {
+          "default": "strict",
+          "description": "Strict physical and cryptographic isolation for ADA medical vault records.",
+          "type": "enum",
+          "values": [
+            "strict"
+          ]
+        },
+        "AITHER_CHRONICLE_WORM_MODE": {
+          "default": "append_only",
+          "description": "Immutable WORM retention mode for Chronicle audit archive.",
+          "type": "enum",
+          "values": [
+            "append_only"
+          ]
+        },
+        "AITHER_PG_ENCRYPTED_BACKUP": {
+          "default": true,
+          "description": "Encrypt Postgres 18 and MinIO backup sets with Lockbox envelopes.",
+          "type": "bool"
+        },
+        "AITHER_RESTORE_DRILL_VERIFY": {
+          "default": true,
+          "description": "Run automated verified restore drills against isolated scratch targets.",
+          "type": "bool"
+        },
+        "AITHER_TENANT_CAS_DEDUP": {
+          "default": true,
+          "description": "Enable tenant-scoped content-addressed storage deduplication in AitherStrata.",
+          "type": "bool"
+        }
+      },
+      "data_volumes": [
+        "aither-stratavault-cas",
+        "aither-ada-medical-vault",
+        "aither-chronicle-worm"
+      ],
+      "deploy": [
+        "StrataVault",
+        "ChronicleArchive"
+      ],
+      "entitlement": [
+        "addon:security-plus"
+      ],
+      "hooks": {
+        "backup": {
+          "volumes": "export"
+        },
+        "replicate": {
+          "body": {
+            "path": "{path}"
+          },
+          "http": "POST /strata/mesh/replicate",
+          "note": "Replicates tenant-scoped CAS paths to sovereign mesh peers (ADA medical vault excluded by policy): --param path=aither://...",
+          "service": "Strata"
+        },
+        "restore": {
+          "note": "stop aither-stratavault and aither-chroniclearchive first; --param from=<backup_dir>/secure-storage/<ts>",
+          "volumes": "import"
+        }
+      },
+      "plane": "plane1-storage-vault",
+      "removable": true,
+      "requires_roles": [
+        "identity",
+        "storage",
+        "secure-secrets"
+      ],
+      "ring": "feature",
+      "runtime": "legacy",
+      "services": [
+        "StrataVault",
+        "ChronicleArchive"
+      ],
+      "title": "Secure Storage (Strata CAS, Encrypted PG18/MinIO, ADA Vault, Chronicle WORM)"
+    },
+    "storage": {
+      "config": {
+        "MINIO_ENDPOINT": {
+          "description": "S3/MinIO endpoint for the cold tier (empty = local tiers only).",
+          "type": "string"
+        },
+        "MINIO_SECRET_KEY": {
+          "description": "Cold-tier credential (vault).",
+          "secret_ref": "MINIO_SECRET_KEY",
+          "type": "secret"
+        }
+      },
+      "data_volumes": [
+        "aither-strata-data",
+        "aither-strata-appdata"
+      ],
+      "deploy": [
+        "Strata"
+      ],
+      "entitlement": [
+        "core"
+      ],
+      "hooks": {
+        "backup": {
+          "body": {},
+          "http": "POST /strata/backup/create",
+          "service": "Strata"
+        },
+        "replicate": {
+          "body": {
+            "path": "{path}"
+          },
+          "http": "POST /strata/mesh/replicate",
+          "note": "replicates ONE Strata path to mesh peers: --param path=aither://...",
+          "service": "Strata"
+        },
+        "restore": {
+          "http": "POST /strata/backup/restore/{backup_id}",
+          "note": "--param backup_id=<id from GET /strata/backup/list>",
+          "service": "Strata"
+        }
+      },
+      "removable": false,
+      "requires_roles": [
+        "identity"
+      ],
+      "ring": "platform",
+      "runtime": "aitherd",
+      "services": [
+        "Strata"
+      ],
+      "title": "Storage (Strata)"
+    },
+    "uprizeos-sovereign-hydra": {
+      "config": {
+        "UPRIZEOS_PROFILE": {
+          "default": "uprizeos-sovereign-hydra",
+          "description": "Composite UprizeOS sovereign enterprise Hydra deployment profile.",
+          "type": "enum",
+          "values": [
+            "uprizeos-sovereign-hydra"
+          ]
+        }
+      },
+      "data_volumes": [],
+      "deploy": [],
+      "entitlement": [
+        "addon:mesh",
+        "addon:security-plus"
+      ],
+      "hooks": {
+        "backup": {
+          "none": "Composite profile meta-role: backup runs individually per constituent sovereign role."
+        },
+        "replicate": {
+          "none": "Composite profile meta-role: replication is governed per constituent sovereign role."
+        },
+        "restore": {
+          "none": "Composite profile meta-role: restore runs individually per constituent sovereign role."
+        }
+      },
+      "profile": "uprizeos-sovereign-hydra",
+      "removable": true,
+      "requires_roles": [
+        "ai-governance",
+        "secure-networking",
+        "secure-storage",
+        "secure-secrets"
+      ],
+      "ring": "feature",
+      "runtime": "legacy",
+      "services": [],
+      "title": "UprizeOS Sovereign Hydra (Composite Enterprise Profile)"
+    },
+    "web-portal": {
+      "config": {
+        "AITHER_TUNNEL_DATA": {
+          "description": "Directory the Tunnel keeps peer and route state in.",
+          "type": "string"
+        }
+      },
+      "data_volumes": [
+        "aitheros-acta-data",
+        "marketplace-data",
+        "aither-tunnel-data"
+      ],
+      "deploy": [
+        "Veil",
+        "PortalGateway",
+        "Tunnel"
+      ],
+      "entitlement": [
+        "addon:automation",
+        "addon:mesh"
+      ],
+      "hooks": {
+        "backup": {
+          "volumes": "export"
+        },
+        "replicate": {
+          "none": "the portal serves one box; mesh replication is the replication-partner role's"
+        },
+        "restore": {
+          "note": "stop the web-portal units first; --param from=<backup_dir>/web-portal/<ts>",
+          "volumes": "import"
+        }
+      },
+      "removable": true,
+      "requires_roles": [
+        "identity",
+        "platform"
+      ],
+      "ring": "feature",
+      "runtime": "aitherd",
+      "services": [
+        "Veil",
+        "PortalGateway",
+        "Tunnel"
+      ],
+      "title": "Web Portal"
+    }
+  },
+  "services": {
+    "AiGovernance": {
+      "compound_host": null,
+      "entitlement": "addon:security-plus",
+      "health": "/health",
+      "http_only": false,
+      "installable": true,
+      "plane": "plane1-governance",
+      "port": 8242,
+      "type": "service",
+      "unit": "aither-aigovernance"
+    },
+    "ChronicleArchive": {
+      "compound_host": null,
+      "entitlement": "addon:security-plus",
+      "health": "/health",
+      "http_only": false,
+      "installable": true,
+      "plane": "plane1-storage-vault",
+      "port": 8321,
+      "type": "service",
+      "unit": "aither-chroniclearchive"
+    },
+    "Directory": {
+      "compound_host": null,
+      "entitlement": "core",
+      "health": "/health",
+      "http_only": false,
+      "installable": true,
+      "port": 8214,
+      "type": "service",
+      "unit": "aither-directory"
+    },
+    "Genesis": {
+      "compound_host": null,
+      "entitlement": "core",
+      "health": "/health",
+      "http_only": false,
+      "installable": true,
+      "port": 8001,
+      "type": "service",
+      "unit": "aither-genesis"
+    },
+    "Identity": {
+      "compound_host": "SecurityCore",
+      "entitlement": "core",
+      "health": "/health",
+      "http_only": false,
+      "installable": true,
+      "port": 8115,
+      "type": "sub_service",
+      "unit": "aither-identity"
+    },
+    "IntelFeeds": {
+      "compound_host": null,
+      "entitlement": "core",
+      "health": "/feeds/health",
+      "http_only": false,
+      "installable": true,
+      "port": 8248,
+      "type": "service",
+      "unit": "aither-intelfeeds"
+    },
+    "Lockbox": {
+      "compound_host": null,
+      "entitlement": "core",
+      "health": "/health",
+      "http_only": false,
+      "installable": true,
+      "plane": "plane2",
+      "port": 8340,
+      "type": "service",
+      "unit": "aither-lockbox"
+    },
+    "Mail": {
+      "compound_host": "MailCore",
+      "entitlement": "internal",
+      "health": "/health",
+      "http_only": false,
+      "installable": false,
+      "port": 8202,
+      "type": "sub_service",
+      "unit": "aither-mail"
+    },
+    "MailCore": {
+      "compound_host": null,
+      "entitlement": "addon:business",
+      "health": "/health",
+      "http_only": false,
+      "installable": true,
+      "port": 8202,
+      "type": "compound",
+      "unit": "aither-mailcore"
+    },
+    "MeshGuard": {
+      "compound_host": null,
+      "entitlement": "addon:mesh",
+      "health": "/health",
+      "http_only": false,
+      "installable": true,
+      "plane": "plane1-network-boundary",
+      "port": 8312,
+      "type": "service",
+      "unit": "aither-meshguard"
+    },
+    "MicroScheduler": {
+      "compound_host": null,
+      "entitlement": "core",
+      "health": "/health",
+      "http_only": false,
+      "installable": true,
+      "port": 8150,
+      "type": "service",
+      "unit": "aither-microscheduler"
+    },
+    "PortalGateway": {
+      "compound_host": null,
+      "entitlement": "addon:automation",
+      "health": "/health",
+      "http_only": false,
+      "installable": true,
+      "port": 8206,
+      "type": "compound",
+      "unit": "aither-portalgateway"
+    },
+    "Recover": {
+      "compound_host": "SecurityCore",
+      "entitlement": "core",
+      "health": "/recover/health",
+      "http_only": false,
+      "installable": true,
+      "port": 8115,
+      "type": "sub_service",
+      "unit": "aither-recover"
+    },
+    "RevocationBus": {
+      "compound_host": null,
+      "entitlement": "addon:security-plus",
+      "health": "/health",
+      "http_only": false,
+      "installable": true,
+      "plane": "plane1-network-boundary",
+      "port": 8314,
+      "type": "service",
+      "unit": "aither-revocationbus"
+    },
+    "Secrets": {
+      "compound_host": null,
+      "entitlement": "core",
+      "health": "/health",
+      "http_only": false,
+      "installable": true,
+      "port": 8111,
+      "type": "service",
+      "unit": "aither-secrets"
+    },
+    "SecurityCore": {
+      "compound_host": null,
+      "entitlement": "core",
+      "health": "/health",
+      "http_only": false,
+      "installable": true,
+      "port": 8115,
+      "type": "compound",
+      "unit": "aither-securitycore"
+    },
+    "Strata": {
+      "compound_host": "StrataData",
+      "entitlement": "core",
+      "health": "/health",
+      "http_only": false,
+      "installable": true,
+      "port": 8136,
+      "type": "sub_service",
+      "unit": "aither-strata"
+    },
+    "StrataMeshReplicationTrigger": {
+      "compound_host": null,
+      "entitlement": "addon:mesh",
+      "health": "/health",
+      "http_only": false,
+      "installable": true,
+      "port": 9999,
+      "type": "service",
+      "unit": "aither-stratameshreplicationtrigger"
+    },
+    "StrataVault": {
+      "compound_host": null,
+      "entitlement": "addon:security-plus",
+      "health": "/health",
+      "http_only": false,
+      "installable": true,
+      "plane": "plane1-storage-vault",
+      "port": 8320,
+      "type": "service",
+      "unit": "aither-stratavault"
+    },
+    "ThreatIntel": {
+      "compound_host": null,
+      "entitlement": "addon:security-plus",
+      "health": "/health",
+      "http_only": false,
+      "installable": true,
+      "plane": "plane1-governance",
+      "port": 8240,
+      "type": "service",
+      "unit": "aither-threatintel"
+    },
+    "Trustd": {
+      "compound_host": null,
+      "entitlement": "core",
+      "health": "/health",
+      "http_only": false,
+      "installable": true,
+      "plane": "plane2",
+      "port": 8112,
+      "type": "service",
+      "unit": "aither-trustd"
+    },
+    "Tunnel": {
+      "compound_host": null,
+      "entitlement": "addon:mesh",
+      "health": "/health",
+      "http_only": false,
+      "installable": true,
+      "port": 8310,
+      "type": "service",
+      "unit": "aither-tunnel"
+    },
+    "Veil": {
+      "compound_host": null,
+      "entitlement": "core",
+      "health": "/api/health",
+      "http_only": true,
+      "installable": true,
+      "port": 3000,
+      "type": "nextjs",
+      "unit": "aither-veil"
+    }
+  },
+  "version": 1
+}

@@ -1,0 +1,19 @@
+{
+  "deploy": [
+    "StrataVault",
+    "ChronicleArchive"
+  ],
+  "dropped_binds": {},
+  "dropped_env": {},
+  "host_dirs": [
+    "/run/aither-secrets",
+    "/var/lib/aitheros/AitherOS/Library/Data/tls",
+    "/var/lib/aitheros/data/backups",
+    "/var/lib/aitheros/data/secure-storage"
+  ],
+  "note": "UprizeOS sovereign enterprise role unit templates for secure-storage (AitherStrata tenant-scoped CAS dedup, encrypted Postgres 18 / MinIO backups + verified restore drills, ADA medical vault isolation, immutable Chronicle audit archive).",
+  "plane": "plane1-storage-vault",
+  "role": "secure-storage",
+  "state_volumes": [],
+  "volume_base": "/var/lib/aitheros"
+}

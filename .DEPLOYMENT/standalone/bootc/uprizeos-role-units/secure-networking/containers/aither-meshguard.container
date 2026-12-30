@@ -1,0 +1,60 @@
+# UprizeOS Sovereign Role (container): AitherMesh WireGuard/Headscale + awwall Fail-Closed Egress
+[Unit]
+Description=UprizeOS Role (container): Secure Networking MeshGuard (AitherMesh, awwall, internal-CA mTLS)
+After=aither-network.service aither-securitycore.service aither-trustd.service
+Wants=aither-securitycore.service aither-trustd.service
+
+[Container]
+ContainerName=aitheros-meshguard
+Image=ghcr.io/aitherium/aitheros-meshguard:latest
+PublishPort=127.0.0.1:8312:8312
+Environment=AITHER_SERVICE=mesh_guard
+Environment=AITHER_PORT=8312
+Environment=AITHER_SECURITY_PLANE=plane1-network-boundary
+Environment=AITHER_WG_INTERFACE=wg-aither0
+Environment=AITHER_WG_SUBNET=10.66.0.0/24
+Environment=AITHER_AWWALL_DEFAULT_POLICY=drop
+Environment=AITHER_AWWALL_MODE=fail_closed_allowlist
+Environment=AITHER_ZERO_EXPOSED_PORTS=true
+Environment=AITHER_MTLS_REQUIRED=true
+Environment=AITHER_INTERNAL_CA_VERIFY=strict
+Environment=AITHER_SECRETS_SOCK=/run/aither-secrets/vault.sock
+Environment=AITHER_INTERSERVICE_TLS=true
+Environment=AITHER_CA_BUNDLE=/app/AitherOS/Library/Data/tls/ca-chain.pem
+Environment=AITHER_PHONEHOME_ENABLED=false
+EnvironmentFile=-/etc/aither/aitheros-meshguard.env
+Volume=/run/aither-secrets:/run/aither-secrets:ro
+Volume=/var/lib/aitheros/AitherOS/Library/Data/tls:/app/AitherOS/Library/Data/tls:ro,Z
+Volume=aither-meshguard-state:/data/meshguard
+Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m
+Tmpfs=/run/awwall:rw,noexec,nosuid,nodev,size=16m
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+AddCapability=NET_ADMIN
+AddDevice=/dev/net/tun:/dev/net/tun
+Network=aither-network.network
+NetworkAlias=aither-meshguard
+NetworkAlias=aitheros-meshguard
+NetworkAlias=mesh-guard
+HealthCmd=healthcheck.sh 8312 /health
+HealthInterval=15s
+HealthTimeout=10s
+HealthStartPeriod=60s
+HealthRetries=3
+Label=autoheal=true
+Label=uprizeos.role=secure-networking
+Label=uprizeos.plane=plane1-network-boundary
+PodmanArgs=--memory=1g
+PodmanArgs=--cpus=1
+StopTimeout=30
+
+[Service]
+Slice=aither-crit.slice
+Restart=always
+RestartSec=5
+TimeoutStartSec=120
+ExecStartPre=/usr/libexec/aither/role-entitlement-check MeshGuard addon:mesh
+
+[Install]
+WantedBy=aither-platform.target

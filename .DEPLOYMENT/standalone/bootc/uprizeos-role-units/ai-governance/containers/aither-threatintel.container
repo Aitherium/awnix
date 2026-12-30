@@ -1,0 +1,59 @@
+# UprizeOS Sovereign Role (container): STIX 2.1 Threat Intelligence (:8240)
+[Unit]
+Description=UprizeOS Role (container): STIX 2.1 Threat Intel & awzeal_microsec IOC Engine
+After=aither-network.service aither-securitycore.service aither-trustd.service
+Wants=aither-securitycore.service aither-trustd.service
+
+[Container]
+ContainerName=aitheros-threatintel
+Image=ghcr.io/aitherium/aitheros-threatintel:latest
+User=1000:1000
+PublishPort=127.0.0.1:8240:8240
+Environment=AITHER_SERVICE=threat_intel
+Environment=AITHER_PORT=8240
+Environment=AITHER_SECURITY_PLANE=plane1-governance
+Environment=AITHER_STIX_VERSION=2.1
+Environment=AITHER_STIX_STORE_DIR=/data/stix
+Environment=AITHER_MICROSEC_ENABLED=true
+Environment=AITHER_MICROSEC_MODE=fail_closed
+Environment=AITHER_SOVEREIGN_EGRESS_POLICY=zero_cost_fail_closed
+Environment=AITHER_SECRETS_SOCK=/run/aither-secrets/vault.sock
+Environment=AITHER_INTERSERVICE_TLS=true
+Environment=AITHER_CA_BUNDLE=/app/AitherOS/Library/Data/tls/ca-chain.pem
+Environment=AITHER_PHONEHOME_ENABLED=false
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-/etc/aither/aitheros-threatintel.env
+Volume=/run/aither-secrets:/run/aither-secrets:ro
+Volume=/var/lib/aitheros/AitherOS/Library/Data/tls:/app/AitherOS/Library/Data/tls:ro,Z
+Volume=aither-threatintel-stix:/data/stix
+Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m
+Tmpfs=/run/threatintel:rw,noexec,nosuid,nodev,size=16m
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+Network=aither-network.network
+NetworkAlias=aither-threatintel
+NetworkAlias=aitheros-threatintel
+NetworkAlias=threat-intel
+HealthCmd=healthcheck.sh 8240 /health
+HealthInterval=15s
+HealthTimeout=10s
+HealthStartPeriod=60s
+HealthRetries=3
+Label=autoheal=true
+Label=uprizeos.role=ai-governance
+Label=uprizeos.plane=plane1-governance
+PodmanArgs=--memory=1g
+PodmanArgs=--cpus=1
+StopTimeout=30
+
+[Service]
+Slice=aither.slice
+Restart=always
+RestartSec=5
+TimeoutStartSec=120
+ExecStartPre=/usr/libexec/aither/role-entitlement-check ThreatIntel addon:security-plus
+
+[Install]
+WantedBy=aither-platform.target

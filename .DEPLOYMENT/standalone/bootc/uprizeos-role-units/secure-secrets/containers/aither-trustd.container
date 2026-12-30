@@ -1,0 +1,65 @@
+# UprizeOS Sovereign Role (container): Plane 2 Root-of-Trust Daemon (aither-trustd + AitherSecrets Broker)
+# STRICT PLANE 2 BOUNDARY: Dedicated slice + private PID/IPC namespaces. Never co-located with Plane 1 inference.
+[Unit]
+Description=UprizeOS Role (container, Plane 2): aither-trustd & AitherSecrets Ephemeral 0600 Broker
+After=aither-network.service aither-secrets.service
+Wants=aither-secrets.service
+
+[Container]
+ContainerName=aitheros-trustd
+Image=ghcr.io/aitherium/aitheros-trustd:latest
+User=1000:1000
+PublishPort=127.0.0.1:8112:8112
+Environment=AITHER_SERVICE=trustd
+Environment=AITHER_PORT=8112
+Environment=AITHER_SECURITY_PLANE=plane2
+Environment=AITHER_PLANE1_INFERENCE_ISOLATION=strict
+Environment=AITHER_ALLOW_INFERENCE_COLOCATION=false
+Environment=AITHER_ENVELOPE_CIPHER=aes-256-gcm
+Environment=AITHER_EPHEMERAL_INJECTION=true
+Environment=AITHER_EPHEMERAL_FILE_MODE=0600
+Environment=AITHER_ZERO_PLAINTEXT_LEAKAGE=true
+Environment=AITHER_SECRETS_SOCK=/run/aither-secrets/vault.sock
+Environment=AITHER_SECRETS_URL=https://aither-secrets:8111
+Environment=AITHER_INTERSERVICE_TLS=true
+Environment=AITHER_CA_BUNDLE=/app/AitherOS/Library/Data/tls/ca-chain.pem
+Environment=AITHER_PHONEHOME_ENABLED=false
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-/etc/aither/aitheros-trustd.env
+Volume=/var/lib/aither-secrets:/data/secrets:Z
+Volume=/run/aither-secrets:/run/aither-secrets:Z
+Volume=/var/lib/aitheros/AitherOS/Library/Data/tls:/app/AitherOS/Library/Data/tls:ro,Z
+Volume=aither-trustd-sealed:/data/trustd
+Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m
+Tmpfs=/run/aither-secrets/ephemeral:rw,noexec,nosuid,nodev,mode=0700,size=16m
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+Network=aither-network.network
+NetworkAlias=aither-trustd
+NetworkAlias=aitheros-trustd
+NetworkAlias=trustd
+HealthCmd=healthcheck.sh 8112 /health
+HealthInterval=15s
+HealthTimeout=10s
+HealthStartPeriod=60s
+HealthRetries=3
+Label=autoheal=true
+Label=uprizeos.role=secure-secrets
+Label=uprizeos.plane=plane2
+PodmanArgs=--ipc=private
+PodmanArgs=--pid=private
+PodmanArgs=--memory=1g
+PodmanArgs=--cpus=1
+StopTimeout=30
+
+[Service]
+Slice=aither-plane2-secrets.slice
+Restart=always
+RestartSec=5
+TimeoutStartSec=120
+ExecStartPre=/usr/libexec/aither/role-entitlement-check Trustd core
+
+[Install]
+WantedBy=aither-platform.target

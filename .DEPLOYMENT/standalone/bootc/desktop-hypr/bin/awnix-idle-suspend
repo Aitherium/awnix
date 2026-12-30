@@ -12,6 +12,7 @@ set -u
 PSU_DIR="${AWNIX_POWER_SUPPLY_DIR:-/sys/class/power_supply}"
 
 on_ac_power_active() {
+    has_battery=0
     if [ -d "$PSU_DIR" ]; then
         for d in "$PSU_DIR"/*; do
             [ -d "$d" ] || continue
@@ -25,8 +26,16 @@ on_ac_power_active() {
                         return 0
                     fi
                     ;;
+                Battery)
+                    has_battery=1
+                    ;;
             esac
         done
+    fi
+    # Desktop / server / ARM64 workstation (e.g., DGX Spark) with no battery device:
+    # treat as AC-powered so idle timeout never suspends an always-on desktop/node.
+    if [ "$has_battery" -eq 0 ]; then
+        return 0
     fi
     if [ "${AWNIX_IDLE_NO_SYS_PROBE:-0}" != "1" ]; then
         if command -v on_ac_power >/dev/null 2>&1; then
@@ -114,6 +123,14 @@ self_test() {
     if AWNIX_POWER_SUPPLY_DIR="$tmp/psu_bat" AWNIX_IDLE_NO_SYS_PROBE=1 AWNIX_SSH_ACTIVE=1 \
         "$0" --check >/dev/null 2>&1; then
         echo "FAIL: active SSH allowed suspend" >&2
+        return 1
+    fi
+
+    # 4. Desktop / ARM64 workstation (empty /sys/class/power_supply, no battery) -> suspend inhibited
+    mkdir -p "$tmp/psu_desktop"
+    if AWNIX_POWER_SUPPLY_DIR="$tmp/psu_desktop" AWNIX_IDLE_NO_SYS_PROBE=1 AWNIX_SSH_ACTIVE=0 \
+        "$0" --check >/dev/null 2>&1; then
+        echo "FAIL: desktop without battery allowed suspend" >&2
         return 1
     fi
 

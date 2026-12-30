@@ -1,0 +1,65 @@
+# UprizeOS Sovereign Role (container): AitherStrata Tenant-Scoped CAS + Encrypted Backup/Restore + ADA Medical Vault
+[Unit]
+Description=UprizeOS Role (container): Secure Storage StrataVault (Tenant CAS, Encrypted PG18/MinIO, ADA Medical Vault)
+After=aither-network.service aither-securitycore.service aither-strata.service aither-trustd.service
+Wants=aither-securitycore.service aither-strata.service aither-trustd.service
+
+[Container]
+ContainerName=aitheros-stratavault
+Image=ghcr.io/aitherium/aitheros-stratavault:latest
+User=1000:1000
+PublishPort=127.0.0.1:8320:8320
+Environment=AITHER_SERVICE=strata_vault
+Environment=AITHER_PORT=8320
+Environment=AITHER_SECURITY_PLANE=plane1-storage-vault
+Environment=AITHER_TENANT_CAS_DEDUP=true
+Environment=AITHER_CAS_TENANT_SCOPE=strict
+Environment=AITHER_PG_VERSION=18
+Environment=AITHER_PG_ENCRYPTED_BACKUP=true
+Environment=AITHER_MINIO_ENCRYPTION=sse-kms-lockbox
+Environment=AITHER_RESTORE_DRILL_VERIFY=true
+Environment=AITHER_ADA_VAULT_ISOLATION=strict
+Environment=AITHER_ADA_VAULT_DIR=/data/ada-medical-vault
+Environment=AITHER_STRATA_URL=https://aither-strata:8136
+Environment=AITHER_SECRETS_SOCK=/run/aither-secrets/vault.sock
+Environment=AITHER_INTERSERVICE_TLS=true
+Environment=AITHER_CA_BUNDLE=/app/AitherOS/Library/Data/tls/ca-chain.pem
+Environment=AITHER_PHONEHOME_ENABLED=false
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-/etc/aither/aitheros-stratavault.env
+Volume=/run/aither-secrets:/run/aither-secrets:ro
+Volume=/var/lib/aitheros/AitherOS/Library/Data/tls:/app/AitherOS/Library/Data/tls:ro,Z
+Volume=/var/lib/aitheros/data/backups:/data/backups:Z
+Volume=aither-stratavault-cas:/data/cas
+Volume=aither-ada-medical-vault:/data/ada-medical-vault
+Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m
+Tmpfs=/run/stratavault:rw,noexec,nosuid,nodev,size=16m
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+Network=aither-network.network
+NetworkAlias=aither-stratavault
+NetworkAlias=aitheros-stratavault
+NetworkAlias=strata-vault
+HealthCmd=healthcheck.sh 8320 /health
+HealthInterval=15s
+HealthTimeout=10s
+HealthStartPeriod=60s
+HealthRetries=3
+Label=autoheal=true
+Label=uprizeos.role=secure-storage
+Label=uprizeos.plane=plane1-storage-vault
+PodmanArgs=--memory=2g
+PodmanArgs=--cpus=2
+StopTimeout=30
+
+[Service]
+Slice=aither.slice
+Restart=always
+RestartSec=5
+TimeoutStartSec=120
+ExecStartPre=/usr/libexec/aither/role-entitlement-check StrataVault addon:security-plus
+
+[Install]
+WantedBy=aither-platform.target

@@ -1,0 +1,59 @@
+# UprizeOS Sovereign Role (container): Immutable Chronicle Audit Archive (WORM + Hash-Chained Seals)
+[Unit]
+Description=UprizeOS Role (container): Immutable Chronicle Audit Archive
+After=aither-network.service aither-securitycore.service aither-trustd.service aither-stratavault.service
+Wants=aither-securitycore.service aither-trustd.service aither-stratavault.service
+
+[Container]
+ContainerName=aitheros-chroniclearchive
+Image=ghcr.io/aitherium/aitheros-chroniclearchive:latest
+User=1000:1000
+PublishPort=127.0.0.1:8321:8321
+Environment=AITHER_SERVICE=chronicle_archive
+Environment=AITHER_PORT=8321
+Environment=AITHER_SECURITY_PLANE=plane1-storage-vault
+Environment=AITHER_CHRONICLE_IMMUTABLE=true
+Environment=AITHER_CHRONICLE_WORM_MODE=append_only
+Environment=AITHER_CHRONICLE_HASH_CHAIN=sha256
+Environment=AITHER_CHRONICLE_SEAL_ALG=ed25519
+Environment=AITHER_CHRONICLE_ARCHIVE_DIR=/data/chronicle-worm
+Environment=AITHER_SECRETS_SOCK=/run/aither-secrets/vault.sock
+Environment=AITHER_INTERSERVICE_TLS=true
+Environment=AITHER_CA_BUNDLE=/app/AitherOS/Library/Data/tls/ca-chain.pem
+Environment=AITHER_PHONEHOME_ENABLED=false
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-/etc/aither/aitheros-chroniclearchive.env
+Volume=/run/aither-secrets:/run/aither-secrets:ro
+Volume=/var/lib/aitheros/AitherOS/Library/Data/tls:/app/AitherOS/Library/Data/tls:ro,Z
+Volume=aither-chronicle-worm:/data/chronicle-worm
+Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m
+Tmpfs=/run/chroniclearchive:rw,noexec,nosuid,nodev,size=16m
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+Network=aither-network.network
+NetworkAlias=aither-chroniclearchive
+NetworkAlias=aitheros-chroniclearchive
+NetworkAlias=chronicle-archive
+HealthCmd=healthcheck.sh 8321 /health
+HealthInterval=15s
+HealthTimeout=10s
+HealthStartPeriod=60s
+HealthRetries=3
+Label=autoheal=true
+Label=uprizeos.role=secure-storage
+Label=uprizeos.plane=plane1-storage-vault
+PodmanArgs=--memory=1g
+PodmanArgs=--cpus=1
+StopTimeout=30
+
+[Service]
+Slice=aither.slice
+Restart=always
+RestartSec=5
+TimeoutStartSec=120
+ExecStartPre=/usr/libexec/aither/role-entitlement-check ChronicleArchive addon:security-plus
+
+[Install]
+WantedBy=aither-platform.target

@@ -1,6 +1,7 @@
 #!/bin/sh
-# 96-aither-nic-stability -- NetworkManager dispatcher preventing Realtek r8169 EEE
-# link flaps and MediaTek mt792x Wi-Fi power-save DMA wedges on DGX Spark / awnix hosts.
+# 96-aither-nic-stability -- NetworkManager dispatcher preventing Realtek r8169 EEE/TSO
+# link flaps and MediaTek mt792x Wi-Fi power-save/ASPM DMA wedges on DGX Spark / awnix hosts.
+# Uses check-before-write so already-tuned r8169 PHYs are never needlessly renegotiated.
 # Installed at /usr/lib/NetworkManager/dispatcher.d/96-aither-nic-stability (0755).
 set -u
 
@@ -8,15 +9,43 @@ IFACE="${1:-}"
 ACTION="${2:-}"
 
 case "$IFACE" in
-    ""|lo|tailscale*|aithernet*|wg*|docker*|podman*|cni*|virbr*|veth*) exit 0 ;;
+    ""|lo|tailscale*|aithernet*|wg*|docker*|podman*|cni*|virbr*|veth*|br-*) exit 0 ;;
 esac
 
 case "$ACTION" in
     up|dhcp4-change|dhcp6-change)
         if [ -d "/sys/class/net/${IFACE}/wireless" ]; then
-            command -v iw >/dev/null 2>&1 && iw dev "$IFACE" set power_save off 2>/dev/null || true
+            if command -v iw >/dev/null 2>&1; then
+                ps_state=$(iw dev "$IFACE" get power_save 2>/dev/null | awk '{print $NF}')
+                [ "$ps_state" = "off" ] || iw dev "$IFACE" set power_save off 2>/dev/null || true
+            fi
         else
-            command -v ethtool >/dev/null 2>&1 && ethtool --set-eee "$IFACE" eee off 2>/dev/null || true
+            if command -v ethtool >/dev/null 2>&1; then
+                eee_state=$(ethtool --show-eee "$IFACE" 2>/dev/null | awk -F': *' '/EEE status:/{print $2; exit}')
+                case "$eee_state" in
+                    enabled*) ethtool --set-eee "$IFACE" eee off 2>/dev/null || true ;;
+                esac
+                drv=$(ethtool -i "$IFACE" 2>/dev/null | awk '/^driver:/{print $2; exit}')
+                if [ "$drv" = "r8169" ]; then
+                    if ethtool -k "$IFACE" 2>/dev/null | grep -Eq '^(tcp-segmentation-offload|generic-segmentation-offload): on'; then
+                        ethtool -K "$IFACE" tso off gso off 2>/dev/null || true
+                    fi
+                fi
+            fi
+        fi
+        # Disable PCIe ASPM sysfs toggles on mt7925e / r8169 devices when exposed
+        pci_dev=$(readlink -f "/sys/class/net/${IFACE}/device" 2>/dev/null || true)
+        if [ -d "${pci_dev}/link" ]; then
+            drv_name=$(basename "$(readlink -f "${pci_dev}/driver" 2>/dev/null || true)")
+            case "$drv_name" in
+                mt7925e|r8169)
+                    for p in l0s_aspm l1_aspm l1_1_aspm l1_2_aspm clkpm; do
+                        if [ -w "${pci_dev}/link/${p}" ] && [ "$(cat "${pci_dev}/link/${p}" 2>/dev/null || true)" = "1" ]; then
+                            echo 0 > "${pci_dev}/link/${p}" 2>/dev/null || true
+                        fi
+                    done
+                    ;;
+            esac
         fi
         ;;
 esac

@@ -22,15 +22,34 @@ ARG NVIDIA_DRIVER_VERSION=615.71.10-1.el10
 
 # ── Networking, Wi-Fi 7 firmware (mt7925e), SSH, and Tailscale ────────────────
 # DGX Spark uses MediaTek MT7925 (14c3:7925, driver mt7925e) for Wi-Fi 7 and
-# Tailscale/Headscale for mesh reachability. Bake firmware + sshd + tailscaled
-# so a booted Spark comes online immediately once credentials are seeded.
+# Tailscale/Headscale for mesh reachability. Bake firmware + sshd + tailscaled +
+# mt7925e/r8169 stability hooks so a booted Spark stays online without AP dropoffs.
+COPY 99-awnix-mt7925e.conf /usr/lib/modprobe.d/99-awnix-mt7925e.conf
+COPY 96-aither-nic-stability /usr/lib/NetworkManager/dispatcher.d/96-aither-nic-stability
+COPY aither-spark-selfheal.sh /usr/libexec/awnix/aither-spark-selfheal
+COPY aither-spark-selfheal.service aither-spark-selfheal.timer /usr/lib/systemd/system/
 RUN curl -fsSL -o /etc/yum.repos.d/tailscale.repo \
         https://pkgs.tailscale.com/stable/fedora/tailscale.repo && \
     dnf install -y --setopt=install_weak_deps=False \
         linux-firmware mt7xxx-firmware \
         iw ethtool openssh-server tailscale \
     && dnf clean all && \
-    systemctl enable sshd.service tailscaled.service
+    mkdir -p /usr/lib/NetworkManager/conf.d && \
+    printf '[connection]\nwifi.powersave = 2\n\n[device]\nwifi.scan-rand-mac-address = no\n' \
+        > /usr/lib/NetworkManager/conf.d/99-aither-wifi-no-powersave.conf && \
+    sed -i 's/\r$//' \
+        /usr/lib/modprobe.d/99-awnix-mt7925e.conf \
+        /usr/lib/NetworkManager/dispatcher.d/96-aither-nic-stability \
+        /usr/libexec/awnix/aither-spark-selfheal \
+        /usr/lib/systemd/system/aither-spark-selfheal.service \
+        /usr/lib/systemd/system/aither-spark-selfheal.timer && \
+    chmod 0644 /usr/lib/modprobe.d/99-awnix-mt7925e.conf \
+        /usr/lib/NetworkManager/conf.d/99-aither-wifi-no-powersave.conf && \
+    chmod 0755 /usr/lib/NetworkManager/dispatcher.d/96-aither-nic-stability \
+        /usr/libexec/awnix/aither-spark-selfheal && \
+    sh -n /usr/lib/NetworkManager/dispatcher.d/96-aither-nic-stability && \
+    sh -n /usr/libexec/awnix/aither-spark-selfheal && \
+    systemctl enable sshd.service tailscaled.service aither-spark-selfheal.timer
 
 # ── NVIDIA Open GPU Stack (rhel10/sbsa on arm64, rhel10/x86_64 on amd64) ──────
 # Blackwell (RTX 50xx, GB10) requires the OPEN kernel modules (kmod-nvidia-open-dkms).

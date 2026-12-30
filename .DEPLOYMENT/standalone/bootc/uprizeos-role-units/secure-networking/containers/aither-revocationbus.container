@@ -1,0 +1,58 @@
+# UprizeOS Sovereign Role (container): ZeroAuthy OIDC Back-Channel Logout & Revocation Bus
+[Unit]
+Description=UprizeOS Role (container): ZeroAuthy OIDC Back-Channel Logout Revocation Bus
+After=aither-network.service aither-securitycore.service aither-trustd.service aither-meshguard.service
+Wants=aither-securitycore.service aither-trustd.service aither-meshguard.service
+
+[Container]
+ContainerName=aitheros-revocationbus
+Image=ghcr.io/aitherium/aitheros-revocationbus:latest
+User=1000:1000
+PublishPort=127.0.0.1:8314:8314
+Environment=AITHER_SERVICE=revocation_bus
+Environment=AITHER_PORT=8314
+Environment=AITHER_SECURITY_PLANE=plane1-network-boundary
+Environment=AITHER_OIDC_BACKCHANNEL_LOGOUT=enforce
+Environment=AITHER_REVOCATION_BUS_DIR=/data/revocation
+Environment=AITHER_MTLS_REQUIRED=true
+Environment=AITHER_ZERO_EXPOSED_PORTS=true
+Environment=AITHER_SECRETS_SOCK=/run/aither-secrets/vault.sock
+Environment=AITHER_INTERSERVICE_TLS=true
+Environment=AITHER_CA_BUNDLE=/app/AitherOS/Library/Data/tls/ca-chain.pem
+Environment=AITHER_PHONEHOME_ENABLED=false
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-/etc/aither/aitheros-revocationbus.env
+Volume=/run/aither-secrets:/run/aither-secrets:ro
+Volume=/var/lib/aitheros/AitherOS/Library/Data/tls:/app/AitherOS/Library/Data/tls:ro,Z
+Volume=aither-revocation-bus-data:/data/revocation
+Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m
+Tmpfs=/run/revocationbus:rw,noexec,nosuid,nodev,size=16m
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+Network=aither-network.network
+NetworkAlias=aither-revocationbus
+NetworkAlias=aitheros-revocationbus
+NetworkAlias=revocation-bus
+HealthCmd=healthcheck.sh 8314 /health
+HealthInterval=15s
+HealthTimeout=10s
+HealthStartPeriod=60s
+HealthRetries=3
+Label=autoheal=true
+Label=uprizeos.role=secure-networking
+Label=uprizeos.plane=plane1-network-boundary
+PodmanArgs=--memory=512m
+PodmanArgs=--cpus=1
+StopTimeout=30
+
+[Service]
+Slice=aither-crit.slice
+Restart=always
+RestartSec=5
+TimeoutStartSec=120
+ExecStartPre=/usr/libexec/aither/role-entitlement-check RevocationBus addon:security-plus
+
+[Install]
+WantedBy=aither-platform.target
