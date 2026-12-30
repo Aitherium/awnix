@@ -1,0 +1,745 @@
+{
+  "blueprints": {
+    "creative-studio": {
+      "audience": "Design studios, consultancies, and client-facing creative teams managing sales pipelines, client contracts, collaborative docs, and large media assets.",
+      "description": "Core business infrastructure plus AitherOne Office (addon:office) combining ZeroAuthy DC, Caddy Ingress, Strata S3 asset storage, local AI, SalesCompel CRM, SignXLine eSign, and collaborative AitherOne Office.",
+      "free_core_only": false,
+      "id": "creative-studio",
+      "label": "Creative Studio",
+      "min_vcpu": 8,
+      "recommended_ram_gb": 16,
+      "roles": [
+        "zeroauthy-dc",
+        "ingress-caddy",
+        "storage-strata",
+        "backup-recover",
+        "ai-local-engine"
+      ],
+      "solutions": [
+        "crm-salescompel",
+        "esign-signxline",
+        "office-aitherone"
+      ],
+      "total_disk_gb": 66,
+      "total_ram_mb": 5120
+    },
+    "engineering-agency": {
+      "audience": "Software engineering teams, digital agencies, and MSPs running private issue tracking, knowledge wikis, IT service desk, and local AI.",
+      "description": "100% Free Core engineering stack: ZeroAuthy DC, Caddy Ingress, AitherStrata S3 storage, automated backups, local Bonsai/awzeal AI engine, Gidora Issues, Sophidora Wiki, and Servidora ITSM.",
+      "free_core_only": true,
+      "id": "engineering-agency",
+      "label": "Engineering & Agency",
+      "min_vcpu": 8,
+      "recommended_ram_gb": 16,
+      "roles": [
+        "zeroauthy-dc",
+        "ingress-caddy",
+        "storage-strata",
+        "backup-recover",
+        "ai-local-engine"
+      ],
+      "solutions": [
+        "issues-gidora",
+        "wiki-sophidora",
+        "itsm-servidora"
+      ],
+      "total_disk_gb": 56,
+      "total_ram_mb": 4608
+    },
+    "it-compliance-core": {
+      "audience": "Regulated organizations, IT administrators, and security operations teams needing managed workstations, verified patch delivery, service desk, runbooks, and continuous SOC.",
+      "description": "Core IT operations plus AitherMicroSec Autonomous SOC (addon:microsec) with ZeroAuthy DC, 1-code workstation join and awsettings GPO, awpatch verified WSUS patch delivery, Servidora ITSM, Sophidora runbooks, automated backups, and tamper-evident awdit logging.",
+      "free_core_only": false,
+      "id": "it-compliance-core",
+      "label": "IT & Compliance Core",
+      "min_vcpu": 8,
+      "recommended_ram_gb": 16,
+      "roles": [
+        "zeroauthy-dc",
+        "ingress-caddy",
+        "backup-recover",
+        "workstation-fleet",
+        "patch-awpatch",
+        "soc-microsec"
+      ],
+      "solutions": [
+        "itsm-servidora",
+        "wiki-sophidora"
+      ],
+      "total_disk_gb": 37,
+      "total_ram_mb": 2944
+    },
+    "smb-in-a-box": {
+      "audience": "Small businesses, founders, and local teams replacing Salesforce, Jira, and DocuSign with a $0/seat sovereign company server.",
+      "description": "100% Free Core turnkey company stack: ZeroAuthy Domain Controller, Caddy split-horizon HTTPS, automated backups, 1-code workstation join with awsettings GPO, awpatch verified security-patch server, SalesCompel CRM, Gidora Issues, and SignXLine eSign.",
+      "free_core_only": true,
+      "id": "smb-in-a-box",
+      "label": "Small Business in a Box",
+      "min_vcpu": 4,
+      "recommended_ram_gb": 8,
+      "roles": [
+        "zeroauthy-dc",
+        "ingress-caddy",
+        "backup-recover",
+        "workstation-fleet",
+        "patch-awpatch"
+      ],
+      "solutions": [
+        "crm-salescompel",
+        "issues-gidora",
+        "esign-signxline"
+      ],
+      "total_disk_gb": 32,
+      "total_ram_mb": 2432
+    }
+  },
+  "core_roles": {
+    "ai-local-engine": {
+      "aw_bricks": [
+        "awrouter",
+        "awnode",
+        "awdk",
+        "awgov",
+        "awpermit",
+        "awtoll"
+      ],
+      "category": "Local AI & Inference",
+      "disk_gb": 8,
+      "engine": "Bonsai / awzeal",
+      "health_path": "/health",
+      "id": "ai-local-engine",
+      "license": "core",
+      "license_spdx": "Apache-2.0",
+      "name": "Local AI Engine",
+      "port": 8199,
+      "ram_mb": 2048,
+      "removable": true,
+      "requires_roles": [],
+      "scheme": "http",
+      "subdomain": "ai",
+      "summary": "Local Bonsai and awzeal $0 inference lane powering private company copilots, voice server administration, and offline document search.",
+      "unit": "awnix-bonsai.service"
+    },
+    "backup-recover": {
+      "aw_bricks": [
+        "awrecover",
+        "awstorage",
+        "awrise",
+        "awseal",
+        "awlert"
+      ],
+      "category": "Resilience & Backup",
+      "disk_gb": 10,
+      "engine": "awrise + Recover",
+      "health_path": "/health",
+      "id": "backup-recover",
+      "license": "core",
+      "license_spdx": "Apache-2.0",
+      "name": "Backup & Recovery",
+      "port": 8140,
+      "ram_mb": 256,
+      "removable": true,
+      "requires_roles": [
+        "zeroauthy-dc"
+      ],
+      "scheme": "http",
+      "subdomain": "backup",
+      "summary": "Scheduled awrise-driven snapshots, encrypted Podman volume exports, and automated restore verification drills.",
+      "unit": "uprize-backup-recover.service"
+    },
+    "ingress-caddy": {
+      "aw_bricks": [
+        "awwall",
+        "awtunnel",
+        "awport",
+        "awdit"
+      ],
+      "category": "Networking & Ingress",
+      "disk_gb": 1,
+      "engine": "Caddy",
+      "health_path": "/healthz",
+      "id": "ingress-caddy",
+      "license": "core",
+      "license_spdx": "Apache-2.0",
+      "name": "Ingress, DNS & Internal CA",
+      "port": 9443,
+      "ram_mb": 128,
+      "removable": false,
+      "requires_roles": [],
+      "scheme": "https",
+      "subdomain": "server",
+      "summary": "Built-in Caddy split-horizon reverse proxy serving *.<org>.internal with org internal CA TLS (tls internal) by default and opt-in public ACME HTTPS or authenticated tunnel origins per app.",
+      "unit": "caddy.service"
+    },
+    "mail-smtp": {
+      "aw_bricks": [
+        "awmail",
+        "awdit",
+        "awlert"
+      ],
+      "category": "Messaging & Mail",
+      "disk_gb": 4,
+      "engine": "AitherMail SMTP",
+      "health_path": "/health",
+      "id": "mail-smtp",
+      "license": "core",
+      "license_spdx": "Apache-2.0",
+      "name": "Transactional Mail & Relay",
+      "port": 8202,
+      "ram_mb": 256,
+      "removable": true,
+      "requires_roles": [
+        "zeroauthy-dc"
+      ],
+      "scheme": "http",
+      "subdomain": "mail",
+      "summary": "Sovereign SMTP and AitherMail transactional relay delivering user invites, SignXLine e-signature links, alerts, and service-desk ticket notifications.",
+      "unit": "uprize-mail-smtp.service"
+    },
+    "patch-awpatch": {
+      "aw_bricks": [
+        "awpatch",
+        "awseal",
+        "awpack",
+        "awshare",
+        "awlert",
+        "awdecide",
+        "awrise"
+      ],
+      "category": "Security & Patching",
+      "disk_gb": 2,
+      "engine": "awpatch",
+      "health_path": "/health",
+      "id": "patch-awpatch",
+      "license": "core",
+      "license_spdx": "Apache-2.0",
+      "name": "Patch & Update Server (awpatch / WSUS)",
+      "port": 8240,
+      "provider": "awpatch",
+      "ram_mb": 128,
+      "removable": true,
+      "requires_roles": [
+        "zeroauthy-dc"
+      ],
+      "scheme": "http",
+      "subdomain": "patches",
+      "summary": "Cryptographically verified security-patch delivery (awseal Ed25519 + RED->PATCH->GREEN receipts), approval-gated rollout, 1-click atomic rollback snapshots, and signed .awpack workstation feeds.",
+      "unit": "uprize-patch-awpatch.service"
+    },
+    "soc-microsec": {
+      "aw_bricks": [
+        "awpatch",
+        "awlert",
+        "awwall",
+        "awdit",
+        "awgov",
+        "awrise"
+      ],
+      "category": "Security & Compliance",
+      "disk_gb": 10,
+      "engine": "AitherMicroSec",
+      "feeds_roles": [
+        "patch-awpatch"
+      ],
+      "health_path": "/health",
+      "id": "soc-microsec",
+      "license": "addon:microsec",
+      "license_spdx": "Commercial",
+      "name": "Autonomous SOC (AitherMicroSec)",
+      "port": 8450,
+      "ram_mb": 1024,
+      "removable": true,
+      "requires_roles": [
+        "zeroauthy-dc",
+        "ingress-caddy"
+      ],
+      "scheme": "https",
+      "subdomain": "soc",
+      "summary": "Continuous threat telemetry, behavioral guardrails, compliance posture scoring, and approval-gated autonomous incident response; feeds verified security rules into patch-awpatch for fleet rollout.",
+      "unit": "uprize-soc-microsec.service"
+    },
+    "storage-strata": {
+      "aw_bricks": [
+        "awstorage",
+        "awclassify",
+        "awshare",
+        "awrecover"
+      ],
+      "category": "Storage",
+      "disk_gb": 20,
+      "engine": "AitherStrata",
+      "health_path": "/health",
+      "id": "storage-strata",
+      "license": "core",
+      "license_spdx": "Apache-2.0",
+      "name": "Object & File Storage",
+      "port": 8136,
+      "ram_mb": 512,
+      "removable": true,
+      "requires_roles": [
+        "zeroauthy-dc"
+      ],
+      "scheme": "http",
+      "subdomain": "storage",
+      "summary": "S3-compatible AitherStrata object and file buckets for CRM attachments, signed PDFs, wiki media, office documents, and encrypted backup archives.",
+      "unit": "uprize-storage-strata.service"
+    },
+    "workstation-fleet": {
+      "aw_bricks": [
+        "awsettings",
+        "awnboard",
+        "awseal",
+        "awdesk",
+        "awpatch",
+        "awdit"
+      ],
+      "category": "Endpoint Management",
+      "disk_gb": 2,
+      "engine": "ZeroAuthy + awsettings",
+      "health_path": "/healthz",
+      "id": "workstation-fleet",
+      "license": "core",
+      "license_spdx": "Apache-2.0",
+      "name": "Workstation Domain & GPO",
+      "port": 8445,
+      "ram_mb": 256,
+      "removable": true,
+      "requires_roles": [
+        "zeroauthy-dc",
+        "ingress-caddy"
+      ],
+      "scheme": "https",
+      "subdomain": "fleet",
+      "summary": "1-Code Workstation Domain Join issuer (signed join bundles), awsettings Group Policy (GPO) distribution, internal CA bootstrap, and enrolled PC inventory.",
+      "unit": "uprize-workstation-fleet.service"
+    },
+    "zeroauthy-dc": {
+      "aw_bricks": [
+        "awiam",
+        "awbac",
+        "awdit",
+        "awseal",
+        "awnboard",
+        "awscope"
+      ],
+      "category": "Identity & Directory",
+      "disk_gb": 2,
+      "engine": "ZeroAuthy",
+      "health_path": "/healthz",
+      "id": "zeroauthy-dc",
+      "license": "core",
+      "license_spdx": "Apache-2.0",
+      "name": "Domain & Identity Controller",
+      "occupysaas_id": "zeroauthy",
+      "port": 8443,
+      "ram_mb": 256,
+      "removable": false,
+      "requires_roles": [],
+      "scheme": "https",
+      "subdomain": "auth",
+      "summary": "Pure Apache-2.0 ZeroAuthy (:8443) Domain Controller providing OIDC, SAML 2.0, Passkeys, MFA, SCIM directory sync, and org directory with zero AitherIdentity monolith dependency.",
+      "unit": "uprize-zeroauthy-dc.service"
+    }
+  },
+  "defaults": {
+    "caddyfile_path": "/etc/caddy/Caddyfile",
+    "default_exposure": "private",
+    "desktop_bridge_port": 47940,
+    "internal_ca_path": "/etc/aither/tls/org-ca.crt",
+    "internal_domain_suffix": "internal",
+    "org": "acme",
+    "server_core_port": 9443
+  },
+  "domain_controller": {
+    "aither_identity_required": false,
+    "engine": "ZeroAuthy",
+    "federation_protocols": [
+      "OIDC",
+      "SAML-2.0",
+      "SCIM-2.0",
+      "Passkeys",
+      "MFA"
+    ],
+    "health_path": "/healthz",
+    "id": "zeroauthy-dc",
+    "license": "Apache-2.0",
+    "port": 8443,
+    "scheme": "https"
+  },
+  "note": "GENERATED by AitherOS/dev/tools/check_uprize_server_catalog.py --write-catalog from AitherOS/config/uprize_server_catalog.yaml. Do not hand-edit.",
+  "policy": {
+    "addons": [
+      "office",
+      "company-brain",
+      "smb-field-kit",
+      "taxdesk",
+      "microsec",
+      "ha-replication",
+      "fairies-uplink"
+    ],
+    "factory_tier_map": {
+      "entry": "standard",
+      "full": "sovereign",
+      "lite": "free",
+      "pro": "professional",
+      "pro-reasoning": "sovereign"
+    },
+    "saas_tier_map": {
+      "business": "sovereign",
+      "developer": "standard",
+      "enterprise": "sovereign",
+      "explorer": "free",
+      "free": "free",
+      "platform": "sovereign",
+      "pro": "professional",
+      "starter": "standard",
+      "team": "professional"
+    },
+    "tiers": {
+      "business": [
+        "office",
+        "smb-field-kit"
+      ],
+      "core": [],
+      "enterprise": [
+        "office",
+        "company-brain",
+        "smb-field-kit",
+        "taxdesk",
+        "microsec",
+        "ha-replication",
+        "fairies-uplink"
+      ],
+      "free": [],
+      "professional": [
+        "office",
+        "smb-field-kit",
+        "company-brain",
+        "taxdesk"
+      ],
+      "sovereign": [
+        "office",
+        "company-brain",
+        "smb-field-kit",
+        "taxdesk",
+        "microsec",
+        "ha-replication",
+        "fairies-uplink"
+      ],
+      "standard": [
+        "office",
+        "smb-field-kit"
+      ]
+    }
+  },
+  "schema": "uprize-server-catalog/v1",
+  "solutions": {
+    "community-discourse": {
+      "aw_bricks": [
+        "awdiscourse",
+        "awdit",
+        "awrun",
+        "awrise"
+      ],
+      "category": "Community & Collaboration",
+      "disk_gb": 10,
+      "health_path": "/srv/status",
+      "id": "community-discourse",
+      "license": "core",
+      "license_spdx": "GPL-2.0-only",
+      "name": "Discourse",
+      "port": 8090,
+      "ram_mb": 1024,
+      "replaces": "Community / Forum",
+      "requires_roles": [
+        "zeroauthy-dc",
+        "ingress-caddy"
+      ],
+      "scheme": "http",
+      "subdomain": "community",
+      "summary": "Self-hosted open-source Discourse forum and internal/external community hub integrated with ZeroAuthy OIDC single sign-on.",
+      "unit": "uprize-discourse.service"
+    },
+    "company-brain": {
+      "aw_bricks": [
+        "awbrain",
+        "awm",
+        "awclassify",
+        "awresearch",
+        "awdk",
+        "awdit"
+      ],
+      "category": "Enterprise AI & Knowledge",
+      "disk_gb": 15,
+      "health_path": "/health",
+      "id": "company-brain",
+      "license": "addon:company-brain",
+      "license_spdx": "Commercial",
+      "name": "AitherNexus Brain",
+      "port": 8190,
+      "ram_mb": 1536,
+      "replaces": "Glean / Enterprise Search",
+      "requires_roles": [
+        "zeroauthy-dc",
+        "ingress-caddy",
+        "ai-local-engine"
+      ],
+      "scheme": "http",
+      "subdomain": "brain",
+      "summary": "Private enterprise semantic search and auto-ontology knowledge graph over wiki pages, issues, tickets, and CRM records powered by the local AI engine.",
+      "unit": "uprize-company-brain.service"
+    },
+    "crm-salescompel": {
+      "aw_bricks": [
+        "awgov",
+        "awpermit",
+        "awdit",
+        "awrelay",
+        "awrun"
+      ],
+      "category": "Revenue & CRM",
+      "disk_gb": 5,
+      "health_path": "/healthz",
+      "id": "crm-salescompel",
+      "license": "core",
+      "license_spdx": "Apache-2.0",
+      "name": "SalesCompel",
+      "occupysaas_id": "salescompel",
+      "port": 8080,
+      "ram_mb": 512,
+      "replaces": "Salesforce CRM",
+      "requires_roles": [
+        "zeroauthy-dc",
+        "ingress-caddy"
+      ],
+      "scheme": "http",
+      "subdomain": "crm",
+      "summary": "Clean-room Apache-2.0 Salesforce CRM replacement with accounts, contacts, opportunities, pipeline analytics, ZeroAuthy SSO, and CSV/JSON migration.",
+      "unit": "aither-salescompel.service"
+    },
+    "esign-signxline": {
+      "aw_bricks": [
+        "awseal",
+        "awdit",
+        "awrun"
+      ],
+      "category": "Legal & eSignature",
+      "disk_gb": 5,
+      "health_path": "/readyz",
+      "id": "esign-signxline",
+      "license": "core",
+      "license_spdx": "Apache-2.0",
+      "name": "SignXLine",
+      "occupysaas_id": "signxline",
+      "port": 8444,
+      "ram_mb": 384,
+      "replaces": "DocuSign eSign",
+      "requires_roles": [
+        "zeroauthy-dc",
+        "ingress-caddy"
+      ],
+      "scheme": "https",
+      "subdomain": "sign",
+      "summary": "Clean-room Apache-2.0 DocuSign REST v2.1 wire-compatible e-signature server with cryptographic awseal PDF seals, tamper-evident audit receipts, and webhooks.",
+      "unit": "aither-signxline.service"
+    },
+    "forms-formbridge": {
+      "aw_bricks": [
+        "awflow",
+        "awrelay",
+        "awdit",
+        "awrun",
+        "awdecide"
+      ],
+      "category": "Forms & Intake",
+      "disk_gb": 4,
+      "health_path": "/health",
+      "id": "forms-formbridge",
+      "license": "addon:office",
+      "license_spdx": "Commercial",
+      "name": "FormBridge",
+      "port": 8094,
+      "ram_mb": 384,
+      "replaces": "Typeform / Jotform",
+      "requires_roles": [
+        "zeroauthy-dc",
+        "ingress-caddy"
+      ],
+      "scheme": "http",
+      "subdomain": "forms",
+      "summary": "Self-hosted intake forms, approval workflows, and structured data routing into SalesCompel CRM, Gidora issues, and SignXLine contracts.",
+      "unit": "uprize-formbridge.service"
+    },
+    "issues-gidora": {
+      "aw_bricks": [
+        "awgov",
+        "awpermit",
+        "awdit",
+        "awrelay",
+        "awrun"
+      ],
+      "category": "Engineering & Issues",
+      "disk_gb": 5,
+      "health_path": "/healthz",
+      "id": "issues-gidora",
+      "license": "core",
+      "license_spdx": "Apache-2.0",
+      "name": "Gidora",
+      "occupysaas_id": "gidora",
+      "port": 8084,
+      "ram_mb": 512,
+      "replaces": "Jira Cloud",
+      "requires_roles": [
+        "zeroauthy-dc",
+        "ingress-caddy"
+      ],
+      "scheme": "http",
+      "subdomain": "issues",
+      "summary": "Clean-room Apache-2.0 Jira Cloud REST API-compatible issue tracker with projects, sprints, Kanban boards, workflows, and ZeroAuthy SSO.",
+      "unit": "aither-gidora.service"
+    },
+    "itsm-servidora": {
+      "aw_bricks": [
+        "awgov",
+        "awpermit",
+        "awdit",
+        "awrelay",
+        "awdecide"
+      ],
+      "category": "IT Service Desk",
+      "disk_gb": 5,
+      "health_path": "/healthz",
+      "id": "itsm-servidora",
+      "license": "core",
+      "license_spdx": "Apache-2.0",
+      "name": "Servidora",
+      "occupysaas_id": "servidora",
+      "port": 8088,
+      "ram_mb": 512,
+      "replaces": "ServiceNow ITSM",
+      "requires_roles": [
+        "zeroauthy-dc",
+        "ingress-caddy"
+      ],
+      "scheme": "http",
+      "subdomain": "desk",
+      "summary": "Clean-room Apache-2.0 ServiceNow Table API-compatible IT service desk for incident queues, CMDB assets, change approvals, and escalation rules.",
+      "unit": "aither-servidora.service"
+    },
+    "office-aitherone": {
+      "aw_bricks": [
+        "awstorage",
+        "awclassify",
+        "awseal",
+        "awdit",
+        "awshare",
+        "awdk"
+      ],
+      "category": "Productivity & Office",
+      "disk_gb": 15,
+      "health_path": "/health",
+      "id": "office-aitherone",
+      "license": "addon:office",
+      "license_spdx": "Commercial",
+      "name": "AitherOne Office",
+      "port": 8092,
+      "ram_mb": 1024,
+      "replaces": "Google Docs / O365",
+      "requires_roles": [
+        "zeroauthy-dc",
+        "ingress-caddy",
+        "storage-strata"
+      ],
+      "scheme": "http",
+      "subdomain": "office",
+      "summary": "Sovereign collaborative documents, spreadsheets, and presentations backed by AitherStrata S3 storage and ZeroAuthy identity (flat per-server pack).",
+      "unit": "uprize-aitherone-office.service"
+    },
+    "smb-field-kit": {
+      "aw_bricks": [
+        "awflow",
+        "awrun",
+        "awrelay",
+        "awgov",
+        "awpermit",
+        "awrise",
+        "awdit"
+      ],
+      "category": "Operations & Automation",
+      "disk_gb": 8,
+      "health_path": "/health",
+      "id": "smb-field-kit",
+      "license": "addon:smb-field-kit",
+      "license_spdx": "Commercial",
+      "name": "SMB Field Kit (5 Packs)",
+      "port": 8096,
+      "ram_mb": 768,
+      "replaces": "Multi-tool SaaS Ops",
+      "requires_roles": [
+        "zeroauthy-dc",
+        "ingress-caddy",
+        "ai-local-engine"
+      ],
+      "scheme": "http",
+      "subdomain": "ops",
+      "summary": "Turnkey 5-pack SMB automation bundle covering client intake, invoicing checklists, recurring follow-ups, vendor renewals, and daily ops digests.",
+      "unit": "uprize-smb-field-kit.service"
+    },
+    "taxdesk": {
+      "aw_bricks": [
+        "awtax",
+        "awseal",
+        "awdit",
+        "awstorage",
+        "awdecide"
+      ],
+      "category": "Finance & Tax",
+      "disk_gb": 10,
+      "health_path": "/health",
+      "id": "taxdesk",
+      "license": "addon:taxdesk",
+      "license_spdx": "Commercial",
+      "name": "TaxDesk",
+      "port": 8097,
+      "ram_mb": 512,
+      "replaces": "Tax & Bookkeeping Prep",
+      "requires_roles": [
+        "zeroauthy-dc",
+        "ingress-caddy",
+        "storage-strata"
+      ],
+      "scheme": "http",
+      "subdomain": "tax",
+      "summary": "Sovereign tax preparation, receipt ledger, deduction categorization, and encrypted Strata document archive with zero third-party data harvesting.",
+      "unit": "uprize-taxdesk.service"
+    },
+    "wiki-sophidora": {
+      "aw_bricks": [
+        "awbrain",
+        "awclassify",
+        "awdit",
+        "awshare"
+      ],
+      "category": "Knowledge & Docs",
+      "disk_gb": 5,
+      "health_path": "/healthz",
+      "id": "wiki-sophidora",
+      "license": "core",
+      "license_spdx": "Apache-2.0",
+      "name": "Sophidora",
+      "occupysaas_id": "sophidora",
+      "port": 8086,
+      "ram_mb": 384,
+      "replaces": "Confluence Wiki",
+      "requires_roles": [
+        "zeroauthy-dc",
+        "ingress-caddy"
+      ],
+      "scheme": "http",
+      "subdomain": "wiki",
+      "summary": "Clean-room Apache-2.0 Confluence-compatible company wiki with versioned pages, runbooks, XML import, and ZeroAuthy SSO.",
+      "unit": "aither-sophidora.service"
+    }
+  },
+  "version": 1
+}

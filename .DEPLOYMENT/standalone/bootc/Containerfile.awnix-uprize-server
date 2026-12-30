@@ -1,0 +1,168 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# awnix-uprize-server — UprizeOS Server OS (Business & Organization Server OS)
+#
+# Canonical 4-Edition OS Ladder:
+#   - Tier 1 · HomeOS   : Consumer & Family Appliance OS (Hearth)
+#   - Tier 2 · AitherOS : Pro AI Workstation OS (DarkGlass + coding harnesses)
+#   - Tier 3 · UprizeOS : Business & Organization Server OS (THIS IMAGE)
+#                         Server Core (headless :9443 + CLI) & Desktop Experience (:47940)
+#   - Tier 4 · FAIRIES  : AI Supercomputer & Multi-Node GPU Cluster OS
+#
+# Build:
+#   Server Core (default):
+#     podman build -t awnix-uprize-server:latest -f Containerfile.awnix-uprize-server .
+#   Desktop Experience:
+#     podman build --build-arg UPRIZE_PROFILE=desktop-experience \
+#       -t awnix-uprize-server-desktop:latest -f Containerfile.awnix-uprize-server .
+#
+# Architecture:
+#   - Pure Apache-2.0 ZeroAuthy (:8443) Domain Controller (ZERO AitherIdentity monolith).
+#   - Split-horizon Caddy Ingress (*.<org>.internal with `tls internal` default;
+#     opt-in `public-acme` and `public-tunnel`).
+#   - Open-core anti-SaaS-tax licensing (`core` fail-open; `addon:<pack>` fail-closed).
+#   - Portable sovereign aw* bricks across every role & solution: awpatch,
+#     awdit, awseal, awsettings, awrun, awrise, awshare, awdk (adk), awdecide,
+#     awiam, awbac, awwall, awtunnel, awrecover, awstorage, awmail, awpack,
+#     awflow, awrelay, awbrain, awm, awresearch, awpermit, awtoll, awnode.
+#
+# Licence: Apache-2.0 AND BUSL-1.1 AND LicenseRef-MITNC-1.0.
+# The base (awnix-ai-full) installs awdk and @aitherium/awsh (both BUSL-1.1) and
+# ships the Apache-2.0 text plus both BUSL-1.1 texts under /usr/share/licenses/awnix/
+# (check_awnix_variants.py AWV012/AWV013).
+# ═══════════════════════════════════════════════════════════════════════════════
+FROM localhost/awnix-ai-full:latest
+
+ARG UPRIZE_PROFILE=server-core
+
+# ── Server OS host packages (Caddy split-horizon ingress, TLS & ops utilities) ─
+# Keep weak deps off so the bootc image stays lean and deterministic.
+RUN dnf install -y --setopt=install_weak_deps=False \
+        caddy \
+        jq \
+        nftables \
+        openssl \
+        qrencode \
+        rsync \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf
+
+# ── Install awsettings GPO brick (pinned to repo version; MITNC-1.0 permissive) ─
+RUN python3.11 -m pip install --no-cache-dir "awsettings==0.3.17"
+
+# ── Validate UPRIZE_PROFILE & enable rootful podman.socket + caddy.service ────
+# NO HEREDOC: podman/buildah does not support BuildKit heredoc syntax.
+# NO TIMERS ENABLED HERE: preserves check_awnix_zero_ports.py ZP010 cleanly.
+RUN set -eu; \
+    case "${UPRIZE_PROFILE}" in \
+        server-core|desktop-experience) ;; \
+        *) echo "Unsupported UPRIZE_PROFILE=${UPRIZE_PROFILE} (want server-core|desktop-experience)" >&2; exit 1 ;; \
+    esac \
+    && systemctl enable podman.socket || true \
+    && systemctl enable caddy.service || true \
+    && mkdir -p \
+        /etc/awnix \
+        /etc/aither/gpo \
+        /etc/aither/roles \
+        /etc/aither/tls \
+        /etc/caddy \
+        /etc/containers/systemd \
+        /usr/lib/awnix \
+        /usr/share/aither/roles \
+        /usr/share/awnix/postures \
+        /var/lib/aither/awshare \
+        /var/lib/aither/secrets \
+        /var/lib/awnix/backups \
+        /var/lib/awnix/uprize-server \
+        /var/log/aither/audit \
+    && chmod 0755 \
+        /etc/awnix \
+        /etc/aither/gpo \
+        /etc/aither/roles \
+        /etc/caddy \
+        /etc/containers/systemd \
+        /usr/share/aither/roles \
+        /usr/share/awnix/postures \
+        /var/lib/aither/awshare \
+        /var/lib/awnix/uprize-server \
+    && chmod 0750 \
+        /etc/aither/tls \
+        /var/lib/aither/secrets \
+        /var/lib/awnix/backups \
+        /var/log/aither/audit \
+    && printf '%s\n' "${UPRIZE_PROFILE}" > /usr/lib/awnix/uprize-profile \
+    && printf 'UPRIZE_PROFILE=%s\nUPRIZE_MANAGEMENT_PORT=%s\n' \
+        "${UPRIZE_PROFILE}" \
+        "$(if [ "${UPRIZE_PROFILE}" = "desktop-experience" ]; then echo 47940; else echo 9443; fi)" \
+        > /etc/aither/uprize-profile.env \
+    && chmod 0644 /usr/lib/awnix/uprize-profile /etc/aither/uprize-profile.env
+
+# ── Bake compiled UprizeOS Server catalog, posture manifest, and awnix_role.py ─
+COPY --chown=root:root uprize-server-catalog.json /usr/share/aither/roles/uprize-server-catalog.json
+COPY --chown=root:root uprize-server-posture.yaml /etc/aither/uprize-server-posture.yaml
+COPY --chown=root:root uprize-server-posture.yaml /usr/share/awnix/postures/uprize-server-posture.yaml
+COPY --chown=root:root awnix_role.py /usr/lib/awnix/awnix_role.py
+RUN sed -i 's/\r$//' \
+        /usr/share/aither/roles/uprize-server-catalog.json \
+        /etc/aither/uprize-server-posture.yaml \
+        /usr/share/awnix/postures/uprize-server-posture.yaml \
+        /usr/lib/awnix/awnix_role.py \
+    && chmod 0644 \
+        /usr/share/aither/roles/uprize-server-catalog.json \
+        /etc/aither/uprize-server-posture.yaml \
+        /usr/share/awnix/postures/uprize-server-posture.yaml \
+        /usr/lib/awnix/awnix_role.py \
+    && python3 -c "import json; d = json.load(open('/usr/share/aither/roles/uprize-server-catalog.json')); assert d.get('schema') == 'uprize-server-catalog/v1' and len(d.get('core_roles', {})) == 9 and len(d.get('solutions', {})) == 11 and len(d.get('blueprints', {})) == 4, d.keys()" \
+    && python3.11 -c "import yaml; d = yaml.safe_load(open('/etc/aither/uprize-server-posture.yaml')); assert d.get('edition') == 'uprizeos' and d.get('tier') == 3, d"
+
+# ── UprizeOS Server OS environment defaults ───────────────────────────────────
+ENV AITHER_EDITION=uprizeos \
+    AITHER_OS_TIER=3 \
+    AITHER_OS_ROLE=business-server-os \
+    UPRIZE_PROFILE=${UPRIZE_PROFILE} \
+    AITHER_SERVER_POSTURE=/etc/aither/uprize-server-posture.yaml \
+    AWNIX_UPRIZE_CATALOG=/usr/share/aither/roles/uprize-server-catalog.json \
+    UPRIZE_SERVER_CORE_PORT=9443 \
+    UPRIZE_DESKTOP_BRIDGE_PORT=47940 \
+    UPRIZE_ZEROAUTHY_PORT=8443 \
+    AITHER_AWSHARE_HUB=/var/lib/aither/awshare
+
+# ── Assert baked sovereign aw* bricks (incl. awpatch), Caddy, Podman & CLI ────
+# NO HEREDOC: single-line command proof compatible with podman/buildah.
+# awpatch and awpack are inherited from Containerfile.awnix -> awnix-ai-full.
+RUN set -eu; \
+    command -v caddy >/dev/null \
+    && command -v podman >/dev/null \
+    && command -v awsh >/dev/null \
+    && command -v adk >/dev/null \
+    && command -v awsettings >/dev/null \
+    && command -v awpatch >/dev/null \
+    && awpatch --help >/dev/null \
+    && python3.11 -c "import adk, awdit, awseal, awsettings, awrun, awrise, awshare, awdecide, awpatch, awpack, awiam, awbac, awwall, awtunnel, awrecover, awstorage, awmail, awnode, awpermit, awtoll, awnboard, awflow, awrelay, awbrain, awm, awresearch; print('AWNIX_UPRIZE_SERVER_BRICKS_OK')" \
+    && python3 /usr/lib/awnix/awnix_role.py role blueprint list --json >/dev/null \
+    && python3 /usr/lib/awnix/awnix_role.py role bricks --json >/dev/null \
+    && echo AWNIX_UPRIZE_SERVER_STAGED_OK
+
+# ── Refresh baked component inventory for `awnix component list` ──────────────
+RUN /usr/libexec/awnix/awnix-baked-inventory --variant awnix-uprize-server \
+        --out /usr/share/awnix/components.d/baked.yaml
+
+# Canonical UprizeOS Server OS ports:
+#   80    : Caddy HTTP redirect / ACME challenge
+#   443   : Caddy split-horizon HTTPS reverse proxy (*.<org>.internal + opt-in public)
+#   9443  : Server Core headless management console & 4-step OOBE
+#   47940 : Desktop Experience local Server Manager bridge (loopback)
+#   8443  : ZeroAuthy Domain Controller (OIDC/SAML/Passkeys/SCIM)
+EXPOSE 80 443 9443 47940 8443
+
+LABEL com.aitheros.layer="awnix-uprize-server" \
+      com.aitheros.base="awnix-ai-full" \
+      com.aitheros.edition="uprizeos" \
+      com.aitheros.tier="3" \
+      com.aitheros.role="business-server-os" \
+      com.aitheros.profile="${UPRIZE_PROFILE}" \
+      com.aitheros.posture="/etc/aither/uprize-server-posture.yaml" \
+      com.aitheros.catalog="/usr/share/aither/roles/uprize-server-catalog.json" \
+      com.aitheros.description="UprizeOS Server OS: Tier-3 Business & Organization Server OS (Server Core + Desktop Experience) with pure Apache-2.0 ZeroAuthy DC, OccupySaaS Business Suite, Caddy split-horizon ingress, 1-code workstation join, and sovereign aw* bricks" \
+      org.opencontainers.image.title="UprizeOS Server OS (awnix-uprize-server)" \
+      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1 AND LicenseRef-MITNC-1.0" \
+      com.aitheros.licence-note="Apache-2.0 OS tree and ZeroAuthy/OccupySaaS core, MITNC-1.0 aw* bricks, plus BUSL-1.1 awdk and @aitherium/awsh inherited from awnix-ai-full (texts ship in /usr/share/licenses/awnix/)."

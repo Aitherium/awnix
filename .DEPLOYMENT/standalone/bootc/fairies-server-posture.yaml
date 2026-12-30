@@ -45,37 +45,40 @@ editions:
   uprizeos:
     name: UprizeOS
     codename: UprizeOS
-    audience: "Enterprise Workstation OS"
+    audience: "Business & Organization Server OS"
     summary: >-
-      Managed enterprise workstation OS with full WorkOS parity (SSO, SCIM
-      Directory Sync, Domain Verification, Admin Portal, Vault, Audit Log
-      Streams, AuthKit, Radar, RBAC/FGA) backed by local sovereign bricks
-      (awiam, awdit, awseal, awshare, awbac, awpermit) bridged to FAIRIES
-      Server OS via awnix-uprize-desktop, plus spatial 3D BeadSpace and
-      Living Globe.
+      Tier-3 Business & Organization Server OS available as headless Server Core
+      (:9443 + CLI) and Desktop Experience (:47940), featuring pure Apache-2.0
+      ZeroAuthy Domain Controller (:8443), the OccupySaaS Business Suite, Caddy
+      split-horizon Ingress (*.<org>.internal), 1-Code Workstation Domain Join,
+      awsettings Group Policy (GPO), and portable sovereign aw* bricks (awdit,
+      awseal, awsettings, awrun, awrise, awshare, awdk, awdecide), with optional
+      standards-based OIDC/SCIM and compute uplink to FAIRIES.
     entrypoints:
       web: "https://uprize.aitherium.com"
-      local_bridge: "http://127.0.0.1:47940/api/workos"
-    workstation_class: enterprise-workstation
+      server_core: "https://127.0.0.1:9443"
+      local_bridge: "http://127.0.0.1:47940/api/server"
+      domain_controller: "https://127.0.0.1:8443"
+    workstation_class: business-server
     workos_parity: true
-    bootc_variant: awnix-hypr
+    bootc_variant: awnix-uprize-server
 
   fairies:
     name: FAIRIES
     codename: FAIRIES
-    audience: "Server OS"
+    audience: "AI Supercomputer & Multi-Node GPU Cluster OS"
     summary: >-
-      Enterprise control plane and GPU/compute cluster OS hosting production
-      AitherVeil Server Console, AitherGenesis, AitherIdentity (WorkOS-parity
-      IdP/SCIM/RBAC/Admin Portal), AitherSecrets, ModelForge, awzeal-core and
-      awzeal-3fs tiered KV inference, awboot PXE bare-metal provisioning, and
-      the awshare signed artifact hub.
+      Tier-4 AI Supercomputer and multi-node GPU cluster OS hosting awboot PXE
+      bare-metal provisioning, awzeal-core and awzeal-3fs tiered KV inference,
+      ModelForge certified MoLoRA training, Swarm100K, and enterprise fleet
+      control plane (AitherVeil, AitherGenesis, AitherIdentity, AitherSecrets,
+      and the awshare signed artifact hub).
     entrypoints:
       web: "https://fairies.space"
       console: "http://127.0.0.1:3000"
       control_plane: "http://127.0.0.1:8001"
       workos_api: "http://127.0.0.1:8115/v1/workos"
-    workstation_class: server-cluster
+    workstation_class: gpu-cluster-supercomputer
     workos_parity: true
     bootc_variant: awnix-server
 

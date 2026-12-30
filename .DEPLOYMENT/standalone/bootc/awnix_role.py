@@ -10,6 +10,12 @@
     awnix role hook <role> backup|restore|replicate [--param NAME=VALUE ...] [--apply]
     awnix role migrate --to={aitherd,legacy} [--wave 1|2|3|4|all]
                        [--dry-run|--apply] [--peer ROLE=URL ...] [--skip-backup-for-test]
+    awnix role solution list|plan|add|remove ...
+    awnix role blueprint list|plan|apply ...
+    awnix role exposure list|set ...
+    awnix role join-code create|inspect|revoke ...
+    awnix role patch status|verify|apply|rollback|export-awpack ...
+    awnix role bricks [--json]
 
 The Windows Server "Add Roles and Features" shape: a ROLE is a bundle of
 platform services (identity, storage, inference, mail, web-portal, backup,
@@ -49,10 +55,13 @@ import argparse
 import base64
 import copy
 import datetime as _dt
+import difflib
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -542,12 +551,14 @@ class Runner:
     subclass this and record `calls`.
     """
 
-    def __init__(self, apply: bool = False, out: Any = None) -> None:
+    def __init__(self, apply: bool = False, out: Any = None, quiet: bool = False) -> None:
         self.apply = apply
         self.out = out or sys.stdout
+        self.quiet = quiet
 
     def say(self, msg: str) -> None:
-        print(msg, file=self.out)
+        if not getattr(self, "quiet", False):
+            print(msg, file=self.out)
 
     def run(self, argv: List[str], mutating: bool = True, timeout: int = 600) -> Tuple[int, str]:
         if mutating and not self.apply:
@@ -2950,7 +2961,2180 @@ def parse_params(pairs: Sequence[str]) -> Dict[str, str]:
     return out
 
 
+# ── UprizeOS Server OS (Roles, Business Solutions, Blueprints, Exposure, Join) ──
+
+UPRIZE_CATALOG_INSTALLED = "/usr/share/aither/roles/uprize-server-catalog.json"
+UPRIZE_STATE_DEFAULT = "/etc/awnix/uprize-server.json"
+UPRIZE_CADDYFILE_DEFAULT = "/etc/caddy/Caddyfile"
+UPRIZE_JOIN_KEY_DEFAULT = "/etc/aither/uprize-join.key"
+UPRIZE_AUDIT_LOG_DEFAULT = "/var/log/aither/audit/uprize-server.jsonl"
+UPRIZE_EXPOSURE_MODES: Tuple[str, ...] = ("private", "public-acme", "public-tunnel")
+UPRIZE_JOIN_PREFIX = "UPRIZE1"
+UPRIZE_JOIN_MAX_LEN = 16384
+UPRIZE_VERBS: Tuple[str, ...] = (
+    "solution",
+    "blueprint",
+    "exposure",
+    "join-code",
+    "patch",
+    "bricks",
+)
+
+_UPRIZE_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+_UPRIZE_ORG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
+_UPRIZE_DOMAIN_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+
+
+def uprize_catalog_path() -> Path:
+    """Resolve compiled UprizeOS Server catalog JSON (stdlib-readable, zero YAML)."""
+    env = os.environ.get("AWNIX_UPRIZE_CATALOG", "").strip()
+    if env:
+        return Path(env)
+    installed = Path(UPRIZE_CATALOG_INSTALLED)
+    if installed.is_file():
+        return installed
+    return Path(__file__).resolve().with_name("uprize-server-catalog.json")
+
+
+def load_uprize_catalog(path: Optional[Path] = None) -> Dict[str, Any]:
+    p = path or uprize_catalog_path()
+    data, why = read_json(p)
+    if data is None:
+        raise SystemExit(f"awnix role: UprizeOS catalog {p} is {why}")
+    return data
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _validate_org_slug(raw: str) -> str:
+    slug = (raw or "").strip().lower()
+    if not _UPRIZE_ORG_RE.match(slug):
+        raise SystemExit(
+            f"awnix role: invalid --org {raw!r} (want lowercase alphanumeric/hyphen slug)"
+        )
+    return slug
+
+
+def _validate_domain(raw: str, flag: str = "--domain") -> str:
+    dom = (raw or "").strip().lower().rstrip(".")
+    if not _UPRIZE_DOMAIN_RE.match(dom):
+        raise SystemExit(f"awnix role: invalid {flag} {raw!r} (want dotted DNS domain)")
+    return dom
+
+
+def _validate_server_url(raw: str) -> str:
+    url = (raw or "").strip().rstrip("/")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise SystemExit(f"awnix role: invalid --server-url {raw!r} (want http(s)://<host>[:port])")
+    if parsed.username or parsed.password:
+        raise SystemExit("awnix role: --server-url must not embed credentials")
+    return url
+
+
+def _uprize_caddyfile_path() -> Path:
+    explicit = os.environ.get("AWNIX_UPRIZE_CADDYFILE", "").strip()
+    if explicit:
+        return Path(explicit)
+    env_dir = os.environ.get("AWNIX_ROLE_ENV_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir) / "Caddyfile"
+    return Path(UPRIZE_CADDYFILE_DEFAULT)
+
+
+def _uprize_join_key_path() -> Path:
+    explicit = os.environ.get("AWNIX_UPRIZE_JOIN_KEY", "").strip()
+    if explicit:
+        return Path(explicit)
+    sec_dir = os.environ.get("AWNIX_SECRET_ENV_DIR", "").strip()
+    if sec_dir:
+        return Path(sec_dir) / "uprize-join.key"
+    return Path(UPRIZE_JOIN_KEY_DEFAULT)
+
+
+def _uprize_audit_log_path() -> Path:
+    explicit = os.environ.get("AWNIX_UPRIZE_AUDIT_LOG", "").strip()
+    if explicit:
+        return Path(explicit)
+    env_dir = os.environ.get("AWNIX_ROLE_ENV_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir) / "uprize-awdit.jsonl"
+    return Path(UPRIZE_AUDIT_LOG_DEFAULT)
+
+
+class UprizeBox:
+    """Paths, compiled UprizeOS Server catalog, and persisted state."""
+
+    def __init__(self, catalog: Dict[str, Any], state_path: Path) -> None:
+        self.catalog = catalog
+        self.core_roles: Dict[str, Dict[str, Any]] = catalog.get("core_roles") or {}
+        self.solutions: Dict[str, Dict[str, Any]] = catalog.get("solutions") or {}
+        self.blueprints: Dict[str, Dict[str, Any]] = catalog.get("blueprints") or {}
+        self.policy: Dict[str, Any] = catalog.get("policy") or {}
+        self.defaults: Dict[str, Any] = catalog.get("defaults") or {}
+        self.state_path = state_path
+        self.caddyfile_path = _uprize_caddyfile_path()
+        self.join_key_path = _uprize_join_key_path()
+        self.audit_log_path = _uprize_audit_log_path()
+        self.licence = _env_path("AITHER_APPLIANCE_LICENSE", LICENCE_DEFAULT)
+        self.licence_status = _env_path("AITHER_LICENSE_STATUS", LICENCE_STATUS_DEFAULT)
+        default_org = str(self.defaults.get("org") or "acme")
+        default_suffix = str(self.defaults.get("internal_domain_suffix") or "internal")
+        data, _ = read_json(state_path)
+        self.state: Dict[str, Any] = data if data is not None else {
+            "version": 1,
+            "schema": "uprize-server-state/v1",
+            "org": default_org,
+            "domain": f"{default_org}.{default_suffix}",
+            "public_domain": "",
+            "installed_roles": {},
+            "installed_solutions": {},
+            "active_blueprints": {},
+            "exposures": {},
+            "join_codes": {},
+        }
+        self.state.setdefault("org", default_org)
+        self.state.setdefault("domain", f"{self.state['org']}.{default_suffix}")
+        self.state.setdefault("public_domain", "")
+        self.state.setdefault("installed_roles", {})
+        self.state.setdefault("installed_solutions", {})
+        self.state.setdefault("active_blueprints", {})
+        self.state.setdefault("exposures", {})
+        self.state.setdefault("join_codes", {})
+
+    def resolve_org_domain(
+        self,
+        org: Optional[str] = None,
+        domain: Optional[str] = None,
+        public_domain: Optional[str] = None,
+    ) -> Tuple[str, str, str]:
+        suffix = str(self.defaults.get("internal_domain_suffix") or "internal")
+        eff_org = _validate_org_slug(org) if org else _validate_org_slug(str(self.state["org"]))
+        if domain:
+            eff_domain = _validate_domain(domain, "--domain")
+        elif org:
+            eff_domain = f"{eff_org}.{suffix}"
+        else:
+            eff_domain = _validate_domain(str(self.state.get("domain") or f"{eff_org}.{suffix}"))
+        raw_pub = (
+            public_domain
+            if public_domain is not None
+            else str(self.state.get("public_domain") or "")
+        )
+        eff_pub = _validate_domain(raw_pub, "--public-domain") if raw_pub.strip() else ""
+        return eff_org, eff_domain, eff_pub
+
+    def get_item(self, item_id: str) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        if item_id in self.core_roles:
+            return "role", self.core_roles[item_id]
+        if item_id in self.solutions:
+            return "solution", self.solutions[item_id]
+        return None, None
+
+    def entitled(self, item_id: str, item: Dict[str, Any]) -> Tuple[bool, str]:
+        cls = str(item.get("license") or "unset").strip()
+        return decide(item_id, cls, self.policy, self.licence, self.licence_status)
+
+    def role_closure(self, seed_roles: Sequence[str]) -> List[str]:
+        order: List[str] = []
+        seen: Dict[str, int] = {}
+
+        def visit(rid: str, trail: List[str]) -> None:
+            if rid not in self.core_roles:
+                known = ", ".join(sorted(self.core_roles))
+                raise SystemExit(
+                    f"awnix role: unknown core role {rid!r} (known: {known})"
+                )
+            st = seen.get(rid, 0)
+            if st == 2:
+                return
+            if st == 1:
+                raise SystemExit("awnix role: requires_roles cycle " + " -> ".join(trail + [rid]))
+            seen[rid] = 1
+            for dep in self.core_roles[rid].get("requires_roles") or []:
+                visit(str(dep), trail + [rid])
+            seen[rid] = 2
+            order.append(rid)
+
+        for r in seed_roles:
+            visit(str(r), [])
+        return order
+
+    def save_state(self, runner: Runner) -> None:
+        runner.write_file(
+            self.state_path,
+            json.dumps(self.state, indent=2, sort_keys=True) + "\n",
+            mode=0o600,
+        )
+
+    def append_audit(self, runner: Runner, action: str, details: Dict[str, Any]) -> Dict[str, Any]:
+        prev_hash = "0" * 64
+        existing_lines: List[str] = []
+        if self.audit_log_path.is_file():
+            try:
+                existing_lines = [
+                    ln for ln in self.audit_log_path.read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+                if existing_lines:
+                    last = json.loads(existing_lines[-1])
+                    if isinstance(last, dict) and isinstance(last.get("sha256"), str):
+                        prev_hash = last["sha256"]
+            except (OSError, ValueError):
+                existing_lines = []
+        entry_body = {
+            "ts": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+            "actor": "awnix-role",
+            "action": action,
+            "prev_sha256": prev_hash,
+            "details": details,
+        }
+        digest = hashlib.sha256(
+            json.dumps(entry_body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        entry = dict(entry_body, sha256=digest)
+        new_content = "\n".join(existing_lines + [json.dumps(entry, sort_keys=True)]) + "\n"
+        runner.write_file(self.audit_log_path, new_content, mode=0o600)
+        return entry
+
+
+def _caddy_upstream(item: Dict[str, Any]) -> str:
+    port = int(item["port"])
+    scheme = str(item.get("scheme") or "http").strip().lower()
+    if scheme == "https":
+        return (
+            f"reverse_proxy https://127.0.0.1:{port} {{\n"
+            f"        transport http {{\n"
+            f"            tls_insecure_skip_verify\n"
+            f"        }}\n"
+            f"    }}"
+        )
+    return f"reverse_proxy 127.0.0.1:{port}"
+
+
+def render_uprize_caddyfile(
+    ubox: UprizeBox,
+    org: str,
+    domain: str,
+    public_domain: str,
+    active_roles: Sequence[str],
+    active_solutions: Sequence[str],
+    exposures: Dict[str, Dict[str, Any]],
+) -> str:
+    """Render split-horizon Caddyfile (private `tls internal` default; opt-in ACME/tunnel)."""
+    lines: List[str] = [
+        "# Managed by `awnix role` (UprizeOS Server OS Split-Horizon Ingress)",
+        f"# Organization: {org} | Internal Domain: {domain}"
+        + (f" | Public Domain: {public_domain}" if public_domain else ""),
+        "# Default exposure is `private` (org internal CA via `tls internal`).",
+        "",
+    ]
+
+    ordered_items: List[Tuple[str, Dict[str, Any]]] = []
+    seen_ids: Set[str] = set()
+    for rid in active_roles:
+        if rid in ubox.core_roles and rid not in seen_ids:
+            ordered_items.append((rid, ubox.core_roles[rid]))
+            seen_ids.add(rid)
+    for sid in active_solutions:
+        if sid in ubox.solutions and sid not in seen_ids:
+            ordered_items.append((sid, ubox.solutions[sid]))
+            seen_ids.add(sid)
+
+    for item_id, item in ordered_items:
+        sub = str(item.get("subdomain") or "").strip()
+        port = item.get("port")
+        if not sub or not port:
+            continue
+        exp_rec = exposures.get(item_id) or {}
+        mode = str(exp_rec.get("mode") or "private").strip()
+        item_pub = str(exp_rec.get("public_domain") or public_domain or "").strip()
+        internal_fqdn = f"{sub}.{domain}"
+        upstream = _caddy_upstream(item)
+
+        lines += [
+            f"# [{item_id}] {item.get('name', item_id)} (exposure={mode})",
+            f"{internal_fqdn} {{",
+            "    tls internal",
+            "    encode zstd gzip",
+            f"    {upstream}",
+            "}",
+            "",
+        ]
+
+        if mode == "public-acme" and item_pub:
+            public_fqdn = f"{sub}.{item_pub}"
+            lines += [
+                f"# [{item_id}] public-acme (direct Caddy ACME Let's Encrypt)",
+                f"{public_fqdn} {{",
+                "    encode zstd gzip",
+                '    header Strict-Transport-Security "max-age=31536000; includeSubDomains"',
+                f"    {upstream}",
+                "}",
+                "",
+            ]
+        elif mode == "public-tunnel" and item_pub:
+            public_fqdn = f"{sub}.{item_pub}"
+            origin_port = 10000 + int(port)
+            lines += [
+                f"# [{item_id}] public-tunnel (authenticated tunnel origin for {public_fqdn})",
+                f"http://127.0.0.1:{origin_port} {{",
+                "    bind 127.0.0.1",
+                f"    @tunnel_host host {public_fqdn}",
+                "    handle @tunnel_host {",
+                "        encode zstd gzip",
+                '        header X-Uprize-Exposure "public-tunnel"',
+                f"        {upstream}",
+                "    }",
+                "    handle {",
+                '        respond "Tunnel origin host mismatch" 403',
+                "    }",
+                "}",
+                "",
+            ]
+
+    return "\n".join(lines)
+
+
+def build_uprize_plan(
+    ubox: UprizeBox,
+    *,
+    org: str,
+    domain: str,
+    public_domain: str,
+    seed_roles: Sequence[str],
+    solution_ids: Sequence[str],
+    blueprint_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Compute a dry-run UprizeOS deployment plan (closure, licences, footprints, Caddyfile)."""
+    requested_solutions: List[str] = []
+    for sid in solution_ids:
+        if sid not in ubox.solutions:
+            known = ", ".join(sorted(ubox.solutions))
+            raise SystemExit(f"awnix role: unknown solution {sid!r} (known: {known})")
+        if sid not in requested_solutions:
+            requested_solutions.append(sid)
+
+    role_seeds: List[str] = []
+    for rid in seed_roles:
+        if rid not in ubox.core_roles:
+            known = ", ".join(sorted(ubox.core_roles))
+            raise SystemExit(f"awnix role: unknown core role {rid!r} (known: {known})")
+        if rid not in role_seeds:
+            role_seeds.append(rid)
+    for sid in requested_solutions:
+        for req_r in ubox.solutions[sid].get("requires_roles") or []:
+            rs = str(req_r)
+            if rs not in role_seeds:
+                role_seeds.append(rs)
+
+    resolved_roles = ubox.role_closure(role_seeds)
+
+    entitlements: List[Dict[str, Any]] = []
+    blocked: List[Dict[str, Any]] = []
+    for rid in resolved_roles:
+        item = ubox.core_roles[rid]
+        ok, reason = ubox.entitled(rid, item)
+        rec = {
+            "id": rid,
+            "kind": "role",
+            "license": str(item.get("license") or "unset"),
+            "allowed": ok,
+            "reason": reason,
+        }
+        entitlements.append(rec)
+        if not ok:
+            blocked.append(rec)
+    for sid in requested_solutions:
+        item = ubox.solutions[sid]
+        ok, reason = ubox.entitled(sid, item)
+        rec = {
+            "id": sid,
+            "kind": "solution",
+            "license": str(item.get("license") or "unset"),
+            "allowed": ok,
+            "reason": reason,
+        }
+        entitlements.append(rec)
+        if not ok:
+            blocked.append(rec)
+
+    total_ram_mb = sum(int(ubox.core_roles[r].get("ram_mb") or 0) for r in resolved_roles) + sum(
+        int(ubox.solutions[s].get("ram_mb") or 0) for s in requested_solutions
+    )
+    total_disk_gb = sum(int(ubox.core_roles[r].get("disk_gb") or 0) for r in resolved_roles) + sum(
+        int(ubox.solutions[s].get("disk_gb") or 0) for s in requested_solutions
+    )
+
+    ports: List[Dict[str, Any]] = []
+    subdomains: List[Dict[str, Any]] = []
+    bricks_set: Set[str] = set()
+    exposures = dict(ubox.state.get("exposures") or {})
+
+    for kind, item_id, item in (
+        [("role", r, ubox.core_roles[r]) for r in resolved_roles]
+        + [("solution", s, ubox.solutions[s]) for s in requested_solutions]
+    ):
+        bricks_set.update(str(b) for b in (item.get("aw_bricks") or []))
+        port = int(item.get("port") or 0)
+        scheme = str(item.get("scheme") or "http")
+        sub = str(item.get("subdomain") or "")
+        exp_rec = exposures.get(item_id) or {}
+        mode = str(exp_rec.get("mode") or "private")
+        if port:
+            ports.append({
+                "id": item_id,
+                "kind": kind,
+                "port": port,
+                "scheme": scheme,
+                "health_path": str(item.get("health_path") or "/health"),
+            })
+        if sub:
+            fqdn = f"{sub}.{domain}"
+            entry: Dict[str, Any] = {
+                "id": item_id,
+                "kind": kind,
+                "subdomain": sub,
+                "fqdn": fqdn,
+                "url": f"https://{fqdn}",
+                "exposure": mode,
+                "port": port,
+                "scheme": scheme,
+            }
+            item_pub = str(exp_rec.get("public_domain") or public_domain or "").strip()
+            if mode in ("public-acme", "public-tunnel") and item_pub:
+                entry["public_fqdn"] = f"{sub}.{item_pub}"
+                entry["public_url"] = f"https://{sub}.{item_pub}"
+            subdomains.append(entry)
+
+    # Preview Caddyfile includes already-installed items + planned items
+    merged_roles: List[str] = list(ubox.state.get("installed_roles") or {})
+    for r in resolved_roles:
+        if r not in merged_roles:
+            merged_roles.append(r)
+    merged_solutions: List[str] = list(ubox.state.get("installed_solutions") or {})
+    for s in requested_solutions:
+        if s not in merged_solutions:
+            merged_solutions.append(s)
+
+    caddy_preview = render_uprize_caddyfile(
+        ubox, org, domain, public_domain, merged_roles, merged_solutions, exposures
+    )
+    prev_caddy = (
+        ubox.caddyfile_path.read_text(encoding="utf-8")
+        if ubox.caddyfile_path.is_file()
+        else ""
+    )
+    caddy_diff = "".join(
+        difflib.unified_diff(
+            prev_caddy.splitlines(keepends=True),
+            caddy_preview.splitlines(keepends=True),
+            fromfile=f"{ubox.caddyfile_path} (current)",
+            tofile=f"{ubox.caddyfile_path} (planned)",
+        )
+    )
+
+    units_to_enable: List[str] = []
+    for rid in resolved_roles:
+        u = str(ubox.core_roles[rid].get("unit") or f"uprize-{rid}.service")
+        if u not in units_to_enable:
+            units_to_enable.append(u)
+    for sid in requested_solutions:
+        u = str(ubox.solutions[sid].get("unit") or f"uprize-{sid}.service")
+        if u not in units_to_enable:
+            units_to_enable.append(u)
+
+    would_actions = [
+        f"write {ubox.caddyfile_path} ({len(caddy_preview)} bytes)",
+        "systemctl daemon-reload",
+    ]
+    if units_to_enable:
+        would_actions.append("systemctl enable --now " + " ".join(units_to_enable))
+    if "ingress-caddy" in merged_roles:
+        would_actions.append("systemctl reload-or-restart caddy.service")
+    would_actions.append(f"write {ubox.state_path}")
+
+    return {
+        "schema": "uprize-deployment-plan/v1",
+        "blueprint_id": blueprint_id,
+        "org": org,
+        "domain": domain,
+        "public_domain": public_domain,
+        "resolved_roles": resolved_roles,
+        "resolved_solutions": requested_solutions,
+        "install_order": resolved_roles + requested_solutions,
+        "units": units_to_enable,
+        "entitlements": entitlements,
+        "blocked": blocked,
+        "all_entitled": len(blocked) == 0,
+        "total_ram_mb": total_ram_mb,
+        "total_disk_gb": total_disk_gb,
+        "ports": ports,
+        "subdomains": subdomains,
+        "aw_bricks": sorted(bricks_set),
+        "caddyfile_path": str(ubox.caddyfile_path),
+        "caddyfile_preview": caddy_preview,
+        "caddyfile_diff": caddy_diff,
+        "would_actions": would_actions,
+    }
+
+
+def _apply_uprize_plan(
+    ubox: UprizeBox,
+    runner: Runner,
+    plan: Dict[str, Any],
+    *,
+    audit_action: str,
+    blueprint_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Execute a validated UprizeOS plan through `Runner` (dry-run safe when runner.apply=False)."""
+    runner.write_file(ubox.caddyfile_path, plan["caddyfile_preview"], mode=0o644)
+    runner.run(["systemctl", "daemon-reload"])
+    if plan["units"]:
+        runner.run(["systemctl", "enable", "--now"] + list(plan["units"]))
+    has_caddy = (
+        "ingress-caddy" in plan["resolved_roles"]
+        or "ingress-caddy" in ubox.state["installed_roles"]
+    )
+    if has_caddy:
+        runner.run(["systemctl", "reload-or-restart", "caddy.service"])
+
+    now_iso = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+    ubox.state["org"] = plan["org"]
+    ubox.state["domain"] = plan["domain"]
+    if plan["public_domain"]:
+        ubox.state["public_domain"] = plan["public_domain"]
+    for rid in plan["resolved_roles"]:
+        ubox.state["installed_roles"].setdefault(
+            rid,
+            {
+                "installed_at": now_iso,
+                "license": ubox.core_roles[rid].get("license"),
+                "unit": ubox.core_roles[rid].get("unit"),
+            },
+        )
+        ubox.state["exposures"].setdefault(rid, {"mode": "private", "public_domain": ""})
+    for sid in plan["resolved_solutions"]:
+        ubox.state["installed_solutions"][sid] = {
+            "installed_at": now_iso,
+            "license": ubox.solutions[sid].get("license"),
+            "unit": ubox.solutions[sid].get("unit"),
+            "occupysaas_id": ubox.solutions[sid].get("occupysaas_id"),
+        }
+        ubox.state["exposures"].setdefault(sid, {"mode": "private", "public_domain": ""})
+    if blueprint_id:
+        ubox.state["active_blueprints"][blueprint_id] = {
+            "applied_at": now_iso,
+            "roles": list(plan["resolved_roles"]),
+            "solutions": list(plan["resolved_solutions"]),
+        }
+    ubox.save_state(runner)
+    audit = ubox.append_audit(
+        runner,
+        audit_action,
+        {
+            "org": plan["org"],
+            "domain": plan["domain"],
+            "blueprint_id": blueprint_id,
+            "roles": plan["resolved_roles"],
+            "solutions": plan["resolved_solutions"],
+            "dry_run": not runner.apply,
+        },
+    )
+    return {
+        "ok": True,
+        "dry_run": not runner.apply,
+        "applied": bool(runner.apply),
+        "plan": plan,
+        "state_path": str(ubox.state_path),
+        "caddyfile_path": str(ubox.caddyfile_path),
+        "audit_sha256": audit["sha256"],
+    }
+
+
+def _emit_uprize(
+    runner: Runner,
+    as_json: bool,
+    payload: Dict[str, Any],
+    lines: Sequence[str],
+) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True), file=runner.out)
+    else:
+        for ln in lines:
+            runner.say(ln)
+
+
+# ── Join Code (HMAC-SHA256 signed envelope, mode-0600 secret, zero leak) ──────
+
+def _load_or_create_join_key(
+    ubox: UprizeBox,
+    runner: Runner,
+    *,
+    create_if_missing: bool,
+) -> Tuple[Optional[bytes], str, bool]:
+    """Return (raw_key_bytes_or_None, key_id_fingerprint, ephemeral_preview).
+
+    The raw key is NEVER returned in CLI output, JSON payloads, audit logs, or state.
+    """
+    kp = ubox.join_key_path
+    if kp.is_file():
+        try:
+            raw_txt = kp.read_text(encoding="utf-8").strip()
+            if re.match(r"^[0-9a-fA-F]{64,}$", raw_txt):
+                key_bytes = bytes.fromhex(raw_txt)
+            else:
+                key_bytes = raw_txt.encode("utf-8")
+        except (OSError, ValueError):
+            return None, "", False
+        if not key_bytes:
+            return None, "", False
+        kid = "kid-" + hashlib.sha256(key_bytes).hexdigest()[:12]
+        return key_bytes, kid, False
+
+    if not create_if_missing:
+        return None, "", False
+
+    key_bytes = secrets.token_bytes(32)
+    kid = "kid-" + hashlib.sha256(key_bytes).hexdigest()[:12]
+    if runner.apply:
+        if not kp.parent.exists():
+            runner.make_private_dir(kp.parent)
+        runner.write_file(kp, key_bytes.hex() + "\n", mode=0o600)
+        return key_bytes, kid, False
+    # Dry-run: never write key to disk and never pass raw key material to logs
+    runner.write_file(kp, "<generated-0600-hmac-sha256-signing-key>\n", mode=0o600)
+    return key_bytes, kid, True
+
+
+def _random_join_segment(length: int = 4) -> str:
+    return "".join(secrets.choice(_UPRIZE_CODE_ALPHABET) for _ in range(length))
+
+
+def sign_uprize_join_bundle(payload: Dict[str, Any], key_bytes: bytes) -> str:
+    """Create a canonical ``UPRIZE1.<b64url(payload)>.<b64url(hmac_sha256)>`` bundle."""
+    payload_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    sig_bytes = hmac.new(key_bytes, payload_bytes, hashlib.sha256).digest()
+    return f"{UPRIZE_JOIN_PREFIX}.{_b64url_encode(payload_bytes)}.{_b64url_encode(sig_bytes)}"
+
+
+def verify_uprize_join_bundle(
+    bundle: str,
+    key_bytes: Optional[bytes],
+    *,
+    now: Optional[float] = None,
+) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+    """Decode and cryptographically verify a ``UPRIZE1`` workstation join bundle."""
+    text = (bundle or "").strip()
+    if len(text) > UPRIZE_JOIN_MAX_LEN:
+        return False, None, "join bundle exceeds maximum length"
+    parts = text.split(".")
+    if len(parts) != 3 or parts[0] != UPRIZE_JOIN_PREFIX or not parts[1] or not parts[2]:
+        return False, None, "malformed UPRIZE1 join bundle"
+    try:
+        payload_bytes = _b64url_decode(parts[1])
+        sig_bytes = _b64url_decode(parts[2])
+    except (ValueError, TypeError) as exc:
+        return False, None, f"invalid base64url encoding ({type(exc).__name__})"
+    if len(sig_bytes) != 32:
+        return False, None, "malformed HMAC-SHA256 signature length"
+    try:
+        payload = json.loads(payload_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        return False, None, f"invalid JSON payload ({type(exc).__name__})"
+    if not isinstance(payload, dict) or payload.get("schema") != "uprize-join-bundle/v1":
+        return False, None, "unsupported join bundle schema"
+    if key_bytes is None:
+        return False, payload, "signing key absent on server (cannot verify signature)"
+    expected = hmac.new(key_bytes, payload_bytes, hashlib.sha256).digest()
+    if not hmac.compare_digest(expected, sig_bytes):
+        return False, payload, "invalid signature (tampered bundle or wrong signing key)"
+    now_ts = time.time() if now is None else now
+    exp = payload.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)) or exp <= 0:
+        return False, payload, "invalid exp claim"
+    if now_ts > exp:
+        return False, payload, "join code expired"
+    return True, payload, "signature verified"
+
+
+# ── UprizeOS CLI command handlers ─────────────────────────────────────────────
+
+def _cmd_solution_list(ubox: UprizeBox, runner: Runner, as_json: bool) -> int:
+    rows: List[Dict[str, Any]] = []
+    lines = [
+        f"{'SOLUTION':<22} {'REPLACES':<20} {'PORT':<6} {'LICENSE':<20} {'STATUS':<10} {'ENTITLED'}"
+    ]
+    for sid in sorted(ubox.solutions):
+        sol = ubox.solutions[sid]
+        ok, reason = ubox.entitled(sid, sol)
+        installed = sid in ubox.state["installed_solutions"]
+        row = {
+            "id": sid,
+            "name": sol.get("name"),
+            "replaces": sol.get("replaces"),
+            "category": sol.get("category"),
+            "subdomain": sol.get("subdomain"),
+            "port": sol.get("port"),
+            "scheme": sol.get("scheme"),
+            "health_path": sol.get("health_path"),
+            "requires_roles": sol.get("requires_roles") or [],
+            "license": sol.get("license"),
+            "ram_mb": sol.get("ram_mb"),
+            "disk_gb": sol.get("disk_gb"),
+            "aw_bricks": sol.get("aw_bricks") or [],
+            "occupysaas_id": sol.get("occupysaas_id"),
+            "summary": sol.get("summary"),
+            "installed": installed,
+            "entitled": ok,
+            "entitlement_reason": reason,
+        }
+        rows.append(row)
+        lines.append(
+            f"{sid:<22} {str(sol.get('replaces') or ''):<20} {str(sol.get('port') or ''):<6} "
+            f"{str(sol.get('license') or ''):<20} {'installed' if installed else 'available':<10} "
+            f"{'ok' if ok else 'DENIED'}"
+        )
+    _emit_uprize(
+        runner,
+        as_json,
+        {"schema": ubox.catalog.get("schema"), "count": len(rows), "solutions": rows},
+        lines,
+    )
+    return 0
+
+
+def _format_plan_lines(plan: Dict[str, Any], header: str) -> List[str]:
+    lines = [
+        f"{header} (org={plan['org']} domain={plan['domain']})",
+        f"  roles:     {', '.join(plan['resolved_roles']) or 'none'}",
+        f"  solutions: {', '.join(plan['resolved_solutions']) or 'none'}",
+        f"  footprint: {plan['total_ram_mb']} MiB RAM, {plan['total_disk_gb']} GiB disk",
+        f"  aw_bricks: {', '.join(plan['aw_bricks'])}",
+    ]
+    for sub in plan["subdomains"]:
+        lines.append(
+            f"  route:     {sub['url']} -> 127.0.0.1:{sub['port']} ({sub['exposure']})"
+        )
+    for b in plan["blocked"]:
+        lines.append(f"  BLOCKED:   {b['id']} ({b['license']}) -- {b['reason']}")
+    lines.append("  caddyfile preview:")
+    for cl in plan["caddyfile_preview"].splitlines():
+        lines.append("    " + cl)
+    return lines
+
+
+def _cmd_solution_plan(
+    ubox: UprizeBox,
+    runner: Runner,
+    ids: Sequence[str],
+    org: Optional[str],
+    domain: Optional[str],
+    public_domain: Optional[str],
+    as_json: bool,
+) -> int:
+    eff_org, eff_domain, eff_pub = ubox.resolve_org_domain(org, domain, public_domain)
+    plan = build_uprize_plan(
+        ubox,
+        org=eff_org,
+        domain=eff_domain,
+        public_domain=eff_pub,
+        seed_roles=[],
+        solution_ids=ids,
+    )
+    _emit_uprize(runner, as_json, plan, _format_plan_lines(plan, "solution plan"))
+    return 0
+
+
+def _cmd_solution_add(
+    ubox: UprizeBox,
+    runner: Runner,
+    ids: Sequence[str],
+    org: Optional[str],
+    domain: Optional[str],
+    public_domain: Optional[str],
+    as_json: bool,
+) -> int:
+    eff_org, eff_domain, eff_pub = ubox.resolve_org_domain(org, domain, public_domain)
+    plan = build_uprize_plan(
+        ubox,
+        org=eff_org,
+        domain=eff_domain,
+        public_domain=eff_pub,
+        seed_roles=[],
+        solution_ids=ids,
+    )
+    if plan["blocked"]:
+        lines = [f"REFUSED: {b['reason']}" for b in plan["blocked"]]
+        _emit_uprize(
+            runner,
+            as_json,
+            {"ok": False, "refused": True, "blocked": plan["blocked"], "plan": plan},
+            lines,
+        )
+        return 1
+    result = _apply_uprize_plan(ubox, runner, plan, audit_action="solution.add")
+    lines = _format_plan_lines(plan, "solution add")
+    if not runner.apply:
+        lines.append("dry run -- nothing changed. Re-run with --apply to act.")
+    _emit_uprize(runner, as_json, result, lines)
+    return 0
+
+
+def _cmd_solution_remove(
+    ubox: UprizeBox,
+    runner: Runner,
+    sid: str,
+    as_json: bool,
+) -> int:
+    if sid not in ubox.solutions:
+        known = ", ".join(sorted(ubox.solutions))
+        raise SystemExit(f"awnix role: unknown solution {sid!r} (known: {known})")
+    sol = ubox.solutions[sid]
+    if sid not in ubox.state["installed_solutions"]:
+        _emit_uprize(
+            runner,
+            as_json,
+            {"ok": True, "removed": False, "id": sid, "message": f"{sid} is not installed"},
+            [f"{sid} is not installed"],
+        )
+        return 0
+    unit = str(sol.get("unit") or f"uprize-{sid}.service")
+    runner.run(["systemctl", "stop", unit])
+    runner.run(["systemctl", "mask", unit])
+    runner.run(["systemctl", "daemon-reload"])
+
+    remaining_sols = [s for s in ubox.state["installed_solutions"] if s != sid]
+    remaining_roles = list(ubox.state["installed_roles"])
+    exposures = {k: v for k, v in (ubox.state.get("exposures") or {}).items() if k != sid}
+    org, domain, pub = ubox.resolve_org_domain()
+    new_caddy = render_uprize_caddyfile(
+        ubox, org, domain, pub, remaining_roles, remaining_sols, exposures
+    )
+    runner.write_file(ubox.caddyfile_path, new_caddy, mode=0o644)
+    if "ingress-caddy" in remaining_roles:
+        runner.run(["systemctl", "reload-or-restart", "caddy.service"])
+
+    ubox.state["installed_solutions"].pop(sid, None)
+    ubox.state["exposures"] = exposures
+    ubox.save_state(runner)
+    audit = ubox.append_audit(
+        runner, "solution.remove", {"id": sid, "unit": unit, "dry_run": not runner.apply}
+    )
+    lines = [f"{sid}: removed (unit {unit} stopped and masked; Caddyfile updated)"]
+    if not runner.apply:
+        lines.append("dry run -- nothing changed. Re-run with --apply to act.")
+    _emit_uprize(
+        runner,
+        as_json,
+        {
+            "ok": True,
+            "removed": True,
+            "dry_run": not runner.apply,
+            "applied": bool(runner.apply),
+            "id": sid,
+            "unit": unit,
+            "audit_sha256": audit["sha256"],
+        },
+        lines,
+    )
+    return 0
+
+
+def _cmd_blueprint_list(ubox: UprizeBox, runner: Runner, as_json: bool) -> int:
+    rows: List[Dict[str, Any]] = []
+    lines = [f"{'BLUEPRINT':<20} {'LABEL':<26} {'VCPU':<5} {'CORE ONLY':<10} {'SOLUTIONS'}"]
+    for bpid in sorted(ubox.blueprints):
+        bp = ubox.blueprints[bpid]
+        plan = build_uprize_plan(
+            ubox,
+            org=str(ubox.state["org"]),
+            domain=str(ubox.state["domain"]),
+            public_domain=str(ubox.state.get("public_domain") or ""),
+            seed_roles=list(bp.get("roles") or []),
+            solution_ids=list(bp.get("solutions") or []),
+            blueprint_id=bpid,
+        )
+        row = {
+            "id": bpid,
+            "label": bp.get("label"),
+            "roles": bp.get("roles") or [],
+            "solutions": bp.get("solutions") or [],
+            "min_vcpu": bp.get("min_vcpu"),
+            "recommended_ram_gb": bp.get("recommended_ram_gb"),
+            "total_ram_mb": plan["total_ram_mb"],
+            "total_disk_gb": plan["total_disk_gb"],
+            "audience": bp.get("audience"),
+            "description": bp.get("description"),
+            "free_core_only": bool(bp.get("free_core_only")),
+            "all_entitled": plan["all_entitled"],
+            "blocked": plan["blocked"],
+        }
+        rows.append(row)
+        sol_list_s = ", ".join(bp.get("solutions") or [])
+        lines.append(
+            f"{bpid:<20} {str(bp.get('label') or ''):<26} {str(bp.get('min_vcpu') or ''):<5} "
+            f"{'yes' if bp.get('free_core_only') else 'no':<10} {sol_list_s}"
+        )
+    _emit_uprize(runner, as_json, {"count": len(rows), "blueprints": rows}, lines)
+    return 0
+
+
+def _cmd_blueprint_plan(
+    ubox: UprizeBox,
+    runner: Runner,
+    bpid: str,
+    org: Optional[str],
+    domain: Optional[str],
+    public_domain: Optional[str],
+    as_json: bool,
+) -> int:
+    if bpid not in ubox.blueprints:
+        known = ", ".join(sorted(ubox.blueprints))
+        raise SystemExit(f"awnix role: unknown blueprint {bpid!r} (known: {known})")
+    bp = ubox.blueprints[bpid]
+    eff_org, eff_domain, eff_pub = ubox.resolve_org_domain(org, domain, public_domain)
+    plan = build_uprize_plan(
+        ubox,
+        org=eff_org,
+        domain=eff_domain,
+        public_domain=eff_pub,
+        seed_roles=list(bp.get("roles") or []),
+        solution_ids=list(bp.get("solutions") or []),
+        blueprint_id=bpid,
+    )
+    plan["blueprint"] = {
+        "id": bpid,
+        "label": bp.get("label"),
+        "min_vcpu": bp.get("min_vcpu"),
+        "free_core_only": bool(bp.get("free_core_only")),
+        "audience": bp.get("audience"),
+        "description": bp.get("description"),
+    }
+    _emit_uprize(
+        runner, as_json, plan, _format_plan_lines(plan, f"blueprint plan {bpid}")
+    )
+    return 0
+
+
+def _cmd_blueprint_apply(
+    ubox: UprizeBox,
+    runner: Runner,
+    bpid: str,
+    org: Optional[str],
+    domain: Optional[str],
+    public_domain: Optional[str],
+    core_only: bool,
+    as_json: bool,
+) -> int:
+    if bpid not in ubox.blueprints:
+        known = ", ".join(sorted(ubox.blueprints))
+        raise SystemExit(f"awnix role: unknown blueprint {bpid!r} (known: {known})")
+    bp = ubox.blueprints[bpid]
+    eff_org, eff_domain, eff_pub = ubox.resolve_org_domain(org, domain, public_domain)
+    bp_roles = list(bp.get("roles") or [])
+    bp_sols = list(bp.get("solutions") or [])
+    plan = build_uprize_plan(
+        ubox,
+        org=eff_org,
+        domain=eff_domain,
+        public_domain=eff_pub,
+        seed_roles=bp_roles,
+        solution_ids=bp_sols,
+        blueprint_id=bpid,
+    )
+    skipped_unentitled: List[Dict[str, Any]] = []
+    if plan["blocked"]:
+        if not core_only:
+            lines = [f"REFUSED: {b['reason']}" for b in plan["blocked"]]
+            _emit_uprize(
+                runner,
+                as_json,
+                {"ok": False, "refused": True, "blocked": plan["blocked"], "plan": plan},
+                lines,
+            )
+            return 1
+        blocked_ids = {b["id"] for b in plan["blocked"]}
+        skipped_unentitled = list(plan["blocked"])
+        plan = build_uprize_plan(
+            ubox,
+            org=eff_org,
+            domain=eff_domain,
+            public_domain=eff_pub,
+            seed_roles=[r for r in bp_roles if r not in blocked_ids],
+            solution_ids=[s for s in bp_sols if s not in blocked_ids],
+            blueprint_id=bpid,
+        )
+    result = _apply_uprize_plan(
+        ubox, runner, plan, audit_action="blueprint.apply", blueprint_id=bpid
+    )
+    if skipped_unentitled:
+        result["skipped_unentitled"] = skipped_unentitled
+    lines = _format_plan_lines(plan, f"blueprint apply {bpid}")
+    if not runner.apply:
+        lines.append("dry run -- nothing changed. Re-run with --apply to act.")
+    _emit_uprize(runner, as_json, result, lines)
+    return 0
+
+
+def _cmd_exposure_list(
+    ubox: UprizeBox,
+    runner: Runner,
+    org: Optional[str],
+    domain: Optional[str],
+    as_json: bool,
+) -> int:
+    eff_org, eff_domain, eff_pub = ubox.resolve_org_domain(org, domain)
+    exposures = dict(ubox.state.get("exposures") or {})
+    installed_roles = list(ubox.state.get("installed_roles") or {})
+    installed_sols = list(ubox.state.get("installed_solutions") or {})
+    has_inst = bool(installed_roles or installed_sols)
+    active_roles = installed_roles if has_inst else sorted(ubox.core_roles)
+    active_sols = installed_sols if has_inst else sorted(ubox.solutions)
+
+    items: List[Dict[str, Any]] = []
+    lines = [f"{'ID':<22} {'EXPOSURE':<15} {'INTERNAL FQDN':<30} {'PUBLIC FQDN'}"]
+    for kind, item_id, item in (
+        [("role", r, ubox.core_roles[r]) for r in active_roles if r in ubox.core_roles]
+        + [("solution", s, ubox.solutions[s]) for s in active_sols if s in ubox.solutions]
+    ):
+        sub = str(item.get("subdomain") or "")
+        if not sub:
+            continue
+        rec = exposures.get(item_id) or {}
+        mode = str(rec.get("mode") or "private")
+        item_pub = str(rec.get("public_domain") or eff_pub or "")
+        int_fqdn = f"{sub}.{eff_domain}"
+        pub_fqdn = f"{sub}.{item_pub}" if (mode != "private" and item_pub) else ""
+        items.append({
+            "id": item_id,
+            "kind": kind,
+            "exposure": mode,
+            "subdomain": sub,
+            "internal_fqdn": int_fqdn,
+            "public_fqdn": pub_fqdn,
+            "port": item.get("port"),
+            "scheme": item.get("scheme"),
+            "installed": item_id in installed_roles or item_id in installed_sols,
+        })
+        lines.append(f"{item_id:<22} {mode:<15} {int_fqdn:<30} {pub_fqdn or '-'}")
+
+    caddy_preview = render_uprize_caddyfile(
+        ubox, eff_org, eff_domain, eff_pub, active_roles, active_sols, exposures
+    )
+    _emit_uprize(
+        runner,
+        as_json,
+        {
+            "org": eff_org,
+            "domain": eff_domain,
+            "public_domain": eff_pub,
+            "items": items,
+            "caddyfile_preview": caddy_preview,
+        },
+        lines,
+    )
+    return 0
+
+
+def _cmd_exposure_set(
+    ubox: UprizeBox,
+    runner: Runner,
+    item_id: str,
+    mode: str,
+    org: Optional[str],
+    domain: Optional[str],
+    public_domain: Optional[str],
+    as_json: bool,
+) -> int:
+    kind, item = ubox.get_item(item_id)
+    if kind is None or item is None:
+        raise SystemExit(f"awnix role: unknown role or solution {item_id!r}")
+    if mode not in UPRIZE_EXPOSURE_MODES:
+        modes_s = ", ".join(UPRIZE_EXPOSURE_MODES)
+        raise SystemExit(
+            f"awnix role: exposure mode must be one of {modes_s}, got {mode!r}"
+        )
+    eff_org, eff_domain, eff_pub = ubox.resolve_org_domain(org, domain, public_domain)
+    if mode in ("public-acme", "public-tunnel") and not eff_pub:
+        msg = f"REFUSED: --public-domain is required to expose {item_id} as {mode}"
+        _emit_uprize(runner, as_json, {"ok": False, "error": msg}, [msg])
+        return 1
+
+    prev_exposures = copy.deepcopy(ubox.state.get("exposures") or {})
+    prev_mode = str((prev_exposures.get(item_id) or {}).get("mode") or "private")
+    new_exposures = copy.deepcopy(prev_exposures)
+    new_exposures[item_id] = {
+        "mode": mode,
+        "public_domain": eff_pub if mode != "private" else "",
+        "updated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+    }
+
+    active_roles = list(ubox.state.get("installed_roles") or {})
+    active_sols = list(ubox.state.get("installed_solutions") or {})
+    if kind == "role" and item_id not in active_roles:
+        active_roles.append(item_id)
+    if kind == "solution" and item_id not in active_sols:
+        active_sols.append(item_id)
+    if "zeroauthy-dc" not in active_roles and "zeroauthy-dc" in ubox.core_roles:
+        active_roles.insert(0, "zeroauthy-dc")
+
+    before_caddy = render_uprize_caddyfile(
+        ubox, eff_org, eff_domain, eff_pub, active_roles, active_sols, prev_exposures
+    )
+    after_caddy = render_uprize_caddyfile(
+        ubox, eff_org, eff_domain, eff_pub, active_roles, active_sols, new_exposures
+    )
+    diff_txt = "".join(
+        difflib.unified_diff(
+            before_caddy.splitlines(keepends=True),
+            after_caddy.splitlines(keepends=True),
+            fromfile=f"{ubox.caddyfile_path} (before)",
+            tofile=f"{ubox.caddyfile_path} (after)",
+        )
+    )
+
+    runner.write_file(ubox.caddyfile_path, after_caddy, mode=0o644)
+    runner.run(["systemctl", "reload-or-restart", "caddy.service"])
+
+    ubox.state["org"] = eff_org
+    ubox.state["domain"] = eff_domain
+    if eff_pub:
+        ubox.state["public_domain"] = eff_pub
+    ubox.state["exposures"] = new_exposures
+    ubox.save_state(runner)
+    audit = ubox.append_audit(
+        runner,
+        "exposure.set",
+        {
+            "id": item_id,
+            "previous_mode": prev_mode,
+            "mode": mode,
+            "domain": eff_domain,
+            "public_domain": eff_pub if mode != "private" else "",
+            "dry_run": not runner.apply,
+        },
+    )
+
+    sub = str(item.get("subdomain") or "")
+    payload = {
+        "ok": True,
+        "dry_run": not runner.apply,
+        "applied": bool(runner.apply),
+        "id": item_id,
+        "previous_mode": prev_mode,
+        "mode": mode,
+        "internal_fqdn": f"{sub}.{eff_domain}",
+        "public_fqdn": f"{sub}.{eff_pub}" if (mode != "private" and eff_pub) else "",
+        "caddyfile_path": str(ubox.caddyfile_path),
+        "caddyfile_preview": after_caddy,
+        "caddyfile_diff": diff_txt,
+        "audit_sha256": audit["sha256"],
+    }
+    lines = [
+        f"exposure {item_id}: {prev_mode} -> {mode}",
+        f"  internal: https://{sub}.{eff_domain}",
+    ]
+    if payload["public_fqdn"]:
+        lines.append(f"  public:   https://{payload['public_fqdn']}")
+    if diff_txt:
+        lines.append(diff_txt.rstrip())
+    if not runner.apply:
+        lines.append("dry run -- nothing changed. Re-run with --apply to act.")
+    _emit_uprize(runner, as_json, payload, lines)
+    return 0
+
+
+def _cmd_join_code_create(
+    ubox: UprizeBox,
+    runner: Runner,
+    org: Optional[str],
+    domain: Optional[str],
+    server_url: Optional[str],
+    ttl_minutes: int,
+    max_uses: int,
+    gpo_profile: str,
+    label: str,
+    as_json: bool,
+) -> int:
+    if ttl_minutes < 1 or ttl_minutes > 43200:
+        raise SystemExit("awnix role: --ttl-minutes must be between 1 and 43200")
+    if max_uses < 1 or max_uses > 1000:
+        raise SystemExit("awnix role: --max-uses must be between 1 and 1000")
+    eff_org, eff_domain, _ = ubox.resolve_org_domain(org, domain)
+    eff_url = (
+        _validate_server_url(server_url)
+        if server_url
+        else f"https://server.{eff_domain}"
+    )
+
+    key_bytes, kid, ephemeral = _load_or_create_join_key(
+        ubox, runner, create_if_missing=True
+    )
+    if key_bytes is None:
+        raise SystemExit("awnix role: failed to load or create join signing key")
+
+    now_s = int(time.time())
+    exp_s = now_s + int(ttl_minutes) * 60
+    code_id = "jc_" + secrets.token_hex(6)
+    org_tag = re.sub(r"[^A-Z0-9]", "", eff_org.upper())[:8] or "ORG"
+    human_code = f"UPRIZE-{org_tag}-{_random_join_segment(4)}-{_random_join_segment(4)}"
+
+    bundle_payload = {
+        "schema": "uprize-join-bundle/v1",
+        "alg": "HS256",
+        "kid": kid,
+        "code_id": code_id,
+        "code": human_code,
+        "org": eff_org,
+        "domain": eff_domain,
+        "server_url": eff_url,
+        "oidc_issuer": f"https://auth.{eff_domain}",
+        "ca_cert_path": str(ubox.defaults.get("internal_ca_path") or "/etc/aither/tls/org-ca.crt"),
+        "gpo_profile": (gpo_profile or "default").strip(),
+        "iat": now_s,
+        "exp": exp_s,
+        "max_uses": int(max_uses),
+    }
+    bundle = sign_uprize_join_bundle(bundle_payload, key_bytes)
+    expires_iso = _dt.datetime.fromtimestamp(
+        exp_s, tz=_dt.timezone.utc
+    ).isoformat(timespec="seconds")
+
+    record = {
+        "code_id": code_id,
+        "code": human_code,
+        "label": label,
+        "org": eff_org,
+        "domain": eff_domain,
+        "server_url": eff_url,
+        "oidc_issuer": bundle_payload["oidc_issuer"],
+        "gpo_profile": bundle_payload["gpo_profile"],
+        "kid": kid,
+        "iat": now_s,
+        "exp": exp_s,
+        "expires_at": expires_iso,
+        "max_uses": int(max_uses),
+        "uses": 0,
+        "revoked": False,
+        "bundle": bundle,
+    }
+    ubox.state["org"] = eff_org
+    ubox.state["domain"] = eff_domain
+    ubox.state["join_codes"][code_id] = record
+    ubox.save_state(runner)
+    audit = ubox.append_audit(
+        runner,
+        "join_code.create",
+        {
+            "code_id": code_id,
+            "org": eff_org,
+            "domain": eff_domain,
+            "kid": kid,
+            "exp": exp_s,
+            "max_uses": int(max_uses),
+            "dry_run": not runner.apply,
+        },
+    )
+
+    out_payload = {
+        "ok": True,
+        "dry_run": not runner.apply,
+        "applied": bool(runner.apply),
+        "ephemeral_preview": ephemeral,
+        "code_id": code_id,
+        "code": human_code,
+        "bundle": bundle,
+        "org": eff_org,
+        "domain": eff_domain,
+        "server_url": eff_url,
+        "oidc_issuer": bundle_payload["oidc_issuer"],
+        "ca_cert_path": bundle_payload["ca_cert_path"],
+        "gpo_profile": bundle_payload["gpo_profile"],
+        "key_id": kid,
+        "key_file": str(ubox.join_key_path),
+        "iat": now_s,
+        "exp": exp_s,
+        "expires_at": expires_iso,
+        "max_uses": int(max_uses),
+        "audit_sha256": audit["sha256"],
+    }
+    lines = [
+        f"join-code {code_id}: {human_code}",
+        f"  org/domain:  {eff_org} ({eff_domain})",
+        f"  server_url:  {eff_url}",
+        f"  oidc_issuer: {bundle_payload['oidc_issuer']}",
+        f"  expires_at:  {expires_iso} (max_uses={max_uses})",
+        f"  signing_kid: {kid} (key file: {ubox.join_key_path}, mode 0600)",
+        f"  bundle:      {bundle}",
+    ]
+    if not runner.apply:
+        lines.append("dry run -- nothing changed. Re-run with --apply to persist.")
+    _emit_uprize(runner, as_json, out_payload, lines)
+    return 0
+
+
+def _resolve_join_bundle_input(ubox: UprizeBox, raw_input: str) -> Tuple[Optional[str], str]:
+    token = (raw_input or "").strip()
+    if not token:
+        return None, "empty join-code input"
+    if token.startswith(UPRIZE_JOIN_PREFIX + "."):
+        return token, ""
+    p = Path(token)
+    if p.is_file():
+        try:
+            content = p.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            return None, f"cannot read {p}: {exc}"
+        if content.startswith("{"):
+            try:
+                obj = json.loads(content)
+            except ValueError as exc:
+                return None, f"invalid join-code JSON file {p}: {exc}"
+            if isinstance(obj, dict) and isinstance(obj.get("bundle"), str):
+                return obj["bundle"].strip(), ""
+            return None, f"join-code JSON file {p} lacks string 'bundle' field"
+        return content, ""
+    codes = ubox.state.get("join_codes") or {}
+    if token in codes and isinstance(codes[token], dict):
+        return str(codes[token].get("bundle") or ""), ""
+    for rec in codes.values():
+        if isinstance(rec, dict) and str(rec.get("code") or "").upper() == token.upper():
+            return str(rec.get("bundle") or ""), ""
+    return token, ""
+
+
+def _cmd_join_code_inspect(
+    ubox: UprizeBox,
+    runner: Runner,
+    code_or_file: str,
+    as_json: bool,
+) -> int:
+    bundle, err = _resolve_join_bundle_input(ubox, code_or_file)
+    if not bundle:
+        _emit_uprize(runner, as_json, {"valid": False, "error": err}, [f"INVALID: {err}"])
+        return 1
+    key_bytes, kid, _ = _load_or_create_join_key(ubox, runner, create_if_missing=False)
+    sig_ok, payload, reason = verify_uprize_join_bundle(bundle, key_bytes)
+
+    revoked = False
+    exhausted = False
+    uses = 0
+    if isinstance(payload, dict):
+        cid = str(payload.get("code_id") or "")
+        stored = (ubox.state.get("join_codes") or {}).get(cid)
+        if isinstance(stored, dict):
+            revoked = bool(stored.get("revoked"))
+            uses = int(stored.get("uses") or 0)
+            max_uses = int(stored.get("max_uses") or payload.get("max_uses") or 1)
+            exhausted = uses >= max_uses
+
+    valid = bool(sig_ok and not revoked and not exhausted)
+    if revoked:
+        reason = "join code revoked"
+    elif exhausted:
+        reason = "join code max uses exhausted"
+
+    result = {
+        "valid": valid,
+        "signature_valid": bool(sig_ok),
+        "revoked": revoked,
+        "exhausted": exhausted,
+        "uses": uses,
+        "reason": reason,
+        "server_key_id": kid or None,
+        "payload": payload,
+    }
+    lines = [
+        f"join-code inspect: {'VALID' if valid else 'INVALID'} ({reason})",
+    ]
+    if isinstance(payload, dict):
+        lines += [
+            f"  code_id:     {payload.get('code_id')}",
+            f"  code:        {payload.get('code')}",
+            f"  org/domain:  {payload.get('org')} ({payload.get('domain')})",
+            f"  server_url:  {payload.get('server_url')}",
+            f"  oidc_issuer: {payload.get('oidc_issuer')}",
+            f"  revoked:     {revoked}",
+        ]
+    _emit_uprize(runner, as_json, result, lines)
+    return 0 if valid else 1
+
+
+def _cmd_join_code_revoke(
+    ubox: UprizeBox,
+    runner: Runner,
+    code_id_or_code: str,
+    as_json: bool,
+) -> int:
+    codes = ubox.state.get("join_codes") or {}
+    target_id: Optional[str] = None
+    if code_id_or_code in codes:
+        target_id = code_id_or_code
+    else:
+        for cid, rec in codes.items():
+            if not isinstance(rec, dict):
+                continue
+            if str(rec.get("code") or "").upper() == code_id_or_code.upper():
+                target_id = cid
+                break
+    if not target_id:
+        msg = f"join-code {code_id_or_code!r} not found"
+        _emit_uprize(runner, as_json, {"ok": False, "error": msg}, [f"REFUSED: {msg}"])
+        return 1
+
+    now_iso = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+    codes[target_id]["revoked"] = True
+    codes[target_id]["revoked_at"] = now_iso
+    ubox.save_state(runner)
+    audit = ubox.append_audit(
+        runner,
+        "join_code.revoke",
+        {"code_id": target_id, "revoked_at": now_iso, "dry_run": not runner.apply},
+    )
+    lines = [f"join-code {target_id}: revoked ({now_iso})"]
+    if not runner.apply:
+        lines.append("dry run -- nothing changed. Re-run with --apply to persist.")
+    _emit_uprize(
+        runner,
+        as_json,
+        {
+            "ok": True,
+            "dry_run": not runner.apply,
+            "applied": bool(runner.apply),
+            "code_id": target_id,
+            "revoked": True,
+            "revoked_at": now_iso,
+            "audit_sha256": audit["sha256"],
+        },
+        lines,
+    )
+    return 0
+
+
+def _awpatch_bin() -> str:
+    explicit = os.environ.get("AWNIX_AWPATCH_BIN", "").strip()
+    if explicit:
+        return explicit
+    found = shutil.which("awpatch")
+    if found:
+        return found
+    local_bin = Path.home() / ".local" / "bin" / "awpatch"
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        return str(local_bin)
+    return "awpatch"
+
+
+def _parse_cli_json_output(raw: str) -> Optional[Any]:
+    text = (raw or "").strip()
+    if not text or not text.startswith(("{", "[")):
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def _cmd_patch_status(
+    ubox: UprizeBox,
+    runner: Runner,
+    base_url: Optional[str],
+    policy_dir: Optional[str],
+    limit: Optional[int],
+    as_json: bool,
+) -> int:
+    argv: List[str] = [_awpatch_bin()]
+    if base_url:
+        argv += ["--base-url", _validate_server_url(base_url)]
+    argv.append("status")
+    if policy_dir:
+        argv += ["--policy-dir", policy_dir]
+    if limit is not None:
+        argv += ["--limit", str(limit)]
+    rc, out = runner.run(argv, mutating=False)
+    parsed = _parse_cli_json_output(out)
+    available = rc != 127
+    payload: Dict[str, Any] = {
+        "ok": rc == 0,
+        "available": available,
+        "rc": rc,
+        "command": argv,
+        "status": parsed if parsed is not None else out.strip(),
+    }
+    lines = [out.strip() or f"awpatch status rc={rc}"]
+    _emit_uprize(runner, as_json, payload, lines)
+    return 0 if rc == 0 else 1
+
+
+def _cmd_patch_verify(
+    ubox: UprizeBox,
+    runner: Runner,
+    source: Optional[str],
+    base_url: Optional[str],
+    expect_key: Optional[str],
+    expect_bundle_key: Optional[str],
+    require_bundle_sig: bool,
+    allow_no_proofs: bool,
+    as_json: bool,
+) -> int:
+    argv: List[str] = [_awpatch_bin()]
+    if base_url:
+        argv += ["--base-url", _validate_server_url(base_url)]
+    argv.append("verify")
+    if source:
+        argv.append(source)
+    if expect_key:
+        argv += ["--expect-key", expect_key]
+    if expect_bundle_key:
+        argv += ["--expect-bundle-key", expect_bundle_key]
+    if require_bundle_sig:
+        argv.append("--require-bundle-sig")
+    if allow_no_proofs:
+        argv.append("--allow-no-proofs")
+    rc, out = runner.run(argv, mutating=False)
+    parsed = _parse_cli_json_output(out)
+    payload: Dict[str, Any] = {
+        "ok": rc == 0,
+        "available": rc != 127,
+        "rc": rc,
+        "command": argv,
+        "result": parsed if parsed is not None else out.strip(),
+    }
+    lines = [out.strip() or f"awpatch verify rc={rc}"]
+    _emit_uprize(runner, as_json, payload, lines)
+    return 0 if rc == 0 else 1
+
+
+def _targets_include_prod(targets: str) -> bool:
+    parts = [p.strip().lower() for p in (targets or "").split(",") if p.strip()]
+    return any(p == "prod" or p.startswith("prod-") or p.endswith("-prod") for p in parts)
+
+
+def _cmd_patch_apply(
+    ubox: UprizeBox,
+    runner: Runner,
+    *,
+    mode: str,
+    targets: str,
+    bundle: Optional[str],
+    expect_key: Optional[str],
+    include_prod: bool,
+    prod_approved: bool,
+    approval_card_id: str,
+    policy_dir: Optional[str],
+    local_only: bool,
+    base_url: Optional[str],
+    as_json: bool,
+) -> int:
+    prod_requested = bool(include_prod) or _targets_include_prod(targets)
+    if prod_requested and not (prod_approved and str(approval_card_id or "").strip()):
+        msg = (
+            "REFUSED: prod patch rollout fails closed without both "
+            "--prod-approved and --approval-card-id"
+        )
+        _emit_uprize(
+            runner,
+            as_json,
+            {
+                "ok": False,
+                "refused": True,
+                "prod_gate_failed": True,
+                "error": msg,
+            },
+            [msg],
+        )
+        return 1
+
+    argv: List[str] = [_awpatch_bin()]
+    if base_url:
+        argv += ["--base-url", _validate_server_url(base_url)]
+    argv += ["apply", "--mode", mode]
+    if targets:
+        argv += ["--targets", targets]
+    if bundle:
+        argv += ["--bundle", bundle]
+    if expect_key:
+        argv += ["--expect-key", expect_key]
+    if include_prod:
+        argv.append("--include-prod")
+    if prod_approved:
+        argv.append("--prod-approved")
+    if approval_card_id:
+        argv += ["--approval-card-id", approval_card_id]
+    if policy_dir:
+        argv += ["--policy-dir", policy_dir]
+    if local_only:
+        argv.append("--local-only")
+
+    rc, out = runner.run(argv, mutating=True)
+    parsed = _parse_cli_json_output(out)
+    audit = ubox.append_audit(
+        runner,
+        "patch.apply",
+        {
+            "mode": mode,
+            "targets": targets,
+            "include_prod": prod_requested,
+            "prod_approved": bool(prod_approved),
+            "approval_card_id": approval_card_id,
+            "dry_run": not runner.apply,
+            "rc": rc,
+        },
+    )
+    payload: Dict[str, Any] = {
+        "ok": rc == 0,
+        "dry_run": not runner.apply,
+        "applied": bool(runner.apply and rc == 0),
+        "rc": rc,
+        "command": argv,
+        "result": parsed if parsed is not None else out.strip(),
+        "audit_sha256": audit["sha256"],
+    }
+    lines = [
+        f"patch apply (mode={mode} dry_run={not runner.apply}): rc={rc}",
+    ]
+    if out.strip():
+        lines.append(out.strip())
+    if not runner.apply:
+        lines.append("dry run -- nothing changed. Re-run with --apply to act.")
+    _emit_uprize(runner, as_json, payload, lines)
+    return 0 if rc == 0 else 1
+
+
+def _cmd_patch_rollback(
+    ubox: UprizeBox,
+    runner: Runner,
+    *,
+    snapshot_id: Optional[str],
+    mode: Optional[str],
+    expect_key: Optional[str],
+    policy_dir: Optional[str],
+    local_only: bool,
+    base_url: Optional[str],
+    as_json: bool,
+) -> int:
+    argv: List[str] = [_awpatch_bin()]
+    if base_url:
+        argv += ["--base-url", _validate_server_url(base_url)]
+    argv.append("rollback")
+    if snapshot_id:
+        argv += ["--snapshot-id", snapshot_id]
+    if mode:
+        argv += ["--mode", mode]
+    if expect_key:
+        argv += ["--expect-key", expect_key]
+    if policy_dir:
+        argv += ["--policy-dir", policy_dir]
+    if local_only:
+        argv.append("--local-only")
+
+    rc, out = runner.run(argv, mutating=True)
+    parsed = _parse_cli_json_output(out)
+    audit = ubox.append_audit(
+        runner,
+        "patch.rollback",
+        {
+            "snapshot_id": snapshot_id or "latest",
+            "mode": mode or "",
+            "dry_run": not runner.apply,
+            "rc": rc,
+        },
+    )
+    payload: Dict[str, Any] = {
+        "ok": rc == 0,
+        "dry_run": not runner.apply,
+        "applied": bool(runner.apply and rc == 0),
+        "rc": rc,
+        "command": argv,
+        "result": parsed if parsed is not None else out.strip(),
+        "audit_sha256": audit["sha256"],
+    }
+    lines = [
+        f"patch rollback (snapshot={snapshot_id or 'latest'} dry_run={not runner.apply}): rc={rc}",
+    ]
+    if out.strip():
+        lines.append(out.strip())
+    if not runner.apply:
+        lines.append("dry run -- nothing changed. Re-run with --apply to act.")
+    _emit_uprize(runner, as_json, payload, lines)
+    return 0 if rc == 0 else 1
+
+
+def _cmd_patch_export_awpack(
+    ubox: UprizeBox,
+    runner: Runner,
+    *,
+    source: Optional[str],
+    out_dir: str,
+    pack_id: str,
+    version: str,
+    expect_key: Optional[str],
+    signing_key: Optional[str],
+    repo_index: Optional[str],
+    repo_id: str,
+    channel: str,
+    base_url: Optional[str],
+    as_json: bool,
+) -> int:
+    argv: List[str] = [_awpatch_bin()]
+    if base_url:
+        argv += ["--base-url", _validate_server_url(base_url)]
+    argv.append("export-awpack")
+    if source:
+        argv.append(source)
+    argv += [
+        "--out",
+        out_dir,
+        "--pack-id",
+        pack_id,
+        "--version",
+        version,
+        "--repo-id",
+        repo_id,
+        "--channel",
+        channel,
+    ]
+    if expect_key:
+        argv += ["--expect-key", expect_key]
+    if signing_key:
+        argv += ["--signing-key", signing_key]
+    if repo_index:
+        argv += ["--repo-index", repo_index]
+
+    rc, out = runner.run(argv, mutating=True)
+    parsed = _parse_cli_json_output(out)
+    audit = ubox.append_audit(
+        runner,
+        "patch.export_awpack",
+        {
+            "out_dir": out_dir,
+            "pack_id": pack_id,
+            "version": version,
+            "channel": channel,
+            "dry_run": not runner.apply,
+            "rc": rc,
+        },
+    )
+    payload: Dict[str, Any] = {
+        "ok": rc == 0,
+        "dry_run": not runner.apply,
+        "applied": bool(runner.apply and rc == 0),
+        "rc": rc,
+        "command": argv,
+        "result": parsed if parsed is not None else out.strip(),
+        "audit_sha256": audit["sha256"],
+    }
+    lines = [
+        f"patch export-awpack ({pack_id}=={version} -> {out_dir}): rc={rc}",
+    ]
+    if out.strip():
+        lines.append(out.strip())
+    if not runner.apply:
+        lines.append("dry run -- nothing changed. Re-run with --apply to act.")
+    _emit_uprize(runner, as_json, payload, lines)
+    return 0 if rc == 0 else 1
+
+
+def _probe_brick_binary(brick: str) -> Optional[str]:
+    """Return resolved executable path for an ``aw*`` brick (``awdk`` also checks ``adk``)."""
+    candidates = (brick, "adk") if brick == "awdk" else (brick,)
+    for cand in candidates:
+        found = shutil.which(cand)
+        if found:
+            return found
+    return None
+
+
+def _cmd_bricks_list(ubox: UprizeBox, runner: Runner, as_json: bool) -> int:
+    roles_by_brick: Dict[str, List[str]] = {}
+    sols_by_brick: Dict[str, List[str]] = {}
+    for rid, role in sorted(ubox.core_roles.items()):
+        for b in role.get("aw_bricks") or []:
+            roles_by_brick.setdefault(str(b), []).append(rid)
+    for sid, sol in sorted(ubox.solutions.items()):
+        for b in sol.get("aw_bricks") or []:
+            sols_by_brick.setdefault(str(b), []).append(sid)
+
+    all_bricks = sorted(set(roles_by_brick) | set(sols_by_brick))
+    rows: List[Dict[str, Any]] = []
+    lines = [f"{'BRICK':<16} {'STATUS':<10} {'ROLES/SOLUTIONS':<42} BINARY"]
+    installed_count = 0
+    for brick in all_bricks:
+        binary = _probe_brick_binary(brick)
+        installed = binary is not None
+        if installed:
+            installed_count += 1
+        r_list = sorted(roles_by_brick.get(brick) or [])
+        s_list = sorted(sols_by_brick.get(brick) or [])
+        rows.append({
+            "brick": brick,
+            "installed": installed,
+            "binary": binary,
+            "roles": r_list,
+            "solutions": s_list,
+        })
+        used_by = ", ".join((r_list + s_list)[:3])
+        extra = len(r_list) + len(s_list) - 3
+        if extra > 0:
+            used_by += f" (+{extra})"
+        lines.append(
+            f"{brick:<16} {'installed' if installed else 'missing':<10} "
+            f"{used_by:<42} {binary or '-'}"
+        )
+
+    payload = {
+        "schema": "uprize-bricks-inventory/v1",
+        "total": len(rows),
+        "installed_count": installed_count,
+        "missing_count": len(rows) - installed_count,
+        "bricks": rows,
+    }
+    _emit_uprize(runner, as_json, payload, lines)
+    return 0
+
+
+def _uprize_add_common_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
+    p.add_argument("--state", default="", help=f"State JSON file (default {UPRIZE_STATE_DEFAULT})")
+    p.add_argument("--uprize-catalog", default="", help="UprizeOS server catalog JSON override")
+    p.add_argument("--catalog", default="", help="Alias for --uprize-catalog on UprizeOS verbs")
+
+
+def _uprize_add_apply_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--apply", action="store_true", help="Apply changes (default is dry run)")
+    p.add_argument("--dry-run", action="store_true", help="Explicit dry run (default)")
+
+
+def _uprize_role_main(argv: Sequence[str], runner: Optional[Runner] = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="awnix role",
+        description=(
+            "UprizeOS Server OS roles, solutions, blueprints, ingress exposure, and domain join."
+        ),
+    )
+    sub = ap.add_subparsers(dest="resource", required=True)
+
+    # solution
+    sol_p = sub.add_parser("solution", help="Manage UprizeOS Business Solutions")
+    sol_sub = sol_p.add_subparsers(dest="action", required=True)
+
+    sol_list = sol_sub.add_parser("list", help="List available Business Solutions")
+    _uprize_add_common_flags(sol_list)
+
+    sol_plan = sol_sub.add_parser("plan", help="Dry-run plan for Business Solutions")
+    sol_plan.add_argument("ids", nargs="+", help="Solution IDs to plan")
+    sol_plan.add_argument("--org", default=None)
+    sol_plan.add_argument("--domain", default=None)
+    sol_plan.add_argument("--public-domain", default=None)
+    _uprize_add_common_flags(sol_plan)
+
+    sol_add = sol_sub.add_parser("add", help="Add Business Solutions (dry-run unless --apply)")
+    sol_add.add_argument("ids", nargs="+", help="Solution IDs to add")
+    sol_add.add_argument("--org", default=None)
+    sol_add.add_argument("--domain", default=None)
+    sol_add.add_argument("--public-domain", default=None)
+    _uprize_add_apply_flags(sol_add)
+    _uprize_add_common_flags(sol_add)
+
+    sol_rm = sol_sub.add_parser("remove", help="Remove a Business Solution")
+    sol_rm.add_argument("id", help="Solution ID to remove")
+    _uprize_add_apply_flags(sol_rm)
+    _uprize_add_common_flags(sol_rm)
+
+    # blueprint
+    bp_p = sub.add_parser("blueprint", help="Manage 1-Click Company Blueprints")
+    bp_sub = bp_p.add_subparsers(dest="action", required=True)
+
+    bp_list = bp_sub.add_parser("list", help="List 1-Click Company Blueprints")
+    _uprize_add_common_flags(bp_list)
+
+    bp_plan = bp_sub.add_parser("plan", help="Dry-run plan for a Company Blueprint")
+    bp_plan.add_argument("blueprint_id", help="Blueprint ID")
+    bp_plan.add_argument("--org", default=None)
+    bp_plan.add_argument("--domain", default=None)
+    bp_plan.add_argument("--public-domain", default=None)
+    _uprize_add_common_flags(bp_plan)
+
+    bp_apply = bp_sub.add_parser(
+        "apply", help="Deploy a Company Blueprint (dry-run unless --apply)"
+    )
+    bp_apply.add_argument("blueprint_id", help="Blueprint ID")
+    bp_apply.add_argument("--org", default=None)
+    bp_apply.add_argument("--domain", default=None)
+    bp_apply.add_argument("--public-domain", default=None)
+    bp_apply.add_argument(
+        "--core-only",
+        action="store_true",
+        help="Deploy free core closure only if commercial add-ons in blueprint are unlicensed",
+    )
+    _uprize_add_apply_flags(bp_apply)
+    _uprize_add_common_flags(bp_apply)
+
+    # exposure
+    exp_p = sub.add_parser("exposure", help="Manage split-horizon Caddy exposure per app")
+    exp_sub = exp_p.add_subparsers(dest="action", required=True)
+
+    exp_list = exp_sub.add_parser("list", help="List app exposure modes and subdomains")
+    exp_list.add_argument("--org", default=None)
+    exp_list.add_argument("--domain", default=None)
+    _uprize_add_common_flags(exp_list)
+
+    exp_set = exp_sub.add_parser("set", help="Set exposure mode for a role or solution")
+    exp_set.add_argument("id", help="Role or solution ID")
+    exp_set.add_argument("mode", choices=list(UPRIZE_EXPOSURE_MODES))
+    exp_set.add_argument("--org", default=None)
+    exp_set.add_argument("--domain", default=None)
+    exp_set.add_argument("--public-domain", default=None)
+    _uprize_add_apply_flags(exp_set)
+    _uprize_add_common_flags(exp_set)
+
+    # join-code
+    jc_p = sub.add_parser("join-code", help="Manage signed Workstation Domain Join codes")
+    jc_sub = jc_p.add_subparsers(dest="action", required=True)
+
+    jc_create = jc_sub.add_parser("create", help="Mint a signed Workstation Join Code")
+    jc_create.add_argument("--org", default=None)
+    jc_create.add_argument("--domain", default=None)
+    jc_create.add_argument("--server-url", default=None)
+    jc_create.add_argument("--ttl-minutes", type=int, default=60)
+    jc_create.add_argument("--max-uses", type=int, default=5)
+    jc_create.add_argument("--gpo-profile", default="default")
+    jc_create.add_argument("--label", default="")
+    _uprize_add_apply_flags(jc_create)
+    _uprize_add_common_flags(jc_create)
+
+    jc_inspect = jc_sub.add_parser("inspect", help="Verify and inspect a signed Join Code")
+    jc_inspect.add_argument("code_or_file", help="UPRIZE1 bundle, file path, code_id, or code")
+    _uprize_add_common_flags(jc_inspect)
+
+    jc_revoke = jc_sub.add_parser("revoke", help="Revoke an issued Join Code")
+    jc_revoke.add_argument("code_id", help="code_id or UPRIZE-... code")
+    _uprize_add_apply_flags(jc_revoke)
+    _uprize_add_common_flags(jc_revoke)
+
+    # patch (awpatch WSUS / cryptographic security-patch management)
+    pt_p = sub.add_parser("patch", help="Cryptographic security-patch delivery (awpatch)")
+    pt_sub = pt_p.add_subparsers(dest="action", required=True)
+
+    pt_status = pt_sub.add_parser("status", help="Show active awpatch status (read-only)")
+    pt_status.add_argument("--base-url", default=None)
+    pt_status.add_argument("--policy-dir", default=None)
+    pt_status.add_argument("--limit", type=int, default=None)
+    _uprize_add_common_flags(pt_status)
+
+    pt_verify = pt_sub.add_parser("verify", help="Verify awseal Ed25519 + RED->PATCH->GREEN")
+    pt_verify.add_argument("source", nargs="?", default=None)
+    pt_verify.add_argument("--base-url", default=None)
+    pt_verify.add_argument("--expect-key", default=None)
+    pt_verify.add_argument("--expect-bundle-key", default=None)
+    pt_verify.add_argument("--require-bundle-sig", action="store_true")
+    pt_verify.add_argument("--allow-no-proofs", action="store_true")
+    _uprize_add_common_flags(pt_verify)
+
+    pt_apply = pt_sub.add_parser("apply", help="Apply verified patches (dry-run unless --apply)")
+    pt_apply.add_argument("--mode", choices=["audit", "enforce"], default="audit")
+    pt_apply.add_argument("--targets", default="")
+    pt_apply.add_argument("--bundle", default=None)
+    pt_apply.add_argument("--expect-key", default=None)
+    pt_apply.add_argument("--include-prod", action="store_true")
+    pt_apply.add_argument("--prod-approved", action="store_true")
+    pt_apply.add_argument("--approval-card-id", default="")
+    pt_apply.add_argument("--policy-dir", default=None)
+    pt_apply.add_argument("--local-only", action="store_true")
+    pt_apply.add_argument("--base-url", default=None)
+    _uprize_add_apply_flags(pt_apply)
+    _uprize_add_common_flags(pt_apply)
+
+    pt_rb = pt_sub.add_parser("rollback", help="Atomic snapshot rollback (dry-run unless --apply)")
+    pt_rb.add_argument("--snapshot-id", default=None)
+    pt_rb.add_argument("--mode", choices=["audit", "enforce"], default=None)
+    pt_rb.add_argument("--expect-key", default=None)
+    pt_rb.add_argument("--policy-dir", default=None)
+    pt_rb.add_argument("--local-only", action="store_true")
+    pt_rb.add_argument("--base-url", default=None)
+    _uprize_add_apply_flags(pt_rb)
+    _uprize_add_common_flags(pt_rb)
+
+    pt_exp = pt_sub.add_parser(
+        "export-awpack", help="Export verified patches as .awpack (dry-run unless --apply)"
+    )
+    pt_exp.add_argument("source", nargs="?", default=None)
+    pt_exp.add_argument("--out", "-o", required=True)
+    pt_exp.add_argument("--pack-id", default="awpatch.rules")
+    pt_exp.add_argument("--version", default="0.1.0")
+    pt_exp.add_argument("--expect-key", default=None)
+    pt_exp.add_argument("--signing-key", default=None)
+    pt_exp.add_argument("--repo-index", default=None)
+    pt_exp.add_argument("--repo-id", default="aitherium-official")
+    pt_exp.add_argument(
+        "--channel", default="stable", choices=["stable", "beta", "canary", "pinned"]
+    )
+    pt_exp.add_argument("--base-url", default=None)
+    _uprize_add_apply_flags(pt_exp)
+    _uprize_add_common_flags(pt_exp)
+
+    # bricks (live aw* substrate inventory)
+    br_p = sub.add_parser("bricks", help="Report live installed status of catalog aw* bricks")
+    _uprize_add_common_flags(br_p)
+
+    args = ap.parse_args(list(argv))
+    apply_req = bool(getattr(args, "apply", False))
+    dry_req = bool(getattr(args, "dry_run", False))
+    if apply_req and dry_req:
+        ap.error("--apply and --dry-run are mutually exclusive")
+    apply_flag = apply_req and not dry_req
+    as_json = bool(getattr(args, "as_json", False))
+
+    r = runner or Runner(apply=apply_flag, quiet=as_json)
+    r.apply = apply_flag
+    prev_quiet = getattr(r, "quiet", False)
+    r.quiet = as_json
+
+    cat_override = (getattr(args, "uprize_catalog", "") or getattr(args, "catalog", "")).strip()
+    state_arg = (getattr(args, "state", "") or os.environ.get("AWNIX_UPRIZE_STATE", "")).strip()
+    ubox = UprizeBox(
+        load_uprize_catalog(Path(cat_override) if cat_override else None),
+        Path(state_arg or UPRIZE_STATE_DEFAULT),
+    )
+
+    try:
+        if args.resource == "solution":
+            if args.action == "list":
+                return _cmd_solution_list(ubox, r, as_json)
+            if args.action == "plan":
+                return _cmd_solution_plan(
+                    ubox, r, args.ids, args.org, args.domain, args.public_domain, as_json
+                )
+            if args.action == "add":
+                return _cmd_solution_add(
+                    ubox, r, args.ids, args.org, args.domain, args.public_domain, as_json
+                )
+            return _cmd_solution_remove(ubox, r, args.id, as_json)
+
+        if args.resource == "blueprint":
+            if args.action == "list":
+                return _cmd_blueprint_list(ubox, r, as_json)
+            if args.action == "plan":
+                return _cmd_blueprint_plan(
+                    ubox, r, args.blueprint_id, args.org, args.domain, args.public_domain, as_json
+                )
+            return _cmd_blueprint_apply(
+                ubox,
+                r,
+                args.blueprint_id,
+                args.org,
+                args.domain,
+                args.public_domain,
+                bool(args.core_only),
+                as_json,
+            )
+
+        if args.resource == "exposure":
+            if args.action == "list":
+                return _cmd_exposure_list(ubox, r, args.org, args.domain, as_json)
+            return _cmd_exposure_set(
+                ubox,
+                r,
+                args.id,
+                args.mode,
+                args.org,
+                args.domain,
+                args.public_domain,
+                as_json,
+            )
+
+        if args.resource == "bricks":
+            return _cmd_bricks_list(ubox, r, as_json)
+
+        if args.resource == "patch":
+            if args.action == "status":
+                return _cmd_patch_status(
+                    ubox, r, args.base_url, args.policy_dir, args.limit, as_json
+                )
+            if args.action == "verify":
+                return _cmd_patch_verify(
+                    ubox,
+                    r,
+                    args.source,
+                    args.base_url,
+                    args.expect_key,
+                    args.expect_bundle_key,
+                    bool(args.require_bundle_sig),
+                    bool(args.allow_no_proofs),
+                    as_json,
+                )
+            if args.action == "apply":
+                return _cmd_patch_apply(
+                    ubox,
+                    r,
+                    mode=args.mode,
+                    targets=args.targets,
+                    bundle=args.bundle,
+                    expect_key=args.expect_key,
+                    include_prod=bool(args.include_prod),
+                    prod_approved=bool(args.prod_approved),
+                    approval_card_id=args.approval_card_id,
+                    policy_dir=args.policy_dir,
+                    local_only=bool(args.local_only),
+                    base_url=args.base_url,
+                    as_json=as_json,
+                )
+            if args.action == "rollback":
+                return _cmd_patch_rollback(
+                    ubox,
+                    r,
+                    snapshot_id=args.snapshot_id,
+                    mode=args.mode,
+                    expect_key=args.expect_key,
+                    policy_dir=args.policy_dir,
+                    local_only=bool(args.local_only),
+                    base_url=args.base_url,
+                    as_json=as_json,
+                )
+            return _cmd_patch_export_awpack(
+                ubox,
+                r,
+                source=args.source,
+                out_dir=args.out,
+                pack_id=args.pack_id,
+                version=args.version,
+                expect_key=args.expect_key,
+                signing_key=args.signing_key,
+                repo_index=args.repo_index,
+                repo_id=args.repo_id,
+                channel=args.channel,
+                base_url=args.base_url,
+                as_json=as_json,
+            )
+
+        if args.action == "create":
+            return _cmd_join_code_create(
+                ubox,
+                r,
+                args.org,
+                args.domain,
+                args.server_url,
+                args.ttl_minutes,
+                args.max_uses,
+                args.gpo_profile,
+                args.label,
+                as_json,
+            )
+        if args.action == "inspect":
+            return _cmd_join_code_inspect(ubox, r, args.code_or_file, as_json)
+        return _cmd_join_code_revoke(ubox, r, args.code_id, as_json)
+    finally:
+        r.quiet = prev_quiet
+
+
 def role_main(argv: Sequence[str], runner: Optional[Runner] = None) -> int:
+    argv_list = list(argv)
+    if argv_list and argv_list[0] in UPRIZE_VERBS:
+        return _uprize_role_main(argv_list, runner=runner)
     ap = argparse.ArgumentParser(prog="awnix role", description="Add and remove awnix OS roles.")
     ap.add_argument(
         "verb",
