@@ -9,21 +9,23 @@ run it, and if one fails, report the exact check that failed instead of moving
 on. Nothing below needs an account, a token or a sign-in; do not ask the user
 for one, and if any step asks you to sign in, you are on the wrong path.
 
-### Windows — WSL2 (a Windows workstation, no admin beyond WSL itself)
+### Windows — WSL2 (a Windows workstation, zero Docker, no admin beyond WSL itself)
 
-1. Confirm WSL2: `wsl -l -v`. If wsl.exe is missing, stop: the user must run
+1. Confirm WSL2: `wsl -l -v`. If `wsl.exe` is missing, stop: the user must run
    `wsl --install` once (one admin prompt) and reboot.
-2. Install, one line. Downloads ≈2 GB, needs ≈10 GB free. It uses Docker when
-   its daemon is running, else podman inside a WSL distro (installing podman
-   there when no distro has it):
+2. Install, one line (Windows Goodbye — 1.57 GB SHA-256-verified CentOS Stream 9
+   `awnix` rootfs, zero Docker, zero podman, no reboot, removable with `-Uninstall`):
 
    ```powershell
-   irm https://raw.githubusercontent.com/Aitherium/awnix/main/.DEPLOYMENT/standalone/bootc/install-awnix-wsl.ps1 | iex
+   irm a30.run/goodbye | iex
+   # Or full AitherZeal-35B GPU stack (clean awnix WSL2 + CUDA awzeal-d + GGUF + awsh):
+   # irm a30.run/zeal | iex
    ```
 
-   Optional switches: `-Image ghcr.io/aitherium/awnix-full:2026.12.13` (another
-   variant or a dated tag), `-Name <distro>`, `-StageDir <dir>`, `-Force`
-   (replace an existing distro of the same name).
+   *(Advanced: if you already have Docker or podman and want to export a custom
+   OCI variant tag such as `ghcr.io/aitherium/awnix-full:2026.12.13`, use
+   `irm https://raw.githubusercontent.com/Aitherium/awnix/main/.DEPLOYMENT/standalone/bootc/install-awnix-wsl.ps1 | iex`
+   with `-Image`, `-Name`, `-StageDir`, or `-Force`.)*
 3. Verify — this must print `systemd`:
 
    ```powershell

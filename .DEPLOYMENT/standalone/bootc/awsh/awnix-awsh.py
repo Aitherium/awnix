@@ -539,7 +539,10 @@ def status(cfg: dict, home: Optional[Path] = None) -> dict:
         "harness_url": _resolve_harness_url(v),
         "api_url": _resolve_agent_url(v, home),
         "token_present": (home / ".aither" / "harness_token").is_file(),
-        "units": {u: unit_state(u) for u in ("aitherd-user.service", "awsh-harness.service", "awsh-agent.service")},
+        "units": {
+            u: unit_state(u)
+            for u in ("aitherd-user.service", "awsh-harness.service", "awsh-agent.service")
+        },
     }
 
 

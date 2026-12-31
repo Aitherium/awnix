@@ -91,7 +91,9 @@ DESIRED_STATE_KEYS = frozenset(
     {"schema", "revision", "interval_min", "bootc", "lane", "awsettings", "healthcheck", "note"})
 #: awsettings domains a workspace may drive.  Not `claude` (that file carries credentials'
 #: neighbours) and nothing opaque: a fleet manifest tunes the desk, not the vault.
-AWSETTINGS_DOMAINS = frozenset({"desk", "network", "privacy", "browser", "hygiene", "mods", "companions", "world_model"})
+AWSETTINGS_DOMAINS = frozenset(
+    {"desk", "network", "privacy", "browser", "hygiene", "mods", "companions", "world_model"}
+)
 
 #: Envelope fields excluded when computing the canonical payload digest or signature message.
 UNSIGNED_MANIFEST_KEYS = frozenset({"digest", "manifest_signature", "manifest_key_id"})
@@ -1265,7 +1267,9 @@ def self_test() -> int:
     check("an unknown key (a command) is refused", any("unknown key" in x for x in e))
     _, e = validate_desired_state({"revision": "r1", "bootc": {"image": "evil.example/x:1", "apply": True}}, tiers)
     check("a non-vendor bootc image is refused", bool(e))
-    _, e = validate_desired_state({"revision": "r1", "awsettings": {"world_model.wm_pretool_mode": "warn"}}, tiers)
+    _, e = validate_desired_state(
+        {"revision": "r1", "awsettings": {"world_model.wm_pretool_mode": "warn"}}, tiers
+    )
     check("non-secret world_model awsettings domain is accepted", not e)
     _, e = validate_desired_state({"revision": "r1", "awsettings": {"claude.api_key": "x"}}, tiers)
     check("credential-adjacent claude awsettings domain stays refused", bool(e))

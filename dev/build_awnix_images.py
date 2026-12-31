@@ -269,7 +269,10 @@ LAYERS: tuple[Layer, ...] = (
             "&& test -s /etc/systemd/system/aitherd-agent.service.d/15-cognitive-stack.conf "
             "&& echo AWNIX_FULL_IMPORTS_OK"
         ),
-        verify_label="every aw* package in the batteries-included variant imports and aitherd-agent drop-ins are staged",
+        verify_label=(
+            "every aw* package in the batteries-included variant imports "
+            "and aitherd-agent drop-ins are staged"
+        ),
     ),
     Layer(
         name="ai-full",

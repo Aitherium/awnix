@@ -225,10 +225,11 @@ def test_awnix_declarative_env_and_unit_dropin():
         assert unit_envs["AWBROWSE_OBSCURA_URL"] == "http://127.0.0.1:3001"
 
 
+@pytest.mark.skipif(
+    not QUADLETS_DIR.is_dir(),
+    reason="monorepo .DEPLOYMENT/quadlets not present in standalone awnix checkout",
+)
 def test_deployment_quadlets_valid_syntax_and_awwm_v2_wired():
-    if not QUADLETS_DIR.is_dir():
-        pytest.skip("monorepo .DEPLOYMENT/quadlets not present in standalone awnix checkout")
-
     awzeal_35b = _parse_systemd_unit(QUADLETS_DIR / "aither-awzeal-35b.container")
     assert {"Unit", "Container", "Service"}.issubset(awzeal_35b.keys())
     vols_35b = _unit_volumes(awzeal_35b)
@@ -284,7 +285,9 @@ def test_awsettings_world_model_domain_and_lazy_torch_hygiene():
         if p.is_dir()
     ]
     wm_hooks_file = REPO_ROOT / "awdk" / "adk" / "harnesses" / "wm_hooks.py"
-    has_monorepo_client = (REPO_ROOT / "AitherOS" / "services" / "cognition" / "wm_fast_client.py").is_file()
+    has_monorepo_client = (
+        REPO_ROOT / "AitherOS" / "services" / "cognition" / "wm_fast_client.py"
+    ).is_file()
 
     probe_lines = [
         "import importlib.util, sys",
@@ -297,7 +300,10 @@ def test_awsettings_world_model_domain_and_lazy_torch_hygiene():
     ]
     if wm_hooks_file.is_file():
         probe_lines += [
-            f"spec = importlib.util.spec_from_file_location('wm_hooks_lazy_probe', {str(wm_hooks_file)!r})",
+            (
+                "spec = importlib.util.spec_from_file_location("
+                f"'wm_hooks_lazy_probe', {str(wm_hooks_file)!r})"
+            ),
             "mod = importlib.util.module_from_spec(spec)",
             "sys.modules['wm_hooks_lazy_probe'] = mod",
             "spec.loader.exec_module(mod)",

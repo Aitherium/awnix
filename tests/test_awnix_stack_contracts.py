@@ -28,13 +28,41 @@ import pytest
 import yaml
 
 AWNIX_DIR = Path(__file__).resolve().parents[1]
-BOOTC_DIR = AWNIX_DIR / ".DEPLOYMENT" / "standalone" / "bootc"
+BOOTC_DIR = (
+    AWNIX_DIR / ".DEPLOYMENT" / "standalone" / "bootc"
+    if (AWNIX_DIR / ".DEPLOYMENT" / "standalone" / "bootc").is_dir()
+    else AWNIX_DIR.parent / ".DEPLOYMENT" / "standalone" / "bootc"
+)
+DEV_TOOLS_DIR = (
+    AWNIX_DIR / "dev"
+    if (AWNIX_DIR / "dev" / "build_awnix_images.py").is_file()
+    else AWNIX_DIR.parent / "AitherOS" / "dev" / "tools"
+)
 
 FORBIDDEN_PYPI_NAMES = frozenset({"awsh", "awflow", "awsync"})
 
+PUBLIC_BOOTC_CONTAINERFILES = (
+    "Containerfile.awnix",
+    "Containerfile.awnix-runner",
+    "Containerfile.awnix-runner-ai",
+    "Containerfile.awnix-full",
+    "Containerfile.awnix-ai-full",
+    "Containerfile.awnix-desktop-open",
+    "Containerfile.awnix-airgap",
+    "Containerfile.awnix-layer-base",
+    "Containerfile.awnix-layer-gpu-nvidia",
+    "Containerfile.awnix-layer-desktop",
+    "Containerfile.awnix-layer-airgap",
+)
+
 
 def _public_containerfiles() -> list[Path]:
-    return [AWNIX_DIR / "Containerfile"] + sorted(BOOTC_DIR.glob("Containerfile*"))
+    out = [AWNIX_DIR / "Containerfile"]
+    for name in PUBLIC_BOOTC_CONTAINERFILES:
+        cand = BOOTC_DIR / name
+        if cand.is_file():
+            out.append(cand)
+    return out
 
 
 def _join_continuations(lines: list[str]) -> list[tuple[int, str]]:
@@ -84,7 +112,9 @@ def test_public_containerfiles_no_heredoc_and_no_awv007_comments():
         for lineno, ln in enumerate(raw_lines, start=1):
             stripped = ln.strip()
             if in_code_cont and stripped.startswith("#"):
-                pytest.fail(f"AWV007 comment inside backslash continuation: {cf}:{lineno}: {stripped}")
+                pytest.fail(
+                    f"AWV007 comment inside backslash continuation: {cf}:{lineno}: {stripped}"
+                )
             assert not heredoc_re.match(ln), (
                 f"BuildKit heredoc unsupported by podman/buildah in {cf}:{lineno}: {ln}"
             )
@@ -110,9 +140,13 @@ def test_public_containerfiles_copy_sources_exist():
                 continue
             for src in args[:-1]:
                 if any(ch in src for ch in "*?[$"):
-                    assert list(ctx.glob(src)), f"{cf}:{lineno}: COPY glob {src!r} matched nothing in {ctx}"
+                    assert list(ctx.glob(src)), (
+                        f"{cf}:{lineno}: COPY glob {src!r} matched nothing in {ctx}"
+                    )
                 else:
-                    assert (ctx / src).exists(), f"{cf}:{lineno}: missing COPY source {src!r} in {ctx}"
+                    assert (ctx / src).exists(), (
+                        f"{cf}:{lineno}: missing COPY source {src!r} in {ctx}"
+                    )
 
 
 def test_no_forbidden_third_party_pypi_confusion():
@@ -184,7 +218,8 @@ def test_public_ladder_import_proofs_multiarch_and_licenses():
 def test_constraints_synced_with_component_lock():
     lock = json.loads((BOOTC_DIR / "awnix-components.lock.json").read_text(encoding="utf-8"))
     constraints: dict[str, str] = {}
-    for ln in (BOOTC_DIR / "awnix-components.constraints.txt").read_text(encoding="utf-8").splitlines():
+    constraints_text = (BOOTC_DIR / "awnix-components.constraints.txt").read_text(encoding="utf-8")
+    for ln in constraints_text.splitlines():
         s = ln.strip()
         if s and not s.startswith("#") and "==" in s:
             k, v = s.split("==", 1)
@@ -218,7 +253,9 @@ def test_os_tier_postures_flow_list_only_yaml_and_mini_yaml_parity():
             f"os-tier-postures.yaml:{lineno} uses YAML block sequence instead of flow list: {ln!r}"
         )
 
-    spec = importlib.util.spec_from_file_location("awnix_model_select", BOOTC_DIR / "awnix-model-select.py")
+    spec = importlib.util.spec_from_file_location(
+        "awnix_model_select", BOOTC_DIR / "awnix-model-select.py"
+    )
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -238,7 +275,7 @@ def test_systemd_units_loopback_and_aitherd_agent_dropin_contracts():
         AWNIX_DIR / "units" / "cognitive-stack.conf",
         AWNIX_DIR / "units" / "obscura-mcp.service.j2",
         AWNIX_DIR / "units" / "obscura-cdp.service.j2",
-        AWNIX_DIR / "files" / "usr" / "lib" / "systemd" / "system" / "awnix-microsec-verify.service",
+        AWNIX_DIR / "files/usr/lib/systemd/system/awnix-microsec-verify.service",
         BOOTC_DIR / "awdk" / "aitherd-agent.service",
         BOOTC_DIR / "awdk" / "aitherd-agent-key-init.service",
         BOOTC_DIR / "awdk" / "awdk-local.service",
@@ -258,7 +295,10 @@ def test_systemd_units_loopback_and_aitherd_agent_dropin_contracts():
         _parse_ini(p)
 
     # Loopback-only hardening on aitherd-agent.service (+ Alias=awdk-local.service)
-    for agent_unit in (AWNIX_DIR / "units" / "aitherd-agent.service", BOOTC_DIR / "awdk" / "aitherd-agent.service"):
+    for agent_unit in (
+        AWNIX_DIR / "units" / "aitherd-agent.service",
+        BOOTC_DIR / "awdk" / "aitherd-agent.service",
+    ):
         parsed = _parse_ini(agent_unit)
         svc = dict(parsed["Service"])
         inst = dict(parsed["Install"])
@@ -276,7 +316,14 @@ def test_systemd_units_loopback_and_aitherd_agent_dropin_contracts():
 
 def test_powershell_51_compatibility():
     ps7_re = re.compile(r"\?\?=?|\s&&\s|\s\|\|\s|-Parallel\b")
-    ps1_files = sorted(p for p in AWNIX_DIR.rglob("*.ps1") if ".git" not in p.parts)
+    ps1_files = sorted(
+        {
+            p
+            for root in (AWNIX_DIR, BOOTC_DIR)
+            for p in root.rglob("*.ps1")
+            if ".git" not in p.parts
+        }
+    )
     assert ps1_files, "Expected PowerShell scripts in awnix"
 
     for p in ps1_files:
@@ -327,17 +374,41 @@ def test_shell_scripts_syntax_and_lf_only():
     ]
     for p in posix_scripts:
         assert b"\r" not in p.read_bytes(), f"CRLF byte in POSIX script {p}"
-        cp = subprocess.run(["sh", "-n", str(p)], capture_output=True, text=True, timeout=15, check=False)
+        cp = subprocess.run(
+            ["sh", "-n", str(p)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
         assert cp.returncode == 0, f"sh -n failed on {p}: {cp.stderr}"
     for p in bash_scripts:
         assert b"\r" not in p.read_bytes(), f"CRLF byte in bash script {p}"
-        cp = subprocess.run(["bash", "-n", str(p)], capture_output=True, text=True, timeout=15, check=False)
+        cp = subprocess.run(
+            ["bash", "-n", str(p)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
         assert cp.returncode == 0, f"bash -n failed on {p}: {cp.stderr}"
 
 
 def test_install_aws_ami_and_wsl_selftests(tmp_path: Path):
     for script in (AWNIX_DIR / "install.sh", AWNIX_DIR / "awnix-aws-ami.sh"):
-        cp = subprocess.run(["sh", str(script), "--self-test"], capture_output=True, text=True, timeout=20, check=False)
+        cp = subprocess.run(
+            ["sh", str(script), "--self-test"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
         assert cp.returncode == 0, f"{script} --self-test failed: {cp.stdout}\n{cp.stderr}"
 
     wsl_sh = BOOTC_DIR / "awnix-to-wsl.sh"
@@ -345,7 +416,13 @@ def test_install_aws_ami_and_wsl_selftests(tmp_path: Path):
     env_no_podman = {**os.environ, "PATH": "/usr/bin:/bin"}
     cp_no = subprocess.run(
         ["sh", str(wsl_sh), "--self-test"],
-        capture_output=True, text=True, env=env_no_podman, timeout=20, check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env_no_podman,
+        timeout=20,
+        check=False,
     )
     has_podman = subprocess.run(
         ["sh", "-c", "command -v podman"], env=env_no_podman, capture_output=True, check=False,
@@ -362,17 +439,25 @@ def test_install_aws_ami_and_wsl_selftests(tmp_path: Path):
     env_stub = {**os.environ, "PATH": f"{stub_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
     cp_ok = subprocess.run(
         ["sh", str(wsl_sh), "--self-test"],
-        capture_output=True, text=True, env=env_stub, timeout=20, check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env_stub,
+        timeout=20,
+        check=False,
     )
-    assert cp_ok.returncode == 0, f"awnix-to-wsl.sh --self-test failed: {cp_ok.stdout}\n{cp_ok.stderr}"
+    assert cp_ok.returncode == 0, (
+        f"awnix-to-wsl.sh --self-test failed: {cp_ok.stdout}\n{cp_ok.stderr}"
+    )
     assert "SELF-TEST: PASS" in cp_ok.stdout
 
 
 @pytest.mark.parametrize(
     "cmd",
     [
-        [sys.executable, str(AWNIX_DIR / "dev" / "build_awnix_images.py"), "--self-test"],
-        [sys.executable, str(AWNIX_DIR / "dev" / "check_disk_preflight.py"), "--self-test"],
+        [sys.executable, str(DEV_TOOLS_DIR / "build_awnix_images.py"), "--self-test"],
+        [sys.executable, str(DEV_TOOLS_DIR / "check_disk_preflight.py"), "--self-test"],
         [sys.executable, str(BOOTC_DIR / "awnix-endpoints.py"), "--self-test"],
         [sys.executable, str(BOOTC_DIR / "awsh" / "awnix-awsh.py"), "--self-test"],
         [sys.executable, str(BOOTC_DIR / "awnix-enroll.py"), "--self-test"],
@@ -385,8 +470,18 @@ def test_install_aws_ami_and_wsl_selftests(tmp_path: Path):
     ],
 )
 def test_core_bootc_cli_selftests(cmd: list[str]):
-    cp = subprocess.run(cmd, capture_output=True, text=True, timeout=45, check=False)
-    assert cp.returncode == 0, f"{' '.join(cmd)} failed:\nSTDOUT:\n{cp.stdout}\nSTDERR:\n{cp.stderr}"
+    cp = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=45,
+        check=False,
+    )
+    assert cp.returncode == 0, (
+        f"{' '.join(cmd)} failed:\nSTDOUT:\n{cp.stdout}\nSTDERR:\n{cp.stderr}"
+    )
 
 
 def test_baked_inventory_generates_valid_yaml():
@@ -395,6 +490,8 @@ def test_baked_inventory_generates_valid_yaml():
         [sys.executable, str(inv_script), "--variant", "awnix-full-test", "--println"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
         check=False,
     )

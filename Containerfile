@@ -324,8 +324,8 @@ RUN set -eu; \
 # supply-chain hole nobody would notice until a user did. Bump both together via
 # the upstream release watch (ingest_upstream_release.py, kind: binary) — a pin
 # nobody bumps is the stale-fork class.
-ARG OBSCURA_VERSION=0.2.9
-ARG OBSCURA_SHA256=1183953f5858e351ac9236df6cfa9bffd45948a9238949994d4d5c3a242ab6da
+ARG OBSCURA_VERSION=0.3.0
+ARG OBSCURA_SHA256=04cadfb85d1db73056c41780455337255d49b4772677ff32a2bba598fb0f0141
 RUN cd /tmp && \
     curl -fsSL -o obscura.tar.gz \
       "https://github.com/h4ckf0r0day/obscura/releases/download/v${OBSCURA_VERSION}/obscura-x86_64-linux-no-render-stealth.tar.gz" \
