@@ -1166,7 +1166,8 @@ def build_layer(layer: Layer, *, force: bool, verbose: bool = True,
             f"podman build $CGM --no-cache --network=host{ctx_args} "
             f"-t {layer.tag} -f {layer.containerfile} ."
         )
-        code, out = _wsl(build_script, timeout=1800)
+        build_timeout = int(os.environ.get("AWNIX_BUILD_TIMEOUT", "5400"))
+        code, out = _wsl(build_script, timeout=build_timeout)
         if code != 0:
             print(f"[{layer.name}] BUILD FAILED (exit {code}):")
             # The tail alone hid the cause on 2026-09-28: a verify stage printed its FAIL
