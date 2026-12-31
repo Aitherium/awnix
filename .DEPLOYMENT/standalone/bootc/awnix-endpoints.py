@@ -66,7 +66,7 @@ _INTERNAL = re.compile(
     r"|[a-z0-9.-]+\.ts\.net|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+"
     r"|192\.168\.\d+\.\d+)$", re.IGNORECASE)
 _URLISH = re.compile(r"^(?:https?://|[a-z0-9.-]+\.[a-z]{2,}(?:[:/]|$))", re.IGNORECASE)
-_ENDPOINT_KEY = re.compile(r"(?:_URL|_HOST|_PING|_ORG|_PYPI|_REGISTRY|_BASE)$")
+_ENDPOINT_KEY = re.compile(r"(?:_URL|_HOST|_PING|_ORG|_PYPI|_REGISTRY|_BASE|_PORTAL)$")
 
 
 def read_env(path: str) -> Optional[Dict[str, str]]:
@@ -289,8 +289,9 @@ def self_test() -> int:
                 fh.write(body)
             return p
         v = w("vendor.env", "# c\nAWNIX_LINK_HOST=https://link.example\nAWNIX_PYPI=https://pypi.example/pypi\n"
-                            "AWNIX_GITHUB_ORG=Example\nGARGBOT_DEPLOYMENT_MODE=standalone\n")
-        a = w("admin.env", "AWNIX_PYPI=https://mirror.example/pypi\n")
+                            "AWNIX_GITHUB_ORG=Example\nAWNIX_MESH_PORTAL=https://api.example\n"
+                            "GARGBOT_DEPLOYMENT_MODE=standalone\n")
+        a = w("admin.env", "AWNIX_PYPI=https://mirror.example/pypi\nAWNIX_MESH_PORTAL=\n")
         gv = w("gvendor.env", "GENESIS_URL=\nQDRANT_URL=http://127.0.0.1:6333\n"
                               # split literal: PRT004 scans this file
                               "OLD_URL=https://aitheros" "-genesis:8001\n")
@@ -303,6 +304,8 @@ def self_test() -> int:
         chk(by.get("AWNIX_PYPI", {}).get("value") == "https://mirror.example/pypi",
             "admin value used")
         chk(by.get("AWNIX_GITHUB_ORG", {}).get("source") == "vendor-env", "vendor default kept")
+        chk("AWNIX_MESH_PORTAL" in by and by["AWNIX_MESH_PORTAL"]["value"] == "",
+            "disabled AWNIX_MESH_PORTAL= stays visible as off")
         chk("GARGBOT_DEPLOYMENT_MODE" not in by, "a mode switch is not an endpoint")
         chk(by.get("OLD_URL", {}).get("internal") is True, "aitheros-* flagged internal")
         chk(by.get("QDRANT_URL", {}).get("internal") is False, "loopback is not internal")

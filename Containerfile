@@ -365,7 +365,8 @@ ENV AITHER_WM_FAST_URL=http://127.0.0.1:8126 \
     AITHER_WM_FAST_FALLBACK_URL=http://127.0.0.1:8098 \
     AITHER_AGENT_WM_ENABLED=observe \
     AITHER_WM_PRETOOL_MODE=warn \
-    AITHER_WM_CARTRIDGE_REFRESH_ENABLED=1
+    AITHER_WM_CARTRIDGE_REFRESH_ENABLED=1 \
+    AWBROWSE_OBSCURA_URL=http://127.0.0.1:3001
 
 # ── Rootless podman ────────────────────────────────────────────────────────
 COPY storage.conf /etc/containers/storage.conf
