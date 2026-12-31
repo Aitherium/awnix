@@ -539,7 +539,7 @@ def status(cfg: dict, home: Optional[Path] = None) -> dict:
         "harness_url": _resolve_harness_url(v),
         "api_url": _resolve_agent_url(v, home),
         "token_present": (home / ".aither" / "harness_token").is_file(),
-        "units": {u: unit_state(u) for u in ("awsh-harness.service", "awsh-agent.service")},
+        "units": {u: unit_state(u) for u in ("aitherd-user.service", "awsh-harness.service", "awsh-agent.service")},
     }
 
 
@@ -657,6 +657,8 @@ def self_test() -> int:
         per_user_st = status(per_user_cfg, home=home)
         if per_user_st["api_url"] != "http://127.0.0.1:10001" or per_user_st["llm_url"] != "http://127.0.0.1:%d/v1" % port:
             failures.append("per-user ports not reflected in status(): %r" % per_user_st)
+        if "aitherd-user.service" not in per_user_st.get("units", {}):
+            failures.append("aitherd-user.service missing from status() units: %r" % per_user_st)
 
         (home / ".aither/daemon.json").write_text(json.dumps({"url": "http://127.0.0.1:10001"}), encoding="utf-8")
         djson_cfg = load_layers(root, home, {})

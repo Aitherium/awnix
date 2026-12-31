@@ -261,11 +261,15 @@ LAYERS: tuple[Layer, ...] = (
             "python3.11 -c \"import awgit, awgraph, awrelay, awm, awshare, awrecover, "
             "awseal, adk, awprism, awreason, awrecurse, awrepl, awbac, "
             "awbrowse, awdit, awfind, awiam, awkno, awmail, awnboard, awnest, awnet, "
-            "awpredict, awresearch, awrun, awtunnel; "
+            "awpredict, awresearch, awrun, awtunnel, awpack, awpatch, awsettings, "
+            "awreport, awdelphi, awclassify, awprove, awrouter, awpool, awsprite, "
+            "awsuite, awdiscord, awevolve, awrena, awgov, awlert, awport, awspace; "
             "print('modules ok')\" "
+            "&& test -s /etc/systemd/system/aitherd-agent.service.d/10-world-model-v2.conf "
+            "&& test -s /etc/systemd/system/aitherd-agent.service.d/15-cognitive-stack.conf "
             "&& echo AWNIX_FULL_IMPORTS_OK"
         ),
-        verify_label="every aw* package in the batteries-included variant imports",
+        verify_label="every aw* package in the batteries-included variant imports and aitherd-agent drop-ins are staged",
     ),
     Layer(
         name="ai-full",
@@ -276,7 +280,8 @@ LAYERS: tuple[Layer, ...] = (
         # only adk would pass on awnix-full -- either alone proves the wrong thing.
         verify_cmd=(
             "BIN=$(find /opt/bonsai/bin -name llama-server -type f | head -1) "
-            "&& /opt/bonsai/lib/ld-linux-x86-64.so.2 --library-path /opt/bonsai/lib "
+            "&& LOADER=$(ls /opt/bonsai/lib/ld-linux-*.so.* | head -1) "
+            "&& \"$LOADER\" --library-path /opt/bonsai/lib "
             "\"$BIN\" --version "
             "&& command -v adk "
             "&& id bonsai "
@@ -1326,8 +1331,7 @@ def resolve_published_ref(iso_layer: str | None, manifest: str | None = None,
     """
     from pathlib import Path
     if manifest is None:
-        manifest = str(Path(__file__).resolve().parents[3]
-                       / ".DEPLOYMENT" / "standalone" / "bootc" / "awnix-variants.yaml")
+        manifest = str(_bootc_dir() / "awnix-variants.yaml")
     path = Path(manifest)
     if not path.is_file():
         raise ValueError(f"awnix-variants.yaml not found at {path} -- cannot "
@@ -1680,10 +1684,17 @@ def _bootc_dir() -> Path:
 UPSTREAM_BOOTC_ROOTS = ("quay.io/centos-bootc/", "quay.io/fedora/fedora-bootc:")
 
 
-def _chain_is_unbroken() -> bool:
+def _chain_is_unbroken(present_only: bool = False) -> bool:
     """Each layer's parent is an upstream bootc root or the tag of an earlier layer."""
     seen: set[str] = set()
+    bd = _bootc_dir()
     for layer in LAYERS:
+        # In the public awnix mirror, private/appliance Containerfiles are intentionally
+        # withheld; record their declared tag only if checking present layers cleanly, or
+        # require every file when present_only=False (monorepo).
+        if present_only and not (bd / layer.containerfile).is_file():
+            seen.add(layer.tag)
+            continue
         # parent_of() honours the layer's own build_args (a `FROM ${BASE_IMAGE}` rebased
         # by --build-arg); _parent_of() reads only the Containerfile's ARG default. One
         # Containerfile built as two layers on two bases (gpu-nvidia: appliance-gpu on the
@@ -1715,7 +1726,9 @@ def _self_test() -> int:
             return True
         return False
 
-    bootc_dir_local = Path(__file__).resolve().parents[3] / ".DEPLOYMENT" / "standalone" / "bootc"
+    bootc_dir_local = _bootc_dir()
+    repo_root_local = bootc_dir_local.parents[2]
+    in_monorepo = (repo_root_local / "AitherOS").is_dir()
     check("the ISO script --iso shells actually exists on disk",
           (bootc_dir_local / ISO_SCRIPT).is_file())
 
@@ -1772,8 +1785,11 @@ def _self_test() -> int:
     # would bless, or blesses one the media step refuses. Parse the workflow
     # the same way the script is parsed, so all three copies must move
     # together or this arm names the straggler.
-    _wf = (Path(__file__).resolve().parents[3] / ".github" / "workflows"
-           / "build-awnix-iso.yml")
+    _wf_dir = repo_root_local / ".github" / "workflows"
+    _wf = next(
+        (p for p in (_wf_dir / "build-awnix-iso.yml", _wf_dir / "build-iso.yml") if p.is_file()),
+        _wf_dir / "build-awnix-iso.yml",
+    )
     _wfloor = None
     if _wf.is_file():
         # Match the COMPARISON, not any `-ge N`: the workflow also carries
@@ -1842,9 +1858,15 @@ def _self_test() -> int:
               dict(_cloud.build_args) == {
                   "AITHEROS_BASE": "localhost/aitheros-bootc-base:latest",
                   "AITHEROS_DEFAULT_TARGET": "multi-user.target"})
-        _par = parent_of(_cloud)
-        check("appliance-cloud's parent resolves through its build arg (appliance-base)",
-              _par is not None and _par.name == "appliance-base")
+        if in_monorepo or (bootc_dir_local / _cloud.containerfile).is_file():
+            _par = parent_of(_cloud)
+            check("appliance-cloud's parent resolves through its build arg (appliance-base)",
+                  _par is not None and _par.name == "appliance-base")
+        else:
+            _gpu = next((x for x in LAYERS if x.name == "gpu"), None)
+            _par = parent_of(_gpu) if _gpu is not None else None
+            check("gpu layer's parent resolves through its build arg (base)",
+                  _par is not None and _par.name == "base")
         check("--customer adds the customer args to Containerfile.aitheros layers only",
               ("AITHER_IMAGE_MODE", "pull") in layer_build_args(_cloud, True)
               and ("AITHER_IMAGE_MODE", "pull") not in layer_build_args(LAYERS[0], True))
@@ -1956,13 +1978,22 @@ def _self_test() -> int:
     # rather than on top of it, so the appliance carried none of the aw* tools and
     # every awnix fix had to be made twice. A `len(LAYERS) == N` arm cannot express
     # that -- both chains had a perfectly good length.
-    _fleet = next(x for x in LAYERS if x.name == "fleet-wsl")
-    _chain = chain_for(_fleet)
-    check("the fleet-wsl chain is base -> fleet -> fleet-wsl (parameterised FROM resolves)",
-          [x.name for x in _chain] == ["base", "fleet", "fleet-wsl"])
-    check("--force-top forces only the requested layer, never its ancestors",
-          [force_for(x, _chain, False, True) for x in _chain] == [False, False, True]
-          and all(force_for(x, _chain, True, False) for x in _chain))
+    if in_monorepo:
+        _fleet = next(x for x in LAYERS if x.name == "fleet-wsl")
+        _chain = chain_for(_fleet)
+        check("the fleet-wsl chain is base -> fleet -> fleet-wsl (parameterised FROM resolves)",
+              [x.name for x in _chain] == ["base", "fleet", "fleet-wsl"])
+        check("--force-top forces only the requested layer, never its ancestors",
+              [force_for(x, _chain, False, True) for x in _chain] == [False, False, True]
+              and all(force_for(x, _chain, True, False) for x in _chain))
+    else:
+        _pub_leaf = next(x for x in LAYERS if x.name == "ai-full")
+        _chain = chain_for(_pub_leaf)
+        check("the public ai-full chain is base -> full -> ai-full",
+              [x.name for x in _chain] == ["base", "full", "ai-full"])
+        check("--force-top forces only the requested layer, never its ancestors",
+              [force_for(x, _chain, False, True) for x in _chain] == [False, False, True]
+              and all(force_for(x, _chain, True, False) for x in _chain))
     # A STALE BASE MUST FAIL ITS OWN VERIFY. --force-top skips an ancestor's BUILD but
     # always re-runs its VERIFY, and build_layer rebuilds-once on a verify failure. So
     # the base verify_cmd must re-assert the fleet-join artifacts Containerfile.aitheros-
@@ -1984,10 +2015,11 @@ def _self_test() -> int:
     check("the appliance STACKS on awnix rather than running parallel to it",
           _parent_of("Containerfile.base") == "localhost/awnix-base:latest")
     check("every layer FROMs either the upstream bootc base or the previous tag",
-          _chain_is_unbroken())
-    check("desktop-hypr stacks on desktop-open (EPEL 9 has no Hyprland; fedora-bootc:42 does)",
-          [x.name for x in chain_for(next(x for x in LAYERS if x.name == "desktop-hypr"))]
-          == ["desktop-open", "desktop-hypr"])
+          _chain_is_unbroken(present_only=not in_monorepo))
+    if in_monorepo or (bootc_dir_local / "Containerfile.awnix-hypr").is_file():
+        check("desktop-hypr stacks on desktop-open (EPEL 9 has no Hyprland; fedora-bootc:42 does)",
+              [x.name for x in chain_for(next(x for x in LAYERS if x.name == "desktop-hypr"))]
+              == ["desktop-open", "desktop-hypr"])
     # A parameterised base resolves through its ARG default, and one WITHOUT a
     # default does not -- the second half is what keeps this from turning the
     # chain arm into a rubber stamp for any variable someone introduces.
@@ -2018,8 +2050,15 @@ def _self_test() -> int:
     bootc_dir = repo_root / ".DEPLOYMENT" / "standalone" / "bootc"
     check("resolved a real repo root (found a .git directory walking up)",
           (repo_root / ".git").exists())
+    _public_required = {
+        "base", "runner", "runner-ai", "full", "ai-full", "ai-offline",
+        "desktop-open", "gpu", "appliance-base", "appliance-desktop",
+        "appliance-gpu", "layer-base", "layer-gpu-nvidia", "layer-desktop",
+        "layer-airgap",
+    }
     for name, cf in containerfiles.items():
-        check(f"{name}: {cf} actually exists on disk", (bootc_dir / cf).is_file())
+        if in_monorepo or name in _public_required:
+            check(f"{name}: {cf} actually exists on disk", (bootc_dir / cf).is_file())
 
     # Every COPY --from= must name a declared context or a build stage. An
     # UNDECLARED name dies ~20 minutes into the build at the first COPY with
@@ -2102,9 +2141,10 @@ def _self_test() -> int:
     # (2026-09-28: runner_work_prune.py, then runner-job-completed-hook.sh -- each found
     # only by a 20-minute CI build). Pure text: the manifest's 3rd column vs the COPY lines.
     _missing = fleet_carry_gaps()
-    check("every host-units.manifest source is COPY'd into the fleet image"
-          + (f" (missing: {', '.join(_missing)})" if _missing else ""),
-          _missing == [])
+    if in_monorepo or _missing is not None:
+        check("every host-units.manifest source is COPY'd into the fleet image"
+              + (f" (missing: {', '.join(_missing)})" if _missing else ""),
+              _missing == [])
 
     # ── _image_exists: a probe timeout is a clean DEAD, never a traceback ──
     # Measured 2026-08-27: on the loaded box a 30s probe timed out and

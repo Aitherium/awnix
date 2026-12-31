@@ -1,16 +1,17 @@
 """Validation suite for World Models v2 ("AWWM" v2 + awpredict==0.3.0) awnix integration.
 
 Validates:
-  1. Quadlet / systemd drop-in INI syntax, cartridge volume mounts, and AWWM v2 env
-     defaults across aither-awzeal-35b, aither-awzeal-plane1, aither-cns,
-     aither-microscheduler drop-in, and awnix/units/world-model-v2.conf.
-  2. awnix/aither-manifest.json schema, awpredict inclusion, and world_model_v2 block.
-  3. awnix/Containerfile awpredict==0.3.0 pin, import proof assertion, and AWWM v2 env
-     defaults (zero hand-rolled wrapper scripts).
-  4. awnix/files/world-model-v2.env declarative env defaults.
-  5. awsettings world_model domain schema & secret/local-URL redaction invariants.
-  6. Lazy-import hygiene: importing adk.wm_runtime and wm_fast_client never eagerly
-     imports torch.
+  1. awnix/aither-manifest.json schema, awpredict inclusion, and world_model_v2 block.
+  2. awnix/Containerfile & bootc/Containerfile.awnix-full awpredict==0.3.0 pin, import
+     proof assertion, AWWM v2 & cognitive-stack drop-ins on aitherd-agent.service.d,
+     and Obscura MCP loopback defaults (zero hand-rolled wrapper scripts).
+  3. tmpfiles.d rules (awnix + bootc, plus monorepo aither-deploy.conf & CI gate when
+     run inside the AitherOS monorepo).
+  4. awnix/files/world-model-v2.env, cognitive-stack.env, and declarative unit drop-ins.
+  5. Monorepo quadlets (aither-awzeal-35b, aither-awzeal-plane1, aither-cns,
+     aither-microscheduler) when run inside the AitherOS monorepo.
+  6. Lazy-import hygiene: importing awsettings world_model domain, adk.wm_runtime,
+     awpredict (and wm_hooks / wm_fast_client when present) never eagerly imports torch.
 """
 from __future__ import annotations
 
@@ -18,14 +19,20 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Tuple
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-AWNIX_DIR = REPO_ROOT / "awnix"
+import pytest
+
+AWNIX_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = AWNIX_DIR.parent
+BOOTC_DIR = (
+    AWNIX_DIR / ".DEPLOYMENT" / "standalone" / "bootc"
+    if (AWNIX_DIR / ".DEPLOYMENT" / "standalone" / "bootc").is_dir()
+    else REPO_ROOT / ".DEPLOYMENT" / "standalone" / "bootc"
+)
 QUADLETS_DIR = REPO_ROOT / ".DEPLOYMENT" / "quadlets"
 PODMAN_DIR = REPO_ROOT / ".DEPLOYMENT" / "podman"
 
-EXPECTED_ENV_DEFAULTS: Dict[str, str] = {
+EXPECTED_ENV_DEFAULTS: dict[str, str] = {
     "AITHER_WM_FAST_URL": "http://127.0.0.1:8126",
     "AITHER_WM_FAST_FALLBACK_URL": "http://127.0.0.1:8098",
     "AITHER_AGENT_WM_ENABLED": "observe",
@@ -34,14 +41,14 @@ EXPECTED_ENV_DEFAULTS: Dict[str, str] = {
 }
 
 
-def _parse_systemd_unit(path: Path) -> Dict[str, List[Tuple[str, str]]]:
+def _parse_systemd_unit(path: Path) -> dict[str, list[tuple[str, str]]]:
     """Strict systemd / Podman Quadlet INI parser allowing repeated keys."""
     assert path.is_file(), f"Missing unit file: {path}"
-    sections: Dict[str, List[Tuple[str, str]]] = {}
+    sections: dict[str, list[tuple[str, str]]] = {}
     current: str | None = None
     for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         line = raw.strip()
-        if not line or line.startswith("#") or line.startswith(";"):
+        if not line or line.startswith(("#", ";")):
             continue
         if line.startswith("[") and line.endswith("]"):
             current = line[1:-1].strip()
@@ -59,8 +66,8 @@ def _parse_systemd_unit(path: Path) -> Dict[str, List[Tuple[str, str]]]:
     return sections
 
 
-def _unit_envs(sections: Dict[str, List[Tuple[str, str]]], section: str) -> Dict[str, str]:
-    envs: Dict[str, str] = {}
+def _unit_envs(sections: dict[str, list[tuple[str, str]]], section: str) -> dict[str, str]:
+    envs: dict[str, str] = {}
     for key, val in sections.get(section, []):
         if key == "Environment" and "=" in val:
             ek, ev = val.split("=", 1)
@@ -68,7 +75,7 @@ def _unit_envs(sections: Dict[str, List[Tuple[str, str]]], section: str) -> Dict
     return envs
 
 
-def _unit_volumes(sections: Dict[str, List[Tuple[str, str]]]) -> List[str]:
+def _unit_volumes(sections: dict[str, list[tuple[str, str]]]) -> list[str]:
     return [val for key, val in sections.get("Container", []) if key == "Volume"]
 
 
@@ -97,6 +104,7 @@ def test_awnix_containerfile_pins_awpredict_and_awwm_v2_env():
     assert "awpredict==0.3.0" in text
     assert "awpredict adk" in text or "awpredict" in text.split("for m in", 1)[1].split(";", 1)[0]
     assert "COPY files/world-model-v2.env /etc/awnix/world-model-v2.env" in text
+    assert "COPY files/cognitive-stack.env /etc/awnix/cognitive-stack.env" in text
     assert (
         "COPY files/awnix-world-model.tmpfiles.conf "
         "/usr/lib/tmpfiles.d/awnix-world-model.conf"
@@ -105,77 +113,122 @@ def test_awnix_containerfile_pins_awpredict_and_awwm_v2_env():
         "COPY units/world-model-v2.conf "
         "/etc/systemd/system/aitherd-agent.service.d/10-world-model-v2.conf"
     ) in text
+    assert (
+        "COPY units/cognitive-stack.conf "
+        "/etc/systemd/system/aitherd-agent.service.d/15-cognitive-stack.conf"
+    ) in text
     for key, expected in EXPECTED_ENV_DEFAULTS.items():
         assert f"{key}={expected}" in text
+    assert "AWBROWSE_OBSCURA_URL=http://127.0.0.1:3001" in text
 
-    full_cf = (
-        REPO_ROOT / ".DEPLOYMENT" / "standalone" / "bootc" / "Containerfile.awnix-full"
-    ).read_text(encoding="utf-8")
+    full_cf = (BOOTC_DIR / "Containerfile.awnix-full").read_text(encoding="utf-8")
     assert "awpredict==0.3.0" in full_cf
     assert "git+https://github.com/Aitherium/awpredict.git@main" not in full_cf
     assert "COPY world-model-v2.env /etc/awnix/world-model-v2.env" in full_cf
+    assert "COPY cognitive-stack.env /etc/awnix/cognitive-stack.env" in full_cf
     assert (
         "COPY awnix-world-model.tmpfiles.conf "
         "/usr/lib/tmpfiles.d/awnix-world-model.conf"
     ) in full_cf
     assert (
         "COPY world-model-v2.conf "
-        "/etc/systemd/system/awdk-daemon.service.d/10-world-model-v2.conf"
+        "/etc/systemd/system/aitherd-agent.service.d/10-world-model-v2.conf"
     ) in full_cf
+    assert (
+        "COPY cognitive-stack.conf "
+        "/etc/systemd/system/aitherd-agent.service.d/15-cognitive-stack.conf"
+    ) in full_cf
+    assert "awdk-daemon.service.d" not in full_cf
     for key, expected in EXPECTED_ENV_DEFAULTS.items():
         assert f"{key}={expected}" in full_cf
+    assert "AWBROWSE_OBSCURA_URL=http://127.0.0.1:3001" in full_cf
 
 
 def test_tmpfiles_and_permanent_ci_gate_selftest():
-    for tf_path in (
-        REPO_ROOT / ".DEPLOYMENT" / "systemd" / "tmpfiles.d" / "aither-deploy.conf",
+    required_tmpfiles = [
         AWNIX_DIR / "files" / "awnix-world-model.tmpfiles.conf",
-        REPO_ROOT / ".DEPLOYMENT" / "standalone" / "bootc" / "awnix-world-model.tmpfiles.conf",
-    ):
+        BOOTC_DIR / "awnix-world-model.tmpfiles.conf",
+    ]
+    monorepo_deploy_tf = REPO_ROOT / ".DEPLOYMENT" / "systemd" / "tmpfiles.d" / "aither-deploy.conf"
+    if (REPO_ROOT / "AitherOS").is_dir():
+        required_tmpfiles.append(monorepo_deploy_tf)
+
+    for tf_path in required_tmpfiles:
         assert tf_path.is_file(), f"Missing tmpfiles.d rule: {tf_path}"
         assert "d /srv/aither-models/worldmodel" in tf_path.read_text(encoding="utf-8")
 
     gate_script = REPO_ROOT / "AitherOS" / "dev" / "tools" / "check_world_model_v2.py"
-    proc = subprocess.run(
-        [sys.executable, str(gate_script), "--self-test"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        timeout=60,
-    )
-    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
-    assert "PASS" in proc.stdout
+    if gate_script.is_file():
+        proc = subprocess.run(
+            [sys.executable, str(gate_script), "--self-test"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=60,
+        )
+        assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+        assert "PASS" in proc.stdout
 
 
 def test_awnix_declarative_env_and_unit_dropin():
-    env_file = AWNIX_DIR / "files" / "world-model-v2.env"
-    parsed_env: Dict[str, str] = {}
-    for line in env_file.read_text(encoding="utf-8").splitlines():
-        s = line.strip()
-        if not s or s.startswith("#"):
-            continue
-        assert "=" in s, f"Invalid env line: {s!r}"
-        k, v = s.split("=", 1)
-        parsed_env[k.strip()] = v.strip()
+    for env_file in (
+        AWNIX_DIR / "files" / "world-model-v2.env",
+        BOOTC_DIR / "world-model-v2.env",
+    ):
+        parsed_env: dict[str, str] = {}
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            assert "=" in s, f"Invalid env line in {env_file}: {s!r}"
+            k, v = s.split("=", 1)
+            parsed_env[k.strip()] = v.strip()
 
-    for key, expected in EXPECTED_ENV_DEFAULTS.items():
-        assert parsed_env[key] == expected
-    assert parsed_env["AWZEAL_WM_VERSION"] == "2"
-    assert parsed_env["AWZEAL_WM_ROLLOUT_PATH"] == "/v1/worldmodel/rollout"
-    assert parsed_env["AWZEAL_WM_RELOAD_PATH"] == "/v1/worldmodel/reload"
+        for key, expected in EXPECTED_ENV_DEFAULTS.items():
+            assert parsed_env[key] == expected
+        assert parsed_env["AWZEAL_WM_VERSION"] == "2"
+        assert parsed_env["AWZEAL_WM_ROLLOUT_PATH"] == "/v1/worldmodel/rollout"
+        assert parsed_env["AWZEAL_WM_RELOAD_PATH"] == "/v1/worldmodel/reload"
 
-    unit = _parse_systemd_unit(AWNIX_DIR / "units" / "world-model-v2.conf")
-    assert "Service" in unit
-    service_entries = dict(unit["Service"])
-    assert service_entries.get("EnvironmentFile") == "-/etc/awnix/world-model-v2.env"
-    unit_envs = _unit_envs(unit, "Service")
-    for key, expected in EXPECTED_ENV_DEFAULTS.items():
-        assert unit_envs[key] == expected
+    for dropin_path in (
+        AWNIX_DIR / "units" / "world-model-v2.conf",
+        BOOTC_DIR / "world-model-v2.conf",
+    ):
+        unit = _parse_systemd_unit(dropin_path)
+        assert "Service" in unit
+        service_entries = dict(unit["Service"])
+        assert service_entries.get("EnvironmentFile") == "-/etc/awnix/world-model-v2.env"
+        unit_envs = _unit_envs(unit, "Service")
+        for key, expected in EXPECTED_ENV_DEFAULTS.items():
+            assert unit_envs[key] == expected
+
+    for cog_env in (
+        AWNIX_DIR / "files" / "cognitive-stack.env",
+        BOOTC_DIR / "cognitive-stack.env",
+    ):
+        text = cog_env.read_text(encoding="utf-8")
+        assert "AITHER_COGNITIVE_STACK_ENABLED=1" in text
+        assert "AWBROWSE_OBSCURA_URL=http://127.0.0.1:3001" in text
+
+    for cog_dropin in (
+        AWNIX_DIR / "units" / "cognitive-stack.conf",
+        BOOTC_DIR / "cognitive-stack.conf",
+    ):
+        unit = _parse_systemd_unit(cog_dropin)
+        assert "Service" in unit
+        service_entries = dict(unit["Service"])
+        assert service_entries.get("EnvironmentFile") == "-/etc/awnix/cognitive-stack.env"
+        unit_envs = _unit_envs(unit, "Service")
+        assert unit_envs["AITHER_COGNITIVE_STACK_ENABLED"] == "1"
+        assert unit_envs["AWBROWSE_OBSCURA_URL"] == "http://127.0.0.1:3001"
 
 
 def test_deployment_quadlets_valid_syntax_and_awwm_v2_wired():
+    if not QUADLETS_DIR.is_dir():
+        pytest.skip("monorepo .DEPLOYMENT/quadlets not present in standalone awnix checkout")
+
     awzeal_35b = _parse_systemd_unit(QUADLETS_DIR / "aither-awzeal-35b.container")
     assert {"Unit", "Container", "Service"}.issubset(awzeal_35b.keys())
     vols_35b = _unit_volumes(awzeal_35b)
@@ -219,26 +272,45 @@ def test_deployment_quadlets_valid_syntax_and_awwm_v2_wired():
 
 
 def test_awsettings_world_model_domain_and_lazy_torch_hygiene():
-    wm_hooks_file = str(REPO_ROOT / "awdk" / "adk" / "harnesses" / "wm_hooks.py")
-    probe = (
-        "import importlib.util, sys; "
-        f"sys.path.insert(0, {str(REPO_ROOT / 'AitherOS' / 'packages' / 'awsettings')!r}); "
-        f"sys.path.insert(0, {str(REPO_ROOT / 'AitherOS')!r}); "
-        f"sys.path.insert(0, {str(REPO_ROOT / 'awdk')!r}); "
-        "from awsettings.domains import get_domain; "
-        "wm = get_domain('world_model'); "
-        "assert wm.name == 'world_model' and 'wm_pretool_mode' in wm.synced_keys; "
-        "import adk.wm_runtime; "
-        f"spec = importlib.util.spec_from_file_location('wm_hooks_lazy_probe', {wm_hooks_file!r}); "
-        "mod = importlib.util.module_from_spec(spec); "
-        "sys.modules['wm_hooks_lazy_probe'] = mod; "
-        "spec.loader.exec_module(mod); "
-        "import services.cognition.wm_fast_client; "
-        "assert 'torch' not in sys.modules, 'torch eagerly imported!'; "
-        "print('LAZY_OK')"
-    )
+    extra_paths = [
+        p
+        for p in (
+            REPO_ROOT / "AitherOS" / "packages" / "awsettings",
+            REPO_ROOT / "AitherOS",
+            REPO_ROOT / "awsettings",
+            REPO_ROOT / "awdk",
+            REPO_ROOT / "awpredict",
+        )
+        if p.is_dir()
+    ]
+    wm_hooks_file = REPO_ROOT / "awdk" / "adk" / "harnesses" / "wm_hooks.py"
+    has_monorepo_client = (REPO_ROOT / "AitherOS" / "services" / "cognition" / "wm_fast_client.py").is_file()
+
+    probe_lines = [
+        "import importlib.util, sys",
+        *[f"sys.path.insert(0, {str(p)!r})" for p in extra_paths],
+        "from awsettings.domains import get_domain",
+        "wm = get_domain('world_model')",
+        "assert wm.name == 'world_model' and 'wm_pretool_mode' in wm.synced_keys",
+        "import awpredict",
+        "import adk.wm_runtime",
+    ]
+    if wm_hooks_file.is_file():
+        probe_lines += [
+            f"spec = importlib.util.spec_from_file_location('wm_hooks_lazy_probe', {str(wm_hooks_file)!r})",
+            "mod = importlib.util.module_from_spec(spec)",
+            "sys.modules['wm_hooks_lazy_probe'] = mod",
+            "spec.loader.exec_module(mod)",
+        ]
+    if has_monorepo_client:
+        probe_lines.append("import services.cognition.wm_fast_client")
+    probe_lines += [
+        "assert 'torch' not in sys.modules, 'torch eagerly imported!'",
+        "print('LAZY_OK')",
+    ]
+
     proc = subprocess.run(
-        [sys.executable, "-c", probe],
+        [sys.executable, "-c", "; ".join(probe_lines)],
         capture_output=True,
         text=True,
         encoding="utf-8",

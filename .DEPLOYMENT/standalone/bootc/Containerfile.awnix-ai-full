@@ -39,10 +39,20 @@ FROM quay.io/centos-bootc/centos-bootc:stream10@sha256:57cabe59d0332f9060a8d2768
 # became libgcc_s-14-20260724.so.1, and every image built FROM this one -- including
 # the garg appliance -- stopped building (run 35603911911, 2026-09-21). `cp -L`
 # dereferences libgcc_s.so.1 and libstdc++.so.6, which do not change name.
-RUN mkdir -p /out && cp -L /usr/lib64/libstdc++.so.6 /usr/lib64/libgcc_s.so.1 \
-        /usr/lib64/libc.so.6 /usr/lib64/libm.so.6 /lib64/ld-linux-x86-64.so.2 /out/ \
-    && for f in libstdc++.so.6 libgcc_s.so.1 libc.so.6 libm.so.6 ld-linux-x86-64.so.2; do \
-         test -s "/out/$f" || { echo "newer-libstdcxx: $f missing upstream" >&2; exit 1; }; done
+# The loader's name is per arch (G13, check_awnix_multiarch AMA001): pick it by
+# TARGETARCH, defaulting to the build host's own arch, never to x86.
+ARG TARGETARCH
+RUN case "${TARGETARCH:-$(uname -m)}" in \
+      amd64|x86_64) LDSO=/lib64/ld-linux-x86-64.so.2 ;; \
+      arm64|aarch64) LDSO=/lib/ld-linux-aarch64.so.1 ;; \
+      *) echo "newer-libstdcxx: unsupported arch ${TARGETARCH:-$(uname -m)}" >&2; exit 1 ;; \
+    esac; \
+    mkdir -p /out && cp -L /usr/lib64/libstdc++.so.6 /usr/lib64/libgcc_s.so.1 \
+        /usr/lib64/libc.so.6 /usr/lib64/libm.so.6 "$LDSO" /out/ \
+    && for f in libstdc++.so.6 libgcc_s.so.1 libc.so.6 libm.so.6 "$(basename "$LDSO")"; do \
+         test -s "/out/$f" || { echo "newer-libstdcxx: $f missing upstream" >&2; exit 1; }; done \
+    && set -- /out/ld-linux-*.so.* && [ "$#" -eq 1 ] \
+    || { echo "newer-libstdcxx: expected exactly one staged loader" >&2; exit 1; }
 
 FROM localhost/awnix-full:latest
 
@@ -74,9 +84,18 @@ RUN useradd --system --create-home --home-dir /var/lib/bonsai --shell /sbin/nolo
 # ship no llama-* assets at all -- list a release's assets before pinning it.
 # Same pin as install-bonsai.{sh,ps1} and assemble.sh.
 # Vulkan lane => PTQ1_0 is the Bonsai 2 format for this image (awnix-models.yaml).
+# PRISM_ASSET stays overridable; empty picks the release's vulkan asset for TARGETARCH.
 ARG PRISM_RELEASE=prism-b12128-d7b2896
-ARG PRISM_ASSET=llama-prism-b12128-d7b2896-bin-ubuntu-vulkan-x64.tar.gz
-RUN mkdir -p /opt/bonsai/bin /opt/bonsai/models /opt/bonsai/lib \
+ARG PRISM_ASSET=
+ARG TARGETARCH
+RUN if [ -z "$PRISM_ASSET" ]; then \
+      case "${TARGETARCH:-$(uname -m)}" in \
+        amd64|x86_64) PRISM_ASSET="llama-${PRISM_RELEASE}-bin-ubuntu-vulkan-x64.tar.gz" ;; \
+        arm64|aarch64) PRISM_ASSET="llama-${PRISM_RELEASE}-bin-ubuntu-vulkan-arm64.tar.gz" ;; \
+        *) echo "awnix-ai-full: no PrismML asset for arch ${TARGETARCH:-$(uname -m)}" >&2; exit 1 ;; \
+      esac; \
+    fi \
+    && mkdir -p /opt/bonsai/bin /opt/bonsai/models /opt/bonsai/lib \
     && curl -fsSL -o /tmp/llama.tar.gz \
         "https://github.com/PrismML-Eng/llama.cpp/releases/download/${PRISM_RELEASE}/${PRISM_ASSET}" \
     && tar -xzf /tmp/llama.tar.gz -C /opt/bonsai/bin \
@@ -84,9 +103,9 @@ RUN mkdir -p /opt/bonsai/bin /opt/bonsai/models /opt/bonsai/lib \
     && find /opt/bonsai/bin -name llama-server -type f -exec chmod +x {} \; \
     && chown -R bonsai:bonsai /opt/bonsai
 
-# The scoped GLIBCXX chain. Identical to Containerfile.awnix-runner-ai.
+# The scoped GLIBCXX chain. Identical to Containerfile.awnix-runner-ai (arch-neutral glob).
 COPY --from=newer-libstdcxx /out/libstdc++.so.6 /opt/bonsai/lib/libstdc++.so.6
-COPY --from=newer-libstdcxx /out/ld-linux-x86-64.so.2 /opt/bonsai/lib/ld-linux-x86-64.so.2
+COPY --from=newer-libstdcxx /out/ld-linux-* /opt/bonsai/lib/
 COPY --from=newer-libstdcxx /out/libc.so.6 /opt/bonsai/lib/libc.so.6
 COPY --from=newer-libstdcxx /out/libm.so.6 /opt/bonsai/lib/libm.so.6
 COPY --from=newer-libstdcxx /out/libgcc_s.so.1 /opt/bonsai/lib/libgcc_s.so.1
@@ -142,11 +161,16 @@ RUN AWNIX_CHECK_MODEL=bonsai2-2b bash /usr/local/libexec/awnix-model-load-check.
 COPY --chown=root:root awdk/aitherd-agent-key-init.service awdk/aitherd-agent.service awdk/awdk-local.service awdk/awdk-local-health.service /usr/lib/systemd/system/
 COPY --chown=root:root awdk/air_gap.yaml awdk/awdk.env /usr/lib/awdk/
 COPY --chown=root:root awdk/awnix-awdk.py /usr/libexec/awnix/awnix-awdk
-RUN sed -i 's/\r$//' /usr/libexec/awnix/awnix-awdk /usr/lib/awdk/awdk.env \
+RUN sed -i 's/\r$//' /usr/libexec/awnix/awnix-awdk /usr/lib/awdk/awdk.env /usr/lib/awdk/air_gap.yaml \
         /usr/lib/systemd/system/aitherd-agent-key-init.service \
         /usr/lib/systemd/system/aitherd-agent.service \
-    && chmod 0644 /usr/lib/systemd/system/aitherd-agent-key-init.service \
+        /usr/lib/systemd/system/awdk-local.service \
+        /usr/lib/systemd/system/awdk-local-health.service \
+    && chmod 0644 /usr/lib/awdk/awdk.env /usr/lib/awdk/air_gap.yaml \
+        /usr/lib/systemd/system/aitherd-agent-key-init.service \
         /usr/lib/systemd/system/aitherd-agent.service \
+        /usr/lib/systemd/system/awdk-local.service \
+        /usr/lib/systemd/system/awdk-local-health.service \
     && chmod 0755 /usr/libexec/awnix/awnix-awdk \
     && (aitherd_bin="$(command -v aitherd 2>/dev/null || true)"; \
         if [ -n "$aitherd_bin" ] && [ -x "$aitherd_bin" ] && [ "$aitherd_bin" != "/usr/bin/aitherd" ]; then \
@@ -168,7 +192,9 @@ RUN sed -i 's/\r$//' /usr/libexec/awnix/awnix-awdk /usr/lib/awdk/awdk.env \
 # exported student on onnxruntime (CPU, or CUDA where the runtime provides it) over
 # /v1/embeddings; weights come from artifact.aitherium.com by RELEASE (awrtifact, added
 # to the base the same day) instead of being baked, so a new model is a pull, not a rebuild.
-RUN python3.11 -m pip install --no-cache-dir "awembed[serve]" onnxruntime
+RUN python3.11 -m pip install --no-cache-dir \
+        -c /usr/share/awnix/components.constraints.txt \
+        "awembed[serve]" onnxruntime
 
 # Assert the import, do not assume it. An image that installs a package nobody can
 # import is exactly the failure this file already records about its own aw* count.
