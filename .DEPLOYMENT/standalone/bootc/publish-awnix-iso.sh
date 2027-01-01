@@ -287,7 +287,7 @@ if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
 else
   args=(--repo "$REPO" --title "${TITLE:-$TAG}" "$(latest_flag "$REPO" "$VARIANT" "$TAG" "$CALLER_LATEST")")
   [ "$PRERELEASE" = "1" ] && args+=(--prerelease)
-  [ -n "$NOTES" ] && args+=(--notes-file "$NOTES") || args+=(--notes "Back up your data before installing. The installer runs interactively by default and will ask you to select a destination drive before modifying any disk. (awnix ISO $TAG)")
+  [ -n "$NOTES" ] && args+=(--notes-file "$NOTES") || args+=(--notes "awnix ISO $TAG")
   gh release create "$TAG" "${args[@]}" || die "release create failed"
 fi
 

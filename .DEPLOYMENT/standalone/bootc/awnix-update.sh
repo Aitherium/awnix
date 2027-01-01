@@ -44,7 +44,6 @@ AUTH="${AWNIX_UPDATE_AUTH:-/etc/ostree/auth.json}"
 SIGNERS="${AWNIX_SIGNERS:-/usr/share/awnix/signers.conf}"
 SIGNERS_EXTRA="${AWNIX_SIGNERS_EXTRA:-/etc/awnix/signers.conf}"
 RELEASE_ENV="${AWNIX_RELEASE_ENV:-/usr/lib/awnix/release.env}"
-EDITION_FILE="${AWNIX_EDITION_FILE:-/etc/awnix/edition.json}"
 LICENSE_FILE="${AWNIX_LICENSE_FILE:-/etc/aither/appliance.lic}"
 POLICY="${AWNIX_POLICY:-/etc/containers/policy.json}"
 REGISTRIES_D="${AWNIX_REGISTRIES_D:-/etc/containers/registries.d/aitherium.yaml}"
@@ -271,7 +270,7 @@ elif want == "booted_transport":
 
 image_repo() {
     # The repo this box follows: what it booted from, else what its image says it is.
-    local ref transport local_name ed_repo
+    local ref transport
     transport=$(bootc_field booted_transport)
     ref=$(bootc_field booted_ref)
     case "$transport" in registry|docker|"") ;; *) ref="" ;; esac
@@ -279,36 +278,6 @@ image_repo() {
     ref=${ref%%@*}
     # strip a :tag, but not a registry :port
     case "${ref##*/}" in *:*) ref=${ref%:*} ;; esac
-    # Never follow a build-host `localhost/<name>` placeholder from a locally built ISO:
-    # fall back to the image's baked AWNIX_IMAGE_REPO, /etc/awnix/edition.json bootc_image,
-    # or ghcr.io/aitherium/<mapped>. An explicit update.conf IMAGE_REPO override still wins.
-    case "$ref" in
-        localhost/*)
-            local_name=${ref#localhost/}
-            ref=$(read_kv "$RELEASE_ENV" AWNIX_IMAGE_REPO)
-            if [ -z "$ref" ] && [ -n "$PY" ] && [ -r "$EDITION_FILE" ]; then
-                ed_repo=$("$PY" -c '
-import json, sys
-try:
-    img = str((json.load(open(sys.argv[1], encoding="utf-8")) or {}).get("bootc_image") or "").strip()
-except Exception:
-    img = ""
-img = img.removeprefix("docker://").split("@", 1)[0]
-if ":" in img.rsplit("/", 1)[-1]:
-    img = img.rsplit(":", 1)[0]
-print(img)
-' "$EDITION_FILE" 2>/dev/null || true)
-                case "$ed_repo" in ""|localhost/*) ;; *) ref=$ed_repo ;; esac
-            fi
-            if [ -z "$ref" ]; then
-                case "$local_name" in
-                    awnix-base|awnix) local_name=awnix ;;
-                    awnix-runner-ai)  local_name=awnix-ai ;;
-                esac
-                ref="ghcr.io/aitherium/$local_name"
-            fi
-            ;;
-    esac
     [ -n "$ref" ] || ref=$(read_kv "$RELEASE_ENV" AWNIX_IMAGE_REPO)
     # An admin override (a mirror, or the update drill's local registry) wins over both.
     local override
@@ -790,7 +759,7 @@ self_test() {
     tmp=$(mktemp -d) || { say "SELF-TEST DEAD: no temp dir"; return 2; }
     STATUS="$tmp/status.json"; VERIFIED="$tmp/verified"; CONF="$tmp/update.conf"; AUTH="$tmp/auth.json"; SIGNERS="$tmp/signers.conf"; SIGNERS_EXTRA="$tmp/signers-extra.conf"; AWNIX_SKIP_SNAPSHOT=1
     AWPACK_CONF="$tmp/awpack.yaml"; AWPACK_USER_CONF="$tmp/user-awpack.yaml"; AWPACK_OS_PACKAGE=""
-    RELEASE_ENV="$tmp/release.env"; EDITION_FILE="$tmp/edition.json"; LICENSE_FILE="$tmp/appliance.lic"; POLICY="$tmp/policy.json"
+    RELEASE_ENV="$tmp/release.env"; LICENSE_FILE="$tmp/appliance.lic"; POLICY="$tmp/policy.json"
     REGISTRIES_D="$tmp/aitherium.yaml"; ENDPOINT_FILES="$tmp/endpoints.env"
     BOOTC="$tmp/bootc"; SKOPEO="$tmp/skopeo"; COSIGN="$tmp/cosign"; AITHEROS="$tmp/aitheros"
     SYSTEMD_RUN="$tmp/systemd-run"; SYSTEMCTL="$tmp/systemctl"; LOGINCTL="$tmp/loginctl"; unset AWNIX_NO_REBOOT
@@ -1034,27 +1003,6 @@ AWY
     t "awpack kind:os-image override channel wins over update.conf" "$CHANNEL" "canary"
     t "awpack kind:os-image override auto_apply=stage wins over update.conf" "$AUTO_APPLY" "0"
     rm -f "$AWPACK_CONF" "$AWPACK_USER_CONF"
-
-    # 20. A locally built ISO recording localhost/awnix-homeos:latest NEVER pulls from localhost:
-    #     it resolves to AWNIX_IMAGE_REPO / edition.json bootc_image / ghcr.io/aitherium/*.
-    reset
-    local ORIG_BOOTC="$BOOTC"
-    BOOTC="$tmp/bootc-localhost"
-    cat > "$BOOTC" <<'BEOF'
-#!/bin/bash
-echo '{"status":{"booted":{"image":{"image":{"image":"localhost/awnix-homeos:latest","transport":"registry"},"imageDigest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}}}}'
-BEOF
-    chmod +x "$BOOTC"
-    printf 'AWNIX_VARIANT=awnix-homeos\nAWNIX_IMAGE_REPO=ghcr.io/aitherium/awnix-homeos\n' > "$RELEASE_ENV"
-    t "localhost/ booted ref falls back to AWNIX_IMAGE_REPO" "$(image_repo)" "ghcr.io/aitherium/awnix-homeos"
-    rm -f "$RELEASE_ENV"
-    printf '{"schema":1,"edition":"homeos","bootc_image":"ghcr.io/aitherium/awnix-homeos:stable"}\n' > "$EDITION_FILE"
-    t "localhost/ booted ref falls back to edition.json when release.env absent" "$(image_repo)" "ghcr.io/aitherium/awnix-homeos"
-    rm -f "$EDITION_FILE"
-    t "localhost/ booted ref maps directly to ghcr.io/aitherium/<name> when metadata absent" "$(image_repo)" "ghcr.io/aitherium/awnix-homeos"
-    printf 'IMAGE_REPO=127.0.0.1:5000/awnix-homeos\n' > "$CONF"
-    t "explicit update.conf IMAGE_REPO override still wins over localhost fallback" "$(image_repo)" "127.0.0.1:5000/awnix-homeos"
-    BOOTC="$ORIG_BOOTC"
 
     rm -rf "$tmp"
     [ "$rc" = 0 ] && say "self-test OK - current, signed-stage, unsigned-refused, no-signer, no-credential, auth-refused, offline, channel-unpublished, foreign-stage, license-refused, apply, auto-apply, rollback, channel and status rules all hold"

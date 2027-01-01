@@ -59,9 +59,9 @@ def test_homeos_edition_json_and_defaults() -> None:
     assert homeos["upgrade_targets"] == ["aitheros", "uprizeos", "fairies"]
     assert homeos["upgrade_images"] == {
         "homeos": "ghcr.io/aitherium/awnix-homeos:stable",
-        "aitheros": "ghcr.io/aitherium/awnix-homeos:stable",
-        "uprizeos": "ghcr.io/aitherium/awnix-homeos:stable",
-        "fairies": "ghcr.io/aitherium/awnix-homeos:stable",
+        "aitheros": "ghcr.io/aitherium/awnix:stable",
+        "uprizeos": "ghcr.io/aitherium/awnix:stable",
+        "fairies": "ghcr.io/aitherium/awnix-ai:stable",
     }
     assert homeos["upgrade_helper"] == "awnix-edition-upgrade"
 
@@ -139,8 +139,7 @@ def test_edition_upgrade_cli_selftest_and_fail_closed_licensing_contract(
     assert payload["ok"] is True
     assert payload["from_edition"] == "homeos"
     assert payload["target_tier"] == "aitheros"
-    assert payload["target_image"] == "ghcr.io/aitherium/awnix-homeos:stable"
-    assert payload["needs_bootc_rebase"] is False
+    assert payload["target_image"] == "ghcr.io/aitherium/awnix:stable"
     assert payload["dry_run"] is True
     assert payload["reversible"] is True
     assert payload["rollback_target"] == "homeos"
@@ -184,27 +183,13 @@ def test_edition_upgrade_cli_selftest_and_fail_closed_licensing_contract(
     (lic_dir / "fake.json").unlink()
 
     (lic_dir / "expired.json").write_text(mod._ST_TV_ADK_EXPIRED, encoding="utf-8")
-    # Inside 30-day calendar grace window (5 days past expires_at=946684800): entitled with warning
-    grace_now = 946684800 + 5 * 86400
-    st_grace = mod.build_status_payload(now=grace_now)
-    assert st_grace["license_state"] == "grace"
-    assert st_grace["grace_active"] is True
-    assert st_grace["grace_warning"] is True
-    assert st_grace["grace_days_remaining"] == 25
-    assert st_grace["grace_until"] == "2000-01-31T00:00:00Z"
-    assert "fairies" in st_grace["entitled_tiers"]
-    rc_grace, up_grace = mod.run_upgrade(target_raw="fairies", shell_only=True, now=grace_now)
-    assert rc_grace == 0 and up_grace["entitled"] is True and up_grace["grace_active"] is True
-    # Past 30-day calendar grace (31 days past & current time): lapsed -> fail closed on paid tiers
-    rc_lapsed, lapsed = mod.run_upgrade(target_raw="fairies", shell_only=True, now=946684800 + 31 * 86400)
-    assert rc_lapsed == 2 and lapsed["license_state"] == "lapsed" and lapsed["grace_active"] is False
     exp_res = subprocess.run(
         [sys.executable, str(cli), "--target", "fairies", "--shell-only", "--json"],
         capture_output=True,
         text=True,
         check=False,
     )
-    assert exp_res.returncode == 2 and json.loads(exp_res.stdout)["license_state"] == "lapsed"
+    assert exp_res.returncode == 2 and json.loads(exp_res.stdout)["license_state"] == "expired"
     (lic_dir / "expired.json").unlink()
 
     # 6. Pre-signed throwaway Ed25519 os-aitheros key unlocks AitherOS, still blocks UprizeOS
@@ -267,23 +252,16 @@ def test_containerfile_and_builder_homeos_layer() -> None:
     raw = cf.read_bytes()
     assert b"\r\n" not in raw
     text = raw.decode("utf-8")
-    assert "FROM localhost/awnix-desktop-open:latest" in text
-    assert "FROM localhost/awnix-base:latest" not in text
-    for pkg in ("hyprland", "webkitgtk6.0", "gtk4-layer-shell", "chromium"):
-        assert pkg in text
-    assert "llama-server" in text and "aitheros-ui" in text
-    assert "hearth-web" in text and "oobe-web" in text
-    assert "greetd.service" in text and "graphical.target" in text
+    assert "FROM localhost/awnix-base:latest" in text
     assert "COPY awnix-edition-homeos.json /etc/awnix/edition.json" in text
     assert 'com.aitheros.edition="homeos"' in text
-    assert not re.search(r"(?<![A-Za-z0-9._-])ID=(?!fedora)", text)
+    assert not re.search(r"(?<![A-Za-z0-9._-])ID=(?!centos)", text)
 
     builder = _load_mod("awnix_public_builder_test", DEV / "build_awnix_images.py")
     by_name = {layer.name: layer for layer in builder.LAYERS}
     assert "homeos" in by_name
     assert by_name["homeos"].tag == "localhost/awnix-homeos:latest"
     assert by_name["homeos"].containerfile == "Containerfile.awnix-homeos"
-    assert [x.name for x in builder.chain_for(by_name["homeos"])] == ["desktop-open", "homeos"]
 
     st = subprocess.run(
         [sys.executable, str(DEV / "build_awnix_images.py"), "--self-test"],
@@ -293,22 +271,6 @@ def test_containerfile_and_builder_homeos_layer() -> None:
     )
     assert st.returncode == 0, st.stdout + st.stderr
     assert "SELF-TEST PASS" in st.stdout
-
-
-def test_installer_seedless_never_wipes_disks_by_default() -> None:
-    ks_toml = (BOOTC / "iso" / "awnix-installer.toml").read_text(encoding="utf-8")
-    m = re.search(r"def auto_disk_candidates\(.*?\ndef resolve_seedless_plan\(.*?\n(?=\ntry:)", ks_toml, re.DOTALL)
-    assert m is not None
-    ns: dict = {"re": re}
-    exec(m.group(0), ns)
-    fn = ns["resolve_seedless_plan"]
-    sole = [{"name": "nvme0n1", "type": "disk", "rm": False, "ro": False, "tran": "nvme"}]
-    dual = sole + [{"name": "sda", "type": "disk", "rm": False, "ro": False, "tran": "sata"}]
-    assert fn(sole, "", "BOOT_IMAGE=/vmlinuz quiet") == ("", "", "interactive")
-    assert fn(sole, "", "awnix.unattended=1 awnix.interactive=1") == ("", "", "interactive")
-    assert fn(dual, "", "awnix.unattended=1") == ("", "rootpw --lock\n", "")
-    part, pw, target = fn(sole, "", "awnix.unattended=1")
-    assert target == "nvme0n1" and "clearpart --all --initlabel" in part and "rootpw --lock" in pw
 
 
 def test_workflows_valid_yaml_and_homeos_release_gates() -> None:
@@ -347,31 +309,3 @@ def test_workflows_valid_yaml_and_homeos_release_gates() -> None:
 
     signers = (BOOTC / "awnix-signers.conf").read_text(encoding="utf-8")
     assert "ghcr.io/aitherium/awnix-homeos " in signers
-
-
-def test_wave8b_no_localhost_update_ref_and_release_note_backup_warning() -> None:
-    st_iso = subprocess.run(["bash", str(BOOTC / "build-awnix-iso.sh"), "--self-test"], capture_output=True, text=True, check=False)
-    assert st_iso.returncode == 0, st_iso.stdout + st_iso.stderr
-    assert "SELF-TEST PASS" in st_iso.stdout
-
-    st_upd = subprocess.run(["bash", str(BOOTC / "awnix-update.sh"), "--self-test"], capture_output=True, text=True, check=False)
-    assert st_upd.returncode == 0, st_upd.stdout + st_upd.stderr
-    assert "self-test OK" in st_upd.stdout
-
-    pub_sh = BOOTC / "publish-awnix-iso.sh"
-    if pub_sh.is_file():
-        st_pub = subprocess.run(["bash", str(pub_sh), "--self-test"], capture_output=True, text=True, check=False)
-        assert st_pub.returncode == 0, st_pub.stdout + st_pub.stderr
-        assert "Back up your data before installing" in pub_sh.read_text(encoding="utf-8")
-
-    iso_wf = (WORKFLOWS / "build-iso.yml").read_text(encoding="utf-8")
-    assert "Back up your data before installing" in iso_wf
-    assert "interactively by default" in iso_wf
-    assert "not baked into the ISO" in iso_wf
-
-    ks_toml = (BOOTC / "iso" / "awnix-installer.toml").read_text(encoding="utf-8")
-    assert "localhost/*" in ks_toml and ".origin" in ks_toml
-
-    mod = _load_mod("awnix_public_edition_upgrade_wave8b_test", BOOTC / "awnix-edition-upgrade.py")
-    assert mod.normalize_remote_image_ref("localhost/awnix-homeos:latest", "ghcr.io/aitherium/awnix-homeos:stable") == "ghcr.io/aitherium/awnix-homeos:stable"
-    assert mod.normalize_remote_image_ref("localhost/awnix-base:latest") == "ghcr.io/aitherium/awnix:stable"

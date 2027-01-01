@@ -7,17 +7,17 @@
 #
 # THE CONTRACT (check_awnix_installer.py AIN001-AIN004, AIN012-AIN014):
 #   * WITH a seed volume (label AWNIX_SEED, legacy GARGBOT_SEED, or awnix.seed=URL) the
-#     install is unattended using the seed's explicit `wipe: true` disk, admin user,
-#     SSH keys, and hostname (make-awnix-seed.py is its only writer).
-#   * WITHOUT a seed (SAFE INTERACTIVE DEFAULT — zero silent disk erase, ever):
+#     install is unattended using the seed's disk, admin user, SSH keys, and hostname
+#     (make-awnix-seed.py is its only writer).
+#   * WITHOUT a seed (safe interactive install by default):
 #       - Network is DHCP on the active link; timezone starts UTC (awnix-tz-auto adjusts).
-#       - `%pre` NEVER emits `clearpart`, `autopart`, `zerombr`, or `ignoredisk` by
-#         default, even on a single-disk machine! Anaconda ALWAYS stops and requires
-#         explicit user disk selection & confirmation plus user account creation.
-#       - Unattended single-disk wipe ONLY runs when an operator explicitly passes
-#         `awnix.unattended=1` on the kernel cmdline (without `awnix.interactive=1`)
-#         AND exactly ONE fixed non-USB internal disk exists; multi-disk machines
-#         still refuse to guess and fall back to interactive storage selection.
+#       - %pre leaves BOTH /tmp/awnix-storage.ks and /tmp/awnix-user.ks empty so Anaconda
+#         ALWAYS stops and asks the user to pick/confirm the target disk and create an
+#         admin user. Booting a seedless ISO and walking away past GRUB's timeout NEVER
+#         erases any disk.
+#       - Only if the operator explicitly adds `awnix.autopart=1` on the kernel command
+#         line (and does NOT pass `awnix.interactive=1`) and exactly ONE fixed non-USB
+#         internal disk exists will %pre write a full-disk GPT+XFS layout + `rootpw --lock`.
 #   * No literal SSH key and no plaintext password, ever.
 #
 # @@AWNIX_IMAGE_REF@@ and @@AWNIX_ISO_TAG@@ are rendered by build-awnix-iso.sh into a temp
@@ -41,14 +41,13 @@ network --bootproto=dhcp --device=link --activate --onboot=on
 reboot
 
 %pre --interpreter=/usr/bin/python3 --log=/tmp/awnix-pre.log
-# Seed discovery + safe interactive-by-default install plan.
+# Seed discovery + safe interactive-by-default install.
 # Writes /tmp/awnix-storage.ks and /tmp/awnix-user.ks:
-#   - With AWNIX_SEED / GARGBOT_SEED / awnix.seed=URL: honors the seed verbatim
-#     (only wipes a disk when seed sets `"wipe": true`).
-#   - Without a seed (DEFAULT): leaves storage & user empty so Anaconda ALWAYS asks
-#     for explicit disk selection/confirmation and user creation (zero silent wipes).
-#   - Explicit opt-in `awnix.unattended=1` (without `awnix.interactive=1`) on a sole
-#     fixed non-USB disk writes GPT+XFS + `rootpw --lock` for headless zero-touch boxes.
+#   - With AWNIX_SEED / GARGBOT_SEED / awnix.seed=URL: honors the seed verbatim.
+#   - Without a seed (DEFAULT): leaves storage & user empty so Anaconda ALWAYS prompts
+#     for explicit disk selection/confirmation and admin user creation (zero unattended wipe).
+#   - Explicit opt-in `awnix.autopart=1` (sole internal non-USB disk, without
+#     `awnix.interactive=1`): full-disk GPT+XFS + `rootpw --lock` for lab zero-touch.
 import json, os, re, shutil, subprocess, urllib.request
 
 STORAGE, USER, COPY = "/tmp/awnix-storage.ks", "/tmp/awnix-user.ks", "/tmp/awnix-seed-copy"
@@ -77,18 +76,18 @@ def auto_disk_candidates(rows, seed_disk):
             and not r["name"].startswith(("loop", "sr", "zram", "ram"))]
 
 def resolve_seedless_plan(rows, seed_disk, cmdline):
-    # Safe interactive-by-default plan when no seed volume is present (AIN012).
-    # NEVER auto-selects or wipes any disk without explicit opt-in!
+    # Safe interactive-by-default plan when no seed volume is present.
     # Returns (storage_ks, user_ks, mode_or_disk):
-    #   - Default / `awnix.interactive=1` -> ("", "", "interactive") (explicit user disk + user)
-    #   - Explicit `awnix.unattended=1` (and NOT `awnix.interactive=1`) + sole internal disk
+    #   - default (no `awnix.autopart=1`) or `awnix.interactive=1`
+    #       -> ("", "", "interactive") (Anaconda ALWAYS asks for disk & admin user)
+    #   - explicit `awnix.autopart=1` + sole internal non-USB disk
     #       -> (full-disk GPT+XFS, "rootpw --lock\n", disk_name)
-    #   - Explicit `awnix.unattended=1` + 0 or >1 internal disk
-    #       -> ("", "rootpw --lock\n", "") (still refuses to guess which disk to wipe)
+    #   - explicit `awnix.autopart=1` + 0 or >1 internal disks
+    #       -> ("", "rootpw --lock\n", "") (refuse to guess; ask disk)
     cmd = cmdline or ""
     if re.search(r"(?:^|\s)awnix\.interactive=1(?:\s|$)", cmd):
         return "", "", "interactive"
-    if not re.search(r"(?:^|\s)awnix\.unattended=1(?:\s|$)", cmd):
+    if not re.search(r"(?:^|\s)awnix\.autopart=1(?:\s|$)", cmd):
         return "", "", "interactive"
     cands = auto_disk_candidates(rows, seed_disk)
     if len(cands) == 1:
@@ -206,27 +205,21 @@ elif not isinstance(seed, dict):
         banner = (
             "\n"
             "=====================================================================\n"
-            "  awnix Unattended Install (awnix.unattended=1, sole disk: /dev/%s)\n"
+            "  awnix Opt-In Zero-Touch Install (awnix.autopart=1 -> /dev/%s)\n"
             "  Generic defaults: DHCP network, UTC (auto-tz), locked root, full XFS.\n"
-            "  First boot opens onboarding to configure your admin account.\n"
+            "  First boot opens the onboarding wizard (tty1 & https://<ip>:9443).\n"
             "=====================================================================\n" % target
         )
     else:
-        reason = (
-            "safe default -- explicit disk confirmation required"
-            if target == "interactive"
-            else "awnix.unattended=1 refused: multiple or zero internal disks found"
-        )
         banner = (
             "\n"
             "=====================================================================\n"
             "  awnix Interactive Install (%s)\n"
-            "  No disk will be wiped automatically. Select Installation Destination\n"
-            "  and create your user account, then press 'b' to install.\n"
-            "  (For headless single-disk appliances, attach AWNIX_SEED or pass\n"
-            "  `awnix.unattended=1` at GRUB.)\n"
+            "  SAFE DEFAULT: No disk will be wiped automatically.\n"
+            "  Select Installation Destination and User Creation, then press 'b'.\n"
+            "  (Pass `awnix.autopart=1` at GRUB only for deliberate single-disk wipe.)\n"
             "=====================================================================\n"
-            % reason
+            % ("safe interactive default" if target == "interactive" else "multiple or zero internal disks found")
         )
     for tty in ("/dev/tty1", "/dev/console"):
         try:
@@ -295,39 +288,6 @@ if [ -L "$ETC/systemd/system/display-manager.service" ] \
     ln -sfn /usr/lib/systemd/system/graphical.target "$ETC/systemd/system/default.target"
 fi
 REF="@@AWNIX_IMAGE_REF@@"
-# Never record a build-host `localhost/*` ref as the installed system's update target:
-# resolve to /etc/awnix/edition.json bootc_image, release.env AWNIX_IMAGE_REPO:stable,
-# or ghcr.io/aitherium/<mapped>:stable, and rewrite any localhost/ ostree origin in place.
-case "$REF" in
-    localhost/*)
-        _canon=""
-        if [ -r "$ETC/awnix/edition.json" ]; then
-            _canon="$(sed -n 's/.*"bootc_image"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ETC/awnix/edition.json" | head -1)"
-        fi
-        if [ -z "$_canon" ]; then
-            for _rel in "${ETC%/etc}/usr/lib/awnix/release.env" /mnt/sysroot/ostree/deploy/*/deploy/*.0/usr/lib/awnix/release.env; do
-                [ -r "$_rel" ] || continue
-                _repo="$(sed -n 's/^AWNIX_IMAGE_REPO=//p' "$_rel" | tail -1 | tr -d '\r"' | tr -d "'")"
-                [ -n "$_repo" ] && { _canon="${_repo}:stable"; break; }
-            done
-        fi
-        if [ -z "$_canon" ]; then
-            _lname="${REF#localhost/}"; _lname="${_lname%%@*}"; _lname="${_lname%%:*}"
-            case "$_lname" in
-                awnix-base|awnix) _lname="awnix" ;;
-                awnix-runner-ai)  _lname="awnix-ai" ;;
-            esac
-            _canon="ghcr.io/aitherium/${_lname}:stable"
-        fi
-        REF="$_canon"
-        ;;
-esac
-for _orig in /mnt/sysroot/ostree/deploy/*/deploy/*.origin; do
-    [ -f "$_orig" ] || continue
-    if grep -q 'localhost/' "$_orig" 2>/dev/null; then
-        sed -i -E "s|localhost/[A-Za-z0-9._/-]+(:[A-Za-z0-9._-]+)?|${REF}|g" "$_orig" || true
-    fi
-done
 SEED_USED=false; [ -f "$C/awnix-seed.json" ] && SEED_USED=true
 cat > "$ETC/awnix/install.json" <<INSTALLJSON
 {"schema": 1, "installed_at": "$(date -u +%FT%TZ)", "iso_tag": "@@AWNIX_ISO_TAG@@", "image_ref": "$REF", "seed_used": $SEED_USED, "admin_user": "${ADMIN:-}", "etc_target": "$ETC"}

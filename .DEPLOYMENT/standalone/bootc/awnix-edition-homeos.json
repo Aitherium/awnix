@@ -14,9 +14,9 @@
   ],
   "upgrade_images": {
     "homeos": "ghcr.io/aitherium/awnix-homeos:stable",
-    "aitheros": "ghcr.io/aitherium/awnix-homeos:stable",
-    "uprizeos": "ghcr.io/aitherium/awnix-homeos:stable",
-    "fairies": "ghcr.io/aitherium/awnix-homeos:stable"
+    "aitheros": "ghcr.io/aitherium/awnix:stable",
+    "uprizeos": "ghcr.io/aitherium/awnix:stable",
+    "fairies": "ghcr.io/aitherium/awnix-ai:stable"
   },
   "upgrade_helper": "awnix-edition-upgrade",
   "default_channel": "stable"
