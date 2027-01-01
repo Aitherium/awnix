@@ -7,10 +7,15 @@ Installed at /usr/libexec/awnix/awnix-edition-upgrade (symlinked to
 
 Reads canonical /etc/awnix/edition.json (schema v1) and transitions cleanly across
 the 4-tier Aither OS ladder with zero reinstall and full user-data preservation:
-  homeos   (HomeOS   · Hearth)     -> ghcr.io/aitherium/awnix-homeos:stable
-  aitheros (AitherOS · Workstation)-> ghcr.io/aitherium/awnix:stable
-  uprizeos (UprizeOS · Hydra Ops)  -> ghcr.io/aitherium/awnix:stable
-  fairies  (FAIRIES  · AI Cluster) -> ghcr.io/aitherium/awnix-ai:stable
+  homeos   (HomeOS   · Hearth)     -> ghcr.io/aitherium/awnix-homeos:stable  ($0 Free Forever)
+  aitheros (AitherOS · Workstation)-> ghcr.io/aitherium/awnix:stable         (standard · $29/mo or $249 outright)
+  uprizeos (UprizeOS · Hydra Ops)  -> ghcr.io/aitherium/awnix:stable         (professional · $99/mo or $999 outright)
+  fairies  (FAIRIES  · AI Cluster) -> ghcr.io/aitherium/awnix-ai:stable      (sovereign · $499/mo or $2,999 outright)
+
+Commercial OS upgrades (aitheros, uprizeos, fairies) fail closed unless a real
+Ed25519-verified license entitles the requested tier. Returning to HomeOS is
+always unlocked and never deletes user data. This program VERIFIES only: it holds
+no private keys and has no signing code.
 
 Usage:
   awnix-edition-upgrade --status [--json]
@@ -21,13 +26,15 @@ Usage:
 
 Exit codes:
   0  succeeded / planned cleanly
-  1  execution or signature verification failed
-  2  usage error, invalid target, or untrusted image ref
+  1  execution or image signature verification failed
+  2  usage error, invalid target, untrusted image ref, or entitlement_required
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import datetime as _dt
 import json
 import os
 import re
@@ -41,6 +48,24 @@ from typing import Any, Dict, List, Optional, Tuple
 
 EDITION_SCHEMA = 1
 TRUSTED_REGISTRY_PREFIX = "ghcr.io/aitherium/"
+SHOP_BASE_URL = "https://aitherium.com/shop"
+SIGNIN_CMD = "adk login"
+AITHER1_PREFIX = "AITHER1"
+MAX_ENVELOPE_BYTES = 16 * 1024
+
+# Published Ed25519 public verification roots matching adk.licensing.TRUSTED_LICENSE_PUBLIC_KEYS_HEX.
+# Verify-only public keys: no private material ships anywhere in awnix.
+ADK_CURRENT_PUBKEY_HEX = (
+    "71f4e4da93095b3f1d29a3f01d27358d1398de9f0d5c0d8e3e0cb35199ac6980"
+)
+ADK_LEGACY_PUBKEY_HEX = (
+    "1a468a332d6cfc5378edf7083b6d845bcfdf141fbce28e6dbe521dd6b84e233f"
+)
+ADK_TRUSTED_PUBKEYS_HEX: Tuple[str, ...] = (
+    ADK_CURRENT_PUBKEY_HEX,
+    ADK_LEGACY_PUBKEY_HEX,
+)
+_ED25519_SPKI_PREFIX = b"\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00"
 
 CANONICAL_TIERS: Tuple[str, ...] = ("homeos", "aitheros", "uprizeos", "fairies")
 
@@ -115,6 +140,119 @@ TIER_META: Dict[str, Dict[str, Any]] = {
     },
 }
 
+# Canonical OS entitlement ladder: free (0) < standard (1) < professional (2) < sovereign (3)
+TIER_REQUIRED_ENTITLEMENT: Dict[str, str] = {
+    "homeos": "free",
+    "aitheros": "standard",
+    "uprizeos": "professional",
+    "fairies": "sovereign",
+}
+
+ENTITLEMENT_RANK: Dict[str, int] = {
+    "free": 0,
+    "community": 0,
+    "explorer": 0,
+    "lite": 0,
+    "homeos": 0,
+    "hearth": 0,
+    "standard": 1,
+    "developer": 1,
+    "builder": 1,
+    "starter": 1,
+    "entry": 1,
+    "aitheros": 1,
+    "professional": 2,
+    "pro": 2,
+    "team": 2,
+    "business": 2,
+    "uprizeos": 2,
+    "sovereign": 3,
+    "enterprise": 3,
+    "platform": 3,
+    "full": 3,
+    "pro-reasoning": 3,
+    "internal": 3,
+    "fairies": 3,
+}
+
+RANK_TO_APPLIANCE_TIER: Dict[int, str] = {
+    0: "free",
+    1: "standard",
+    2: "professional",
+    3: "sovereign",
+}
+
+PACK_ENTITLEMENT_RANK: Dict[str, int] = {
+    "os-aitheros": 1,
+    "os_aitheros": 1,
+    "os_aitheros_monthly": 1,
+    "os_aitheros_outright": 1,
+    "aitheros": 1,
+    "os-uprizeos": 2,
+    "os_uprizeos": 2,
+    "os_uprizeos_monthly": 2,
+    "os_uprizeos_outright": 2,
+    "uprizeos": 2,
+    "uprizeos_enterprise": 2,
+    "uprizeos_enterprise_monthly": 2,
+    "os-fairies": 3,
+    "os_fairies": 3,
+    "os_fairies_monthly": 3,
+    "os_fairies_outright": 3,
+    "os_fairies_fleet_monthly": 3,
+    "fairies": 3,
+}
+
+# Canonical owner-approved pricing ladder (monthly + outright + annual renewal)
+TIER_PRICING: Dict[str, Dict[str, Any]] = {
+    "homeos": {
+        "monthly_usd": 0,
+        "outright_usd": 0,
+        "renewal_yr_usd": 0,
+        "unit": "forever",
+        "free_forever": True,
+        "step_up_credit": True,
+        "checkout_url": "https://github.com/Aitherium/awnix/releases/tag/awnix-iso-homeos-2027.01.01",
+    },
+    "aitheros": {
+        "monthly_usd": 29,
+        "outright_usd": 249,
+        "renewal_yr_usd": 79,
+        "unit": "per node",
+        "free_forever": False,
+        "step_up_credit": True,
+        "monthly_sku": "os_aitheros_monthly",
+        "outright_sku": "os_aitheros_outright",
+        "checkout_url": f"{SHOP_BASE_URL}?sku=os_aitheros_monthly",
+        "outright_checkout_url": f"{SHOP_BASE_URL}?sku=os_aitheros_outright",
+    },
+    "uprizeos": {
+        "monthly_usd": 99,
+        "outright_usd": 999,
+        "renewal_yr_usd": 299,
+        "unit": "per node · unlimited seats",
+        "free_forever": False,
+        "step_up_credit": True,
+        "monthly_sku": "os_uprizeos_monthly",
+        "outright_sku": "os_uprizeos_outright",
+        "checkout_url": f"{SHOP_BASE_URL}?sku=os_uprizeos_monthly",
+        "outright_checkout_url": f"{SHOP_BASE_URL}?sku=os_uprizeos_outright",
+    },
+    "fairies": {
+        "monthly_usd": 499,
+        "fleet_monthly_usd": 799,
+        "outright_usd": 2999,
+        "renewal_yr_usd": 799,
+        "unit": "up to 4 GPU nodes · $2,999/node outright",
+        "free_forever": False,
+        "step_up_credit": True,
+        "monthly_sku": "os_fairies_monthly",
+        "outright_sku": "os_fairies_outright",
+        "checkout_url": f"{SHOP_BASE_URL}?sku=os_fairies_monthly",
+        "outright_checkout_url": f"{SHOP_BASE_URL}?sku=os_fairies_outright",
+    },
+}
+
 VERBS: Tuple[str, ...] = (
     "--status",
     "--target",
@@ -132,6 +270,28 @@ VERBS: Tuple[str, ...] = (
 
 _SAFE_CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# Pre-signed throwaway self-test vectors (private half discarded at creation time).
+_ST_PUBKEY_HEX = "a4ae81608acb3713807e0722a2ff269b965019fe110187b7288cd28d3375301d"
+_ST_PUBKEY_PEM = (
+    "-----BEGIN PUBLIC KEY-----\n"
+    "MCowBQYDK2VwAyEApK6BYIrLNxOAfgciov8mm5ZQGf4RAYe3KIzSjTN1MB0=\n"
+    "-----END PUBLIC KEY-----\n"
+)
+_ST_TV_ADK_AITHEROS = (
+    '{"payload":"eyJleHBpcmVzX2F0IjowLCJpc3N1ZWRfYXQiOjE3MDAwMDAwMDAsInBhY2tzIjpbIm9zLWFpdGhlcm9zIl0sInNrdSI6Im9zX2FpdGhlcm9zX291dHJpZ2h0IiwidGllciI6ImRldmVsb3BlciJ9",'
+    '"signature":"51714a6527c04f72c5b9abe92493f4bd5c4c07140222af6b8bf5ade07f468a42f89ac678ce6b3f29c8db71cf298fc5eb83bceacceca23625c1bf2455e44d4b0c"}'
+)
+_ST_TV_AITHER1_FAIRIES = (
+    "AITHER1."
+    "eyJlbnRpdGxlbWVudHMiOnsiYXBwbGlhbmNlX3RpZXIiOiJzb3ZlcmVpZ24iLCJpbWFnZXMiOlsiZ2hjci5pby9haXRoZXJpdW0vYXduaXgtYWkiXX0sImV4cCI6IjIwOTktMDEtMDFUMDA6MDA6MDBaIiwibGljX2lkIjoibGljX3NlbGZ0ZXN0X2ZhaXJpZXNfMDEiLCJwYWNrcyI6WyJvcy1mYWlyaWVzIl0sInNrdSI6Im9zX2ZhaXJpZXNfb3V0cmlnaHQiLCJ0aWVyIjoic292ZXJlaWduIn0."
+    "00PN6bNzHTZUcjZwfAAyWMYI2BMsFLndoLC0yo8vJ0-72s5Rh5uo8DjGItdmtdQAoRzB3hQo-uHxKtK5ba12Bg"
+)
+_ST_TV_ADK_EXPIRED = (
+    '{"payload":"eyJleHBpcmVzX2F0Ijo5NDY2ODQ4MDAsImlzc3VlZF9hdCI6OTAwMDAwMDAwLCJwYWNrcyI6WyJvcy1mYWlyaWVzIl0sInNrdSI6Im9zX2ZhaXJpZXNfbW9udGhseSIsInRpZXIiOiJzb3ZlcmVpZ24ifQ==",'
+    '"signature":"436514ab12390ff94e603692d6c7824fa3036e476990b6f5eb0e37c8a968a51dd5d96474cc77afdfcbb9ed86447acd386b606e526b681f08d245b530534fde0c"}'
+)
 
 
 def normalize_tier(raw: Optional[str]) -> Optional[str]:
@@ -139,6 +299,507 @@ def normalize_tier(raw: Optional[str]) -> Optional[str]:
         return None
     key = str(raw).strip().lower()
     return TIER_ALIASES.get(key)
+
+
+# ── Ed25519 verify-only license plane (ZERO signing code) ────────────────────
+
+
+def _root_path(rel: str) -> Path:
+    root = os.environ.get("AITHEROS_ROOT", "/") or "/"
+    return Path(root) / rel.lstrip("/")
+
+
+def _hex_pubkey_to_pem(pub_hex: str) -> Optional[bytes]:
+    cleaned = pub_hex.strip().lower()
+    if not _HEX64_RE.match(cleaned) or set(cleaned) <= {"0"}:
+        return None
+    raw = bytes.fromhex(cleaned)
+    spki = _ED25519_SPKI_PREFIX + raw
+    b64 = base64.b64encode(spki).decode("ascii")
+    return f"-----BEGIN PUBLIC KEY-----\n{b64}\n-----END PUBLIC KEY-----\n".encode("ascii")
+
+
+def _trusted_pubkey_pems() -> List[bytes]:
+    """Return trusted Ed25519 SPKI PEM public keys for offline verification.
+
+    - If ``AITHER_LICENSE_PUBLIC_KEY`` is set, ONLY those key(s) (hex or PEM path/text)
+      are trusted (sovereign/self-hosted roots and hermetic tests).
+    - If ``AITHEROS_ROOT`` is set to a non-root tree containing
+      ``/usr/share/aither/license-pubkey.pem``, ONLY that root PEM is trusted.
+    - Otherwise (production host): ``/usr/share/aither/license-pubkey.pem`` plus the
+      published ``adk.licensing`` account signing roots (current + legacy).
+    """
+    pems: List[bytes] = []
+
+    def _add(blob: Optional[bytes]) -> None:
+        if not blob:
+            return
+        norm = blob.strip() + b"\n"
+        if b"BEGIN PUBLIC KEY" in norm and norm not in pems:
+            pems.append(norm)
+
+    env_keys = (os.environ.get("AITHER_LICENSE_PUBLIC_KEY") or "").strip()
+    if env_keys:
+        if "BEGIN PUBLIC KEY" in env_keys:
+            _add(env_keys.encode("utf-8"))
+            return pems
+        for token in env_keys.replace(",", " ").split():
+            tok = token.strip()
+            if not tok:
+                continue
+            cand = Path(tok).expanduser()
+            if _HEX64_RE.match(tok.lower()):
+                _add(_hex_pubkey_to_pem(tok))
+            elif cand.is_file():
+                try:
+                    _add(cand.read_bytes())
+                except OSError:
+                    pass
+        return pems
+
+    root_env = (os.environ.get("AITHEROS_ROOT") or "").strip()
+    pem_path = _root_path("/usr/share/aither/license-pubkey.pem")
+    if pem_path.is_file():
+        try:
+            _add(pem_path.read_bytes())
+        except OSError:
+            pass
+    if root_env and root_env != "/" and pems:
+        return pems
+
+    for pub_hex in ADK_TRUSTED_PUBKEYS_HEX:
+        _add(_hex_pubkey_to_pem(pub_hex))
+    return pems
+
+
+def _verify_ed25519_cryptography(pubkey_pem: bytes, data: bytes, sig: bytes) -> Optional[bool]:
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from cryptography.hazmat.primitives.serialization import load_pem_public_key
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        pub = load_pem_public_key(pubkey_pem)
+    except Exception:  # noqa: BLE001
+        return False
+    if not isinstance(pub, Ed25519PublicKey):
+        return False
+    try:
+        pub.verify(sig, data)
+        return True
+    except InvalidSignature:
+        return False
+
+
+def _verify_ed25519_openssl(pubkey_pem: bytes, data: bytes, sig: bytes) -> Optional[bool]:
+    openssl = shutil.which("openssl")
+    if not openssl:
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="awnix-ed-verify-") as td:
+            tdir = Path(td)
+            pub_p = tdir / "pub.pem"
+            msg_p = tdir / "msg.bin"
+            sig_p = tdir / "sig.bin"
+            pub_p.write_bytes(pubkey_pem)
+            msg_p.write_bytes(data)
+            sig_p.write_bytes(sig)
+            proc = subprocess.run(
+                [
+                    openssl,
+                    "pkeyutl",
+                    "-verify",
+                    "-pubin",
+                    "-inkey",
+                    str(pub_p),
+                    "-rawin",
+                    "-in",
+                    str(msg_p),
+                    "-sigfile",
+                    str(sig_p),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                check=False,
+            )
+            return proc.returncode == 0 and "Verified Successfully" in (proc.stdout or "")
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def verify_ed25519_signature(
+    data: bytes,
+    sig: bytes,
+    pubkey_pems: Optional[List[bytes]] = None,
+) -> bool:
+    """Verify a 64-byte Ed25519 signature offline against trusted public keys (fail-closed)."""
+    if not data or len(sig) != 64:
+        return False
+    keys = pubkey_pems if pubkey_pems is not None else _trusted_pubkey_pems()
+    if not keys:
+        return False
+    for pem in keys:
+        verdict = _verify_ed25519_cryptography(pem, data, sig)
+        if verdict is None:
+            verdict = _verify_ed25519_openssl(pem, data, sig)
+        if verdict is True:
+            return True
+    return False
+
+
+def _verify_hybrid_mldsa_if_required(envelope: Dict[str, Any], payload_bytes: bytes) -> bool:
+    """If an envelope declares ML-DSA-65, require the PQ signature to verify too (fail-closed)."""
+    alg = str(envelope.get("alg") or "ed25519").strip().lower()
+    sig_mldsa = envelope.get("signature_mldsa")
+    if not sig_mldsa and "mldsa" not in alg:
+        return True
+    if not isinstance(sig_mldsa, str) or not sig_mldsa.strip():
+        return False
+    try:
+        from adk import licensing as _adk_lic  # type: ignore
+
+        return bool(_adk_lic._verify_mldsa65_signature(payload_bytes, sig_mldsa))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _b64url_decode(raw: str) -> bytes:
+    return base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+
+
+def _parse_expiry_epoch(raw: Any) -> Optional[float]:
+    """Parse ISO-8601 string or numeric timestamp into UTC unix epoch; None means no expiry."""
+    if raw is None or raw == "" or raw == 0 or raw == 0.0:
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if val > 0 else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        num = float(text)
+        return num if num > 0 else None
+    except ValueError:
+        pass
+    try:
+        iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+        dt = _dt.datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_dt.timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return -1.0  # unparseable non-empty expiry -> fail-closed as expired
+
+
+def _payload_is_expired(payload: Dict[str, Any], now: Optional[float] = None) -> bool:
+    cur = time.time() if now is None else now
+    for key in ("exp", "expires_at"):
+        if key not in payload:
+            continue
+        ts = _parse_expiry_epoch(payload.get(key))
+        if ts is None:
+            continue
+        if ts < 0 or cur > ts:
+            return True
+    return False
+
+
+def verify_license_text(
+    text: str,
+    *,
+    pubkey_pems: Optional[List[bytes]] = None,
+    now: Optional[float] = None,
+) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """Verify an ``AITHER1.*`` or ``adk.licensing`` JSON/base64 license offline.
+
+    Returns ``(state, payload)`` where ``state`` is one of:
+      ``"valid"`` | ``"expired"`` | ``"invalid"``
+    """
+    raw = (text or "").strip().lstrip("\ufeff")
+    if not raw or len(raw.encode("utf-8", errors="ignore")) > MAX_ENVELOPE_BYTES:
+        return "invalid", None
+    if raw.upper().startswith("AITHER_LICENSE_KEY="):
+        raw = raw.split("=", 1)[1].strip()
+    raw = raw.strip().strip('"').strip("'")
+
+    # Unwrap JSON wrappers holding an AITHER1 string (e.g. {"envelope": "AITHER1..."}).
+    envelope_obj: Optional[Dict[str, Any]] = None
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return "invalid", None
+        if not isinstance(parsed, dict):
+            return "invalid", None
+        for k in ("envelope", "license", "license_key"):
+            inner = parsed.get(k)
+            if isinstance(inner, str) and inner.strip().startswith(f"{AITHER1_PREFIX}."):
+                raw = inner.strip()
+                break
+            if isinstance(inner, dict) and "payload" in inner and "signature" in inner:
+                envelope_obj = inner
+                break
+        else:
+            envelope_obj = parsed
+
+    # Case A: AITHER1.<b64url(payload)>.<b64url(sig64)>
+    if raw.startswith(f"{AITHER1_PREFIX}."):
+        parts = raw.split(".")
+        if len(parts) != 3 or parts[0] != AITHER1_PREFIX:
+            return "invalid", None
+        try:
+            payload_bytes = _b64url_decode(parts[1])
+            sig = _b64url_decode(parts[2])
+        except (ValueError, TypeError):
+            return "invalid", None
+        if not verify_ed25519_signature(payload_bytes, sig, pubkey_pems):
+            return "invalid", None
+        try:
+            payload = json.loads(payload_bytes.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return "invalid", None
+        if not isinstance(payload, dict):
+            return "invalid", None
+        if _payload_is_expired(payload, now=now):
+            return "expired", payload
+        return "valid", payload
+
+    # Case B: base64-encoded outer adk envelope string
+    if envelope_obj is None:
+        try:
+            decoded = base64.b64decode("".join(raw.split()), validate=True).decode("utf-8")
+            parsed = json.loads(decoded)
+        except Exception:  # noqa: BLE001
+            return "invalid", None
+        if isinstance(parsed, dict) and isinstance(parsed.get("license"), dict):
+            parsed = parsed["license"]
+        if not isinstance(parsed, dict):
+            return "invalid", None
+        envelope_obj = parsed
+
+    # Case C: {"payload": <b64>, "signature": <hex>} (adk.licensing canonical format)
+    p_b64 = envelope_obj.get("payload")
+    sig_hex = envelope_obj.get("signature")
+    if (
+        not isinstance(p_b64, str)
+        or not isinstance(sig_hex, str)
+        or not p_b64.strip()
+        or not sig_hex.strip()
+    ):
+        return "invalid", None
+    try:
+        payload_bytes = base64.b64decode(p_b64, validate=True)
+        sig = bytes.fromhex(sig_hex.strip())
+    except (ValueError, TypeError):
+        return "invalid", None
+    if not verify_ed25519_signature(payload_bytes, sig, pubkey_pems):
+        return "invalid", None
+    if not _verify_hybrid_mldsa_if_required(envelope_obj, payload_bytes):
+        return "invalid", None
+    try:
+        payload = json.loads(payload_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return "invalid", None
+    if not isinstance(payload, dict):
+        return "invalid", None
+    if _payload_is_expired(payload, now=now):
+        return "expired", payload
+    return "valid", payload
+
+
+def _extract_grant_rank_and_packs(payload: Dict[str, Any]) -> Tuple[int, List[str]]:
+    rank = 0
+    packs: List[str] = []
+
+    def _note_tier(raw_t: Any) -> None:
+        nonlocal rank
+        if not raw_t:
+            return
+        k = str(raw_t).strip().lower()
+        if k in ENTITLEMENT_RANK:
+            rank = max(rank, ENTITLEMENT_RANK[k])
+
+    def _note_pack(raw_p: Any) -> None:
+        nonlocal rank
+        if not raw_p:
+            return
+        p = str(raw_p).strip()
+        if not p:
+            return
+        if p not in packs:
+            packs.append(p)
+        pl = p.lower()
+        if pl in PACK_ENTITLEMENT_RANK:
+            rank = max(rank, PACK_ENTITLEMENT_RANK[pl])
+
+    _note_tier(payload.get("tier"))
+    _note_pack(payload.get("sku"))
+    ent = payload.get("entitlements")
+    if isinstance(ent, dict):
+        _note_tier(ent.get("appliance_tier"))
+        _note_tier(ent.get("pack_tier"))
+        for p in ent.get("packs") or []:
+            _note_pack(p)
+    elif isinstance(ent, list):
+        for p in ent:
+            _note_pack(p)
+    for p in payload.get("packs") or []:
+        _note_pack(p)
+    return rank, packs
+
+
+def _account_license_file() -> Path:
+    env_f = (os.environ.get("AITHER_LICENSE_FILE") or "").strip()
+    if env_f:
+        return Path(env_f).expanduser()
+    return Path.home() / ".aither" / "license.json"
+
+
+def _offline_licenses_dir() -> Path:
+    env_d = (os.environ.get("AITHER_LICENSES_DIR") or "").strip()
+    if env_d:
+        return Path(env_d).expanduser()
+    return _account_license_file().parent / "licenses"
+
+
+def resolve_license_status(now: Optional[float] = None) -> Dict[str, Any]:
+    """Resolve active OS entitlements offline across appliance + user license stores.
+
+    Sources (unioned; highest verified entitlement rank wins; fail-closed on errors):
+      1. ``/var/lib/aither/license/status.json`` (written by ``aitheros`` CLI)
+      2. ``/etc/aither/appliance.lic`` (verified directly via Ed25519 unless status is revoked/refused)
+      3. ``~/.aither/license.json`` (verified via Ed25519)
+      4. ``~/.aither/licenses/*.json`` (verified via Ed25519)
+    """
+    pubkeys = _trusted_pubkey_pems()
+    best_rank = 0
+    best_source = "none"
+    all_packs: List[str] = []
+    verified_sources: List[str] = []
+    observed_states: List[str] = []
+    appliance_revoked = False
+
+    def _record_valid(source: str, payload: Dict[str, Any]) -> None:
+        nonlocal best_rank, best_source
+        r, pks = _extract_grant_rank_and_packs(payload)
+        if source not in verified_sources:
+            verified_sources.append(source)
+        for pk in pks:
+            if pk not in all_packs:
+                all_packs.append(pk)
+        if r > best_rank or best_source == "none":
+            best_rank = r
+            best_source = source
+
+    # 1. /var/lib/aither/license/status.json (catch PermissionError/OSError cleanly — dir is 0750 root:aitherd)
+    status_env = (os.environ.get("AWNIX_LICENSE_STATUS_FILE") or "").strip()
+    status_path = Path(status_env) if status_env else _root_path("/var/lib/aither/license/status.json")
+    try:
+        if status_path.is_file():
+            doc = json.loads(status_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(doc, dict):
+                st = str(doc.get("state") or "").strip().lower()
+                if st == "valid":
+                    if _payload_is_expired(doc, now=now):
+                        observed_states.append("expired")
+                    else:
+                        _record_valid("appliance-status", doc)
+                elif st in ("revoked", "refused"):
+                    appliance_revoked = True
+                    observed_states.append(st)
+                elif st in ("expired", "invalid", "offline"):
+                    observed_states.append(st)
+    except (OSError, ValueError):
+        pass
+
+    # 2. /etc/aither/appliance.lic (direct Ed25519 verify when not explicitly revoked/refused)
+    if not appliance_revoked:
+        lic_path = _root_path("/etc/aither/appliance.lic")
+        try:
+            if lic_path.is_file():
+                state, payload = verify_license_text(
+                    lic_path.read_text(encoding="utf-8", errors="replace"),
+                    pubkey_pems=pubkeys,
+                    now=now,
+                )
+                if state == "valid" and payload is not None:
+                    _record_valid("appliance-lic", payload)
+                else:
+                    observed_states.append(state)
+        except OSError:
+            pass
+
+    # 3. ~/.aither/license.json (Ed25519 verified)
+    acct_path = _account_license_file()
+    try:
+        if acct_path.is_file():
+            txt = acct_path.read_text(encoding="utf-8", errors="replace").strip()
+            if txt:
+                state, payload = verify_license_text(txt, pubkey_pems=pubkeys, now=now)
+                if state == "valid" and payload is not None:
+                    _record_valid("account-license", payload)
+                else:
+                    observed_states.append(state)
+    except OSError:
+        pass
+
+    # 4. ~/.aither/licenses/*.json (Ed25519 verified; one bad file never hides valid siblings)
+    ldir = _offline_licenses_dir()
+    try:
+        candidates = sorted(ldir.glob("*.json")) if ldir.is_dir() else []
+    except OSError:
+        candidates = []
+    for cand in candidates:
+        try:
+            txt = cand.read_text(encoding="utf-8", errors="replace").strip()
+            if not txt:
+                continue
+            state, payload = verify_license_text(txt, pubkey_pems=pubkeys, now=now)
+            if state == "valid" and payload is not None:
+                _record_valid("offline-license", payload)
+            else:
+                observed_states.append(state)
+        except OSError:
+            continue
+
+    if verified_sources:
+        lic_state = "valid"
+    else:
+        lic_state = "unlicensed"
+        for sev in ("revoked", "refused", "expired", "invalid", "offline"):
+            if sev in observed_states:
+                lic_state = sev
+                break
+
+    active_tier = RANK_TO_APPLIANCE_TIER.get(best_rank, "free")
+    entitled_tiers = [
+        t
+        for t in CANONICAL_TIERS
+        if t == "homeos" or best_rank >= ENTITLEMENT_RANK[TIER_REQUIRED_ENTITLEMENT[t]]
+    ]
+    return {
+        "license_state": lic_state,
+        "license_source": best_source,
+        "verified_sources": verified_sources,
+        "active_license_tier": active_tier,
+        "rank": best_rank,
+        "packs": sorted(all_packs),
+        "entitled_tiers": entitled_tiers,
+    }
+
+
+def is_tier_entitled(target: str, license_info: Dict[str, Any]) -> bool:
+    """HomeOS is always unlocked; paid tiers require a verified entitlement rank."""
+    if target == "homeos":
+        return True
+    req = TIER_REQUIRED_ENTITLEMENT.get(target, "sovereign")
+    req_rank = ENTITLEMENT_RANK.get(req, 3)
+    return int(license_info.get("rank", 0)) >= req_rank
 
 
 def _edition_paths() -> Tuple[Path, ...]:
@@ -371,7 +1032,7 @@ def _resolve_and_verify_digest(
         resolved_ref = f"{repo}@{digest}"
 
     if allow_unverified:
-        return True, resolved_ref, "signature check skipped (--no-verify)"
+        return True, resolved_ref, "image signature check skipped (--no-verify)"
 
     signer = _lookup_signer(repo)
     sign_script = Path(
@@ -420,6 +1081,16 @@ def build_status_payload() -> Dict[str, Any]:
     ed = read_edition()
     bootc_present, booted_img, staged_img = probe_bootc_image()
     receipt = _read_state_receipt()
+    lic = resolve_license_status()
+    pricing_map = {t: dict(TIER_PRICING[t]) for t in CANONICAL_TIERS}
+    tier_entitlements = {
+        t: {
+            "required_tier": TIER_REQUIRED_ENTITLEMENT[t],
+            "entitled": is_tier_entitled(t, lic),
+            "pricing": dict(TIER_PRICING[t]),
+        }
+        for t in CANONICAL_TIERS
+    }
     return {
         "ok": True,
         "action": "status",
@@ -441,6 +1112,15 @@ def build_status_payload() -> Dict[str, Any]:
         "reversible": True,
         "rollback_target": "homeos",
         "last_transition": receipt or None,
+        "license_state": lic["license_state"],
+        "license_source": lic["license_source"],
+        "active_license_tier": lic["active_license_tier"],
+        "entitled_tiers": lic["entitled_tiers"],
+        "packs": lic["packs"],
+        "pricing": pricing_map,
+        "tier_entitlements": tier_entitlements,
+        "checkout_url": SHOP_BASE_URL,
+        "signin_cmd": SIGNIN_CMD,
     }
 
 
@@ -483,20 +1163,67 @@ def run_upgrade(
             "action": "upgrade",
             "from_edition": from_edition,
             "target_tier": target,
+            "target_os_tier": target,
             "target_image": target_image,
             "error": f"refusing untrusted image ref {target_image!r}; must live under {TRUSTED_REGISTRY_PREFIX}",
         }
+
+    lic = resolve_license_status()
+    entitled = is_tier_entitled(target, lic)
+    required_tier = TIER_REQUIRED_ENTITLEMENT[target]
+    pricing = dict(TIER_PRICING[target])
+    checkout_url = str(pricing.get("checkout_url") or SHOP_BASE_URL)
 
     bootc_present, booted_img, staged_img = probe_bootc_image()
     current_repo = _strip_tag_or_digest(booted_img or ed["bootc_image"])
     target_repo = _strip_tag_or_digest(target_image)
     needs_bootc_rebase = (not shell_only) and (current_repo != target_repo)
 
+    # Commercial OS tiers fail closed on real execution (including --shell-only) without a verified license.
+    if not dry_run and not entitled:
+        price_summary = (
+            f"${pricing['monthly_usd']}/mo or ${pricing['outright_usd']:,} outright"
+            if not pricing.get("free_forever")
+            else "$0 Free Forever"
+        )
+        return 2, {
+            "ok": False,
+            "action": "upgrade",
+            "error": "entitlement_required",
+            "entitlement_required": True,
+            "entitled": False,
+            "from_edition": from_edition,
+            "target_tier": target,
+            "target_os_tier": target,
+            "target_shell": meta["ui_shell"],
+            "target_label": meta["label"],
+            "target_image": target_image,
+            "required_tier": required_tier,
+            "license_state": lic["license_state"],
+            "license_source": lic["license_source"],
+            "active_license_tier": lic["active_license_tier"],
+            "pricing": pricing,
+            "checkout_url": checkout_url,
+            "shop_url": SHOP_BASE_URL,
+            "signin_cmd": SIGNIN_CMD,
+            "dry_run": False,
+            "shell_only": shell_only,
+            "bootc_staged": False,
+            "reboot_required": False,
+            "reversible": True,
+            "rollback_target": "homeos",
+            "message": (
+                f"{meta['label']} requires a verified {required_tier} license ({price_summary}). "
+                f"Purchase at {checkout_url} or sign in with `{SIGNIN_CMD}`."
+            ),
+        }
+
     result: Dict[str, Any] = {
         "ok": True,
         "action": "plan" if dry_run else ("rollback" if target == "homeos" and from_edition != "homeos" else "upgrade"),
         "from_edition": from_edition,
         "target_tier": target,
+        "target_os_tier": target,
         "target_shell": meta["ui_shell"],
         "target_label": meta["label"],
         "target_image": target_image,
@@ -510,23 +1237,46 @@ def run_upgrade(
         "reversible": True,
         "rollback_target": "homeos",
         "staged_ref": "",
+        "entitled": entitled,
+        "entitlement_required": not entitled,
+        "required_tier": required_tier,
+        "license_state": lic["license_state"],
+        "license_source": lic["license_source"],
+        "active_license_tier": lic["active_license_tier"],
+        "pricing": pricing,
+        "checkout_url": checkout_url,
+        "shop_url": SHOP_BASE_URL,
+        "signin_cmd": SIGNIN_CMD,
         "steps": [],
         "message": "",
         "error": "",
     }
 
     if dry_run:
-        steps = [f"Unlock {meta['label']} shell ({meta['ui_shell']}) while preserving all user data"]
+        steps: List[str] = []
+        if not entitled:
+            steps.append(
+                f"License required: {meta['label']} ({required_tier} tier — "
+                f"${pricing['monthly_usd']}/mo or ${pricing['outright_usd']:,} outright; "
+                f"buy at {checkout_url} or run `{SIGNIN_CMD}`)"
+            )
+        steps.append(f"Unlock {meta['label']} shell ({meta['ui_shell']}) while preserving all user data")
         if needs_bootc_rebase:
             steps.append(f"Verify and stage bootc OS rebase to {target_image}")
             steps.append("Prompt for optional reboot to activate new OS packages")
         else:
             steps.append("No OS-layer bootc rebase required; shell activates immediately")
         result["steps"] = steps
-        result["message"] = (
-            f"Ready to transition {from_edition} -> {target}"
-            + (f" (bootc rebase to {target_image})" if needs_bootc_rebase else " (instant shell switch)")
+        suffix = (
+            f" (bootc rebase to {target_image})" if needs_bootc_rebase else " (instant shell switch)"
         )
+        if not entitled:
+            result["message"] = (
+                f"Plan {from_edition} -> {target}{suffix}; license required before applying "
+                f"({required_tier} tier: {checkout_url})."
+            )
+        else:
+            result["message"] = f"Ready to transition {from_edition} -> {target}{suffix}"
         return 0, result
 
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -598,6 +1348,8 @@ def run_upgrade(
         "reboot_required": result["reboot_required"],
         "reversible": True,
         "rollback_target": "homeos",
+        "license_state": lic["license_state"],
+        "license_source": lic["license_source"],
     }
     write_err = _atomic_write_json(_state_file_path(), receipt, mode=0o644)
     if write_err:
@@ -621,8 +1373,24 @@ def self_test() -> int:
         if not cond:
             fails += 1
 
+    # Verify throwaway test vectors NEVER verify against real production roots.
+    prod_pems = [p for h in ADK_TRUSTED_PUBKEYS_HEX for p in [_hex_pubkey_to_pem(h)] if p]
+    chk(
+        verify_license_text(_ST_TV_ADK_AITHEROS, pubkey_pems=prod_pems)[0] == "invalid",
+        "throwaway adk test vector does NOT verify against production roots",
+    )
+    chk(
+        verify_license_text(_ST_TV_AITHER1_FAIRIES, pubkey_pems=prod_pems)[0] == "invalid",
+        "throwaway AITHER1 test vector does NOT verify against production roots",
+    )
+
     with tempfile.TemporaryDirectory(prefix="awnix-ed-st-") as td:
         tdir = Path(td)
+        fake_root = tdir / "root"
+        (fake_root / "usr" / "share" / "aither").mkdir(parents=True, exist_ok=True)
+        (fake_root / "usr" / "share" / "aither" / "license-pubkey.pem").write_text(
+            _ST_PUBKEY_PEM, encoding="utf-8"
+        )
         ed_file = tdir / "edition.json"
         ed_file.write_text(
             json.dumps(
@@ -658,11 +1426,11 @@ def self_test() -> int:
         fake_bootc = tdir / "bootc"
         fake_bootc.write_text(
             "#!/bin/sh\n"
-            "if [ \"$1\" = \"status\" ]; then\n"
-            "  printf '{\"status\":{\"booted\":{\"image\":{\"image\":{\"image\":\"ghcr.io/aitherium/awnix-homeos:stable\"}}}}}\\n'\n"
+            'if [ "$1" = "status" ]; then\n'
+            '  printf \'{"status":{"booted":{"image":{"image":{"image":"ghcr.io/aitherium/awnix-homeos:stable"}}}}}\\n\'\n'
             "  exit 0\n"
             "fi\n"
-            "printf '%s\\n' \"$*\" >> \"" + str(tdir / "bootc.log") + "\"\n"
+            'printf \'%s\\n\' "$*" >> "' + str(tdir / "bootc.log") + '"\n'
             "exit 0\n",
             encoding="utf-8",
         )
@@ -680,18 +1448,25 @@ def self_test() -> int:
         fake_sign.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         fake_sign.chmod(0o755)
 
-        saved_env = {
-            k: os.environ.get(k)
-            for k in (
-                "AWNIX_EDITION_FILE",
-                "AWNIX_STATE_DIR",
-                "AWNIX_BOOTC",
-                "AWNIX_SKOPEO",
-                "AWNIX_SIGN_SCRIPT",
-                "AWNIX_SIGNERS",
-                "AWNIX_UPDATE_CONF",
-            )
-        }
+        lic_file = tdir / "home" / ".aither" / "license.json"
+        lic_dir = tdir / "home" / ".aither" / "licenses"
+        lic_dir.mkdir(parents=True, exist_ok=True)
+
+        env_keys = (
+            "AWNIX_EDITION_FILE",
+            "AWNIX_STATE_DIR",
+            "AWNIX_BOOTC",
+            "AWNIX_SKOPEO",
+            "AWNIX_SIGN_SCRIPT",
+            "AWNIX_SIGNERS",
+            "AWNIX_UPDATE_CONF",
+            "AITHEROS_ROOT",
+            "AITHER_LICENSE_PUBLIC_KEY",
+            "AITHER_LICENSE_FILE",
+            "AITHER_LICENSES_DIR",
+            "AWNIX_LICENSE_STATUS_FILE",
+        )
+        saved_env = {k: os.environ.get(k) for k in env_keys}
         try:
             os.environ["AWNIX_EDITION_FILE"] = str(ed_file)
             os.environ["AWNIX_STATE_DIR"] = str(tdir / "state")
@@ -700,31 +1475,112 @@ def self_test() -> int:
             os.environ["AWNIX_SIGN_SCRIPT"] = str(fake_sign)
             os.environ["AWNIX_SIGNERS"] = str(signers)
             os.environ["AWNIX_UPDATE_CONF"] = str(tdir / "missing-update.conf")
+            os.environ["AITHEROS_ROOT"] = str(fake_root)
+            os.environ["AITHER_LICENSE_PUBLIC_KEY"] = _ST_PUBKEY_HEX
+            os.environ["AITHER_LICENSE_FILE"] = str(lic_file)
+            os.environ["AITHER_LICENSES_DIR"] = str(lic_dir)
+            os.environ.pop("AWNIX_LICENSE_STATUS_FILE", None)
 
+            # 1. Unlicensed machine: status shows HomeOS free + pricing, dry-run works, paid execute fails closed
             st = build_status_payload()
-            chk(st["ok"] and st["edition"] == "homeos" and st["ui_shell"] == "hearth", "reads Pure HomeOS edition.json")
+            chk(
+                st["ok"]
+                and st["edition"] == "homeos"
+                and st["ui_shell"] == "hearth"
+                and st["license_state"] == "unlicensed"
+                and st["entitled_tiers"] == ["homeos"]
+                and st["pricing"]["aitheros"]["monthly_usd"] == 29
+                and st["pricing"]["aitheros"]["outright_usd"] == 249,
+                "unlicensed status shows Pure HomeOS, canonical pricing, and only homeos entitled",
+            )
 
             rc, plan = run_upgrade(target_raw="aitheros", dry_run=True)
             chk(
-                rc == 0 and plan["needs_bootc_rebase"] is True and plan["bootc_staged"] is False and plan["target_image"] == "ghcr.io/aitherium/awnix:stable",
-                "dry-run plans HomeOS -> AitherOS rebase cleanly without executing bootc",
-            )
-
-            rc, up = run_upgrade(target_raw="fairies")
-            chk(
                 rc == 0
-                and up["bootc_staged"] is True
-                and up["reboot_required"] is True
-                and up["staged_ref"].startswith("ghcr.io/aitherium/awnix-ai@sha256:"),
-                "stages verified digest for HomeOS -> FAIRIES via bootc switch",
+                and plan["ok"] is True
+                and plan["entitled"] is False
+                and plan["entitlement_required"] is True
+                and plan["needs_bootc_rebase"] is True
+                and plan["bootc_staged"] is False
+                and plan["target_image"] == "ghcr.io/aitherium/awnix:stable",
+                "dry-run plans HomeOS -> AitherOS cleanly without license and flags entitlement_required",
             )
 
-            rc, rb = run_upgrade(target_raw="hearth", dry_run=False)
+            rc_locked, locked = run_upgrade(target_raw="aitheros", shell_only=True)
             chk(
-                rc == 0 and rb["target_tier"] == "homeos" and rb["needs_bootc_rebase"] is False and rb["bootc_staged"] is False,
-                "same-image rollback/homeos alias resolves cleanly without redundant rebase",
+                rc_locked == 2
+                and locked["ok"] is False
+                and locked["error"] == "entitlement_required"
+                and locked["entitlement_required"] is True
+                and locked["required_tier"] == "standard"
+                and locked["checkout_url"].startswith(SHOP_BASE_URL),
+                "unlicensed paid upgrade (--shell-only) fails closed with exit 2 and entitlement_required",
             )
 
+            # HomeOS is ALWAYS free without any license
+            rc_home, rb_free = run_upgrade(target_raw="hearth", dry_run=False)
+            chk(
+                rc_home == 0 and rb_free["target_tier"] == "homeos" and rb_free["entitled"] is True,
+                "HomeOS target is always allowed with zero license",
+            )
+
+            # 2. Tampered / unsigned / expired offline licenses MUST fail closed
+            tampered_path = lic_dir / "tampered.json"
+            tampered_path.write_text(
+                json.dumps({"tier": "sovereign", "packs": ["os-fairies"]}), encoding="utf-8"
+            )
+            rc_tamp, tamp = run_upgrade(target_raw="aitheros")
+            chk(
+                rc_tamp == 2 and tamp["error"] == "entitlement_required" and tamp["license_state"] == "invalid",
+                "unsigned license JSON fails closed",
+            )
+            tampered_path.unlink()
+
+            expired_path = lic_dir / "expired.json"
+            expired_path.write_text(_ST_TV_ADK_EXPIRED, encoding="utf-8")
+            rc_exp, exp = run_upgrade(target_raw="fairies")
+            chk(
+                rc_exp == 2 and exp["error"] == "entitlement_required" and exp["license_state"] == "expired",
+                "expired signed Ed25519 license fails closed",
+            )
+            expired_path.unlink()
+
+            # 3. Valid Ed25519 developer/os-aitheros license unlocks aitheros but still blocks uprizeos/fairies
+            dev_path = lic_dir / "aitheros.json"
+            dev_path.write_text(_ST_TV_ADK_AITHEROS, encoding="utf-8")
+            rc_dev, up_dev = run_upgrade(target_raw="aitheros", shell_only=True)
+            chk(
+                rc_dev == 0
+                and up_dev["ok"] is True
+                and up_dev["entitled"] is True
+                and up_dev["license_source"] == "offline-license",
+                "verified Ed25519 os-aitheros offline key unlocks AitherOS",
+            )
+            rc_hi, hi = run_upgrade(target_raw="uprizeos", shell_only=True)
+            chk(
+                rc_hi == 2
+                and hi["error"] == "entitlement_required"
+                and hi["active_license_tier"] == "standard"
+                and hi["required_tier"] == "professional",
+                "standard license unlocks AitherOS but still fails closed on UprizeOS",
+            )
+            dev_path.unlink()
+
+            # 4. Valid AITHER1 sovereign appliance license unlocks FAIRIES + stages bootc switch
+            app_lic = fake_root / "etc" / "aither" / "appliance.lic"
+            app_lic.parent.mkdir(parents=True, exist_ok=True)
+            app_lic.write_text(_ST_TV_AITHER1_FAIRIES + "\n", encoding="utf-8")
+            rc_f, up_f = run_upgrade(target_raw="fairies")
+            chk(
+                rc_f == 0
+                and up_f["bootc_staged"] is True
+                and up_f["reboot_required"] is True
+                and up_f["staged_ref"].startswith("ghcr.io/aitherium/awnix-ai@sha256:")
+                and up_f["license_source"] == "appliance-lic",
+                "verified AITHER1 sovereign license unlocks FAIRIES and stages bootc digest",
+            )
+
+            # 5. Input & trust validation
             rc_bad, bad = run_upgrade(target_raw="bogus-tier")
             chk(rc_bad == 2 and bad["ok"] is False, "unknown target exits 2")
 
@@ -746,14 +1602,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         prog="awnix-edition-upgrade",
         description="In-place OS edition upgrade & rollback helper (HomeOS -> AitherOS -> UprizeOS -> FAIRIES).",
     )
-    ap.add_argument("--status", action="store_true", help="Print current edition, bootc image, and upgrade targets")
+    ap.add_argument("--status", action="store_true", help="Print current edition, license entitlement, and pricing")
     ap.add_argument("--target", metavar="TIER", help="Target OS tier: homeos | aitheros | uprizeos | fairies")
     ap.add_argument("--dry-run", "--plan", dest="dry_run", action="store_true", help="Plan only; do not stage bootc switch")
     ap.add_argument("--channel", metavar="CH", help="Override target GHCR channel tag (e.g. stable, beta)")
     ap.add_argument("--image", metavar="REF", help="Override target image ref (must live under ghcr.io/aitherium/)")
     ap.add_argument("--shell-only", action="store_true", help="Skip OS-layer bootc rebase; instant desktop shell transition only")
     ap.add_argument("--reboot", action="store_true", help="Reboot after staging a verified bootc deployment")
-    ap.add_argument("--no-verify", action="store_true", help="Skip external cosign verification (dev/offline only)")
+    ap.add_argument("--no-verify", action="store_true", help="Skip external cosign image signature check (never skips OS licensing)")
     ap.add_argument("--json", dest="as_json", action="store_true", help="Emit structured JSON output")
     ap.add_argument("--list-verbs", action="store_true", help="List supported flags/verbs")
     ap.add_argument("--self-test", action="store_true", help="Run offline self-test suite")
@@ -773,6 +1629,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             print(f"Edition:  {payload['label']} ({payload['edition']})")
             print(f"Tier:     {payload['os_tier']} · Shell: {payload['ui_shell']}")
+            print(f"License:  {payload['license_state']} ({payload['active_license_tier']}, source={payload['license_source']})")
+            print(f"Entitled: {', '.join(payload['entitled_tiers'])}")
             print(f"Image:    {payload['booted_image'] or payload['bootc_image']}")
             print(f"Targets:  {', '.join(payload['upgrade_targets'])}")
         return 0
@@ -794,7 +1652,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             for step in payload.get("steps") or []:
                 print(f"  - {step}")
         else:
-            print(f"awnix-edition-upgrade: {payload.get('error') or 'failed'}", file=sys.stderr)
+            print(f"awnix-edition-upgrade: {payload.get('message') or payload.get('error') or 'failed'}", file=sys.stderr)
     return rc
 
 

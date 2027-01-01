@@ -1,8 +1,10 @@
 """Standalone & monorepo verification suite for Pure HomeOS bootc image,
-edition.json schema v1, awnix-edition-upgrade CLI, and ISO/GHCR workflows.
+edition.json schema v1, awnix-edition-upgrade CLI (verify-only Ed25519
+commercial licensing), and ISO/GHCR workflows.
 
 Works identically both inside standalone `Aitherium/awnix` (`tests/`) and inside
-the `Aitherium/AitherOS` monorepo (`awnix/tests/`).
+the `Aitherium/AitherOS` monorepo (`awnix/tests/`). Contains ZERO private keys
+and ZERO signing code (LIP001/LIP002 compliant).
 """
 from __future__ import annotations
 
@@ -69,7 +71,7 @@ def test_homeos_edition_json_and_defaults() -> None:
     assert defaults["local_search"] == "aithersearch"
 
 
-def test_edition_upgrade_cli_selftest_and_json_contract(
+def test_edition_upgrade_cli_selftest_and_fail_closed_licensing_contract(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cli = BOOTC / "awnix-edition-upgrade.py"
@@ -82,12 +84,50 @@ def test_edition_upgrade_cli_selftest_and_json_contract(
     assert res.returncode == 0, res.stdout + res.stderr
     assert "PASS" in res.stdout
 
+    mod = _load_mod("awnix_public_edition_upgrade_test", cli)
+
+    fake_root = tmp_path / "root"
+    (fake_root / "usr" / "share" / "aither").mkdir(parents=True, exist_ok=True)
+    (fake_root / "usr" / "share" / "aither" / "license-pubkey.pem").write_text(
+        mod._ST_PUBKEY_PEM, encoding="utf-8"
+    )
     ed_file = tmp_path / "edition.json"
     ed_file.write_text((BOOTC / "awnix-edition-homeos.json").read_text(encoding="utf-8"), encoding="utf-8")
+    lic_file = tmp_path / "home" / ".aither" / "license.json"
+    lic_dir = tmp_path / "home" / ".aither" / "licenses"
+    lic_dir.mkdir(parents=True, exist_ok=True)
+
     monkeypatch.setenv("AWNIX_EDITION_FILE", str(ed_file))
     monkeypatch.setenv("AWNIX_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("AWNIX_UPDATE_CONF", str(tmp_path / "missing-update.conf"))
+    monkeypatch.setenv("AITHEROS_ROOT", str(fake_root))
+    monkeypatch.setenv("AITHER_LICENSE_PUBLIC_KEY", mod._ST_PUBKEY_HEX)
+    monkeypatch.setenv("AITHER_LICENSE_FILE", str(lic_file))
+    monkeypatch.setenv("AITHER_LICENSES_DIR", str(lic_dir))
+    monkeypatch.delenv("AWNIX_LICENSE_STATUS_FILE", raising=False)
 
+    # 1. --status --json reports canonical pricing & free-only entitlement when unlicensed
+    status_res = subprocess.run(
+        [sys.executable, str(cli), "--status", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert status_res.returncode == 0, status_res.stderr
+    status = json.loads(status_res.stdout)
+    assert status["ok"] is True
+    assert status["edition"] == "homeos"
+    assert status["license_state"] == "unlicensed"
+    assert status["entitled_tiers"] == ["homeos"]
+    assert status["pricing"]["aitheros"]["monthly_usd"] == 29
+    assert status["pricing"]["aitheros"]["outright_usd"] == 249
+    assert status["pricing"]["uprizeos"]["monthly_usd"] == 99
+    assert status["pricing"]["uprizeos"]["outright_usd"] == 999
+    assert status["pricing"]["fairies"]["monthly_usd"] == 499
+    assert status["pricing"]["fairies"]["outright_usd"] == 2999
+    assert status["signin_cmd"] == "adk login"
+
+    # 2. --dry-run succeeds without license and clearly flags entitlement_required
     plan_res = subprocess.run(
         [sys.executable, str(cli), "--target", "aitheros", "--dry-run", "--json"],
         capture_output=True,
@@ -103,6 +143,86 @@ def test_edition_upgrade_cli_selftest_and_json_contract(
     assert payload["dry_run"] is True
     assert payload["reversible"] is True
     assert payload["rollback_target"] == "homeos"
+    assert payload["entitled"] is False
+    assert payload["entitlement_required"] is True
+
+    # 3. Real paid upgrade (including --shell-only and --no-verify) fails closed with exit 2
+    lock_res = subprocess.run(
+        [sys.executable, str(cli), "--target", "aitheros", "--shell-only", "--no-verify", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert lock_res.returncode == 2
+    lock = json.loads(lock_res.stdout)
+    assert lock["ok"] is False
+    assert lock["error"] == "entitlement_required"
+    assert lock["entitlement_required"] is True
+    assert lock["required_tier"] == "standard"
+    assert lock["checkout_url"].startswith("https://aitherium.com/shop?sku=os_aitheros_monthly")
+
+    # 4. Returning to HomeOS always succeeds with zero license
+    home_res = subprocess.run(
+        [sys.executable, str(cli), "--target", "homeos", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert home_res.returncode == 0, home_res.stderr
+    assert json.loads(home_res.stdout)["entitled"] is True
+
+    # 5. Unsigned or expired licenses still fail closed
+    (lic_dir / "fake.json").write_text(json.dumps({"tier": "sovereign"}), encoding="utf-8")
+    fake_res = subprocess.run(
+        [sys.executable, str(cli), "--target", "aitheros", "--shell-only", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fake_res.returncode == 2 and json.loads(fake_res.stdout)["license_state"] == "invalid"
+    (lic_dir / "fake.json").unlink()
+
+    (lic_dir / "expired.json").write_text(mod._ST_TV_ADK_EXPIRED, encoding="utf-8")
+    exp_res = subprocess.run(
+        [sys.executable, str(cli), "--target", "fairies", "--shell-only", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert exp_res.returncode == 2 and json.loads(exp_res.stdout)["license_state"] == "expired"
+    (lic_dir / "expired.json").unlink()
+
+    # 6. Pre-signed throwaway Ed25519 os-aitheros key unlocks AitherOS, still blocks UprizeOS
+    (lic_dir / "dev.json").write_text(mod._ST_TV_ADK_AITHEROS, encoding="utf-8")
+    ok_res = subprocess.run(
+        [sys.executable, str(cli), "--target", "aitheros", "--shell-only", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_res.returncode == 0, ok_res.stderr
+    assert json.loads(ok_res.stdout)["entitled"] is True
+
+    hi_res = subprocess.run(
+        [sys.executable, str(cli), "--target", "uprizeos", "--shell-only", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert hi_res.returncode == 2 and json.loads(hi_res.stdout)["error"] == "entitlement_required"
+
+    # 7. Pre-signed AITHER1 sovereign appliance license unlocks FAIRIES
+    app_lic = fake_root / "etc" / "aither" / "appliance.lic"
+    app_lic.parent.mkdir(parents=True, exist_ok=True)
+    app_lic.write_text(mod._ST_TV_AITHER1_FAIRIES + "\n", encoding="utf-8")
+    f_res = subprocess.run(
+        [sys.executable, str(cli), "--target", "fairies", "--shell-only", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert f_res.returncode == 0, f_res.stderr
+    assert json.loads(f_res.stdout)["entitled"] is True
 
 
 def test_containerfile_and_builder_homeos_layer() -> None:
