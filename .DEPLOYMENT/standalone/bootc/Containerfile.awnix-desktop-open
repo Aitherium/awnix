@@ -119,6 +119,7 @@ COPY aitherd.lock.json /usr/share/aither/aitherd.lock.json
 COPY awnix-update.service awnix-update.timer /usr/lib/systemd/system/
 COPY awnix-signers.conf /usr/share/awnix/signers.conf
 COPY containers-policy.json /etc/containers/policy.json
+COPY awnix-release.pub /etc/pki/containers/awnix-release.pub
 COPY registries.d-aitherium.yaml /etc/containers/registries.d/aitherium.yaml
 RUN set -eu; \
     sed -i 's/\r$//' /usr/bin/awnix /usr/libexec/awnix/* \
