@@ -11,6 +11,13 @@
 #
 # Inputs (dev/build_awnix_images.py + .DEPLOYMENT/standalone/bootc/) are staged
 # into this repo by the monorepo's sync lane; sources stay canonical there.
+#
+# Release publishing policy:
+#   * Push to `main` validates ISO media only (never overwrites /releases/latest).
+#   * `workflow_dispatch` (publish=true, default) or `workflow_call` (publish=true)
+#     publishes GitHub Release ISO assets + SHA256SUMS + awnix-iso.json.
+#   * Selecting `layer=all-core` builds and publishes BOTH standard `awnix`
+#     (`base`, --latest) and Pure HomeOS (`homeos`, --latest=false) in parallel.
 
 name: Build ISO
 
@@ -18,9 +25,9 @@ on:
   workflow_dispatch:
     inputs:
       layer:
-        description: 'Image layer to build'
+        description: 'Image layer to build (all-core builds base + homeos)'
         type: choice
-        options: [base, runner, runner-ai, full, ai-full, ai-offline, gobbonet, desktop-gui, desktop-open]
+        options: [base, homeos, all-core, runner, runner-ai, full, ai-full, ai-offline, gobbonet, desktop-gui, desktop-open]
         default: base
       iso_type:
         description: 'Media type'
@@ -31,6 +38,44 @@ on:
         description: 'Publish the media as a GitHub release'
         type: boolean
         default: true
+      release_date:
+        description: 'Optional YYYY.MM.DD release date override (defaults to UTC today)'
+        type: string
+        default: ''
+      tag_suffix:
+        description: 'Optional tag suffix (e.g. -nightly); suffixed releases are never Latest'
+        type: string
+        default: ''
+      prerelease:
+        description: 'Mark release as pre-release'
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      layer:
+        description: 'Image layer to build (all-core builds base + homeos)'
+        type: string
+        default: 'base'
+      iso_type:
+        description: 'Media type (iso | qcow2 | raw)'
+        type: string
+        default: 'iso'
+      publish:
+        description: 'Publish the media as a GitHub release'
+        type: boolean
+        default: true
+      release_date:
+        description: 'Optional YYYY.MM.DD release date override (defaults to UTC today)'
+        type: string
+        default: ''
+      tag_suffix:
+        description: 'Optional tag suffix'
+        type: string
+        default: ''
+      prerelease:
+        description: 'Mark release as pre-release'
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -41,20 +86,87 @@ on:
 permissions:
   contents: write
 
-# A push build never blocks or cancels a deliberate dispatch (they group by
-# event); a newer push supersedes an older one -- same artifact, same branch.
+# A push build never blocks or cancels a deliberate dispatch;
+# a newer branch push supersedes an older one on the same branch.
 concurrency:
   group: build-iso-${{ github.event_name }}-${{ inputs.layer || 'base' }}
   cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      layers: ${{ steps.resolve.outputs.layers }}
+      should_publish: ${{ steps.resolve.outputs.should_publish }}
+      release_date: ${{ steps.resolve.outputs.release_date }}
+      iso_type: ${{ steps.resolve.outputs.iso_type }}
+      tag_suffix: ${{ steps.resolve.outputs.tag_suffix }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+    steps:
+      - name: Resolve target layer(s) and publish gate
+        id: resolve
+        run: |
+          set -euo pipefail
+          EVENT="${{ github.event_name }}"
+          REF="${{ github.ref }}"
+          REQ_LAYER="${{ inputs.layer || 'base' }}"
+          REQ_TYPE="${{ inputs.iso_type || 'iso' }}"
+          REQ_PUBLISH="${{ inputs.publish }}"
+          REQ_DATE="${{ inputs.release_date || '' }}"
+          REQ_SUFFIX="${{ inputs.tag_suffix || '' }}"
+          REQ_PRE="${{ inputs.prerelease }}"
+
+          if [ "$REQ_LAYER" = "all-core" ]; then
+            LAYERS='["base","homeos"]'
+          else
+            LAYERS="[\"${REQ_LAYER}\"]"
+          fi
+
+          SHOULD_PUBLISH="false"
+          if [ "$EVENT" = "workflow_dispatch" ] || [ "$EVENT" = "workflow_call" ]; then
+            if [ "$REQ_PUBLISH" = "true" ] || [ -z "$REQ_PUBLISH" ]; then
+              SHOULD_PUBLISH="true"
+            fi
+          fi
+
+          if [ -n "$REQ_DATE" ]; then
+            printf '%s' "$REQ_DATE" | grep -Eq '^[0-9]{4}\.[0-9]{2}\.[0-9]{2}$' \
+              || { echo "::error::release_date must match YYYY.MM.DD (got '$REQ_DATE')"; exit 1; }
+            REL_DATE="$REQ_DATE"
+          else
+            REL_DATE="$(date -u +%Y.%m.%d)"
+          fi
+          if [ -n "$REQ_SUFFIX" ]; then
+            printf '%s' "$REQ_SUFFIX" | grep -Eq '^[A-Za-z0-9._-]{1,32}$' \
+              || { echo "::error::tag_suffix has invalid characters (got '$REQ_SUFFIX')"; exit 1; }
+          fi
+
+          PRE_VAL="false"
+          if [ "$REQ_PRE" = "true" ] || [ "$REQ_SUFFIX" = "-nightly" ]; then
+            PRE_VAL="true"
+          fi
+
+          echo "layers=${LAYERS}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "release_date=${REL_DATE}" >> "$GITHUB_OUTPUT"
+          echo "iso_type=${REQ_TYPE}" >> "$GITHUB_OUTPUT"
+          echo "tag_suffix=${REQ_SUFFIX}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRE_VAL}" >> "$GITHUB_OUTPUT"
+          echo "Plan: event=${EVENT} ref=${REF} layers=${LAYERS} publish=${SHOULD_PUBLISH} date=${REL_DATE} type=${REQ_TYPE}"
+
   build:
+    needs: plan
     # Pin ubuntu-24.04 (podman 4.9.3): GitHub flipped ubuntu-latest to ubuntu-26.04
     # (podman 5.7.0) in Nov 2026, where osbuild/bwrap inside bootc-image-builder
     # fails with EPERM on fchownat() and `mount: /run/osbuild/tree/dev: permission denied`
     # (runs 44655501123..48010028488). Matches awnix-arm64.yml (ubuntu-24.04-arm).
     runs-on: ubuntu-24.04
     timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        layer: ${{ fromJson(needs.plan.outputs.layers) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -74,8 +186,8 @@ jobs:
       - name: Preflight
         run: |
           set -euo pipefail
-          LAYER="${{ inputs.layer || 'base' }}"
-          TYPE="${{ inputs.iso_type || 'iso' }}"
+          LAYER="${{ matrix.layer }}"
+          TYPE="${{ needs.plan.outputs.iso_type }}"
           if [ "$LAYER" = "desktop-open" ] && [ "$TYPE" != "iso" ]; then
             echo "::error::desktop-open ships greetd/tuigreet with no baked user; only iso_type=iso (Anaconda user creation) is bootable. Refusing iso_type=$TYPE."
             exit 1
@@ -95,14 +207,14 @@ jobs:
         run: |
           set -euo pipefail
           sudo python3 dev/build_awnix_images.py \
-            --layer "${{ inputs.layer || 'base' }}" --force
+            --layer "${{ matrix.layer }}" --force
 
       - name: Build bootable media
         run: |
           set -euo pipefail
           sudo python3 dev/build_awnix_images.py \
-            --iso --iso-layer "${{ inputs.layer || 'base' }}" \
-            --iso-type "${{ inputs.iso_type || 'iso' }}"
+            --iso --iso-layer "${{ matrix.layer }}" \
+            --iso-type "${{ needs.plan.outputs.iso_type }}"
 
       # The artifact decides -- print the bytes that landed, not a claim.
       - name: What was produced
@@ -114,23 +226,39 @@ jobs:
             -exec sh -c 'echo "== $1"; ls -lh "$1"; sha256sum "$1"' _ {} \; 2>/dev/null \
             || echo "(no media produced)"
 
+      - name: Note why release publishing was skipped on branch push
+        if: ${{ needs.plan.outputs.should_publish != 'true' }}
+        run: |
+          {
+            echo '### Build Validation Only (Release Publish Skipped)'
+            echo ''
+            echo "- **Layer:** \`${{ matrix.layer }}\` (\`${{ needs.plan.outputs.iso_type }}\`)"
+            echo '- **Reason:** Branch `push` runs validate media only and never overwrite `/releases/latest`.'
+            echo '- **To publish GitHub Release ISOs (standard awnix + Pure HomeOS):**'
+            echo '  ```bash'
+            echo '  gh workflow run build-iso.yml -R Aitherium/awnix -f layer=all-core -f publish=true'
+            echo '  ```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       # GitHub caps a release asset at 2 GiB; the ISO is ~2.7GB. The split
       # layout (.00.part/.01.part + whole-file SHA256SUMS) matches what the
       # shipped assemble-awnix-iso.{sh,ps1} already expect -- changing it would
       # silently break instructions already in circulation.
-      # Never on push: only a deliberate dispatch publishes.
       - name: Publish the media as a release
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+        if: ${{ needs.plan.outputs.should_publish == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           ART="$(sudo find /var/tmp/awnix-iso -type f \( -name '*.iso' -o -name '*.qcow2' -o -name '*.raw' \) | head -1)"
           [ -n "$ART" ] || { echo "::error::no media to publish"; exit 1; }
-          LAYER="${{ inputs.layer || 'base' }}"
-          TYPE="${{ inputs.iso_type || 'iso' }}"
-          DATE="$(date -u +%Y.%m.%d)"
+          LAYER="${{ matrix.layer }}"
+          TYPE="${{ needs.plan.outputs.iso_type }}"
+          DATE="${{ needs.plan.outputs.release_date }}"
+          TAG_SUFFIX="${{ needs.plan.outputs.tag_suffix }}"
+          PRERELEASE="${{ needs.plan.outputs.prerelease }}"
           case "$LAYER" in
+            homeos)    SLUG="homeos" ;;
             runner-ai) SLUG="ai" ;;
             ai-full)   SLUG="ai-full" ;;
             ai-offline) SLUG="ai-offline" ;;
@@ -141,11 +269,15 @@ jobs:
             full)      SLUG="full" ;;
             *)         SLUG="" ;;
           esac
-          TAG="awnix-${TYPE}${SLUG:+-$SLUG}-${DATE}"
-          NAME="awnix ${SLUG:+${SLUG} }${TYPE} — ${DATE} (x86_64)"
+          TAG="awnix-${TYPE}${SLUG:+-$SLUG}-${DATE}${TAG_SUFFIX}"
+          if [ "$LAYER" = "homeos" ]; then
+            NAME="Aither HomeOS (${TYPE}) — ${DATE}${TAG_SUFFIX} (x86_64)"
+          else
+            NAME="awnix ${SLUG:+${SLUG} }${TYPE} — ${DATE}${TAG_SUFFIX} (x86_64)"
+          fi
 
           STAGE="$(mktemp -d)"
-          BASE="awnix-x86_64.${TYPE}"
+          BASE="awnix${SLUG:+-$SLUG}-x86_64.${TYPE}"
           sudo cp "$ART" "$STAGE/$BASE" && sudo chown "$(id -u)" "$STAGE/$BASE"
           ISO_SHA256="$(sha256sum "$STAGE/$BASE" | awk '{print $1}')"
           ISO_SIZE="$(stat -c %s "$STAGE/$BASE")"
@@ -187,10 +319,14 @@ jobs:
           PY
           ls -lh "$STAGE"
 
-          # Only base + iso may own /releases/latest (AUC006).
+          # Only base + iso + unsuffixed non-prerelease may own /releases/latest (AUC006).
           LATEST_FLAG="--latest=false"
-          if [ "$LAYER" = "base" ] && [ "$TYPE" = "iso" ]; then
+          if [ "$LAYER" = "base" ] && [ "$TYPE" = "iso" ] && [ -z "$TAG_SUFFIX" ] && [ "$PRERELEASE" != "true" ]; then
             LATEST_FLAG="--latest"
+          fi
+          PRE_ARGS=()
+          if [ "$PRERELEASE" = "true" ]; then
+            PRE_ARGS=(--prerelease)
           fi
 
           # Same tag = replace, never duplicate: two releases named for one
@@ -200,6 +336,7 @@ jobs:
           fi
           gh release create "$TAG" \
             "$LATEST_FLAG" \
+            "${PRE_ARGS[@]}" \
             --title "$NAME" \
             --notes "Built by CI on a GitHub-hosted runner from ${GITHUB_SHA}. Reassemble with assemble-awnix-iso.sh (Linux/macOS) or assemble-awnix-iso.ps1 (Windows), then verify against SHA256SUMS (whole-file sha256: \`${ISO_SHA256}\`) before booting." \
             "$STAGE"/*
@@ -208,23 +345,26 @@ jobs:
             echo "### Published Release \`${TAG}\`"
             echo ""
             echo "- **Layer:** \`${LAYER}\` (\`${TYPE}\`, \`${LATEST_FLAG}\`)"
+            echo "- **ISO Asset Stem:** \`${BASE}\`"
             echo "- **Whole-file SHA-256:** \`${ISO_SHA256}\` (${ISO_SIZE} bytes, ${PARTS} part(s))"
             echo "- **Sync reminder:** if \`${LAYER}\` is \`base\` and \`${TYPE}\` is \`iso\`, update \`X86_BASE\` / \`X86_SUMS\` / \`X86_SHA256\` in \`install.sh\` and refresh \`artifact.aitherium.com\`."
           } >> "$GITHUB_STEP_SUMMARY"
           rm -rf "$STAGE"
 
       # `gh release create` exits 0 having uploaded nothing if an asset upload
-      # dies after the release exists. Prove the media is reachable.
+      # dies after the release exists. Prove the media and SHA256SUMS are reachable.
       - name: The release must actually carry the media
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+        if: ${{ needs.plan.outputs.should_publish == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          LAYER="${{ inputs.layer || 'base' }}"
-          TYPE="${{ inputs.iso_type || 'iso' }}"
-          DATE="$(date -u +%Y.%m.%d)"
+          LAYER="${{ matrix.layer }}"
+          TYPE="${{ needs.plan.outputs.iso_type }}"
+          DATE="${{ needs.plan.outputs.release_date }}"
+          TAG_SUFFIX="${{ needs.plan.outputs.tag_suffix }}"
           case "$LAYER" in
+            homeos)    SLUG="homeos" ;;
             runner-ai) SLUG="ai" ;;
             ai-full)   SLUG="ai-full" ;;
             ai-offline) SLUG="ai-offline" ;;
@@ -235,8 +375,11 @@ jobs:
             full)      SLUG="full" ;;
             *)         SLUG="" ;;
           esac
-          TAG="awnix-${TYPE}${SLUG:+-$SLUG}-${DATE}"
+          TAG="awnix-${TYPE}${SLUG:+-$SLUG}-${DATE}${TAG_SUFFIX}"
           N="$(gh release view "$TAG" --json assets \
                  --jq '[.assets[] | select(.name | test("[.]part$"))] | length')"
-          echo "$TAG carries $N media part(s)"
+          HAS_SUMS="$(gh release view "$TAG" --json assets \
+                 --jq '[.assets[] | select(.name == "SHA256SUMS")] | length')"
+          echo "$TAG carries $N media part(s) and $HAS_SUMS SHA256SUMS asset(s)"
           [ "${N:-0}" -ge 1 ] || { echo "::error::$TAG has no .part assets"; exit 1; }
+          [ "${HAS_SUMS:-0}" -ge 1 ] || { echo "::error::$TAG has no SHA256SUMS asset"; exit 1; }

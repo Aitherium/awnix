@@ -1,0 +1,80 @@
+# ==============================================================================
+# awnix-homeos -- Pure HomeOS (Tier 1 · Hearth) bootc image.
+#
+# Calm, family-ready, local-first operating system built directly FROM the
+# public awnix base so in-place upgrades to AitherOS, UprizeOS, or FAIRIES
+# share the exact same OSTree lineage and require zero reinstall.
+#
+# What ships by default:
+#   - /etc/awnix/edition.json & /usr/share/awnix/edition.json (schema v1,
+#     edition: "homeos", os_tier: "homeos", ui_shell: "hearth", upgradable: true)
+#   - /etc/awnix/homeos-defaults.json + /etc/skel first-boot Hearth defaults
+#   - /usr/bin/awnix-edition-upgrade (`awnix edition-upgrade`) for 1-click
+#     in-place upgrades to AitherOS, UprizeOS, or FAIRIES (and reversible
+#     return to HomeOS) with zero data loss
+#   - Signed updates (awnix-update.timer + cosign), awpack-sync, greenboot
+#     auto-rollback, and local AitherSearch essentials
+#   - ZERO dev, enterprise, fleet-enrollment, PXE, or cluster services enabled
+#     by default
+#
+# Build:
+#   podman build -t localhost/awnix-homeos:latest -f Containerfile.awnix-homeos .
+#
+# Licence: Apache-2.0 AND BUSL-1.1 AND LicenseRef-MITNC-1.0 (inherited from
+# localhost/awnix-base:latest; all texts ship in /usr/share/licenses/awnix/).
+# ==============================================================================
+FROM localhost/awnix-base:latest
+
+ARG AWNIX_VARIANT=awnix-homeos
+ARG AWNIX_IMAGE_REPO=ghcr.io/aitherium/awnix-homeos
+
+COPY awnix-edition-homeos.json /etc/awnix/edition.json
+COPY awnix-edition-homeos.json /usr/share/awnix/edition.json
+COPY awnix-homeos-defaults.json /etc/awnix/homeos-defaults.json
+
+# Strip CRs, write HomeOS release.env & /etc/skel Hearth defaults, keep os-release
+# ID untouched (AWV006: bootc-image-builder needs ID=centos), disable non-HomeOS
+# enterprise/fleet/PXE background units, and self-test the edition upgrade plane.
+# NO TIMERS ENABLED HERE (preserves check_awnix_zero_ports.py ZP010).
+RUN set -eu; \
+    for f in /etc/awnix/edition.json /usr/share/awnix/edition.json /etc/awnix/homeos-defaults.json; do \
+        sed -i 's/\r$//' "$f"; \
+        chmod 0644 "$f"; \
+    done; \
+    mkdir -p /etc/skel/.config/awnix /etc/skel/.aither /usr/lib/awnix /usr/share/awnix/components.d; \
+    printf '{\n  "ui_shell": "hearth",\n  "os_tier": "homeos",\n  "boot_profile": "desktop",\n  "edition": "homeos"\n}\n' \
+        > /etc/skel/.config/awnix/desktop.json; \
+    printf '{\n  "version": 1,\n  "tier": "homeos",\n  "edition": "homeos"\n}\n' \
+        > /etc/skel/.aither/os-tier.json; \
+    chmod 0644 /etc/skel/.config/awnix/desktop.json /etc/skel/.aither/os-tier.json; \
+    epoch="${SOURCE_DATE_EPOCH:-$(cat /usr/lib/awnix/build-epoch 2>/dev/null || date -u +%s)}"; \
+    printf 'AWNIX_VARIANT=%s\nAWNIX_IMAGE_REPO=%s\nAWNIX_EDITION=homeos\nAWNIX_OS_TIER=homeos\nAWNIX_UI_SHELL=hearth\nAWNIX_BUILD_EPOCH=%s\n' \
+        "$AWNIX_VARIANT" "$AWNIX_IMAGE_REPO" "$epoch" > /usr/lib/awnix/release.env; \
+    chmod 0644 /usr/lib/awnix/release.env; \
+    sed -i 's/^PRETTY_NAME=.*/PRETTY_NAME="Aither HomeOS (awnix)"/' /usr/lib/os-release; \
+    grep -q '^VARIANT=' /usr/lib/os-release \
+        && sed -i 's/^VARIANT=.*/VARIANT="HomeOS"/' /usr/lib/os-release \
+        || printf 'VARIANT="HomeOS"\n' >> /usr/lib/os-release; \
+    grep -q '^VARIANT_ID=' /usr/lib/os-release \
+        && sed -i 's/^VARIANT_ID=.*/VARIANT_ID="homeos"/' /usr/lib/os-release \
+        || printf 'VARIANT_ID="homeos"\n' >> /usr/lib/os-release; \
+    for u in aither-pxe-server.service aither-headscale-bridge.service aither-node-agent.service \
+             aither-spark-selfheal.timer awnix-enroll.service awnix-reconcile.timer \
+             aither-beacon-refresh.timer awnix-mesh.path awnix-mesh.timer; do \
+        systemctl disable "$u" >/dev/null 2>&1 || true; \
+    done; \
+    systemctl --global disable awsh-harness.service >/dev/null 2>&1 || true; \
+    /usr/libexec/awnix/awnix-baked-inventory --variant "$AWNIX_VARIANT" \
+        --out /usr/share/awnix/components.d/baked.yaml; \
+    /usr/libexec/awnix/awnix-edition-upgrade --self-test >/dev/null; \
+    /usr/bin/awnix-edition-upgrade --status --json | python3.11 -c \
+        'import json, sys; d = json.load(sys.stdin); assert d["edition"] == "homeos" and d["os_tier"] == "homeos" and d["ui_shell"] == "hearth" and d["upgradable"] is True, d'; \
+    awnix --list-verbs | grep -qx edition-upgrade; \
+    systemctl is-enabled awnix-update.timer awpack-sync.timer greenboot-healthcheck.service awnix-setup.service >/dev/null; \
+    bootc container lint
+
+LABEL com.aitheros.layer="awnix-homeos" \
+      com.aitheros.edition="homeos" \
+      com.aitheros.description="Aither HomeOS (awnix-homeos) — calm family & personal OS with Hearth, local AitherSearch, and seamless in-place upgrade to AitherOS, UprizeOS, or FAIRIES" \
+      org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1 AND LicenseRef-MITNC-1.0" \
+      com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, inherited from awnix-base. Licence texts ship in /usr/share/licenses/awnix/."

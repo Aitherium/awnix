@@ -123,10 +123,12 @@
     "awnix-timezone": "desktop-hypr/libexec/awnix-timezone",
     "awnix-voice-ctl": "desktop-hypr/libexec/awnix-voice-ctl",
     "awnix-posture": "desktop-hypr/bin/awnix-posture",
-    "awnix-display": "desktop-hypr/bin/awnix-display"
+    "awnix-display": "desktop-hypr/bin/awnix-display",
+    "awnix-edition-upgrade": "awnix-edition-upgrade.py"
   },
   "image_containerfiles": {
     "localhost/awnix-base:latest": "Containerfile.awnix",
+    "localhost/awnix-homeos:latest": "Containerfile.awnix-homeos",
     "localhost/awnix-runner:latest": "Containerfile.awnix-runner",
     "localhost/awnix-runner-ai:latest": "Containerfile.awnix-runner-ai",
     "localhost/awnix-full:latest": "Containerfile.awnix-full",
@@ -150,6 +152,36 @@
         "bind": "auto",
         "profile": "awnix",
         "brand": "awnix"
+      },
+      "surfaces": {
+        "console": {
+          "delivery": "baked"
+        },
+        "awsh": {
+          "delivery": "baked"
+        },
+        "awdesk": {
+          "delivery": "image-private"
+        },
+        "living_desktop": {
+          "delivery": "link"
+        },
+        "aol": {
+          "delivery": "link"
+        },
+        "veil": {
+          "delivery": "link"
+        },
+        "gargbot_ui": {
+          "delivery": "absent"
+        }
+      }
+    },
+    "awnix-homeos": {
+      "console": {
+        "bind": "127.0.0.1",
+        "profile": "awnix",
+        "brand": "HomeOS"
       },
       "surfaces": {
         "console": {

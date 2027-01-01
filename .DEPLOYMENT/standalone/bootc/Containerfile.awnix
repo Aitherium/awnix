@@ -620,6 +620,9 @@ COPY awsh/awsh-harness.service awsh/awsh-agent.service awsh/aitherd-user.service
 COPY aitherd.lock.json /usr/share/aither/aitherd.lock.json
 COPY awsh/awsh-offline.sh /etc/profile.d/awsh-offline.sh
 COPY awsh/awnix-awsh.py /usr/libexec/awnix/awnix-awsh
+COPY awnix-edition-default.json /etc/awnix/edition.json
+COPY awnix-edition-default.json /usr/share/awnix/edition.json
+COPY awnix-edition-upgrade.py /usr/libexec/awnix/awnix-edition-upgrade
 
 # ONE RUN proves the plane, and every step of it is an assertion (the garg CRLF lesson:
 # a source fix that never reached the image reads as fixed). It CR-strips every installed
@@ -655,10 +658,12 @@ RUN set -eu; \
     chmod 0755 /usr/lib/NetworkManager/dispatcher.d/90-awpack-sync; \
     chmod 0644 /etc/aither/awpack.yaml /usr/share/awnix/awpack.default.yaml /usr/share/awnix/ota-wheels.txt; \
     for f in /usr/bin/aitheros /usr/libexec/awnix/awnix-console /usr/libexec/awnix/awnix-component \
-             /usr/libexec/awnix/awnix-endpoints /usr/libexec/awnix/awnix-wayland /usr/bin/awnix-setup; do \
+             /usr/libexec/awnix/awnix-endpoints /usr/libexec/awnix/awnix-wayland \
+             /usr/libexec/awnix/awnix-edition-upgrade /usr/bin/awnix-setup; do \
         head -1 "$f" | grep -qx '#!/usr/bin/python3.11' \
             || { echo "FATAL: $f does not start with #!/usr/bin/python3.11" >&2; exit 1; }; \
     done; \
+    ln -sfn /usr/libexec/awnix/awnix-edition-upgrade /usr/bin/awnix-edition-upgrade; \
     mkdir -p /usr/lib/awnix /usr/share/awnix/components.d; \
     /usr/libexec/awnix/awnix-baked-inventory --variant "$AWNIX_VARIANT" \
         --out /usr/share/awnix/components.d/baked.yaml; \
@@ -677,10 +682,11 @@ RUN set -eu; \
     /usr/lib/NetworkManager/dispatcher.d/90-awpack-sync --self-test >/dev/null; \
     /usr/libexec/awnix/awnix-endpoints --self-test >/dev/null; \
     /usr/libexec/awnix/awnix-wayland --self-test >/dev/null; \
+    /usr/libexec/awnix/awnix-edition-upgrade --self-test >/dev/null; \
     /usr/bin/awnix-setup --self-test >/dev/null; \
     /usr/bin/awnix-setup --validate-steps /usr/share/awnix-setup/steps.d; \
     verbs=$(awnix --list-verbs); \
-    for v in update component license setup console endpoints wayland doctor role renewal \
+    for v in update component license setup console endpoints wayland edition-upgrade doctor role renewal \
              offline-update mesh backup restore reset proof secureboot awsh ops-doctor; do \
         printf '%s\n' "$verbs" | grep -qx "$v" \
             || { echo "FATAL: awnix verb $v is not offered by the dispatcher" >&2; exit 1; }; \

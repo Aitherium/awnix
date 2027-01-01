@@ -244,6 +244,29 @@ LAYERS: tuple[Layer, ...] = (
                      "and aitherd-agent (+ awdk-local alias) is enabled",
     ),
     Layer(
+        name="homeos",
+        tag="localhost/awnix-homeos:latest",
+        containerfile="Containerfile.awnix-homeos",
+        verify_cmd=(
+            "test -s /etc/awnix/edition.json "
+            "&& python3.11 -c 'import json; d = json.load(open(\"/etc/awnix/edition.json\")); "
+            "assert d[\"schema\"] == 1 and d[\"edition\"] == \"homeos\" "
+            "and d[\"os_tier\"] == \"homeos\" and d[\"ui_shell\"] == \"hearth\" "
+            "and d[\"upgradable\"] is True "
+            "and d[\"upgrade_targets\"] == [\"aitheros\", \"uprizeos\", \"fairies\"], d' "
+            "&& test -x /usr/bin/awnix-edition-upgrade "
+            "&& /usr/bin/awnix-edition-upgrade --self-test >/dev/null "
+            "&& awnix --list-verbs | grep -qx edition-upgrade "
+            "&& grep -q '^AWNIX_EDITION=homeos$' /usr/lib/awnix/release.env "
+            "&& ! systemctl is-enabled aither-pxe-server.service >/dev/null 2>&1 "
+            "&& ! systemctl is-enabled aither-node-agent.service >/dev/null 2>&1 "
+            "&& systemctl is-enabled awnix-update.timer awpack-sync.timer greenboot-healthcheck.service >/dev/null "
+            "&& echo AWNIX_HOMEOS_OK"
+        ),
+        verify_label="Pure HomeOS edition.json, awnix-edition-upgrade CLI, Hearth defaults, "
+                     "enterprise/fleet unit isolation, and signed update chain are verified",
+    ),
+    Layer(
         name="full",
         tag="localhost/awnix-full:latest",
         containerfile="Containerfile.awnix-full",
@@ -2055,7 +2078,7 @@ def _self_test() -> int:
     check("resolved a real repo root (found a .git directory walking up)",
           (repo_root / ".git").exists())
     _public_required = {
-        "base", "runner", "runner-ai", "full", "ai-full", "ai-offline",
+        "base", "homeos", "runner", "runner-ai", "full", "ai-full", "ai-offline",
         "desktop-open", "gpu", "appliance-base", "appliance-desktop",
         "appliance-gpu", "layer-base", "layer-gpu-nvidia", "layer-desktop",
         "layer-airgap",
