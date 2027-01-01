@@ -132,6 +132,9 @@ jobs:
           if want awnix; then push localhost/awnix-base:latest awnix; fi
 
           if want awnix-homeos && [ -f Containerfile.awnix-homeos ]; then
+            echo "::group::awnix-desktop-open (parent for awnix-homeos)"
+            sudo podman build -f Containerfile.awnix-desktop-open -t localhost/awnix-desktop-open:latest .
+            echo "::endgroup::"
             echo "::group::awnix-homeos"
             sudo podman build -f Containerfile.awnix-homeos -t localhost/awnix-homeos:latest .
             echo "::endgroup::"

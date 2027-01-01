@@ -334,11 +334,16 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release delete "$TAG" --yes --cleanup-tag || true
           fi
+          if [ "$LAYER" = "homeos" ]; then
+            REL_NOTES="Aither HomeOS graphical desktop (${TYPE}, Hyprland/Sway Wayland + Chromium + WebKitGTK 6 + greetd + Hearth + awdk/awsh). Safe interactive installer by default: Anaconda always asks you to select & confirm the target disk and create your user account (no unattended wipe). Local AI weights are fetched on first run, not baked into the ISO. Built by CI from ${GITHUB_SHA}. Reassemble with assemble-awnix-iso.sh (Linux/macOS) or assemble-awnix-iso.ps1 (Windows), then verify SHA256SUMS (whole-file sha256: \`${ISO_SHA256}\`)."
+          else
+            REL_NOTES="awnix ${SLUG:+${SLUG} }${TYPE}. Safe interactive installer by default: Anaconda always asks you to select & confirm the target disk and create your user account (no unattended wipe; pass \`awnix.autopart=1\` or attach an \`AWNIX_SEED\` volume for deliberate zero-touch install). Built by CI from ${GITHUB_SHA}. Reassemble with assemble-awnix-iso.sh (Linux/macOS) or assemble-awnix-iso.ps1 (Windows), then verify SHA256SUMS (whole-file sha256: \`${ISO_SHA256}\`)."
+          fi
           gh release create "$TAG" \
             "$LATEST_FLAG" \
             "${PRE_ARGS[@]}" \
             --title "$NAME" \
-            --notes "Built by CI on a GitHub-hosted runner from ${GITHUB_SHA}. Reassemble with assemble-awnix-iso.sh (Linux/macOS) or assemble-awnix-iso.ps1 (Windows), then verify against SHA256SUMS (whole-file sha256: \`${ISO_SHA256}\`) before booting." \
+            --notes "$REL_NOTES" \
             "$STAGE"/*
 
           {
