@@ -38,7 +38,7 @@ set -eu
 
 REL_BASE="${AWNIX_ARM64_BASE:-https://github.com/Aitherium/awnix/releases/download/awnix-arm64-2026.11.18}"
 X86_BASE="${AWNIX_X86_BASE:-https://artifact.aitherium.com}"
-X86_SUMS="${AWNIX_X86_SUMS:-https://github.com/Aitherium/awnix/releases/download/awnix-iso-2026.12.25/SHA256SUMS}"
+X86_SUMS="${AWNIX_X86_SUMS:-https://github.com/Aitherium/awnix/releases/download/awnix-iso-2027.01.01/SHA256SUMS}"
 # The assembled image each release published (manifest / SHA256SUMS of those tags).
 # The base ISO served at artifact.aitherium.com/awnix-x86_64.iso is PROXIED live from
 # this release's parts, so this pin must move WITH the awrtifact spec pin
@@ -46,7 +46,7 @@ X86_SUMS="${AWNIX_X86_SUMS:-https://github.com/Aitherium/awnix/releases/download
 # either lags the newest awnix-iso-<date> release; a mismatch here makes this script
 # refuse ("the release now publishes X but this script pins Y") -- loudly, by design.
 ARM64_SHA256="4acdf336945018a32e82c8bbd179a4737970e2898bd484dda09fe096e5ed4e15"
-X86_SHA256="c1bee46aacc9d7f9e88612797ac7e366518af56006dba8c05cce7dde36ccf51b"
+X86_SHA256="407c0cda59b190c7e1cd174bf7ea9cf40f681c520ee110df5e9e0ac3dd9d9322"
 DISK=""; YES=0; DRY=0; TOKEN=""; WANT_SHA=""; ALLOW_NONREMOVABLE_ISO=0; SELF_TEST=0
 
 say() { printf '%s\n' "awnix-install: $*" >&2; }
@@ -218,8 +218,27 @@ if [ "$ARCH" = arm64 ]; then
   done
 else
   say "downloading $IMAGE"
-  [ "$DRY" = 1 ] && say "(dry run) would fetch $BASE/$IMAGE"
-  [ "$DRY" = 1 ] || { curl -fL --retry 3 -o "$WORK/$IMAGE" "$BASE/$IMAGE" || die "download failed: $BASE/$IMAGE"; }
+  if [ "$DRY" = 1 ]; then
+    say "(dry run) would fetch $BASE/$IMAGE"
+  else
+    # Resume with HTTP Range (-C -) across retries: Cloudflare Workers stream proxies
+    # cap single long transfers around ~100s on slower links (curl exit 18), and
+    # artifact.aitherium.com serves Range cleanly across chunk boundaries.
+    _attempt=1
+    _dl_ok=0
+    while [ "$_attempt" -le 6 ]; do
+      if curl -fL -C - --retry 3 -o "$WORK/$IMAGE" "$BASE/$IMAGE"; then
+        _dl_ok=1
+        break
+      fi
+      _rc=$?
+      [ "$_rc" = 18 ] || [ "$_rc" = 56 ] || [ "$_rc" = 28 ] || die "download failed (curl $_rc): $BASE/$IMAGE"
+      say "transfer interrupted (curl $_rc), resuming (attempt $((_attempt + 1))/6)..."
+      _attempt=$((_attempt + 1))
+      sleep 2
+    done
+    [ "$_dl_ok" = 1 ] || die "download failed after 6 attempts: $BASE/$IMAGE"
+  fi
 fi
 
 if [ -z "$WANT_SHA" ]; then
