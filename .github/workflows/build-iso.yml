@@ -168,7 +168,7 @@ jobs:
       matrix:
         layer: ${{ fromJson(needs.plan.outputs.layers) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # The image layer plus osbuild intermediates plus the ISO need tens of GB
       # and the stock runner root disk offers ~25GB free. The preinstalled
