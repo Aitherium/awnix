@@ -74,6 +74,8 @@ jobs:
       - name: build the chain and push the three public variants
         env:
           WANT: ${{ github.event.inputs.variant || 'all' }}
+          AWNIX_COSIGN_KEY: ${{ secrets.AWNIX_COSIGN_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.AWNIX_COSIGN_PASSWORD }}
         run: |
           set -euo pipefail
           # The tree sync-awnix.yml mirrors on every develop push. The older bootc/

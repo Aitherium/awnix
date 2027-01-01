@@ -195,6 +195,9 @@ jobs:
       # lane uses, so `awnix update check` on an arm64 box verifies what it stages.
       - name: Sign every pushed arm64 digest (owner only)
         if: ${{ inputs.publish }}
+        env:
+          AWNIX_COSIGN_KEY: ${{ secrets.AWNIX_COSIGN_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.AWNIX_COSIGN_PASSWORD }}
         run: |
           set -euo pipefail
           bash .DEPLOYMENT/standalone/bootc/sign-awnix-image.sh install "$RUNNER_TEMP/bin"

@@ -5,6 +5,17 @@
     }
   ],
   "transports": {
+    "docker": {
+      "ghcr.io/aitherium": [
+        {
+          "type": "sigstoreSigned",
+          "keyPath": "/etc/pki/containers/awnix-release.pub",
+          "signedIdentity": {
+            "type": "matchRepository"
+          }
+        }
+      ]
+    },
     "docker-daemon": {
       "": [
         {

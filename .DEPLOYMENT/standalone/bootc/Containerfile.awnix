@@ -552,6 +552,7 @@ COPY awpack.default.yaml /usr/share/awnix/awpack.default.yaml
 COPY ota-wheels.txt /usr/share/awnix/ota-wheels.txt
 COPY awnix-signers.conf /usr/share/awnix/signers.conf
 COPY containers-policy.json /etc/containers/policy.json
+COPY awnix-release.pub /etc/pki/containers/awnix-release.pub
 COPY registries.d-aitherium.yaml /etc/containers/registries.d/aitherium.yaml
 
 # Components: the lock baked into THIS image, its state dirs, and the boot-time sync.
