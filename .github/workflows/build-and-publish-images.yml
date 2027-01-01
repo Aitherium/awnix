@@ -90,9 +90,13 @@ jobs:
 
           # `localhost/...` is how the Containerfiles refer to each other, so the local
           # tags have to match those names exactly or the FROM lines miss.
-          echo "::group::awnix-base"
-          sudo podman build -f Containerfile.awnix -t localhost/awnix-base:latest .
-          echo "::endgroup::"
+          # Build the EL9 base only when an EL9 variant is requested (skips ~10 min +
+          # ~8 GB disk when dispatching `variant=awnix-homeos` alone).
+          if want awnix || want awnix-full || want awnix-ai-full || want awnix-ai || want gobbonet-appliance; then
+            echo "::group::awnix-base"
+            sudo podman build -f Containerfile.awnix -t localhost/awnix-base:latest .
+            echo "::endgroup::"
+          fi
 
           # A denied push RECORDS the failure and lets the other variants continue.
           #
@@ -132,13 +136,16 @@ jobs:
           if want awnix; then push localhost/awnix-base:latest awnix; fi
 
           if want awnix-homeos && [ -f Containerfile.awnix-homeos ]; then
-            echo "::group::awnix-desktop-open (parent for awnix-homeos)"
+            echo "::group::awnix-desktop-open (Fedora 42 graphical parent)"
             sudo podman build -f Containerfile.awnix-desktop-open -t localhost/awnix-desktop-open:latest .
             echo "::endgroup::"
-            echo "::group::awnix-homeos"
+            echo "::group::awnix-homeos (Fedora 42 Pure HomeOS desktop)"
             sudo podman build -f Containerfile.awnix-homeos -t localhost/awnix-homeos:latest .
             echo "::endgroup::"
             push localhost/awnix-homeos:latest awnix-homeos
+            if [ "$WANT" = "all" ]; then
+              sudo podman rmi -f localhost/awnix-homeos:latest localhost/awnix-desktop-open:latest || true
+            fi
           fi
 
 
