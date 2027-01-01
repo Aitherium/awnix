@@ -194,6 +194,9 @@ jobs:
           fi
           sudo podman --version
           python3 --version
+          # xorriso + cpio power build-awnix-iso.sh's ISO GRUB + Anaconda .buildstamp rebranding.
+          sudo apt-get update -qq && sudo apt-get install -y -qq xorriso cpio
+          xorriso --version | head -n 1
           # Allow osbuild/bwrap unprivileged userns if the host kernel enforces AppArmor userns restrictions.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
           FREE_GB=$(df -Pk /var/tmp | awk 'NR==2 {print int($4/1024/1024)}')
@@ -255,12 +258,25 @@ jobs:
           LAYER="${{ matrix.layer }}"
           TYPE="${{ needs.plan.outputs.iso_type }}"
           # Refuse to publish any ISO that recorded a build-host localhost/ ref as its
-          # bootc/install update target (installed machines could never reach localhost/).
+          # bootc/install update target (installed machines could never reach localhost/),
+          # or leaked upstream Fedora Linux / CentOS Stream bootloader branding.
           if [ "$TYPE" = "iso" ]; then
             if sudo grep -a -Eq '(ostreecontainer[^\n]*localhost/|REF="localhost/|"image_ref":[[:space:]]*"localhost/)' "$ART" 2>/dev/null; then
               echo "::error::ISO $ART recorded a localhost/ update ref; refusing to publish media that cannot update"
               exit 1
             fi
+            _grub_chk="$(mktemp)"
+            if sudo xorriso -osirrox on -indev "$ART" -extract /boot/grub2/grub.cfg "$_grub_chk" >/dev/null 2>&1; then
+              if grep -Eq 'Install (Fedora Linux|CentOS Stream)' "$_grub_chk"; then
+                echo "::error::ISO $ART still shows Fedora Linux / CentOS Stream in boot/grub2/grub.cfg; refusing to publish unbranded media"
+                cat "$_grub_chk"
+                rm -f "$_grub_chk"
+                exit 1
+              fi
+              grep -Eq 'Install (Aither HomeOS \(awnix\)|awnix)' "$_grub_chk" \
+                || { echo "::error::ISO $ART missing awnix brand in boot/grub2/grub.cfg"; cat "$_grub_chk"; rm -f "$_grub_chk"; exit 1; }
+            fi
+            rm -f "$_grub_chk"
           fi
           DATE="${{ needs.plan.outputs.release_date }}"
           TAG_SUFFIX="${{ needs.plan.outputs.tag_suffix }}"
