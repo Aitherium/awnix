@@ -277,6 +277,7 @@ def test_awsettings_world_model_domain_and_lazy_torch_hygiene():
         p
         for p in (
             REPO_ROOT / "AitherOS" / "packages" / "awsettings",
+            REPO_ROOT / "AitherOS" / "packages" / "awpredict",
             REPO_ROOT / "AitherOS",
             REPO_ROOT / "awsettings",
             REPO_ROOT / "awdk",

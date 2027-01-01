@@ -1,9 +1,10 @@
 #!/bin/sh
-# awnix install -- put awnix on THIS machine, verified, in one command.
+# awnix install -- put awnix (or Aither HomeOS) on THIS machine, verified, in one command.
 #
-#   curl -fsSL https://raw.githubusercontent.com/Aitherium/awnix/main/install.sh \
-#     | sudo sh -s -- --disk /dev/sdX --yes
+#   curl -fsSL https://raw.githubusercontent.com/Aitherium/awnix/main/install.sh -o awnix-install.sh
+#   sudo sh awnix-install.sh --disk /dev/sdX --yes
 #
+#   ... --edition base|homeos          select x86_64 ISO edition (default: base; homeos = Aither HomeOS)
 #   ... --token <enrollment-token>     echo this token in the post-boot mesh join command
 #   ... --dry-run                      show every step, touch nothing
 #   ... --sha256 <hex>                 expect THIS digest (for an image other than the pinned one)
@@ -14,7 +15,8 @@
 #   1. reads this machine's architecture (aarch64 or x86_64) and refuses anything else
 #   2. downloads the image for that architecture from its release:
 #      - aarch64: bootable raw OS disk image (awnix-aarch64.raw.gz)
-#      - x86_64:  bootable Anaconda installer ISO (awnix-x86_64.iso) for a removable USB stick
+#      - x86_64:  bootable Anaconda installer ISO (awnix-x86_64.iso or awnix-homeos-x86_64.iso)
+#                 for a removable USB stick
 #   3. verifies the gzip integrity (arm64) AND the sha256 against the digest this script carries,
 #      after checking that digest against the one the release publishes (when reachable)
 #   4. writes it to the disk you NAME with dd, and syncs
@@ -31,7 +33,8 @@
 #   - a release whose published digest disagrees with the one pinned here: it stops.
 #
 # Download locations are overridable for a mirror: AWNIX_ARM64_BASE, AWNIX_X86_BASE,
-# AWNIX_X86_SUMS. The pinned digests are not: a mirror must serve the same bytes.
+# AWNIX_X86_SUMS, AWNIX_HOMEOS_X86_SUMS. The pinned digests are not: a mirror must serve
+# the same bytes.
 #
 # This ERASES the named disk. That is the point, and it is why every gate above exists.
 set -eu
@@ -39,6 +42,7 @@ set -eu
 REL_BASE="${AWNIX_ARM64_BASE:-https://github.com/Aitherium/awnix/releases/download/awnix-arm64-2026.11.18}"
 X86_BASE="${AWNIX_X86_BASE:-https://artifact.aitherium.com}"
 X86_SUMS="${AWNIX_X86_SUMS:-https://github.com/Aitherium/awnix/releases/download/awnix-iso-2027.01.01/SHA256SUMS}"
+HOMEOS_X86_SUMS="${AWNIX_HOMEOS_X86_SUMS:-https://github.com/Aitherium/awnix/releases/download/awnix-iso-homeos-2027.01.01/SHA256SUMS}"
 # The assembled image each release published (manifest / SHA256SUMS of those tags).
 # The base ISO served at artifact.aitherium.com/awnix-x86_64.iso is PROXIED live from
 # this release's parts, so this pin must move WITH the awrtifact spec pin
@@ -47,20 +51,23 @@ X86_SUMS="${AWNIX_X86_SUMS:-https://github.com/Aitherium/awnix/releases/download
 # refuse ("the release now publishes X but this script pins Y") -- loudly, by design.
 ARM64_SHA256="4acdf336945018a32e82c8bbd179a4737970e2898bd484dda09fe096e5ed4e15"
 X86_SHA256="407c0cda59b190c7e1cd174bf7ea9cf40f681c520ee110df5e9e0ac3dd9d9322"
-DISK=""; YES=0; DRY=0; TOKEN=""; WANT_SHA=""; ALLOW_NONREMOVABLE_ISO=0; SELF_TEST=0
+HOMEOS_X86_SHA256="f2bd9f30799ae16026c3d0c79fac7406ad4e4a21ed1d391da3ac48a890f71a28"
+DISK=""; EDITION="base"; YES=0; DRY=0; TOKEN=""; WANT_SHA=""; ALLOW_NONREMOVABLE_ISO=0; SELF_TEST=0
 
 say() { printf '%s\n' "awnix-install: $*" >&2; }
 die() { printf '%s\n' "awnix-install: REFUSED: $*" >&2; exit 1; }
 
 usage() {
   cat <<'USAGE'
-awnix install -- flash a verified awnix image to a target disk or USB stick.
+awnix install -- flash a verified awnix or Aither HomeOS image to a target disk or USB stick.
 
-  curl -fsSL https://raw.githubusercontent.com/Aitherium/awnix/main/install.sh \
-    | sudo sh -s -- --disk /dev/sdX --yes
+  curl -fsSL https://raw.githubusercontent.com/Aitherium/awnix/main/install.sh -o awnix-install.sh
+  sudo sh awnix-install.sh --disk /dev/sdX --yes
 
 Options:
   --disk DEV                 target whole-disk block device (never guessed)
+  --edition base|homeos      x86_64 ISO edition: base (awnix-x86_64.iso, default)
+                             or homeos (awnix-homeos-x86_64.iso, Aither HomeOS)
   --yes                      confirm erasing DEV (without --yes, stops after verify)
   --dry-run                  show every step, touch nothing
   --sha256 HEX               expect THIS 64-char sha256 (for an image other than the pin)
@@ -72,9 +79,9 @@ Options:
 
 Image behavior by architecture:
   aarch64 / arm64  writes the bootable raw OS disk image (awnix-aarch64.raw.gz)
-  x86_64 / amd64   writes the bootable Anaconda installer ISO (awnix-x86_64.iso)
-                   to a removable USB stick; refuses internal non-removable SSDs
-                   unless --allow-nonremovable-iso is explicitly passed.
+  x86_64 / amd64   writes the bootable Anaconda installer ISO (awnix-x86_64.iso
+                   or awnix-homeos-x86_64.iso) to a removable USB stick; refuses
+                   internal non-removable SSDs unless --allow-nonremovable-iso is passed.
 USAGE
 }
 
@@ -88,6 +95,58 @@ iso_target_ok() {
     return 1
   fi
   return 0
+}
+
+is_resumable_curl_rc() {
+  case "$1" in
+    18|28|56) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Run a resumable download up to _max attempts using _fetch_fn(url, dest).
+# Captures the real non-zero exit code via `cmd || _rc=$?` (in POSIX sh, `$?`
+# after `if cmd; then ... fi` is always 0, which would falsely abort resume).
+download_with_resume() {
+  _fetch_fn="$1"; _url="$2"; _dest="$3"; _max="${4:-6}"; _delay="${5:-2}"
+  _attempt=1
+  while [ "$_attempt" -le "$_max" ]; do
+    _rc=0
+    "$_fetch_fn" "$_url" "$_dest" || _rc=$?
+    if [ "$_rc" -eq 0 ]; then
+      return 0
+    fi
+    is_resumable_curl_rc "$_rc" || return "$_rc"
+    if [ "$_attempt" -ge "$_max" ]; then
+      return "$_rc"
+    fi
+    say "transfer interrupted (curl $_rc), resuming (attempt $((_attempt + 1))/$_max)..."
+    _attempt=$((_attempt + 1))
+    [ "$_delay" -gt 0 ] && sleep "$_delay"
+  done
+  return 1
+}
+
+_curl_range_fetch() {
+  curl -fL -C - --retry 3 -o "$2" "$1"
+}
+
+resolve_x86_edition() {
+  case "$1" in
+    base)
+      IMAGE="awnix-x86_64.iso"
+      ACTIVE_X86_SUMS="$X86_SUMS"
+      PINNED="$X86_SHA256"
+      ;;
+    homeos)
+      IMAGE="awnix-homeos-x86_64.iso"
+      ACTIVE_X86_SUMS="$HOMEOS_X86_SUMS"
+      PINNED="$HOMEOS_X86_SHA256"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
 }
 
 dry_run_write_cmd() {
@@ -134,12 +193,46 @@ self_test() {
     "gunzip -c awnix-aarch64.raw.gz | dd of=/dev/nvme0n1 "*) _checks=$((_checks + 1)) ;;
     *) die "self-test: unexpected dry_run_write_cmd for .raw.gz: $_gz_cmd" ;;
   esac
+  for _rc_ok in 18 28 56; do
+    is_resumable_curl_rc "$_rc_ok" || die "self-test: is_resumable_curl_rc rejected $_rc_ok"
+    _checks=$((_checks + 1))
+  done
+  for _rc_bad in 0 6 7 22; do
+    if is_resumable_curl_rc "$_rc_bad"; then
+      die "self-test: is_resumable_curl_rc accepted non-resumable $_rc_bad"
+    fi
+    _checks=$((_checks + 1))
+  done
+  _st_n=0
+  _st_resume_fn() {
+    _st_n=$((_st_n + 1))
+    [ "$_st_n" -lt 3 ] && return 18
+    return 0
+  }
+  download_with_resume _st_resume_fn "selftest://awnix-resume-fixture" "/dev/null" 6 0 2>/dev/null \
+    || die "self-test: download_with_resume did not recover from exit 18"
+  [ "$_st_n" -eq 3 ] || die "self-test: expected 3 attempts on exit 18 resume, got $_st_n"
+  _checks=$((_checks + 1))
+  _st_fatal_fn() { return 22; }
+  _st_fatal_rc=0
+  download_with_resume _st_fatal_fn "selftest://awnix-resume-fixture" "/dev/null" 6 0 2>/dev/null || _st_fatal_rc=$?
+  [ "$_st_fatal_rc" -eq 22 ] || die "self-test: expected fatal rc 22, got $_st_fatal_rc"
+  _checks=$((_checks + 1))
+  resolve_x86_edition homeos || die "self-test: resolve_x86_edition rejected homeos"
+  [ "$IMAGE" = "awnix-homeos-x86_64.iso" ] && [ "$PINNED" = "$HOMEOS_X86_SHA256" ] \
+    || die "self-test: unexpected homeos image/pin ($IMAGE / $PINNED)"
+  _checks=$((_checks + 1))
+  if resolve_x86_edition bogus; then
+    die "self-test: resolve_x86_edition accepted bogus edition"
+  fi
+  _checks=$((_checks + 1))
   printf 'awnix-install: self-test OK (%d checks)\n' "$_checks"
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --disk)    [ $# -ge 2 ] || die "--disk requires a value"; DISK="$2"; shift 2 ;;
+    --edition) [ $# -ge 2 ] || die "--edition requires a value"; EDITION="$2"; shift 2 ;;
     --token)   [ $# -ge 2 ] || die "--token requires a value"; TOKEN="$2"; shift 2 ;;
     --sha256)  [ $# -ge 2 ] || die "--sha256 requires a value"; WANT_SHA="$2"; shift 2 ;;
     --yes)     YES=1; shift ;;
@@ -158,12 +251,19 @@ fi
 
 # ── 1. architecture ────────────────────────────────────────────────────────────────
 ARCH="$(uname -m)"
+ACTIVE_X86_SUMS="$X86_SUMS"
 case "$ARCH" in
-  aarch64|arm64) ARCH=arm64; IMAGE="awnix-aarch64.raw.gz"; PARTS="disk.raw.gz.part0 disk.raw.gz.part1"; BASE="$REL_BASE"; PINNED="$ARM64_SHA256" ;;
-  x86_64|amd64)  ARCH=x86_64; IMAGE="awnix-x86_64.iso";  PARTS=""; BASE="$X86_BASE"; PINNED="$X86_SHA256" ;;
+  aarch64|arm64)
+    [ "$EDITION" = base ] || die "--edition $EDITION is x86_64-only; aarch64 ships the base raw disk image"
+    ARCH=arm64; IMAGE="awnix-aarch64.raw.gz"; PARTS="disk.raw.gz.part0 disk.raw.gz.part1"; BASE="$REL_BASE"; PINNED="$ARM64_SHA256"
+    ;;
+  x86_64|amd64)
+    ARCH=x86_64; PARTS=""; BASE="$X86_BASE"
+    resolve_x86_edition "$EDITION" || die "unknown --edition '$EDITION' (expected base or homeos)"
+    ;;
   *) die "unsupported architecture '$ARCH' -- awnix ships aarch64 and x86_64" ;;
 esac
-say "architecture: $ARCH"
+say "architecture: $ARCH (edition: $EDITION)"
 if [ -n "$WANT_SHA" ]; then
   printf '%s' "$WANT_SHA" | grep -Eq '^[0-9a-f]{64}$' || die "--sha256 must be 64 lowercase hex characters"
   EXPECT="$WANT_SHA"
@@ -178,7 +278,7 @@ published_sha() {
   case "$ARCH" in
     arm64)  curl -fsSL --max-time 30 "$BASE/$IMAGE.manifest.json" 2>/dev/null \
               | sed -n 's/^  "sha256": "\([0-9a-f]\{64\}\)".*/\1/p' | head -n 1 ;;
-    x86_64) curl -fsSL --max-time 30 "$X86_SUMS" 2>/dev/null \
+    x86_64) curl -fsSL --max-time 30 "$ACTIVE_X86_SUMS" 2>/dev/null \
               | awk '$2 !~ /\.part([0-9]+)?$/ { print $1; exit }' ;;
   esac
 }
@@ -224,20 +324,9 @@ else
     # Resume with HTTP Range (-C -) across retries: Cloudflare Workers stream proxies
     # cap single long transfers around ~100s on slower links (curl exit 18), and
     # artifact.aitherium.com serves Range cleanly across chunk boundaries.
-    _attempt=1
-    _dl_ok=0
-    while [ "$_attempt" -le 6 ]; do
-      if curl -fL -C - --retry 3 -o "$WORK/$IMAGE" "$BASE/$IMAGE"; then
-        _dl_ok=1
-        break
-      fi
-      _rc=$?
-      [ "$_rc" = 18 ] || [ "$_rc" = 56 ] || [ "$_rc" = 28 ] || die "download failed (curl $_rc): $BASE/$IMAGE"
-      say "transfer interrupted (curl $_rc), resuming (attempt $((_attempt + 1))/6)..."
-      _attempt=$((_attempt + 1))
-      sleep 2
-    done
-    [ "$_dl_ok" = 1 ] || die "download failed after 6 attempts: $BASE/$IMAGE"
+    _dl_rc=0
+    download_with_resume _curl_range_fetch "$BASE/$IMAGE" "$WORK/$IMAGE" 6 2 || _dl_rc=$?
+    [ "$_dl_rc" -eq 0 ] || die "download failed (curl $_dl_rc): $BASE/$IMAGE"
   fi
 fi
 

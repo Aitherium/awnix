@@ -42,43 +42,43 @@ gzipped raw disk image. Pick one, download it in one piece, check it, boot it.
 
 | Variant | Arch | What you get | Download |
 |---|---|---|---|
-| **awnix-ai-full** (recommended) | `x86_64` | the whole aw* stack + a local model sized to your hardware on first boot (Bonsai 2 2B up to Bonsai 2 27B, served text-only — no vision projector; Bonsai 1 fetchable with `--model`) | [awnix-ai-full-x86_64.iso](https://artifact.aitherium.com/awnix-ai-full-x86_64.iso) |
+| **Aither HomeOS** (`awnix-homeos`, recommended for personal PCs) | `x86_64` | Pure personal AI OS (`awnix` + Aither Hearth + Aionyn Vault + in-place edition upgrade; [release `awnix-iso-homeos-2027.01.01`](https://github.com/Aitherium/awnix/releases/tag/awnix-iso-homeos-2027.01.01)) | [awnix-homeos-x86_64.iso](https://artifact.aitherium.com/awnix-homeos-x86_64.iso) |
+| **awnix-ai-full** (recommended for agent servers) | `x86_64` | the whole aw* stack + a local model sized to your hardware on first boot (Bonsai 2 2B up to Bonsai 2 27B, served text-only — no vision projector; Bonsai 1 fetchable with `--model`) | [awnix-ai-full-x86_64.iso](https://artifact.aitherium.com/awnix-ai-full-x86_64.iso) |
 | awnix-full | `x86_64` | the whole aw* stack, no local model | [awnix-full-x86_64.iso](https://artifact.aitherium.com/awnix-full-x86_64.iso) |
 | awnix-ai | `x86_64` | runner + local model | [awnix-ai-x86_64.iso](https://artifact.aitherium.com/awnix-ai-x86_64.iso) |
-| awnix | `x86_64` | the immutable base + the aw* tools | [awnix-x86_64.iso](https://artifact.aitherium.com/awnix-x86_64.iso) |
+| awnix | `x86_64` | the immutable base + the aw* tools ([release `awnix-iso-2027.01.01`](https://github.com/Aitherium/awnix/releases/tag/awnix-iso-2027.01.01)) | [awnix-x86_64.iso](https://artifact.aitherium.com/awnix-x86_64.iso) |
 | awnix-desktop-open | `x86_64` | a keyboard-first tiling desktop: `Super+A` opens the agent shell (no local model is bundled — point it at one with `awsh --base-url`) | [awnix-desktop-open-x86_64.iso](https://artifact.aitherium.com/awnix-desktop-open-x86_64.iso) |
 | awnix (base raw disk) | `aarch64` | immutable base as a dd-able gzipped raw disk image (1.96 GB compressed; [release `awnix-arm64-2026.11.18`](https://github.com/Aitherium/awnix/releases/tag/awnix-arm64-2026.11.18)) | [awnix-aarch64.raw.gz](https://artifact.aitherium.com/awnix-aarch64.raw.gz) |
 
 Each file is the newest published build of its variant, stitched from the parts of the
 matching [GitHub release](https://github.com/Aitherium/awnix/releases), which also
 carries the split parts, an assemble script (or `awrtifact` manifest for `aarch64`), and
-checksums. As of 2026-12-25 the latest published tags are:
+checksums. As of 2027-01-01 the latest published tags are:
 
-- **2026.12.25** (`awnix-iso-2026.12.25`, `awnix-iso-ai-2026.12.25`) for the base and AI `x86_64` server ISOs, and **2026.12.13** (`awnix-iso-full-2026.12.13`, `awnix-iso-ai-full-2026.12.13`) for the full `x86_64` server ISOs
+- **2027.01.01** (`awnix-iso-homeos-2027.01.01`, `awnix-iso-2027.01.01`, `awnix-wsl-base-2027.01.01`) for Aither HomeOS, the base `x86_64` server ISO, and Windows WSL2 base rootfs
+- **2026.12.25** (`awnix-iso-ai-2026.12.25`) for the AI `x86_64` server ISO, and **2026.12.13** (`awnix-iso-full-2026.12.13`, `awnix-iso-ai-full-2026.12.13`) for the full `x86_64` server ISOs
 - **2026.09.27** (`awnix-iso-desktop-open-2026.09.27`) for `awnix-desktop-open` (`x86_64`)
 - **2026.11.18** (`awnix-arm64-2026.11.18`) for the base `aarch64` raw disk (`awnix-aarch64.raw.gz`)
 
 ```bash
-curl -LO https://artifact.aitherium.com/awnix-ai-full-x86_64.iso
-sha256sum awnix-ai-full-x86_64.iso
+curl -LO https://artifact.aitherium.com/awnix-homeos-x86_64.iso
+sha256sum awnix-homeos-x86_64.iso
 # compare that hash to the SHA256SUMS entry on the matching release page
-# (awnix-iso-ai-full-2026.12.13). The checksum line names the release's INTERNAL
-# file -- `install.iso` on new builds, `awnix-x86_64.iso` on older ones -- NOT the
-# served awnix-ai-full-x86_64.iso filename. Same bytes, different name: compare
-# the HASH. (There is no single artifact-root SHA256SUMS; per-variant checksums
-# live only on each release. For awnix-aarch64.raw.gz, compare against the
-# top-level `sha256` in awnix-aarch64.raw.gz.manifest.json on awnix-arm64-2026.11.18.)
+# (awnix-iso-homeos-2027.01.01; for other variants, compare against the matching
+# release's SHA256SUMS or awnix-aarch64.raw.gz.manifest.json on awnix-arm64-2026.11.18).
 ```
 
-For verified flashing on Linux, `install.sh` downloads the matching base image, verifies its
-sha256 against the pinned release digest, and writes only the whole disk you explicitly name:
-on `x86_64`, it flashes the bootable Anaconda installer ISO to a removable USB stick (refusing
-internal non-removable SSDs unless `--allow-nonremovable-iso` is passed); on `aarch64`, it
-flashes the bootable raw OS disk image directly (`--dry-run` shows every step without writing):
+For verified flashing on Linux, `install.sh` downloads the matching image (pass `--edition homeos`
+for Aither HomeOS or `--edition base` [default] for base `awnix`), verifies its sha256 against the
+pinned release digest, resumes interrupted Range downloads automatically, and writes only the whole
+disk you explicitly name: on `x86_64`, it flashes the bootable Anaconda installer ISO to a removable
+USB stick (refusing internal non-removable SSDs unless `--allow-nonremovable-iso` is passed); on
+`aarch64`, it flashes the bootable raw OS disk image directly (`--dry-run` shows every step without
+writing):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Aitherium/awnix/main/install.sh \
-  | sudo sh -s -- --disk /dev/sdX --dry-run
+curl -fsSL https://raw.githubusercontent.com/Aitherium/awnix/main/install.sh -o awnix-install.sh
+sudo sh awnix-install.sh --edition homeos --disk /dev/sdX --dry-run
 ```
 
 ### ARM64 (`aarch64`) GPU & desktop layers (workflow-built)
@@ -219,7 +219,7 @@ Neither image needs `pip install` to run an agent: the `awdk` runtime (the `adk`
 CLI) and the `@aitherium/awsh` shell (BUSL-1.1) are already on both, with the bundled `aither`
 identity and its packs — including the free **`aither-core` base agent pack**, "the sovereign
 orchestrator". (If you want the standalone MIT Python `awsh-tui` v4.6.7 terminal UI on any
-machine, install it with `curl -fsSL https://a30.sh/awsh | sh`.) Neither runs an unconfigured
+machine, download `https://a30.run/awsh?format=sh` to `install-awsh.sh`, inspect, and run `sh install-awsh.sh`.) Neither runs an unconfigured
 workload for you: the minimal source build enables `awdk-daemon.service` (`/usr/local/bin/adk up`),
 which stays inert until you configure a backend, and no local model answers until you start or
 point it at one.

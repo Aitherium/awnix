@@ -44,7 +44,8 @@ boot the ISO directly in a VM.
 
 | variant | one file |
 |---|---|
-| **awnix-ai-full** (recommended — the whole aw* stack + a local model sized to the hardware on first boot) | https://artifact.aitherium.com/awnix-ai-full-x86_64.iso |
+| **Aither HomeOS** (`awnix-homeos`, recommended for personal PCs — https://home.aitherium.com/) | https://artifact.aitherium.com/awnix-homeos-x86_64.iso |
+| **awnix-ai-full** (recommended for servers — the whole aw* stack + a local model sized to the hardware on first boot) | https://artifact.aitherium.com/awnix-ai-full-x86_64.iso |
 | awnix-full (the stack, no local model) | https://artifact.aitherium.com/awnix-full-x86_64.iso |
 | awnix-ai (runner + local model) | https://artifact.aitherium.com/awnix-ai-x86_64.iso |
 | awnix (the immutable base + aw* tools, x86_64 installer ISO) | https://artifact.aitherium.com/awnix-x86_64.iso |
@@ -54,9 +55,12 @@ boot the ISO directly in a VM.
 https://github.com/Aitherium/awnix/releases (same bytes there, split into parts).
 Compare the HASH: the checksum line names the release's internal `install.iso` (new
 builds) or `awnix-x86_64.iso` (older), not the served variant filename. As of
-2026-12-25: awnix and awnix-ai = release 2026.12.25; awnix-full and awnix-ai-full =
-release 2026.12.13; awnix-desktop-open = 2026.09.27; awnix aarch64 raw disk =
-awnix-arm64-2026.11.18. There is no single artifact-root SHA256SUMS.
+2027-01-01: Aither HomeOS = `awnix-iso-homeos-2027.01.01`; base awnix ISO =
+`awnix-iso-2027.01.01`; Windows WSL base = `awnix-wsl-base-2027.01.01`; awnix-ai =
+`2026.12.25`; awnix-full and awnix-ai-full = `2026.12.13`; awnix-desktop-open =
+`2026.09.27`; awnix aarch64 raw disk = `awnix-arm64-2026.11.18`. There is no single
+artifact-root SHA256SUMS. On Linux, `awnix/install.sh` supports `--edition homeos`
+(or default `--edition base`) with automatic Range-resume and SHA-256 verification.
 
 ### Any machine with a container engine
 
