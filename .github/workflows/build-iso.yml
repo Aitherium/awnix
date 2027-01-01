@@ -267,16 +267,17 @@ jobs:
             fi
             _grub_chk="$(mktemp)"
             if sudo xorriso -osirrox on -indev "$ART" -extract /boot/grub2/grub.cfg "$_grub_chk" >/dev/null 2>&1; then
+              sudo chmod 0644 "$_grub_chk" || true
               if grep -Eq 'Install (Fedora Linux|CentOS Stream)' "$_grub_chk"; then
                 echo "::error::ISO $ART still shows Fedora Linux / CentOS Stream in boot/grub2/grub.cfg; refusing to publish unbranded media"
                 cat "$_grub_chk"
-                rm -f "$_grub_chk"
+                sudo rm -f "$_grub_chk"
                 exit 1
               fi
               grep -Eq 'Install (Aither HomeOS \(awnix\)|awnix)' "$_grub_chk" \
-                || { echo "::error::ISO $ART missing awnix brand in boot/grub2/grub.cfg"; cat "$_grub_chk"; rm -f "$_grub_chk"; exit 1; }
+                || { echo "::error::ISO $ART missing awnix brand in boot/grub2/grub.cfg"; cat "$_grub_chk"; sudo rm -f "$_grub_chk"; exit 1; }
             fi
-            rm -f "$_grub_chk"
+            sudo rm -f "$_grub_chk"
           fi
           DATE="${{ needs.plan.outputs.release_date }}"
           TAG_SUFFIX="${{ needs.plan.outputs.tag_suffix }}"
