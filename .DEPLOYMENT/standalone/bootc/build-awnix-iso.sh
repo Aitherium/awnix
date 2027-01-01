@@ -111,6 +111,100 @@ render_config() {  # render_config SRC IMAGE TAG OUTFILE
   sed -e "s|@@AWNIX_IMAGE_REF@@|$2|g" -e "s|@@AWNIX_ISO_TAG@@|$3|g" "$1" > "$4"
 }
 
+# User-visible OS name for ISO GRUB menus and Anaconda /.buildstamp.
+iso_brand_for_image() {  # iso_brand_for_image IMAGE -> brand string
+  case "${1:-}" in
+    *homeos*) printf 'Aither HomeOS (awnix)' ;;
+    *)        printf 'awnix' ;;
+  esac
+}
+
+# Rewrite upstream distro labels (Fedora Linux 42 / CentOS Stream 9) in GRUB / isolinux
+# boot menus to the awnix brand AND append inst.updates=hd:LABEL=<vol>:/images/updates.img
+# so Anaconda's installer banner also says awnix / Aither HomeOS (awnix).
+# Preserves hd:LABEL=... and `search -l ...` untouched so stage2/kickstart media mount stays exact.
+rebrand_boot_cfg() {  # rebrand_boot_cfg INFILE OUTFILE BRAND
+  python3 - "$1" "$2" "$3" <<'AWNIX_REBRAND_PY'
+import pathlib, re, sys
+src, dst, brand = sys.argv[1], sys.argv[2], sys.argv[3]
+text = pathlib.Path(src).read_text(encoding="utf-8", errors="replace")
+
+# 1. Rebrand visible menu titles / entries without touching LABEL= or search -l tokens.
+text = re.sub(r"Install Fedora Linux [0-9]+", f"Install {brand}", text)
+text = re.sub(r"Test this media & install Fedora Linux [0-9]+", f"Test this media & install {brand}", text)
+text = re.sub(r"Install CentOS Stream [0-9]+", f"Install {brand}", text)
+text = re.sub(r"Test this media & install CentOS Stream [0-9]+", f"Test this media & install {brand}", text)
+text = re.sub(r"(?m)^(menu title )(?:Fedora Linux|CentOS Stream).*$", rf"\1{brand}", text)
+
+# 2. Wire /images/updates.img (carries /.buildstamp -> Product=<brand>) on every kernel line
+#    that already passes inst.ks=hd:LABEL=<vol>:... so Anaconda displays our Product name.
+def add_updates(match):
+    line = match.group(0)
+    if "inst.updates=" in line:
+        return line
+    m_lbl = re.search(r"inst\.ks=hd:LABEL=([^:\s]+):", line)
+    if not m_lbl:
+        return line
+    vol = m_lbl.group(1)
+    return line + f" inst.updates=hd:LABEL={vol}:/images/updates.img"
+
+text = re.sub(r"(?m)^[ \t]*(?:linux|linuxefi|append)\b.*$", add_updates, text)
+pathlib.Path(dst).write_text(text, encoding="utf-8")
+AWNIX_REBRAND_PY
+}
+
+# Rebrand an osbuild-produced ISO in place using xorriso -boot_image any replay
+# (preserves 100% of UEFI/BIOS El Torito + hybrid GPT/MBR boot structures).
+rebrand_iso_media() {  # rebrand_iso_media ISO_PATH IMAGE_NAME [VERSION]
+  local _iso="$1" _img="$2" _ver="${3:-$(date -u +%Y.%m)}"
+  local _brand _work _cfg _out _rel _updates _dst
+  _brand="$(iso_brand_for_image "$_img")"
+  command -v xorriso >/dev/null 2>&1 || die "xorriso is required to rebrand ISO boot menus (Install Fedora/CentOS -> Install ${_brand})"
+  command -v cpio >/dev/null 2>&1 || die "cpio is required to build Anaconda updates.img (.buildstamp)"
+
+  _work="$(mktemp -d)"
+  mkdir -p "$_work/upd" "$_work/cfg"
+
+  # Build /images/updates.img containing /.buildstamp so Anaconda announces awnix, not Fedora Linux.
+  cat > "$_work/upd/.buildstamp" <<EOF
+[Main]
+Product=${_brand}
+Version=${_ver}
+BugURL=https://github.com/Aitherium/awnix/issues
+IsFinal=True
+EOF
+  (cd "$_work/upd" && printf '%s\n' ".buildstamp" | cpio -o -H newc --quiet | gzip -9n > "$_work/updates.img")
+
+  local -a _maps=("-map" "$_work/updates.img" "/images/updates.img")
+  local _patched=0
+  for _rel in boot/grub2/grub.cfg EFI/BOOT/grub.cfg isolinux/isolinux.cfg isolinux/grub.conf; do
+    _dst="$_work/cfg/$(printf '%s' "$_rel" | tr '/' '_')"
+    if xorriso -osirrox on -indev "$_iso" -extract "/$_rel" "$_dst.orig" >/dev/null 2>&1 && [ -s "$_dst.orig" ]; then
+      rebrand_boot_cfg "$_dst.orig" "$_dst.new" "$_brand"
+      _maps+=("-map" "$_dst.new" "/$_rel")
+      _patched=$((_patched + 1))
+    fi
+  done
+  if [ "$_patched" -eq 0 ]; then
+    rm -rf "$_work"
+    die "could not locate any boot/grub2/grub.cfg or isolinux.cfg inside $_iso to rebrand"
+  fi
+
+  _out="${_iso}.rebranded"
+  rm -f "$_out"
+  xorriso -indev "$_iso" -outdev "$_out" \
+    -boot_image any replay \
+    "${_maps[@]}" >/dev/null 2>&1 \
+    || { rm -rf "$_work" "$_out"; die "xorriso ISO rebrand failed for $_iso"; }
+
+  [ "$(iso_bootable "$_out")" = "ok" ] \
+    || { rm -rf "$_work" "$_out"; die "rebranded ISO failed iso_bootable check"; }
+
+  mv -f "$_out" "$_iso"
+  rm -rf "$_work"
+  echo "  brand    : ${_brand} (rebranded ${_patched} boot cfg(s) + /images/updates.img)"
+}
+
 # The builder argv after the builder image, one per line.
 bib_args() {  # bib_args TYPE IMAGE CONFIG_IN_CONTAINER_OR_EMPTY
   printf '%s\n' --type "$1"
@@ -235,6 +329,21 @@ if [ "${SELFTEST:-0}" = "1" ]; then
   chk "$(canonical_image_ref localhost/awnix-base:latest)" "ghcr.io/aitherium/awnix:stable" "localhost/awnix-base maps to ghcr.io/aitherium/awnix:stable"
   chk "$(canonical_image_ref localhost/awnix-runner-ai:latest)" "ghcr.io/aitherium/awnix-ai:stable" "localhost/awnix-runner-ai maps to ghcr.io/aitherium/awnix-ai:stable"
   chk "$(canonical_image_ref ghcr.io/aitherium/awnix:beta)" "ghcr.io/aitherium/awnix:beta" "remote ghcr.io ref passes through untouched"
+  chk "$(iso_brand_for_image localhost/awnix-homeos:latest)" "Aither HomeOS (awnix)" "homeos ISO brands as Aither HomeOS (awnix)"
+  chk "$(iso_brand_for_image localhost/awnix-base:latest)" "awnix" "base ISO brands as awnix"
+  cat > "$_t/grub.in" <<'GRUBEOF'
+search --no-floppy --set=root -l 'Fedora-S-dvd-x86_64-42'
+menuentry 'Install Fedora Linux 42' --class fedora {
+	linux /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=Fedora-S-dvd-x86_64-42 inst.ks=hd:LABEL=Fedora-S-dvd-x86_64-42:/osbuild.ks quiet
+}
+menuentry 'Test this media & install Fedora Linux 42' --class fedora {
+	linux /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=Fedora-S-dvd-x86_64-42 inst.ks=hd:LABEL=Fedora-S-dvd-x86_64-42:/osbuild.ks rd.live.check quiet
+}
+GRUBEOF
+  rebrand_boot_cfg "$_t/grub.in" "$_t/grub.out" "Aither HomeOS (awnix)"
+  chk "$(grep -c "Install Aither HomeOS (awnix)" "$_t/grub.out")" "1" "GRUB primary entry rebranded to Aither HomeOS (awnix)"
+  chk "$(grep -c "Install Fedora Linux" "$_t/grub.out")" "0" "GRUB leaves zero Install Fedora Linux entries"
+  chk "$(grep -c "hd:LABEL=Fedora-S-dvd-x86_64-42:/images/updates.img" "$_t/grub.out")" "2" "GRUB wires /images/updates.img preserving exact media label"
   chk "$([ -f "$DEFAULT_ISO_CONFIG" ] && echo present || echo absent)" "present" "the shipped iso/awnix-installer.toml exists"
   rm -rf "$_t"
 
@@ -343,6 +452,7 @@ echo "  built in : ${ELAPSED}s"
 # Only an ISO can be checked this way; a qcow2/raw is a different shape and is reported
 # as unverified rather than silently blessed.
 if [ "$TYPE" = "iso" ]; then
+  rebrand_iso_media "$ART" "$IMAGE" "${ISO_TAG#awnix-iso-}"
   case "$(iso_bootable "$ART")" in
     ok)     echo "  boot     : ISO 9660 + El Torito present -- structurally bootable" ;;
     empty)  die "the produced file is EMPTY -- FAILED build" ;;
