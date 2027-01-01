@@ -42,13 +42,14 @@ jobs:
       packages: write
       id-token: write   # keyless cosign: every pushed digest is signed by THIS workflow
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # cosign, pinned and sha256-checked by the same script the image uses to verify.
-      - name: install cosign
+      # cosign + syft, pinned and sha256-checked by the same scripts the image uses to verify.
+      - name: install cosign and syft
         run: |
           set -euo pipefail
           bash .DEPLOYMENT/standalone/bootc/sign-awnix-image.sh install "$RUNNER_TEMP/bin"
+          sh .DEPLOYMENT/standalone/bootc/sbom-seal-awnix-image.sh install-syft "$RUNNER_TEMP/bin"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       # A bootc base plus 26 packages does not fit beside the hosted image's preinstalled
@@ -229,6 +230,9 @@ jobs:
             dg=$(docker buildx imagetools inspect "$REG/$repo:beta" --format '{{json .Manifest}}' \
                  | python3 -c 'import json,sys;print(json.load(sys.stdin)["digest"])')
             bash sign-awnix-image.sh sign "$REG/$repo@$dg"
+            syft "$REG/$repo@$dg" -o "spdx-json=$RUNNER_TEMP/sbom-$repo.spdx.json"
+            cosign attest --yes --predicate "$RUNNER_TEMP/sbom-$repo.spdx.json" \
+              --type spdxjson "$REG/$repo@$dg"
             echo "| \`$repo\` | \`$dg\` | \`gh workflow run promote.yml -R Aitherium/awnix -f variant=$repo -f digest=$dg\` |" \
               >> "$GITHUB_STEP_SUMMARY"
           done
