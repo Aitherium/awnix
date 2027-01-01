@@ -618,7 +618,7 @@ def _extract_grant_rank_and_packs(payload: Dict[str, Any]) -> Tuple[int, List[st
 
     def _note_tier(raw_t: Any) -> None:
         nonlocal rank
-        if not raw_t:
+        if not raw_t or isinstance(raw_t, bool):
             return
         k = str(raw_t).strip().lower()
         if k in ENTITLEMENT_RANK:
@@ -626,7 +626,7 @@ def _extract_grant_rank_and_packs(payload: Dict[str, Any]) -> Tuple[int, List[st
 
     def _note_pack(raw_p: Any) -> None:
         nonlocal rank
-        if not raw_p:
+        if not raw_p or isinstance(raw_p, bool):
             return
         p = str(raw_p).strip()
         if not p:
@@ -637,19 +637,25 @@ def _extract_grant_rank_and_packs(payload: Dict[str, Any]) -> Tuple[int, List[st
         if pl in PACK_ENTITLEMENT_RANK:
             rank = max(rank, PACK_ENTITLEMENT_RANK[pl])
 
+    def _note_pack_collection(raw_items: Any) -> None:
+        if isinstance(raw_items, (list, tuple, set)):
+            for item in raw_items:
+                _note_pack(item)
+        elif isinstance(raw_items, str):
+            _note_pack(raw_items)
+
     _note_tier(payload.get("tier"))
     _note_pack(payload.get("sku"))
     ent = payload.get("entitlements")
     if isinstance(ent, dict):
         _note_tier(ent.get("appliance_tier"))
         _note_tier(ent.get("pack_tier"))
-        for p in ent.get("packs") or []:
-            _note_pack(p)
-    elif isinstance(ent, list):
-        for p in ent:
-            _note_pack(p)
-    for p in payload.get("packs") or []:
-        _note_pack(p)
+        # canonical.build_payload() sets entitlements.packs = True (bool capability flag),
+        # while appliance status.json sets entitlements.packs = [pack_ids...]. Handle both safely.
+        _note_pack_collection(ent.get("packs"))
+    elif isinstance(ent, (list, tuple, set)):
+        _note_pack_collection(ent)
+    _note_pack_collection(payload.get("packs"))
     return rank, packs
 
 
@@ -1382,6 +1388,14 @@ def self_test() -> int:
     chk(
         verify_license_text(_ST_TV_AITHER1_FAIRIES, pubkey_pems=prod_pems)[0] == "invalid",
         "throwaway AITHER1 test vector does NOT verify against production roots",
+    )
+    # Canonical adk/ACTA payloads carry entitlements.packs = True (bool capability flag).
+    c_rank, c_packs = _extract_grant_rank_and_packs(
+        {"tier": "sovereign", "entitlements": {"packs": True, "fleet": True}, "packs": ["os-fairies", True]}
+    )
+    chk(
+        c_rank == 3 and c_packs == ["os-fairies"],
+        "canonical entitlements.packs=True bool capability flag parses cleanly without TypeError",
     )
 
     with tempfile.TemporaryDirectory(prefix="awnix-ed-st-") as td:
