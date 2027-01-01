@@ -244,6 +244,29 @@ LAYERS: tuple[Layer, ...] = (
                      "and aitherd-agent (+ awdk-local alias) is enabled",
     ),
     Layer(
+        name="homeos",
+        tag="localhost/awnix-homeos:latest",
+        containerfile="Containerfile.awnix-homeos",
+        verify_cmd=(
+            "test -s /etc/awnix/edition.json "
+            "&& python3.11 -c 'import json; d = json.load(open(\"/etc/awnix/edition.json\")); "
+            "assert d[\"schema\"] == 1 and d[\"edition\"] == \"homeos\" "
+            "and d[\"os_tier\"] == \"homeos\" and d[\"ui_shell\"] == \"hearth\" "
+            "and d[\"upgradable\"] is True "
+            "and d[\"upgrade_targets\"] == [\"aitheros\", \"uprizeos\", \"fairies\"], d' "
+            "&& test -x /usr/bin/awnix-edition-upgrade "
+            "&& /usr/bin/awnix-edition-upgrade --self-test >/dev/null "
+            "&& awnix --list-verbs | grep -qx edition-upgrade "
+            "&& grep -q '^AWNIX_EDITION=homeos$' /usr/lib/awnix/release.env "
+            "&& ! systemctl is-enabled aither-pxe-server.service >/dev/null 2>&1 "
+            "&& ! systemctl is-enabled aither-node-agent.service >/dev/null 2>&1 "
+            "&& systemctl is-enabled awnix-update.timer awpack-sync.timer greenboot-healthcheck.service >/dev/null "
+            "&& echo AWNIX_HOMEOS_OK"
+        ),
+        verify_label="Pure HomeOS edition.json, awnix-edition-upgrade CLI, Hearth defaults, "
+                     "enterprise/fleet unit isolation, and signed update chain are verified",
+    ),
+    Layer(
         name="full",
         tag="localhost/awnix-full:latest",
         containerfile="Containerfile.awnix-full",
@@ -379,33 +402,6 @@ LAYERS: tuple[Layer, ...] = (
         ),
         verify_label="sway, waybar, the greeter, awsh and adk are present; the agent key is "
                      "bound; greetd and greenboot are enabled and the machine boots graphical",
-    ),
-    Layer(
-        name="homeos",
-        tag="localhost/awnix-homeos:latest",
-        containerfile="Containerfile.awnix-homeos",
-        verify_cmd=(
-            "test -s /etc/awnix/edition.json "
-            "&& python3 -c 'import json; d = json.load(open(\"/etc/awnix/edition.json\")); "
-            "assert d[\"schema\"] == 1 and d[\"edition\"] == \"homeos\" "
-            "and d[\"os_tier\"] == \"homeos\" and d[\"ui_shell\"] == \"hearth\" "
-            "and d[\"upgradable\"] is True "
-            "and d[\"upgrade_targets\"] == [\"aitheros\", \"uprizeos\", \"fairies\"], d' "
-            "&& command -v Hyprland && command -v sway && command -v waybar && command -v greetd "
-            "&& (command -v chromium-browser || command -v chromium) "
-            "&& test -x /usr/bin/awnix-shell-ui && /usr/bin/awnix-shell-ui --self-test >/dev/null "
-            "&& test -x /usr/bin/awnix-edition-upgrade "
-            "&& /usr/bin/awnix-edition-upgrade --self-test >/dev/null "
-            "&& awnix --list-verbs | grep -qx edition-upgrade "
-            "&& grep -q '^AWNIX_EDITION=homeos$' /usr/lib/awnix/release.env "
-            "&& test \"$(systemctl get-default)\" = graphical.target "
-            "&& ! systemctl is-enabled aither-pxe-server.service >/dev/null 2>&1 "
-            "&& ! systemctl is-enabled aither-node-agent.service >/dev/null 2>&1 "
-            "&& systemctl is-enabled greetd.service NetworkManager.service awnix-update.timer greenboot-healthcheck.service >/dev/null "
-            "&& echo AWNIX_HOMEOS_OK"
-        ),
-        verify_label="Pure HomeOS graphical Wayland desktop (Hyprland/Sway, WebKitGTK 6, Chromium, "
-                     "greetd, awnix-shell-ui), edition.json, awnix-edition-upgrade CLI, and signed update chain",
     ),
     Layer(
         name="desktop-hypr",

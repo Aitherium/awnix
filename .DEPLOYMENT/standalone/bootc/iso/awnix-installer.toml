@@ -9,15 +9,17 @@
 #   * WITH a seed volume (label AWNIX_SEED, legacy GARGBOT_SEED, or awnix.seed=URL) the
 #     install is unattended using the seed's disk, admin user, SSH keys, and hostname
 #     (make-awnix-seed.py is its only writer).
-#   * WITHOUT a seed (safe interactive install by default):
+#   * WITHOUT a seed (generic zero-touch appliance install):
 #       - Network is DHCP on the active link; timezone starts UTC (awnix-tz-auto adjusts).
-#       - %pre leaves BOTH /tmp/awnix-storage.ks and /tmp/awnix-user.ks empty so Anaconda
-#         ALWAYS stops and asks the user to pick/confirm the target disk and create an
-#         admin user. Booting a seedless ISO and walking away past GRUB's timeout NEVER
-#         erases any disk.
-#       - Only if the operator explicitly adds `awnix.autopart=1` on the kernel command
-#         line (and does NOT pass `awnix.interactive=1`) and exactly ONE fixed non-USB
-#         internal disk exists will %pre write a full-disk GPT+XFS layout + `rootpw --lock`.
+#       - Root is locked (`rootpw --lock` inside %pre) with zero baked users/passwords/keys;
+#         first boot automatically opens the real onboarding wizard (`awnix-setup` on tty1
+#         and `https://<box>:9443` awnix-console) to create the admin account (wheel+sudo)
+#         and link the appliance to an Aitherium / OpenAW workspace.
+#       - If exactly ONE fixed internal disk is present (excluding USB/install media and
+#         seed disks), %pre writes a full-disk GPT+XFS layout onto it automatically so the
+#         installer completes with zero manual prompts. If multiple fixed internal disks
+#         exist (or `awnix.interactive=1` is passed on kernel cmdline), %pre leaves storage
+#         empty so Anaconda safely asks instead of guessing which drive to wipe.
 #   * No literal SSH key and no plaintext password, ever.
 #
 # @@AWNIX_IMAGE_REF@@ and @@AWNIX_ISO_TAG@@ are rendered by build-awnix-iso.sh into a temp
@@ -41,13 +43,13 @@ network --bootproto=dhcp --device=link --activate --onboot=on
 reboot
 
 %pre --interpreter=/usr/bin/python3 --log=/tmp/awnix-pre.log
-# Seed discovery + safe interactive-by-default install.
+# Seed discovery + generic zero-touch appliance defaults.
 # Writes /tmp/awnix-storage.ks and /tmp/awnix-user.ks:
 #   - With AWNIX_SEED / GARGBOT_SEED / awnix.seed=URL: honors the seed verbatim.
-#   - Without a seed (DEFAULT): leaves storage & user empty so Anaconda ALWAYS prompts
-#     for explicit disk selection/confirmation and admin user creation (zero unattended wipe).
-#   - Explicit opt-in `awnix.autopart=1` (sole internal non-USB disk, without
-#     `awnix.interactive=1`): full-disk GPT+XFS + `rootpw --lock` for lab zero-touch.
+#   - Without a seed: auto-selects the sole fixed non-USB disk (GPT + full XFS) and locks
+#     root (`rootpw --lock`) with zero baked accounts/passwords/keys so first boot opens
+#     the real onboarding wizard (`awnix-setup` on tty1 + `https://<box>:9443`).
+#   - Multi-disk machines or `awnix.interactive=1` safely fall back to Anaconda prompts.
 import json, os, re, shutil, subprocess, urllib.request
 
 STORAGE, USER, COPY = "/tmp/awnix-storage.ks", "/tmp/awnix-user.ks", "/tmp/awnix-seed-copy"
@@ -76,18 +78,12 @@ def auto_disk_candidates(rows, seed_disk):
             and not r["name"].startswith(("loop", "sr", "zram", "ram"))]
 
 def resolve_seedless_plan(rows, seed_disk, cmdline):
-    # Safe interactive-by-default plan when no seed volume is present.
+    # Generic zero-touch appliance defaults when no seed volume is present.
     # Returns (storage_ks, user_ks, mode_or_disk):
-    #   - default (no `awnix.autopart=1`) or `awnix.interactive=1`
-    #       -> ("", "", "interactive") (Anaconda ALWAYS asks for disk & admin user)
-    #   - explicit `awnix.autopart=1` + sole internal non-USB disk
-    #       -> (full-disk GPT+XFS, "rootpw --lock\n", disk_name)
-    #   - explicit `awnix.autopart=1` + 0 or >1 internal disks
-    #       -> ("", "rootpw --lock\n", "") (refuse to guess; ask disk)
-    cmd = cmdline or ""
-    if re.search(r"(?:^|\s)awnix\.interactive=1(?:\s|$)", cmd):
-        return "", "", "interactive"
-    if not re.search(r"(?:^|\s)awnix\.autopart=1(?:\s|$)", cmd):
+    #   - `awnix.interactive=1` -> ("", "", "interactive") (full manual Anaconda)
+    #   - sole internal disk    -> (full-disk GPT+XFS, "rootpw --lock\n", disk_name)
+    #   - 0 or >1 internal disk -> ("", "rootpw --lock\n", "") (ask disk, wizard handles user)
+    if re.search(r"(?:^|\s)awnix\.interactive=1(?:\s|$)", cmdline or ""):
         return "", "", "interactive"
     cands = auto_disk_candidates(rows, seed_disk)
     if len(cands) == 1:
@@ -205,9 +201,11 @@ elif not isinstance(seed, dict):
         banner = (
             "\n"
             "=====================================================================\n"
-            "  awnix Opt-In Zero-Touch Install (awnix.autopart=1 -> /dev/%s)\n"
+            "  awnix Zero-Touch Install (sole internal disk: /dev/%s)\n"
             "  Generic defaults: DHCP network, UTC (auto-tz), locked root, full XFS.\n"
-            "  First boot opens the onboarding wizard (tty1 & https://<ip>:9443).\n"
+            "  First boot opens the onboarding wizard (tty1 & https://<ip>:9443)\n"
+            "  to create your admin account and link your Aitherium/OpenAW workspace.\n"
+            "  (Pass `awnix.interactive=1` at GRUB for manual disk/user selection.)\n"
             "=====================================================================\n" % target
         )
     else:
@@ -215,11 +213,11 @@ elif not isinstance(seed, dict):
             "\n"
             "=====================================================================\n"
             "  awnix Interactive Install (%s)\n"
-            "  SAFE DEFAULT: No disk will be wiped automatically.\n"
-            "  Select Installation Destination and User Creation, then press 'b'.\n"
-            "  (Pass `awnix.autopart=1` at GRUB only for deliberate single-disk wipe.)\n"
+            "  No disk will be wiped automatically. Pick Installation Destination\n"
+            "  and press 'b' to install; first boot runs the onboarding wizard\n"
+            "  (tty1 & https://<ip>:9443) for admin + Aitherium/OpenAW workspace.\n"
             "=====================================================================\n"
-            % ("safe interactive default" if target == "interactive" else "multiple or zero internal disks found")
+            % ("awnix.interactive=1" if target == "interactive" else "multiple or zero internal disks found")
         )
     for tty in ("/dev/tty1", "/dev/console"):
         try:
