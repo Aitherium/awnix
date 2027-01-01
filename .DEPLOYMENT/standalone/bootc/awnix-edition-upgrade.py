@@ -36,6 +36,7 @@ import argparse
 import base64
 import datetime as _dt
 import json
+import math
 import os
 import re
 import shutil
@@ -52,6 +53,8 @@ SHOP_BASE_URL = "https://aitherium.com/shop"
 SIGNIN_CMD = "adk login"
 AITHER1_PREFIX = "AITHER1"
 MAX_ENVELOPE_BYTES = 16 * 1024
+GRACE_PERIOD_DAYS = 30
+GRACE_PERIOD_SECONDS = GRACE_PERIOD_DAYS * 86400
 
 # Published Ed25519 public verification roots matching adk.licensing.TRUSTED_LICENSE_PUBLIC_KEYS_HEX.
 # Verify-only public keys: no private material ships anywhere in awnix.
@@ -496,17 +499,51 @@ def _parse_expiry_epoch(raw: Any) -> Optional[float]:
         return -1.0  # unparseable non-empty expiry -> fail-closed as expired
 
 
-def _payload_is_expired(payload: Dict[str, Any], now: Optional[float] = None) -> bool:
-    cur = time.time() if now is None else now
+def _format_utc_iso(ts: float) -> str:
+    return _dt.datetime.fromtimestamp(int(ts), tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _evaluate_expiry(
+    payload: Dict[str, Any], now: Optional[float] = None
+) -> Tuple[str, Optional[float]]:
+    """Evaluate license expiry against the canonical 30-day calendar grace window.
+
+    Returns ``(state, grace_until_ts)`` where ``state`` is one of:
+      - ``"valid"``  : no expiry, or ``now <= exp``
+      - ``"grace"``  : ``exp < now <= exp + 30*86400`` (entitled with renewal warning)
+      - ``"lapsed"`` : ``now > exp + 30*86400`` or unparseable expiry (fail closed)
+    """
+    cur = time.time() if now is None else float(now)
+    exp_timestamps: List[float] = []
     for key in ("exp", "expires_at"):
         if key not in payload:
             continue
         ts = _parse_expiry_epoch(payload.get(key))
         if ts is None:
             continue
-        if ts < 0 or cur > ts:
-            return True
-    return False
+        if ts < 0:
+            return "lapsed", None
+        exp_timestamps.append(ts)
+    if not exp_timestamps:
+        return "valid", None
+    earliest_exp = min(exp_timestamps)
+    if cur <= earliest_exp:
+        return "valid", None
+    grace_until = earliest_exp + GRACE_PERIOD_SECONDS
+    if cur <= grace_until:
+        return "grace", grace_until
+    return "lapsed", None
+
+
+def _payload_is_expired(payload: Dict[str, Any], now: Optional[float] = None) -> bool:
+    return _evaluate_expiry(payload, now=now)[0] != "valid"
+
+
+def _payload_is_revoked(payload: Dict[str, Any]) -> bool:
+    if payload.get("revoked") is True:
+        return True
+    st = str(payload.get("state") or payload.get("status") or "").strip().lower()
+    return st in ("revoked", "refused")
 
 
 def verify_license_text(
@@ -518,7 +555,7 @@ def verify_license_text(
     """Verify an ``AITHER1.*`` or ``adk.licensing`` JSON/base64 license offline.
 
     Returns ``(state, payload)`` where ``state`` is one of:
-      ``"valid"`` | ``"expired"`` | ``"invalid"``
+      ``"valid"`` | ``"grace"`` | ``"lapsed"`` | ``"revoked"`` | ``"invalid"``
     """
     raw = (text or "").strip().lstrip("\ufeff")
     if not raw or len(raw.encode("utf-8", errors="ignore")) > MAX_ENVELOPE_BYTES:
@@ -565,9 +602,10 @@ def verify_license_text(
             return "invalid", None
         if not isinstance(payload, dict):
             return "invalid", None
-        if _payload_is_expired(payload, now=now):
-            return "expired", payload
-        return "valid", payload
+        if _payload_is_revoked(payload):
+            return "revoked", payload
+        exp_state, _grace_until = _evaluate_expiry(payload, now=now)
+        return exp_state, payload
 
     # Case B: base64-encoded outer adk envelope string
     if envelope_obj is None:
@@ -607,9 +645,10 @@ def verify_license_text(
         return "invalid", None
     if not isinstance(payload, dict):
         return "invalid", None
-    if _payload_is_expired(payload, now=now):
-        return "expired", payload
-    return "valid", payload
+    if _payload_is_revoked(payload):
+        return "revoked", payload
+    exp_state, _grace_until = _evaluate_expiry(payload, now=now)
+    return exp_state, payload
 
 
 def _extract_grant_rank_and_packs(payload: Dict[str, Any]) -> Tuple[int, List[str]]:
@@ -676,31 +715,55 @@ def _offline_licenses_dir() -> Path:
 def resolve_license_status(now: Optional[float] = None) -> Dict[str, Any]:
     """Resolve active OS entitlements offline across appliance + user license stores.
 
+    Enforces the canonical 30-day calendar renewal grace window (GRACE_PERIOD_SECONDS):
+      - ``now <= exp`` (or perpetual): ``license_state="valid"``, entitled, no warning
+      - ``exp < now <= exp + 30d``: ``license_state="grace"``, entitled with renewal warning
+      - ``now > exp + 30d``: ``license_state="lapsed"``, fail closed on paid tiers
+      - ``revoked`` / ``refused``: immediate fail closed, NEVER receives grace
+
     Sources (unioned; highest verified entitlement rank wins; fail-closed on errors):
       1. ``/var/lib/aither/license/status.json`` (written by ``aitheros`` CLI)
       2. ``/etc/aither/appliance.lic`` (verified directly via Ed25519 unless status is revoked/refused)
       3. ``~/.aither/license.json`` (verified via Ed25519)
       4. ``~/.aither/licenses/*.json`` (verified via Ed25519)
     """
+    cur = time.time() if now is None else float(now)
     pubkeys = _trusted_pubkey_pems()
-    best_rank = 0
-    best_source = "none"
+    valid_best_rank = 0
+    valid_best_source = "none"
+    grace_best_rank = 0
+    grace_best_source = "none"
+    grace_best_until: Optional[float] = None
     all_packs: List[str] = []
     verified_sources: List[str] = []
     observed_states: List[str] = []
     appliance_revoked = False
 
-    def _record_valid(source: str, payload: Dict[str, Any]) -> None:
-        nonlocal best_rank, best_source
+    def _record_grant(
+        source: str,
+        payload: Dict[str, Any],
+        grant_state: str,
+        grace_until: Optional[float] = None,
+    ) -> None:
+        nonlocal valid_best_rank, valid_best_source
+        nonlocal grace_best_rank, grace_best_source, grace_best_until
         r, pks = _extract_grant_rank_and_packs(payload)
         if source not in verified_sources:
             verified_sources.append(source)
         for pk in pks:
             if pk not in all_packs:
                 all_packs.append(pk)
-        if r > best_rank or best_source == "none":
-            best_rank = r
-            best_source = source
+        if grant_state == "valid":
+            if r > valid_best_rank or valid_best_source == "none":
+                valid_best_rank = r
+                valid_best_source = source
+        else:
+            if r > grace_best_rank or grace_best_source == "none":
+                grace_best_rank = r
+                grace_best_source = source
+                grace_best_until = grace_until
+            elif r == grace_best_rank and grace_until is not None:
+                grace_best_until = max(grace_best_until or grace_until, grace_until)
 
     # 1. /var/lib/aither/license/status.json (catch PermissionError/OSError cleanly — dir is 0750 root:aitherd)
     status_env = (os.environ.get("AWNIX_LICENSE_STATUS_FILE") or "").strip()
@@ -710,15 +773,44 @@ def resolve_license_status(now: Optional[float] = None) -> Dict[str, Any]:
             doc = json.loads(status_path.read_text(encoding="utf-8", errors="replace"))
             if isinstance(doc, dict):
                 st = str(doc.get("state") or "").strip().lower()
-                if st == "valid":
-                    if _payload_is_expired(doc, now=now):
-                        observed_states.append("expired")
-                    else:
-                        _record_valid("appliance-status", doc)
-                elif st in ("revoked", "refused"):
+                if st in ("revoked", "refused"):
                     appliance_revoked = True
                     observed_states.append(st)
-                elif st in ("expired", "invalid", "offline"):
+                elif st == "valid":
+                    exp_state, grace_until = _evaluate_expiry(doc, now=cur)
+                    if exp_state == "valid":
+                        _record_grant("appliance-status", doc, "valid")
+                    elif exp_state == "grace":
+                        _record_grant("appliance-status", doc, "grace", grace_until)
+                    else:
+                        observed_states.append("lapsed")
+                elif st == "grace":
+                    g_ts = _parse_expiry_epoch(doc.get("grace_until_ts") or doc.get("grace_until"))
+                    if g_ts is not None:
+                        if g_ts >= 0 and cur <= g_ts:
+                            _record_grant("appliance-status", doc, "grace", g_ts)
+                        else:
+                            observed_states.append("lapsed")
+                    else:
+                        exp_state, grace_until = _evaluate_expiry(doc, now=cur)
+                        if exp_state == "grace":
+                            _record_grant("appliance-status", doc, "grace", grace_until)
+                        elif exp_state == "valid":
+                            _record_grant("appliance-status", doc, "valid")
+                        else:
+                            observed_states.append("lapsed")
+                elif st == "lapsed":
+                    observed_states.append("lapsed")
+                elif st == "expired":
+                    if any(k in doc for k in ("exp", "expires_at")):
+                        exp_state, grace_until = _evaluate_expiry(doc, now=cur)
+                        if exp_state == "grace":
+                            _record_grant("appliance-status", doc, "grace", grace_until)
+                        else:
+                            observed_states.append("lapsed")
+                    else:
+                        observed_states.append("lapsed")
+                elif st in ("invalid", "offline"):
                     observed_states.append(st)
     except (OSError, ValueError):
         pass
@@ -731,10 +823,13 @@ def resolve_license_status(now: Optional[float] = None) -> Dict[str, Any]:
                 state, payload = verify_license_text(
                     lic_path.read_text(encoding="utf-8", errors="replace"),
                     pubkey_pems=pubkeys,
-                    now=now,
+                    now=cur,
                 )
                 if state == "valid" and payload is not None:
-                    _record_valid("appliance-lic", payload)
+                    _record_grant("appliance-lic", payload, "valid")
+                elif state == "grace" and payload is not None:
+                    _exp_st, grace_until = _evaluate_expiry(payload, now=cur)
+                    _record_grant("appliance-lic", payload, "grace", grace_until)
                 else:
                     observed_states.append(state)
         except OSError:
@@ -746,9 +841,12 @@ def resolve_license_status(now: Optional[float] = None) -> Dict[str, Any]:
         if acct_path.is_file():
             txt = acct_path.read_text(encoding="utf-8", errors="replace").strip()
             if txt:
-                state, payload = verify_license_text(txt, pubkey_pems=pubkeys, now=now)
+                state, payload = verify_license_text(txt, pubkey_pems=pubkeys, now=cur)
                 if state == "valid" and payload is not None:
-                    _record_valid("account-license", payload)
+                    _record_grant("account-license", payload, "valid")
+                elif state == "grace" and payload is not None:
+                    _exp_st, grace_until = _evaluate_expiry(payload, now=cur)
+                    _record_grant("account-license", payload, "grace", grace_until)
                 else:
                     observed_states.append(state)
     except OSError:
@@ -765,19 +863,55 @@ def resolve_license_status(now: Optional[float] = None) -> Dict[str, Any]:
             txt = cand.read_text(encoding="utf-8", errors="replace").strip()
             if not txt:
                 continue
-            state, payload = verify_license_text(txt, pubkey_pems=pubkeys, now=now)
+            state, payload = verify_license_text(txt, pubkey_pems=pubkeys, now=cur)
             if state == "valid" and payload is not None:
-                _record_valid("offline-license", payload)
+                _record_grant("offline-license", payload, "valid")
+            elif state == "grace" and payload is not None:
+                _exp_st, grace_until = _evaluate_expiry(payload, now=cur)
+                _record_grant("offline-license", payload, "grace", grace_until)
             else:
                 observed_states.append(state)
         except OSError:
             continue
 
-    if verified_sources:
+    grace_active = False
+    grace_warning = False
+    grace_until_str: Optional[str] = None
+    grace_until_ts_int: Optional[int] = None
+    grace_days_remaining = 0
+    grace_message = ""
+
+    if grace_best_source != "none" and (
+        valid_best_source == "none" or grace_best_rank > valid_best_rank
+    ):
+        best_rank = grace_best_rank
+        best_source = grace_best_source
+        lic_state = "grace"
+        grace_active = True
+        grace_warning = True
+        if grace_best_until is not None:
+            grace_until_ts_int = int(grace_best_until)
+            grace_until_str = _format_utc_iso(grace_until_ts_int)
+            grace_days_remaining = max(
+                1,
+                min(GRACE_PERIOD_DAYS, int(math.ceil((grace_until_ts_int - cur) / 86400.0))),
+            )
+            day_word = "day" if grace_days_remaining == 1 else "days"
+            tier_label = RANK_TO_APPLIANCE_TIER.get(best_rank, "commercial")
+            grace_message = (
+                f"Your {tier_label} license expired; {grace_days_remaining} {day_word} remaining "
+                f"in the 30-day renewal grace period (until {grace_until_str}). "
+                f"Renew at {SHOP_BASE_URL} or sign in with `{SIGNIN_CMD}`."
+            )
+    elif valid_best_source != "none":
+        best_rank = valid_best_rank
+        best_source = valid_best_source
         lic_state = "valid"
     else:
+        best_rank = 0
+        best_source = "none"
         lic_state = "unlicensed"
-        for sev in ("revoked", "refused", "expired", "invalid", "offline"):
+        for sev in ("revoked", "refused", "lapsed", "invalid", "offline"):
             if sev in observed_states:
                 lic_state = sev
                 break
@@ -796,6 +930,12 @@ def resolve_license_status(now: Optional[float] = None) -> Dict[str, Any]:
         "rank": best_rank,
         "packs": sorted(all_packs),
         "entitled_tiers": entitled_tiers,
+        "grace_active": grace_active,
+        "grace_warning": grace_warning,
+        "grace_until": grace_until_str,
+        "grace_until_ts": grace_until_ts_int,
+        "grace_days_remaining": grace_days_remaining,
+        "grace_message": grace_message,
     }
 
 
@@ -945,6 +1085,24 @@ def is_trusted_image_ref(image_ref: str) -> bool:
     return ref.startswith(TRUSTED_REGISTRY_PREFIX)
 
 
+def normalize_remote_image_ref(image_ref: str, fallback: str = "") -> str:
+    """Normalize build-host ``localhost/<name>[:tag]`` refs to canonical ``ghcr.io/aitherium/*``."""
+    ref = (image_ref or "").strip()
+    if not ref:
+        return fallback
+    stripped = ref[len("docker://") :] if ref.startswith("docker://") else ref
+    if stripped.startswith("localhost/"):
+        if fallback and is_trusted_image_ref(fallback):
+            return fallback
+        local_name = stripped[len("localhost/") :].split("@", 1)[0].split(":", 1)[0]
+        if local_name in ("awnix-base", "awnix"):
+            local_name = "awnix"
+        elif local_name == "awnix-runner-ai":
+            local_name = "awnix-ai"
+        return f"{TRUSTED_REGISTRY_PREFIX}{local_name}:stable"
+    return ref
+
+
 def _lookup_signer(repo: str) -> str:
     for env_key, default_path in (
         ("AWNIX_SIGNERS_EXTRA", "/etc/awnix/signers.conf"),
@@ -1083,11 +1241,13 @@ def _read_state_receipt() -> Dict[str, Any]:
         return {}
 
 
-def build_status_payload() -> Dict[str, Any]:
+def build_status_payload(now: Optional[float] = None) -> Dict[str, Any]:
     ed = read_edition()
-    bootc_present, booted_img, staged_img = probe_bootc_image()
+    bootc_present, raw_booted_img, raw_staged_img = probe_bootc_image()
+    booted_img = normalize_remote_image_ref(raw_booted_img, ed["bootc_image"]) if raw_booted_img else ""
+    staged_img = normalize_remote_image_ref(raw_staged_img, ed["bootc_image"]) if raw_staged_img else ""
     receipt = _read_state_receipt()
-    lic = resolve_license_status()
+    lic = resolve_license_status(now=now)
     pricing_map = {t: dict(TIER_PRICING[t]) for t in CANONICAL_TIERS}
     tier_entitlements = {
         t: {
@@ -1123,6 +1283,12 @@ def build_status_payload() -> Dict[str, Any]:
         "active_license_tier": lic["active_license_tier"],
         "entitled_tiers": lic["entitled_tiers"],
         "packs": lic["packs"],
+        "grace_active": lic["grace_active"],
+        "grace_warning": lic["grace_warning"],
+        "grace_until": lic["grace_until"],
+        "grace_until_ts": lic["grace_until_ts"],
+        "grace_days_remaining": lic["grace_days_remaining"],
+        "grace_message": lic["grace_message"],
         "pricing": pricing_map,
         "tier_entitlements": tier_entitlements,
         "checkout_url": SHOP_BASE_URL,
@@ -1139,6 +1305,7 @@ def run_upgrade(
     shell_only: bool = False,
     reboot: bool = False,
     no_verify: bool = False,
+    now: Optional[float] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     target = normalize_tier(target_raw)
     if target is None:
@@ -1174,13 +1341,14 @@ def run_upgrade(
             "error": f"refusing untrusted image ref {target_image!r}; must live under {TRUSTED_REGISTRY_PREFIX}",
         }
 
-    lic = resolve_license_status()
+    lic = resolve_license_status(now=now)
     entitled = is_tier_entitled(target, lic)
     required_tier = TIER_REQUIRED_ENTITLEMENT[target]
     pricing = dict(TIER_PRICING[target])
     checkout_url = str(pricing.get("checkout_url") or SHOP_BASE_URL)
 
-    bootc_present, booted_img, staged_img = probe_bootc_image()
+    bootc_present, raw_booted_img, _raw_staged_img = probe_bootc_image()
+    booted_img = normalize_remote_image_ref(raw_booted_img, ed["bootc_image"]) if raw_booted_img else ""
     current_repo = _strip_tag_or_digest(booted_img or ed["bootc_image"])
     target_repo = _strip_tag_or_digest(target_image)
     needs_bootc_rebase = (not shell_only) and (current_repo != target_repo)
@@ -1192,6 +1360,21 @@ def run_upgrade(
             if not pricing.get("free_forever")
             else "$0 Free Forever"
         )
+        if lic["license_state"] == "lapsed":
+            lock_msg = (
+                f"{meta['label']} license has lapsed past its 30-day renewal grace period ({price_summary}). "
+                f"Renew at {checkout_url} or sign in with `{SIGNIN_CMD}`."
+            )
+        elif lic["license_state"] in ("revoked", "refused"):
+            lock_msg = (
+                f"{meta['label']} license is {lic['license_state']} (no grace period applies). "
+                f"Purchase a valid license at {checkout_url} or sign in with `{SIGNIN_CMD}`."
+            )
+        else:
+            lock_msg = (
+                f"{meta['label']} requires a verified {required_tier} license ({price_summary}). "
+                f"Purchase at {checkout_url} or sign in with `{SIGNIN_CMD}`."
+            )
         return 2, {
             "ok": False,
             "action": "upgrade",
@@ -1208,6 +1391,12 @@ def run_upgrade(
             "license_state": lic["license_state"],
             "license_source": lic["license_source"],
             "active_license_tier": lic["active_license_tier"],
+            "grace_active": lic["grace_active"],
+            "grace_warning": lic["grace_warning"],
+            "grace_until": lic["grace_until"],
+            "grace_until_ts": lic["grace_until_ts"],
+            "grace_days_remaining": lic["grace_days_remaining"],
+            "grace_message": lic["grace_message"],
             "pricing": pricing,
             "checkout_url": checkout_url,
             "shop_url": SHOP_BASE_URL,
@@ -1218,10 +1407,7 @@ def run_upgrade(
             "reboot_required": False,
             "reversible": True,
             "rollback_target": "homeos",
-            "message": (
-                f"{meta['label']} requires a verified {required_tier} license ({price_summary}). "
-                f"Purchase at {checkout_url} or sign in with `{SIGNIN_CMD}`."
-            ),
+            "message": lock_msg,
         }
 
     result: Dict[str, Any] = {
@@ -1249,6 +1435,12 @@ def run_upgrade(
         "license_state": lic["license_state"],
         "license_source": lic["license_source"],
         "active_license_tier": lic["active_license_tier"],
+        "grace_active": lic["grace_active"],
+        "grace_warning": lic["grace_warning"],
+        "grace_until": lic["grace_until"],
+        "grace_until_ts": lic["grace_until_ts"],
+        "grace_days_remaining": lic["grace_days_remaining"],
+        "grace_message": lic["grace_message"],
         "pricing": pricing,
         "checkout_url": checkout_url,
         "shop_url": SHOP_BASE_URL,
@@ -1266,6 +1458,8 @@ def run_upgrade(
                 f"${pricing['monthly_usd']}/mo or ${pricing['outright_usd']:,} outright; "
                 f"buy at {checkout_url} or run `{SIGNIN_CMD}`)"
             )
+        elif lic["grace_warning"] and lic["grace_message"] and target != "homeos":
+            steps.append(f"Renewal warning: {lic['grace_message']}")
         steps.append(f"Unlock {meta['label']} shell ({meta['ui_shell']}) while preserving all user data")
         if needs_bootc_rebase:
             steps.append(f"Verify and stage bootc OS rebase to {target_image}")
@@ -1280,6 +1474,11 @@ def run_upgrade(
             result["message"] = (
                 f"Plan {from_edition} -> {target}{suffix}; license required before applying "
                 f"({required_tier} tier: {checkout_url})."
+            )
+        elif lic["grace_warning"] and target != "homeos":
+            result["message"] = (
+                f"Ready to transition {from_edition} -> {target}{suffix} "
+                f"(30-day renewal grace active: {lic['grace_days_remaining']}d remaining until {lic['grace_until']})"
             )
         else:
             result["message"] = f"Ready to transition {from_edition} -> {target}{suffix}"
@@ -1342,6 +1541,9 @@ def run_upgrade(
         result["steps"].append(f"No bootc rebase staged ({reason}); desktop shell unlocks immediately")
         result["message"] = f"Ready for {meta['label']} ({meta['ui_shell']}) without OS reboot."
 
+    if lic["grace_warning"] and lic["grace_message"] and target != "homeos":
+        result["steps"].append(f"Renewal warning: {lic['grace_message']}")
+
     receipt = {
         "schema": EDITION_SCHEMA,
         "updated_at": now_iso,
@@ -1356,6 +1558,9 @@ def run_upgrade(
         "rollback_target": "homeos",
         "license_state": lic["license_state"],
         "license_source": lic["license_source"],
+        "grace_active": lic["grace_active"],
+        "grace_until": lic["grace_until"],
+        "grace_days_remaining": lic["grace_days_remaining"],
     }
     write_err = _atomic_write_json(_state_file_path(), receipt, mode=0o644)
     if write_err:
@@ -1420,9 +1625,9 @@ def self_test() -> int:
                     "upgrade_targets": ["aitheros", "uprizeos", "fairies"],
                     "upgrade_images": {
                         "homeos": "ghcr.io/aitherium/awnix-homeos:stable",
-                        "aitheros": "ghcr.io/aitherium/awnix:stable",
-                        "uprizeos": "ghcr.io/aitherium/awnix:stable",
-                        "fairies": "ghcr.io/aitherium/awnix-ai:stable",
+                        "aitheros": "ghcr.io/aitherium/awnix-homeos:stable",
+                        "uprizeos": "ghcr.io/aitherium/awnix-homeos:stable",
+                        "fairies": "ghcr.io/aitherium/awnix-homeos:stable",
                     },
                     "upgrade_helper": "awnix-edition-upgrade",
                     "default_channel": "stable",
@@ -1514,10 +1719,10 @@ def self_test() -> int:
                 and plan["ok"] is True
                 and plan["entitled"] is False
                 and plan["entitlement_required"] is True
-                and plan["needs_bootc_rebase"] is True
+                and plan["needs_bootc_rebase"] is False
                 and plan["bootc_staged"] is False
-                and plan["target_image"] == "ghcr.io/aitherium/awnix:stable",
-                "dry-run plans HomeOS -> AitherOS cleanly without license and flags entitlement_required",
+                and plan["target_image"] == "ghcr.io/aitherium/awnix-homeos:stable",
+                "dry-run plans HomeOS -> AitherOS cleanly on Fedora 42 desktop image without rebasing onto headless EL9",
             )
 
             rc_locked, locked = run_upgrade(target_raw="aitheros", shell_only=True)
@@ -1538,7 +1743,7 @@ def self_test() -> int:
                 "HomeOS target is always allowed with zero license",
             )
 
-            # 2. Tampered / unsigned / expired offline licenses MUST fail closed
+            # 2. Tampered / unsigned licenses fail closed; expired licenses obey 30-day calendar grace then lapse
             tampered_path = lic_dir / "tampered.json"
             tampered_path.write_text(
                 json.dumps({"tier": "sovereign", "packs": ["os-fairies"]}), encoding="utf-8"
@@ -1552,12 +1757,58 @@ def self_test() -> int:
 
             expired_path = lic_dir / "expired.json"
             expired_path.write_text(_ST_TV_ADK_EXPIRED, encoding="utf-8")
-            rc_exp, exp = run_upgrade(target_raw="fairies")
+            # 5 days past expires_at (946684800 = 2000-01-01T00:00:00Z): inside 30-day calendar grace window
+            grace_now = 946684800 + 5 * 86400
+            st_grace = build_status_payload(now=grace_now)
+            rc_grace, up_grace = run_upgrade(target_raw="fairies", shell_only=True, now=grace_now)
             chk(
-                rc_exp == 2 and exp["error"] == "entitlement_required" and exp["license_state"] == "expired",
-                "expired signed Ed25519 license fails closed",
+                st_grace["license_state"] == "grace"
+                and st_grace["grace_active"] is True
+                and st_grace["grace_warning"] is True
+                and st_grace["grace_days_remaining"] == 25
+                and st_grace["grace_until"] == "2000-01-31T00:00:00Z"
+                and st_grace["grace_until_ts"] == 946684800 + GRACE_PERIOD_SECONDS
+                and bool(st_grace["grace_message"])
+                and rc_grace == 0
+                and up_grace["entitled"] is True
+                and up_grace["grace_active"] is True,
+                "signed license 5 days past expiry stays entitled inside 30-day calendar grace with 25d warning",
+            )
+            # 31 days past expires_at (and at current time): lapsed -> fail closed on paid tiers, homeos stays free
+            lapsed_now = 946684800 + 31 * 86400
+            rc_lapsed, lapsed = run_upgrade(target_raw="fairies", now=lapsed_now)
+            rc_exp, exp = run_upgrade(target_raw="fairies")
+            rc_lapsed_home, lapsed_home = run_upgrade(target_raw="homeos", now=lapsed_now)
+            chk(
+                rc_lapsed == 2
+                and lapsed["error"] == "entitlement_required"
+                and lapsed["license_state"] == "lapsed"
+                and lapsed["grace_active"] is False
+                and lapsed["grace_days_remaining"] == 0
+                and rc_exp == 2
+                and exp["license_state"] == "lapsed"
+                and rc_lapsed_home == 0
+                and lapsed_home["entitled"] is True,
+                "signed license past 30-day grace lapses fail-closed on paid tiers while HomeOS stays free",
             )
             expired_path.unlink()
+
+            # Revoked status.json NEVER receives a grace period even if expiry is recent
+            status_path = fake_root / "var" / "lib" / "aither" / "license" / "status.json"
+            status_path.parent.mkdir(parents=True, exist_ok=True)
+            status_path.write_text(
+                json.dumps({"state": "revoked", "tier": "sovereign", "expires_at": 946684800}),
+                encoding="utf-8",
+            )
+            rc_rev, rev = run_upgrade(target_raw="fairies", shell_only=True, now=grace_now)
+            chk(
+                rc_rev == 2
+                and rev["license_state"] == "revoked"
+                and rev["grace_active"] is False
+                and rev["grace_days_remaining"] == 0,
+                "revoked license NEVER receives 30-day grace",
+            )
+            status_path.unlink()
 
             # 3. Valid Ed25519 developer/os-aitheros license unlocks aitheros but still blocks uprizeos/fairies
             dev_path = lic_dir / "aitheros.json"
@@ -1580,18 +1831,24 @@ def self_test() -> int:
             )
             dev_path.unlink()
 
-            # 4. Valid AITHER1 sovereign appliance license unlocks FAIRIES + stages bootc switch
+            # 4. Valid AITHER1 sovereign appliance license unlocks FAIRIES (in-place on HomeOS + explicit --image rebase)
             app_lic = fake_root / "etc" / "aither" / "appliance.lic"
             app_lic.parent.mkdir(parents=True, exist_ok=True)
             app_lic.write_text(_ST_TV_AITHER1_FAIRIES + "\n", encoding="utf-8")
-            rc_f, up_f = run_upgrade(target_raw="fairies")
+            rc_f_inplace, up_f_inplace = run_upgrade(target_raw="fairies")
+            rc_f, up_f = run_upgrade(
+                target_raw="fairies", image_override="ghcr.io/aitherium/awnix-ai:stable"
+            )
             chk(
-                rc_f == 0
+                rc_f_inplace == 0
+                and up_f_inplace["needs_bootc_rebase"] is False
+                and up_f_inplace["target_image"] == "ghcr.io/aitherium/awnix-homeos:stable"
+                and rc_f == 0
                 and up_f["bootc_staged"] is True
                 and up_f["reboot_required"] is True
                 and up_f["staged_ref"].startswith("ghcr.io/aitherium/awnix-ai@sha256:")
                 and up_f["license_source"] == "appliance-lic",
-                "verified AITHER1 sovereign license unlocks FAIRIES and stages bootc digest",
+                "verified AITHER1 sovereign license unlocks FAIRIES in-place on HomeOS and stages explicit bootc digest",
             )
 
             # 5. Input & trust validation
@@ -1600,6 +1857,13 @@ def self_test() -> int:
 
             rc_untrusted, unt = run_upgrade(target_raw="aitheros", image_override="evil.example/awnix:latest")
             chk(rc_untrusted == 2 and unt["ok"] is False, "untrusted registry override refused (exit 2)")
+            chk(
+                normalize_remote_image_ref("localhost/awnix-homeos:latest", "ghcr.io/aitherium/awnix-homeos:stable")
+                == "ghcr.io/aitherium/awnix-homeos:stable"
+                and normalize_remote_image_ref("localhost/awnix-base:latest")
+                == "ghcr.io/aitherium/awnix:stable",
+                "localhost/* booted refs normalize to canonical ghcr.io/aitherium/*:stable",
+            )
         finally:
             for k, v in saved_env.items():
                 if v is None:
@@ -1644,6 +1908,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Edition:  {payload['label']} ({payload['edition']})")
             print(f"Tier:     {payload['os_tier']} · Shell: {payload['ui_shell']}")
             print(f"License:  {payload['license_state']} ({payload['active_license_tier']}, source={payload['license_source']})")
+            if payload.get("grace_warning"):
+                print(f"Grace:    {payload['grace_days_remaining']}d remaining (until {payload['grace_until']}) — renew at {SHOP_BASE_URL}")
             print(f"Entitled: {', '.join(payload['entitled_tiers'])}")
             print(f"Image:    {payload['booted_image'] or payload['bootc_image']}")
             print(f"Targets:  {', '.join(payload['upgrade_targets'])}")
