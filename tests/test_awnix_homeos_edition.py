@@ -347,3 +347,31 @@ def test_workflows_valid_yaml_and_homeos_release_gates() -> None:
 
     signers = (BOOTC / "awnix-signers.conf").read_text(encoding="utf-8")
     assert "ghcr.io/aitherium/awnix-homeos " in signers
+
+
+def test_wave8b_no_localhost_update_ref_and_release_note_backup_warning() -> None:
+    st_iso = subprocess.run(["bash", str(BOOTC / "build-awnix-iso.sh"), "--self-test"], capture_output=True, text=True, check=False)
+    assert st_iso.returncode == 0, st_iso.stdout + st_iso.stderr
+    assert "SELF-TEST PASS" in st_iso.stdout
+
+    st_upd = subprocess.run(["bash", str(BOOTC / "awnix-update.sh"), "--self-test"], capture_output=True, text=True, check=False)
+    assert st_upd.returncode == 0, st_upd.stdout + st_upd.stderr
+    assert "self-test OK" in st_upd.stdout
+
+    pub_sh = BOOTC / "publish-awnix-iso.sh"
+    if pub_sh.is_file():
+        st_pub = subprocess.run(["bash", str(pub_sh), "--self-test"], capture_output=True, text=True, check=False)
+        assert st_pub.returncode == 0, st_pub.stdout + st_pub.stderr
+        assert "Back up your data before installing" in pub_sh.read_text(encoding="utf-8")
+
+    iso_wf = (WORKFLOWS / "build-iso.yml").read_text(encoding="utf-8")
+    assert "Back up your data before installing" in iso_wf
+    assert "interactively by default" in iso_wf
+    assert "not baked into the ISO" in iso_wf
+
+    ks_toml = (BOOTC / "iso" / "awnix-installer.toml").read_text(encoding="utf-8")
+    assert "localhost/*" in ks_toml and ".origin" in ks_toml
+
+    mod = _load_mod("awnix_public_edition_upgrade_wave8b_test", BOOTC / "awnix-edition-upgrade.py")
+    assert mod.normalize_remote_image_ref("localhost/awnix-homeos:latest", "ghcr.io/aitherium/awnix-homeos:stable") == "ghcr.io/aitherium/awnix-homeos:stable"
+    assert mod.normalize_remote_image_ref("localhost/awnix-base:latest") == "ghcr.io/aitherium/awnix:stable"

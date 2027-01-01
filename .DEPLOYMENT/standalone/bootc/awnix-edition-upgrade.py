@@ -1085,6 +1085,24 @@ def is_trusted_image_ref(image_ref: str) -> bool:
     return ref.startswith(TRUSTED_REGISTRY_PREFIX)
 
 
+def normalize_remote_image_ref(image_ref: str, fallback: str = "") -> str:
+    """Normalize build-host ``localhost/<name>[:tag]`` refs to canonical ``ghcr.io/aitherium/*``."""
+    ref = (image_ref or "").strip()
+    if not ref:
+        return fallback
+    stripped = ref[len("docker://") :] if ref.startswith("docker://") else ref
+    if stripped.startswith("localhost/"):
+        if fallback and is_trusted_image_ref(fallback):
+            return fallback
+        local_name = stripped[len("localhost/") :].split("@", 1)[0].split(":", 1)[0]
+        if local_name in ("awnix-base", "awnix"):
+            local_name = "awnix"
+        elif local_name == "awnix-runner-ai":
+            local_name = "awnix-ai"
+        return f"{TRUSTED_REGISTRY_PREFIX}{local_name}:stable"
+    return ref
+
+
 def _lookup_signer(repo: str) -> str:
     for env_key, default_path in (
         ("AWNIX_SIGNERS_EXTRA", "/etc/awnix/signers.conf"),
@@ -1225,7 +1243,9 @@ def _read_state_receipt() -> Dict[str, Any]:
 
 def build_status_payload(now: Optional[float] = None) -> Dict[str, Any]:
     ed = read_edition()
-    bootc_present, booted_img, staged_img = probe_bootc_image()
+    bootc_present, raw_booted_img, raw_staged_img = probe_bootc_image()
+    booted_img = normalize_remote_image_ref(raw_booted_img, ed["bootc_image"]) if raw_booted_img else ""
+    staged_img = normalize_remote_image_ref(raw_staged_img, ed["bootc_image"]) if raw_staged_img else ""
     receipt = _read_state_receipt()
     lic = resolve_license_status(now=now)
     pricing_map = {t: dict(TIER_PRICING[t]) for t in CANONICAL_TIERS}
@@ -1327,7 +1347,8 @@ def run_upgrade(
     pricing = dict(TIER_PRICING[target])
     checkout_url = str(pricing.get("checkout_url") or SHOP_BASE_URL)
 
-    bootc_present, booted_img, staged_img = probe_bootc_image()
+    bootc_present, raw_booted_img, _raw_staged_img = probe_bootc_image()
+    booted_img = normalize_remote_image_ref(raw_booted_img, ed["bootc_image"]) if raw_booted_img else ""
     current_repo = _strip_tag_or_digest(booted_img or ed["bootc_image"])
     target_repo = _strip_tag_or_digest(target_image)
     needs_bootc_rebase = (not shell_only) and (current_repo != target_repo)
@@ -1836,6 +1857,13 @@ def self_test() -> int:
 
             rc_untrusted, unt = run_upgrade(target_raw="aitheros", image_override="evil.example/awnix:latest")
             chk(rc_untrusted == 2 and unt["ok"] is False, "untrusted registry override refused (exit 2)")
+            chk(
+                normalize_remote_image_ref("localhost/awnix-homeos:latest", "ghcr.io/aitherium/awnix-homeos:stable")
+                == "ghcr.io/aitherium/awnix-homeos:stable"
+                and normalize_remote_image_ref("localhost/awnix-base:latest")
+                == "ghcr.io/aitherium/awnix:stable",
+                "localhost/* booted refs normalize to canonical ghcr.io/aitherium/*:stable",
+            )
         finally:
             for k, v in saved_env.items():
                 if v is None:
