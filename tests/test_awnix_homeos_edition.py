@@ -1,5 +1,8 @@
-"""Standalone verification suite for Aitherium/awnix Pure HomeOS image,
+"""Standalone & monorepo verification suite for Pure HomeOS bootc image,
 edition.json schema v1, awnix-edition-upgrade CLI, and ISO/GHCR workflows.
+
+Works identically both inside standalone `Aitherium/awnix` (`tests/`) and inside
+the `Aitherium/AitherOS` monorepo (`awnix/tests/`).
 """
 from __future__ import annotations
 
@@ -13,10 +16,24 @@ from pathlib import Path
 import pytest
 import yaml
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-BOOTC = REPO_ROOT / ".DEPLOYMENT" / "standalone" / "bootc"
-DEV = REPO_ROOT / "dev"
-WORKFLOWS = REPO_ROOT / ".github" / "workflows"
+AWNIX_ROOT = Path(__file__).resolve().parents[1]
+MONOREPO_ROOT = AWNIX_ROOT.parent
+
+BOOTC = (
+    AWNIX_ROOT / ".DEPLOYMENT" / "standalone" / "bootc"
+    if (AWNIX_ROOT / ".DEPLOYMENT" / "standalone" / "bootc").is_dir()
+    else MONOREPO_ROOT / ".DEPLOYMENT" / "standalone" / "bootc"
+)
+DEV = (
+    AWNIX_ROOT / "dev"
+    if (AWNIX_ROOT / "dev" / "build_awnix_images.py").is_file()
+    else MONOREPO_ROOT / "AitherOS" / "dev" / "tools"
+)
+WORKFLOWS = (
+    AWNIX_ROOT / ".github" / "workflows"
+    if (AWNIX_ROOT / ".github" / "workflows" / "build-iso.yml").is_file()
+    else MONOREPO_ROOT / ".DEPLOYMENT" / "standalone" / "awnix-public"
+)
 
 
 def _load_mod(name: str, path: Path):
@@ -129,13 +146,22 @@ def test_workflows_valid_yaml_and_homeos_release_gates() -> None:
     assert 'if [ "$LAYER" = "base" ] && [ "$TYPE" = "iso" ]' in iso_raw
     assert 'HAS_SUMS=' in iso_raw
 
-    img_raw = (WORKFLOWS / "build-and-publish-images.yml").read_text(encoding="utf-8")
+    img_wf_path = WORKFLOWS / "build-and-publish-images.yml"
+    prom_wf_path = WORKFLOWS / "promote.yml"
+    if img_wf_path.is_file() and prom_wf_path.is_file():
+        img_raw = img_wf_path.read_text(encoding="utf-8")
+        prom_raw = prom_wf_path.read_text(encoding="utf-8")
+    else:
+        sync_mod = _load_mod("awnix_sync_pub_fallback_test", DEV / "sync_awnix_public.py")
+        img_raw = sync_mod.WORKFLOW
+        prom_raw = sync_mod.PROMOTE_WORKFLOW
+
     img_doc = yaml.safe_load(img_raw)
     assert "build" in img_doc["jobs"]
     assert "Containerfile.awnix-homeos" in img_raw
     assert "awnix-homeos" in img_raw
 
-    prom_doc = yaml.safe_load((WORKFLOWS / "promote.yml").read_text(encoding="utf-8"))
+    prom_doc = yaml.safe_load(prom_raw)
     prom_on = prom_doc.get("on", prom_doc.get(True))
     assert "awnix-homeos" in prom_on["workflow_dispatch"]["inputs"]["variant"]["options"]
 
