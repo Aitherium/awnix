@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "name": "awnix-local-sre-maintenance",
+  "executor": "http",
+  "schedule": "*/15 * * * *",
+  "loopback_only": true,
+  "endpoints": {
+    "status": "http://127.0.0.1:8362/ops/sre/status",
+    "triage": "http://127.0.0.1:8362/ops/sre/triage",
+    "self_heal": "http://127.0.0.1:8362/ops/sre/self-heal"
+  },
+  "policy": {
+    "apply": false,
+    "dry_run_default": true,
+    "require_prod_approval_card": true,
+    "report_relay": "#decisions",
+    "card_after_failures": 3
+  }
+}

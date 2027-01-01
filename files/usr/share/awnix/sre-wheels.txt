@@ -1,0 +1,8 @@
+# SHA-256 hash-pinned published Sovereign SRE wheels for awnix.
+# Verified against live PyPI JSON metadata (https://pypi.org/pypi/<pkg>/json).
+# Additional Apache-2.0 Sovereign SRE bricks (awlog, awsvc, awnetdiag, awcert,
+# awdrift) can be installed offline via /tmp/sre-wheelhouse until published on PyPI.
+awpatch==0.2.0 --hash=sha256:3a5bb8eb1fa4c70d7b2c23aeda6b35be25afae9f070c538ce5e6313eecbf8635
+awstorage==0.10.7 --hash=sha256:fc784afbd36af9d3b4fc3b6190df03db5a49cdc095539391f29de62298b78273
+awrecover==0.3.2 --hash=sha256:86e877272acd78a99fc3cd25121fdb20e8e8a0285cefbc4bedb2ea3668089427
+awrise==0.6.5 --hash=sha256:2dec40cf9d516dc03746965a94607c7c9c0b4db0a1d8f064a5b0b73482614382

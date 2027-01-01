@@ -1,0 +1,17 @@
+[Unit]
+Description=awnix Sovereign SRE Boot Verification (pwsh 7, AitherZero, Sovereign SRE bricks)
+After=local-fs.target
+Before=network-online.target
+ConditionPathExists=!/etc/awnix/sre-disabled
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=awnix-sre
+RuntimeDirectoryMode=0755
+ExecStart=/usr/libexec/awnix/awnix-sre-verify --json
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

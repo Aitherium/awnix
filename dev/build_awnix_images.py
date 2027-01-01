@@ -340,7 +340,7 @@ LAYERS: tuple[Layer, ...] = (
             "&& command -v weston "
             "&& id -u desk | grep -qx 1005 "
             "&& test -s /usr/share/licenses/awnix-desktop/LICENSE.BUSL-1.1 "
-            "&& test -s /usr/share/licenses/awnix-desktop/LICENSE.Apache-2.0 "
+            "&& test -s /usr/share/licenses/awnix-desktop/LICENSE.MITNC-1.0 "
             "&& systemctl is-enabled aither-weston.service "
             "&& systemctl is-enabled aither-weston-shell.service "
             "&& test ! -e /etc/systemd/system/aither-desktop.service "

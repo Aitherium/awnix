@@ -1,0 +1,372 @@
+#!/usr/bin/python3
+"""awnix-sre-verify -- Boot-time and build-time verifier for awnix Sovereign SRE layer.
+
+Verifies:
+  1. PowerShell 7 (`pwsh --version` >= 7.0)
+  2. AitherZero PowerShell module import (`Import-Module AitherZero`)
+  3. `awpatch --help` CLI responsiveness
+  4. Sovereign SRE brick imports (`awpatch`, `awstorage`, `awrecover`, `awrise`,
+     plus optional wheelhouse/pending bricks `awlog`, `awsvc`, `awnetdiag`,
+     `awcert`, `awdrift`; fails closed on required bricks or all 9 with
+     `--strict-all-bricks`)
+  5. Local `awrise` self-maintenance configuration (`loopback_only`,
+     `dry_run_default`, `require_prod_approval_card`)
+
+Apache-2.0 -- Aitherium / awnix
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Callable
+
+DEFAULT_STATUS_FILE = "/run/awnix-sre/boot-status.json"
+DEFAULT_AWRISE_CONFIG = "/etc/awnix/sre-awrise-maintenance.json"
+REQUIRED_BRICKS = ("awpatch", "awstorage", "awrecover", "awrise")
+OPTIONAL_PENDING_BRICKS = ("awlog", "awsvc", "awnetdiag", "awcert", "awdrift")
+ALL_SRE_BRICKS = REQUIRED_BRICKS + OPTIONAL_PENDING_BRICKS
+_PWSH_VER_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
+
+
+def _utc_now() -> str:
+    return (
+        datetime.datetime.now(datetime.timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def _default_run(cmd: list[str], timeout: float = 15.0) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+    except OSError as exc:
+        return 127, "", str(exc)
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timed out after {timeout}s"
+
+
+def _default_has_module(name: str) -> bool:
+    return importlib.util.find_spec(name) is not None
+
+
+def check_pwsh(
+    pwsh_bin: str | None = None,
+    runner: Callable[[list[str], float], tuple[int, str, str]] = _default_run,
+) -> dict[str, Any]:
+    resolved = pwsh_bin or shutil.which("pwsh")
+    if not resolved:
+        return {"ok": False, "path": None, "version": None, "error": "pwsh binary not found on PATH"}
+    rc, out, err = runner([resolved, "--version"], 10.0)
+    if rc != 0:
+        return {"ok": False, "path": resolved, "version": None, "error": err or f"exit {rc}"}
+    m = _PWSH_VER_RE.search(out)
+    if not m:
+        return {"ok": False, "path": resolved, "version": out, "error": f"unparseable version: {out!r}"}
+    major = int(m.group(1))
+    if major < 7:
+        return {
+            "ok": False,
+            "path": resolved,
+            "version": out,
+            "error": f"PowerShell {major}.x is below required >=7.0",
+        }
+    return {"ok": True, "path": resolved, "version": out, "error": None}
+
+
+def check_aitherzero(
+    pwsh_bin: str | None = None,
+    runner: Callable[[list[str], float], tuple[int, str, str]] = _default_run,
+) -> dict[str, Any]:
+    resolved = pwsh_bin or shutil.which("pwsh")
+    if not resolved:
+        return {"ok": False, "version": None, "error": "pwsh binary not found"}
+    cmd = [
+        resolved,
+        "-NoProfile",
+        "-Command",
+        "Import-Module AitherZero -ErrorAction Stop; (Get-Module AitherZero).Version.ToString()",
+    ]
+    rc, out, err = runner(cmd, 20.0)
+    if rc != 0 or not out:
+        return {"ok": False, "version": None, "error": err or f"Import-Module AitherZero exited {rc}"}
+    return {"ok": True, "version": out.splitlines()[-1].strip(), "error": None}
+
+
+def check_awpatch_cli(
+    awpatch_bin: str | None = None,
+    runner: Callable[[list[str], float], tuple[int, str, str]] = _default_run,
+) -> dict[str, Any]:
+    resolved = awpatch_bin or shutil.which("awpatch")
+    cmd = [resolved, "--help"] if resolved else [sys.executable, "-m", "awpatch", "--help"]
+    rc, out, err = runner(cmd, 10.0)
+    if rc != 0:
+        return {"ok": False, "command": cmd, "error": err or out or f"exit {rc}"}
+    return {"ok": True, "command": cmd, "error": None}
+
+
+def check_bricks(
+    *,
+    strict_all: bool = False,
+    has_module: Callable[[str], bool] = _default_has_module,
+) -> dict[str, Any]:
+    statuses: dict[str, str] = {}
+    missing_required: list[str] = []
+    pending_optional: list[str] = []
+
+    for name in REQUIRED_BRICKS:
+        if has_module(name):
+            statuses[name] = "installed"
+        else:
+            statuses[name] = "missing"
+            missing_required.append(name)
+
+    for name in OPTIONAL_PENDING_BRICKS:
+        if has_module(name):
+            statuses[name] = "installed"
+        else:
+            statuses[name] = "pending_publish"
+            pending_optional.append(name)
+            if strict_all:
+                missing_required.append(name)
+
+    return {
+        "ok": len(missing_required) == 0,
+        "strict_all": strict_all,
+        "bricks": statuses,
+        "missing_required": missing_required,
+        "pending_optional": pending_optional,
+    }
+
+
+def check_awrise_config(config_path: Path) -> dict[str, Any]:
+    if not config_path.is_file():
+        return {"ok": False, "path": str(config_path), "error": "awrise maintenance config missing"}
+    try:
+        doc = json.loads(config_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {"ok": False, "path": str(config_path), "error": f"invalid JSON: {exc}"}
+
+    errors: list[str] = []
+    if doc.get("loopback_only") is not True:
+        errors.append("loopback_only must be true")
+    endpoints = doc.get("endpoints") or {}
+    for key in ("status", "triage", "self_heal"):
+        url = str(endpoints.get(key) or "")
+        if not url.startswith("http://127.0.0.1:"):
+            errors.append(f"endpoint {key!r} must bind strictly to http://127.0.0.1:*")
+    policy = doc.get("policy") or {}
+    if policy.get("apply") is not False or policy.get("dry_run_default") is not True:
+        errors.append("policy must keep apply=false and dry_run_default=true")
+    if policy.get("require_prod_approval_card") is not True:
+        errors.append("policy.require_prod_approval_card must be true")
+
+    return {
+        "ok": len(errors) == 0,
+        "path": str(config_path),
+        "errors": errors,
+    }
+
+
+def verify_sre_layer(
+    *,
+    awrise_config: Path,
+    status_file: Path | None = None,
+    strict_all_bricks: bool = False,
+    pwsh_bin: str | None = None,
+    awpatch_bin: str | None = None,
+    runner: Callable[[list[str], float], tuple[int, str, str]] = _default_run,
+    has_module: Callable[[str], bool] = _default_has_module,
+) -> tuple[int, dict[str, Any]]:
+    pwsh = check_pwsh(pwsh_bin=pwsh_bin, runner=runner)
+    aitherzero = (
+        check_aitherzero(pwsh_bin=pwsh.get("path"), runner=runner)
+        if pwsh["ok"]
+        else {
+            "ok": False,
+            "version": None,
+            "error": "skipped because pwsh check failed",
+        }
+    )
+    awpatch_cli = check_awpatch_cli(awpatch_bin=awpatch_bin, runner=runner)
+    bricks = check_bricks(strict_all=strict_all_bricks, has_module=has_module)
+    awrise_cfg = check_awrise_config(awrise_config)
+
+    ok = bool(pwsh["ok"] and aitherzero["ok"] and awpatch_cli["ok"] and bricks["ok"] and awrise_cfg["ok"])
+    report: dict[str, Any] = {
+        "schema_version": "1.0",
+        "ok": ok,
+        "verified_at_utc": _utc_now(),
+        "pwsh": pwsh,
+        "aitherzero": aitherzero,
+        "awpatch_cli": awpatch_cli,
+        "bricks": bricks,
+        "awrise_config": awrise_cfg,
+    }
+    if status_file is not None:
+        try:
+            _atomic_write_json(status_file, report)
+        except OSError:
+            pass
+    return (0 if ok else 1), report
+
+
+def run_self_test() -> int:
+    """Prove pass, strict-all-bricks fail-closed, missing-pwsh fail-closed, and unsafe-config fail-closed."""
+    with tempfile.TemporaryDirectory(prefix="awnix-sre-selftest-") as td:
+        root = Path(td)
+        cfg = root / "sre-awrise-maintenance.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "name": "awnix-selftest",
+                    "executor": "http",
+                    "schedule": "*/15 * * * *",
+                    "loopback_only": True,
+                    "endpoints": {
+                        "status": "http://127.0.0.1:8362/ops/sre/status",
+                        "triage": "http://127.0.0.1:8362/ops/sre/triage",
+                        "self_heal": "http://127.0.0.1:8362/ops/sre/self-heal",
+                    },
+                    "policy": {
+                        "apply": False,
+                        "dry_run_default": True,
+                        "require_prod_approval_card": True,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        status_out = root / "boot-status.json"
+
+        def ok_runner(cmd: list[str], _timeout: float) -> tuple[int, str, str]:
+            if "--version" in cmd:
+                return 0, "PowerShell 7.4.6", ""
+            if "-Command" in cmd:
+                return 0, "2.3.5", ""
+            if "--help" in cmd:
+                return 0, "usage: awpatch", ""
+            return 1, "", "unexpected"
+
+        rc, rep = verify_sre_layer(
+            awrise_config=cfg,
+            status_file=status_out,
+            pwsh_bin="/usr/bin/pwsh",
+            awpatch_bin="/usr/bin/awpatch",
+            runner=ok_runner,
+            has_module=lambda m: m in REQUIRED_BRICKS,
+        )
+        if rc != 0 or not rep["ok"] or not status_out.is_file():
+            print(f"SELF-TEST FAIL (expected pass): rc={rc} rep={rep}", file=sys.stderr)
+            return 1
+
+        rc_strict, rep_strict = verify_sre_layer(
+            awrise_config=cfg,
+            strict_all_bricks=True,
+            pwsh_bin="/usr/bin/pwsh",
+            awpatch_bin="/usr/bin/awpatch",
+            runner=ok_runner,
+            has_module=lambda m: m in REQUIRED_BRICKS,
+        )
+        if rc_strict == 0 or rep_strict["ok"]:
+            print("SELF-TEST FAIL (strict-all must fail closed)", file=sys.stderr)
+            return 1
+
+        rc_nopwsh, rep_nopwsh = verify_sre_layer(
+            awrise_config=cfg,
+            pwsh_bin="/nonexistent/pwsh",
+            awpatch_bin="/usr/bin/awpatch",
+            runner=lambda cmd, _t: (127, "", "not found") if "pwsh" in cmd[0] else ok_runner(cmd, _t),
+            has_module=lambda m: m in ALL_SRE_BRICKS,
+        )
+        if rc_nopwsh == 0 or rep_nopwsh["ok"]:
+            print("SELF-TEST FAIL (missing pwsh must fail closed)", file=sys.stderr)
+            return 1
+
+        bad_cfg = root / "bad.json"
+        bad_cfg.write_text(
+            json.dumps(
+                {
+                    "loopback_only": False,
+                    "endpoints": {"status": "http://0.0.0.0:8362/ops/sre/status"},
+                    "policy": {"apply": True, "dry_run_default": False, "require_prod_approval_card": False},
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_bad, rep_bad = verify_sre_layer(
+            awrise_config=bad_cfg,
+            pwsh_bin="/usr/bin/pwsh",
+            awpatch_bin="/usr/bin/awpatch",
+            runner=ok_runner,
+            has_module=lambda m: m in ALL_SRE_BRICKS,
+        )
+        if rc_bad == 0 or rep_bad["ok"]:
+            print("SELF-TEST FAIL (unsafe awrise config must fail closed)", file=sys.stderr)
+            return 1
+
+    print("awnix-sre-verify: SELF-TEST PASS (pass, strict-all-reject, missing-pwsh-reject, unsafe-config-reject)")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="awnix-sre-verify",
+        description="Verify PowerShell 7, AitherZero, Sovereign SRE bricks, and awrise observability config.",
+    )
+    parser.add_argument("--awrise-config", default=os.environ.get("AWNIX_SRE_AWRISE_CONFIG", DEFAULT_AWRISE_CONFIG))
+    parser.add_argument("--status-file", default=os.environ.get("AWNIX_SRE_STATUS_FILE", DEFAULT_STATUS_FILE))
+    parser.add_argument("--strict-all-bricks", action="store_true", help="Fail unless all 9 SRE bricks import")
+    parser.add_argument("--json", action="store_true", dest="as_json")
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+
+    status_p = Path(args.status_file) if args.status_file else None
+    rc, rep = verify_sre_layer(
+        awrise_config=Path(args.awrise_config),
+        status_file=status_p,
+        strict_all_bricks=args.strict_all_bricks,
+    )
+    if args.as_json:
+        print(json.dumps(rep, indent=2, sort_keys=True))
+    else:
+        print(
+            f"awnix-sre-verify: {'OK' if rep['ok'] else 'FAILED'} "
+            f"(pwsh={rep['pwsh']['ok']}, aitherzero={rep['aitherzero']['ok']}, "
+            f"awpatch={rep['awpatch_cli']['ok']}, bricks={rep['bricks']['ok']}, "
+            f"awrise_config={rep['awrise_config']['ok']})"
+        )
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

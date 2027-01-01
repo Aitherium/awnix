@@ -143,8 +143,11 @@ ARG TARGETARCH
 RUN set -eux; \
     case "${TARGETARCH:-$(uname -m)}" in \
       amd64|x86_64) \
-        dnf install -y --setopt=install_weak_deps=False \
+        curl -fsSL -o /tmp/powershell.rpm \
           "https://github.com/PowerShell/PowerShell/releases/download/v${PWSH_VERSION}/powershell-${PWSH_VERSION}-1.rh.x86_64.rpm" \
+        && echo "bf5ebf66702561b42005295b1d00685cc90d98706ce23c53f10a3bd8ad550682  /tmp/powershell.rpm" | sha256sum -c - \
+        && dnf install -y --setopt=install_weak_deps=False /tmp/powershell.rpm \
+        && rm -f /tmp/powershell.rpm \
         && dnf clean all ;; \
       arm64|aarch64) \
         dnf install -y --setopt=install_weak_deps=False tar gzip libicu openssl-libs \
@@ -152,6 +155,7 @@ RUN set -eux; \
         && mkdir -p /opt/microsoft/powershell/7 \
         && curl -fsSL -o /tmp/pwsh.tar.gz \
              "https://github.com/PowerShell/PowerShell/releases/download/v${PWSH_VERSION}/powershell-${PWSH_VERSION}-linux-arm64.tar.gz" \
+        && echo "c0159b03e85f44ae1e7697818a011558da6c813d0aae848bf5ac13bf435d8624  /tmp/pwsh.tar.gz" | sha256sum -c - \
         && tar zxf /tmp/pwsh.tar.gz -C /opt/microsoft/powershell/7 \
         && rm -f /tmp/pwsh.tar.gz \
         && chmod +x /opt/microsoft/powershell/7/pwsh \
@@ -182,6 +186,7 @@ RUN set -eux; \
 ARG AITHERZERO_VERSION=2.3.5
 RUN curl -fsSL -o /tmp/aitherzero.zip \
         "https://github.com/Aitherium/AitherZero/releases/download/v${AITHERZERO_VERSION}/AitherZero-${AITHERZERO_VERSION}.zip" \
+    && echo "3247a6fe923d15f38ec3720ee5eaac6daffdccc05ab1648bed1e1e27c7ae1d82  /tmp/aitherzero.zip" | sha256sum -c - \
     && mkdir -p /usr/local/share/powershell/Modules/AitherZero \
     && unzip -q /tmp/aitherzero.zip -d /usr/local/share/powershell/Modules/AitherZero \
     && rm -f /tmp/aitherzero.zip
@@ -973,6 +978,27 @@ RUN set -eu; \
     command -v awpack >/dev/null && command -v awpatch >/dev/null; \
     awpatch --help >/dev/null; \
     test -L /etc/systemd/system/suspend.target.wants/awpack-sync-wake.service
+
+# Sovereign SRE local observability unit, loopback-only awrise maintenance config,
+# and boot verifier (pwsh 7, AitherZero, awpatch/awstorage/awrecover/awrise + SRE suite).
+COPY sre/sre-manifest.json /usr/share/awnix/sre-manifest.json
+COPY sre/sre-awrise-maintenance.json /etc/awnix/sre-awrise-maintenance.json
+COPY sre/awnix-sre-verify /usr/libexec/awnix/awnix-sre-verify
+COPY sre/awnix-sre-observe.service /usr/lib/systemd/system/awnix-sre-observe.service
+RUN set -eu; \
+    sed -i 's/\r$//' \
+        /usr/share/awnix/sre-manifest.json \
+        /etc/awnix/sre-awrise-maintenance.json \
+        /usr/libexec/awnix/awnix-sre-verify \
+        /usr/lib/systemd/system/awnix-sre-observe.service; \
+    chmod 0644 \
+        /usr/share/awnix/sre-manifest.json \
+        /etc/awnix/sre-awrise-maintenance.json \
+        /usr/lib/systemd/system/awnix-sre-observe.service; \
+    chmod 0755 /usr/libexec/awnix/awnix-sre-verify; \
+    systemctl enable awnix-sre-observe.service; \
+    systemctl is-enabled awnix-sre-observe.service; \
+    /usr/libexec/awnix/awnix-sre-verify --self-test
 
 # Third-party notices, generated from what THIS image actually installed (rpm + pip), in the
 # last layer so nothing installed after it is missed (SSC004). A leaf that installs more

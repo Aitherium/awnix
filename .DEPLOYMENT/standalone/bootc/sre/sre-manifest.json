@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "layer": "awnix-layer-sre",
+  "license": "Apache-2.0",
+  "pwsh": {
+    "version": "7.4.6",
+    "min_major": 7,
+    "binary": "/usr/bin/pwsh",
+    "sha256": {
+      "rpm_x86_64": "bf5ebf66702561b42005295b1d00685cc90d98706ce23c53f10a3bd8ad550682",
+      "x64": "6f6015203c47806c5cc444c19d8ed019695e610fbd948154264bf9ca8e157561",
+      "arm64": "c0159b03e85f44ae1e7697818a011558da6c813d0aae848bf5ac13bf435d8624"
+    }
+  },
+  "aitherzero": {
+    "version": "2.3.5",
+    "module_path": "/usr/local/share/powershell/Modules/AitherZero",
+    "sha256": "3247a6fe923d15f38ec3720ee5eaac6daffdccc05ab1648bed1e1e27c7ae1d82"
+  },
+  "sre_bricks": [
+    {"name": "awpatch", "module": "awpatch", "version": "0.2.0", "required": true, "source": "pypi"},
+    {"name": "awstorage", "module": "awstorage", "version": "0.10.7", "required": true, "source": "pypi"},
+    {"name": "awrecover", "module": "awrecover", "version": "0.3.2", "required": true, "source": "pypi"},
+    {"name": "awrise", "module": "awrise", "version": "0.6.5", "required": true, "source": "pypi"},
+    {"name": "awlog", "module": "awlog", "version": "0.1.0", "required": false, "source": "wheelhouse"},
+    {"name": "awsvc", "module": "awsvc", "version": "0.1.0", "required": false, "source": "wheelhouse"},
+    {"name": "awnetdiag", "module": "awnetdiag", "version": "0.1.0", "required": false, "source": "wheelhouse"},
+    {"name": "awcert", "module": "awcert", "version": "0.1.0", "required": false, "source": "wheelhouse"},
+    {"name": "awdrift", "module": "awdrift", "version": "0.1.0", "required": false, "source": "wheelhouse"}
+  ],
+  "observability": {
+    "unit": "awnix-sre-observe.service",
+    "verifier": "/usr/libexec/awnix/awnix-sre-verify",
+    "status_file": "/run/awnix-sre/boot-status.json",
+    "awrise_config": "/etc/awnix/sre-awrise-maintenance.json"
+  }
+}
