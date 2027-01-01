@@ -314,8 +314,9 @@ RUN set -eu; \
         "git+https://github.com/Aitherium/awseal.git@v1.0.0" \
         "git+https://github.com/Aitherium/awrecover.git@v1.0.0" \
         "git+https://github.com/Aitherium/awtunnel.git@v1.0.0" \
+        "git+https://github.com/Aitherium/awvision.git@f1415f81ff773094b394b80993006d5922783920" \
         "git+https://github.com/Aitherium/awscreen.git@v1.2.1" && \
-    python3 -c "import awpack, awrepl, awseal, awrecover, awtunnel, awscreen; print('AW_V1_BRICKS_OK')" && \
+    python3 -c "import awpack, awrepl, awseal, awrecover, awtunnel, awvision, awscreen; from awvision.vision import ask_mmproj_b64, resolve_mmproj; print('AW_V1_BRICKS_OK')" && \
     command -v awpack >/dev/null && awpack --version && \
     awsh --version | grep -qx 'awsh 2\.0\.1' && \
     sed -i 's/\r$//' /usr/share/awnix/signers.conf && \

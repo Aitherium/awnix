@@ -295,7 +295,7 @@ RUN python3.11 -m pip install --no-cache-dir \
 # sells.
 RUN python3.11 -m pip install --no-cache-dir \
         "git+https://github.com/Aitherium/awvoice.git@e1930853d4387731d69c42508e4872b9cabaf5d8" \
-        "git+https://github.com/Aitherium/awvision.git@87a4ab1d524b367a0949e53d45a0c3858da90998" \
+        "git+https://github.com/Aitherium/awvision.git@f1415f81ff773094b394b80993006d5922783920" \
         "git+https://github.com/Aitherium/awscreen.git@80af5acb160644c6dd08f145a48a077988c99086" \
         "git+https://github.com/Aitherium/awrise.git@9638f0c2120bcf21c38e4d2e463574a7d6beed8e" \
         "git+https://github.com/Aitherium/awwall.git@f0eb998fcc754ef5d2afb1e59d5a9d21b84c994b" \
