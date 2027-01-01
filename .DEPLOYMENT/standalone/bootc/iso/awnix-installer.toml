@@ -295,6 +295,39 @@ if [ -L "$ETC/systemd/system/display-manager.service" ] \
     ln -sfn /usr/lib/systemd/system/graphical.target "$ETC/systemd/system/default.target"
 fi
 REF="@@AWNIX_IMAGE_REF@@"
+# Never record a build-host `localhost/*` ref as the installed system's update target:
+# resolve to /etc/awnix/edition.json bootc_image, release.env AWNIX_IMAGE_REPO:stable,
+# or ghcr.io/aitherium/<mapped>:stable, and rewrite any localhost/ ostree origin in place.
+case "$REF" in
+    localhost/*)
+        _canon=""
+        if [ -r "$ETC/awnix/edition.json" ]; then
+            _canon="$(sed -n 's/.*"bootc_image"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ETC/awnix/edition.json" | head -1)"
+        fi
+        if [ -z "$_canon" ]; then
+            for _rel in "${ETC%/etc}/usr/lib/awnix/release.env" /mnt/sysroot/ostree/deploy/*/deploy/*.0/usr/lib/awnix/release.env; do
+                [ -r "$_rel" ] || continue
+                _repo="$(sed -n 's/^AWNIX_IMAGE_REPO=//p' "$_rel" | tail -1 | tr -d '\r"' | tr -d "'")"
+                [ -n "$_repo" ] && { _canon="${_repo}:stable"; break; }
+            done
+        fi
+        if [ -z "$_canon" ]; then
+            _lname="${REF#localhost/}"; _lname="${_lname%%@*}"; _lname="${_lname%%:*}"
+            case "$_lname" in
+                awnix-base|awnix) _lname="awnix" ;;
+                awnix-runner-ai)  _lname="awnix-ai" ;;
+            esac
+            _canon="ghcr.io/aitherium/${_lname}:stable"
+        fi
+        REF="$_canon"
+        ;;
+esac
+for _orig in /mnt/sysroot/ostree/deploy/*/deploy/*.origin; do
+    [ -f "$_orig" ] || continue
+    if grep -q 'localhost/' "$_orig" 2>/dev/null; then
+        sed -i -E "s|localhost/[A-Za-z0-9._/-]+(:[A-Za-z0-9._-]+)?|${REF}|g" "$_orig" || true
+    fi
+done
 SEED_USED=false; [ -f "$C/awnix-seed.json" ] && SEED_USED=true
 cat > "$ETC/awnix/install.json" <<INSTALLJSON
 {"schema": 1, "installed_at": "$(date -u +%FT%TZ)", "iso_tag": "@@AWNIX_ISO_TAG@@", "image_ref": "$REF", "seed_used": $SEED_USED, "admin_user": "${ADMIN:-}", "etc_target": "$ETC"}

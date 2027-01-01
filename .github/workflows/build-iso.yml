@@ -254,6 +254,14 @@ jobs:
           [ -n "$ART" ] || { echo "::error::no media to publish"; exit 1; }
           LAYER="${{ matrix.layer }}"
           TYPE="${{ needs.plan.outputs.iso_type }}"
+          # Refuse to publish any ISO that recorded a build-host localhost/ ref as its
+          # bootc/install update target (installed machines could never reach localhost/).
+          if [ "$TYPE" = "iso" ]; then
+            if sudo grep -a -Eq '(ostreecontainer[^\n]*localhost/|REF="localhost/|"image_ref":[[:space:]]*"localhost/)' "$ART" 2>/dev/null; then
+              echo "::error::ISO $ART recorded a localhost/ update ref; refusing to publish media that cannot update"
+              exit 1
+            fi
+          fi
           DATE="${{ needs.plan.outputs.release_date }}"
           TAG_SUFFIX="${{ needs.plan.outputs.tag_suffix }}"
           PRERELEASE="${{ needs.plan.outputs.prerelease }}"
@@ -334,11 +342,21 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release delete "$TAG" --yes --cleanup-tag || true
           fi
+          if [ "$LAYER" = "homeos" ]; then
+            REL_NOTES="$(printf '%s\n\n%s\n\n%s' \
+              "> **Back up your data before installing.** The installer runs **interactively by default** and will ask you to select a destination drive and create your user account before modifying any disk (no unattended wipe)." \
+              "Aither HomeOS graphical desktop (\`${TYPE}\`): Fedora 42 Wayland desktop with Hyprland + greetd, WebKitGTK 6.0 Hearth & OOBE, Chromium, and PrismML Bonsai \`llama-server\` (local AI model weights are downloaded on first boot via OOBE/\`adk\`, not baked into the ISO). Updates follow \`ghcr.io/aitherium/awnix-homeos:stable\`." \
+              "Built by CI on a GitHub-hosted runner from \`${GITHUB_SHA}\`. Reassemble with \`assemble-awnix-iso.sh\` (Linux/macOS) or \`assemble-awnix-iso.ps1\` (Windows), then verify against \`SHA256SUMS\` (whole-file sha256: \`${ISO_SHA256}\`) before booting.")"
+          else
+            REL_NOTES="$(printf '%s\n\n%s' \
+              "> **Back up your data before installing.** The installer runs **interactively by default** and will ask you to select a destination drive and create your user account before modifying any disk (no unattended wipe; attach \`AWNIX_SEED\` or pass \`awnix.unattended=1\` at GRUB for deliberate headless single-disk install)." \
+              "awnix ${SLUG:+${SLUG} }\`${TYPE}\`. Built by CI on a GitHub-hosted runner from \`${GITHUB_SHA}\`. Reassemble with \`assemble-awnix-iso.sh\` (Linux/macOS) or \`assemble-awnix-iso.ps1\` (Windows), then verify against \`SHA256SUMS\` (whole-file sha256: \`${ISO_SHA256}\`) before booting.")"
+          fi
           gh release create "$TAG" \
             "$LATEST_FLAG" \
             "${PRE_ARGS[@]}" \
             --title "$NAME" \
-            --notes "Built by CI on a GitHub-hosted runner from ${GITHUB_SHA}. Reassemble with assemble-awnix-iso.sh (Linux/macOS) or assemble-awnix-iso.ps1 (Windows), then verify against SHA256SUMS (whole-file sha256: \`${ISO_SHA256}\`) before booting." \
+            --notes "$REL_NOTES" \
             "$STAGE"/*
 
           {

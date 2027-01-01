@@ -15,7 +15,8 @@
 #     `oobe-web/`), Native Hearth Desktop (`awnix-hearth-desktop` + `hearth-web/`),
 #     multi-tier shells (`aither-desktop`, `awnix_tier_profiles.py`), gestures,
 #     palette, control-center, and local AitherSearch
-#   - PrismML Bonsai local AI runtime (`/opt/bonsai/bin/llama-server`, Vulkan/CPU)
+#   - PrismML Bonsai local AI runtime (`/opt/bonsai/bin/llama-server`, Vulkan/CPU;
+#     local `.gguf` weights are pulled on first boot via OOBE/`adk`, not baked in)
 #     with `awnix-model-select.py` + `awnix-models.yaml`
 #   - Canonical `/etc/awnix/edition.json` & `/usr/share/awnix/edition.json`
 #     (schema v1, edition=homeos, os_tier=homeos, ui_shell=hearth, upgradable=true)

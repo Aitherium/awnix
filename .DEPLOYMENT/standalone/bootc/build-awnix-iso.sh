@@ -42,6 +42,7 @@ DEFAULT_ISO_CONFIG="$HERE/iso/awnix-installer.toml"
 CONFIG=""          # resolved below: explicit --config, else the iso default
 NO_CONFIG=0
 ISO_TAG=""
+TARGET_REF=""      # canonical remote registry ref recorded in ISO & install.json (never localhost/*)
 
 # The image types bootc-image-builder can emit that we support. ONE list: it was
 # previously written twice -- in the self-test and in the runtime guard -- so the
@@ -81,6 +82,28 @@ resolve_config() {
     _cfg="$HERE/$_cfg"
   fi
   if [ -f "$_cfg" ]; then echo "$_cfg"; else echo "MISSING:$_cfg"; fi
+}
+
+# Map a local build tag (localhost/awnix-*:latest) to the canonical remote GHCR update ref
+# so installed boxes NEVER look for updates on localhost/. Already-qualified remote refs
+# (ghcr.io/..., quay.io/..., or explicit registry:port/...) are returned unchanged.
+canonical_image_ref() {  # canonical_image_ref IMAGE [CHANNEL] -> remote ref
+  local _img="$1" _ch="${2:-stable}" _name=""
+  case "$_img" in
+    localhost/*)
+      _name="${_img#localhost/}"
+      _name="${_name%%@*}"
+      _name="${_name%%:*}"
+      case "$_name" in
+        awnix-base|awnix)   _name="awnix" ;;
+        awnix-runner-ai)    _name="awnix-ai" ;;
+      esac
+      printf 'ghcr.io/aitherium/%s:%s' "$_name" "$_ch"
+      ;;
+    *)
+      printf '%s' "$_img"
+      ;;
+  esac
 }
 
 # Render the placeholders into a temp copy (the tracked file is never edited).
@@ -132,6 +155,7 @@ while [ $# -gt 0 ]; do
     --config) CONFIG="${2:-}"; shift 2 ;;
     --no-config) NO_CONFIG=1; shift ;;
     --iso-tag) ISO_TAG="${2:-}"; shift 2 ;;
+    --target-ref) TARGET_REF="${2:-}"; shift 2 ;;
     --self-test) SELFTEST=1; shift ;;
     -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
@@ -207,6 +231,10 @@ if [ "${SELFTEST:-0}" = "1" ]; then
   render_config "$_t/in.toml" "ghcr.io/aitherium/awnix:stable" "awnix-iso-2026.09.27" "$_t/out.toml"
   chk "$(cat "$_t/out.toml")" "ref=ghcr.io/aitherium/awnix:stable tag=awnix-iso-2026.09.27" "placeholders render into a copy"
   chk "$(grep -c '@@AWNIX' "$_t/in.toml")" "1" "...and the source file is untouched"
+  chk "$(canonical_image_ref localhost/awnix-homeos:latest)" "ghcr.io/aitherium/awnix-homeos:stable" "localhost/awnix-homeos maps to ghcr.io/aitherium/awnix-homeos:stable"
+  chk "$(canonical_image_ref localhost/awnix-base:latest)" "ghcr.io/aitherium/awnix:stable" "localhost/awnix-base maps to ghcr.io/aitherium/awnix:stable"
+  chk "$(canonical_image_ref localhost/awnix-runner-ai:latest)" "ghcr.io/aitherium/awnix-ai:stable" "localhost/awnix-runner-ai maps to ghcr.io/aitherium/awnix-ai:stable"
+  chk "$(canonical_image_ref ghcr.io/aitherium/awnix:beta)" "ghcr.io/aitherium/awnix:beta" "remote ghcr.io ref passes through untouched"
   chk "$([ -f "$DEFAULT_ISO_CONFIG" ] && echo present || echo absent)" "present" "the shipped iso/awnix-installer.toml exists"
   rm -rf "$_t"
 
@@ -236,8 +264,14 @@ if [ -z "$FREE_KB" ] || [ "$FREE_GB" -lt "$MIN_FREE_GB" ]; then
   same filesystem the fleet runs on. Free space or pass --min-free-gb if you know better."
 fi
 
+BIB_IMAGE="${TARGET_REF:-$(canonical_image_ref "$IMAGE")}"
+if [ "$BIB_IMAGE" != "$IMAGE" ]; then
+  podman tag "$IMAGE" "$BIB_IMAGE" || die "cannot tag $IMAGE -> $BIB_IMAGE"
+fi
+
 echo "build-awnix-iso"
 echo "  image : $IMAGE"
+echo "  target: $BIB_IMAGE"
 echo "  type  : $TYPE"
 echo "  out   : $OUT  (${FREE_GB}GB free)"
 echo "  config: ${CFG:-none}"
@@ -247,12 +281,12 @@ CFG_MOUNT=()
 CFG_IN=""
 if [ -n "$CFG" ]; then
   RENDERED="$(mktemp /var/tmp/awnix-installer.XXXXXX.toml)" || die "cannot create a temp config"
-  render_config "$CFG" "$IMAGE" "${ISO_TAG:-$(date -u +%Y.%m.%d)}" "$RENDERED" || die "cannot render $CFG"
+  render_config "$CFG" "$BIB_IMAGE" "${ISO_TAG:-$(date -u +%Y.%m.%d)}" "$RENDERED" || die "cannot render $CFG"
   trap 'rm -f "$RENDERED"' EXIT
   CFG_MOUNT=(-v "$RENDERED":/config.toml:ro)
   CFG_IN=/config.toml
 fi
-mapfile -t BIB_ARGS < <(bib_args "$TYPE" "$IMAGE" "$CFG_IN")
+mapfile -t BIB_ARGS < <(bib_args "$TYPE" "$BIB_IMAGE" "$CFG_IN")
 
 START=$(date +%s)
 # --network=host: bootc-image-builder DEPSOLVES against the CentOS mirrors, so the
