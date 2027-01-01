@@ -1,52 +1,212 @@
 # ==============================================================================
-# awnix-homeos -- Pure HomeOS (Tier 1 · Hearth) bootc image.
+# awnix-homeos -- Pure HomeOS (Tier 1 · Hearth) Graphical Desktop bootc image.
 #
-# Calm, family-ready, local-first operating system built directly FROM the
-# public awnix base so in-place upgrades to AitherOS, UprizeOS, or FAIRIES
-# share the exact same OSTree lineage and require zero reinstall.
+# Calm, family-ready, local-first graphical operating system built on the public
+# Fedora 42 Wayland desktop base (`localhost/awnix-desktop-open:latest`, because
+# EL9 ships no Hyprland / WebKitGTK 6.0 graphical desktop stack).
 #
 # What ships by default:
-#   - /etc/awnix/edition.json & /usr/share/awnix/edition.json (schema v1,
-#     edition: "homeos", os_tier: "homeos", ui_shell: "hearth", upgradable: true)
-#   - /etc/awnix/homeos-defaults.json + /etc/skel first-boot Hearth defaults
-#   - /usr/bin/awnix-edition-upgrade (`awnix edition-upgrade`) for 1-click
-#     in-place upgrades to AitherOS, UprizeOS, or FAIRIES (and reversible
-#     return to HomeOS) with zero data loss
-#   - Signed updates (awnix-update.timer + cosign), awpack-sync, greenboot
-#     auto-rollback, and local AitherSearch essentials
-#   - ZERO dev, enterprise, fleet-enrollment, PXE, or cluster services enabled
-#     by default
+#   - Graphical Wayland desktop: Hyprland + greetd/tuigreet (`graphical.target`),
+#     Waybar, fuzzel, foot, mako, swaylock/swayidle, PipeWire + WirePlumber,
+#     NetworkManager (Wi-Fi/Bluetooth), Chromium, Thunar, mpv, imv, zram
+#   - Native WebKitGTK 6.0 + GTK4 Layer Shell runtime (`gtk4`, `gtk4-layer-shell`,
+#     `webkitgtk6.0`, `python3-gobject`, `python3-cairo`)
+#   - Canonical `Aitherium/aitheros-ui` First-Boot OOBE Wizard (`awnix-oobe` +
+#     `oobe-web/`), Native Hearth Desktop (`awnix-hearth-desktop` + `hearth-web/`),
+#     multi-tier shells (`aither-desktop`, `awnix_tier_profiles.py`), gestures,
+#     palette, control-center, and local AitherSearch
+#   - PrismML Bonsai local AI runtime (`/opt/bonsai/bin/llama-server`, Vulkan/CPU)
+#     with `awnix-model-select.py` + `awnix-models.yaml`
+#   - Canonical `/etc/awnix/edition.json` & `/usr/share/awnix/edition.json`
+#     (schema v1, edition=homeos, os_tier=homeos, ui_shell=hearth, upgradable=true)
+#   - Fail-closed Ed25519 `awnix-edition-upgrade` (`awnix edition-upgrade`) +
+#     `aitheros` activation verifier + `/usr/share/aither/license-pubkey.pem`
+#   - Signed updates (`awnix-update.timer` + cosign) and `greenboot` auto-rollback
+#   - ZERO server/enterprise/PXE/fleet-enrollment services enabled by default
 #
 # Build:
+#   podman build -t localhost/awnix-desktop-open:latest -f Containerfile.awnix-desktop-open .
 #   podman build -t localhost/awnix-homeos:latest -f Containerfile.awnix-homeos .
 #
 # Licence: Apache-2.0 AND BUSL-1.1 AND LicenseRef-MITNC-1.0 (inherited from
-# localhost/awnix-base:latest; all texts ship in /usr/share/licenses/awnix/).
+# localhost/awnix-desktop-open:latest; all texts ship in /usr/share/licenses/awnix-homeos/).
 # ==============================================================================
-FROM localhost/awnix-base:latest
+FROM localhost/awnix-desktop-open:latest
 
 ARG AWNIX_VARIANT=awnix-homeos
 ARG AWNIX_IMAGE_REPO=ghcr.io/aitherium/awnix-homeos
+ARG PRISM_RELEASE=prism-b12128-d7b2896
+ARG PRISM_ASSET=
+ARG AITHEROS_UI_REF=refs/heads/main
+ARG AITHEROS_UI_SHA256=
+ARG TARGETARCH
 
+# ── 1. Real Graphical Desktop Stack (Hyprland + WebKitGTK 6.0 + Chromium + Audio/Net) ──
+RUN dnf -y install --setopt=install_weak_deps=False \
+        hyprland xdg-desktop-portal-hyprland xdg-desktop-portal-gtk \
+        fuzzel swappy libnotify xdg-user-dirs xdg-utils brightnessctl playerctl mate-polkit \
+        pipewire pipewire-pulseaudio pipewire-alsa pipewire-utils wireplumber pavucontrol \
+        NetworkManager NetworkManager-wifi NetworkManager-tui NetworkManager-bluetooth \
+        wpa_supplicant iw bluez \
+        chromium dconf thunar mpv imv zram-generator \
+        gtk4 gtk4-layer-shell webkitgtk6.0 python3-gobject python3-cairo \
+        jetbrains-mono-fonts-all fontawesome-6-free-fonts google-noto-sans-fonts \
+        google-noto-serif-fonts google-noto-emoji-fonts adwaita-icon-theme \
+        openssl openssl-libs polkit vulkan-loader mesa-vulkan-drivers libgomp gzip \
+    && dnf clean all
+
+# ── 2. PrismML Bonsai Local AI Runtime (/opt/bonsai/bin/llama-server) ────────
+RUN set -eu; \
+    if [ -z "$PRISM_ASSET" ]; then \
+      case "${TARGETARCH:-$(uname -m)}" in \
+        amd64|x86_64) PRISM_ASSET="llama-${PRISM_RELEASE}-bin-ubuntu-vulkan-x64.tar.gz" ;; \
+        arm64|aarch64) PRISM_ASSET="llama-${PRISM_RELEASE}-bin-ubuntu-vulkan-arm64.tar.gz" ;; \
+        *) echo "awnix-homeos: no PrismML asset for arch ${TARGETARCH:-$(uname -m)}" >&2; exit 1 ;; \
+      esac; \
+    fi; \
+    mkdir -p /opt/bonsai/bin; \
+    curl -fsSL -o /tmp/llama.tar.gz \
+        "https://github.com/PrismML-Eng/llama.cpp/releases/download/${PRISM_RELEASE}/${PRISM_ASSET}"; \
+    tar -xzf /tmp/llama.tar.gz -C /opt/bonsai/bin; \
+    rm -f /tmp/llama.tar.gz; \
+    llama=$(find /opt/bonsai/bin -name llama-server -type f | head -1); \
+    test -n "$llama"; \
+    chmod 0755 "$llama"; \
+    if ldd "$llama" | grep 'not found'; then \
+        echo "FATAL: llama-server has unresolved libraries on Fedora 42" >&2; exit 1; \
+    fi; \
+    "$llama" --version >/dev/null 2>&1 \
+        || { echo "FATAL: llama-server failed --version check" >&2; exit 1; }
+
+# ── 3. Canonical Public Aitherium/aitheros-ui (Hearth, OOBE, Gestures, Multi-Tier UI) ──
+RUN set -eu; \
+    mkdir -p /tmp/aitheros-ui-src /usr/share/awnix /usr/share/applications \
+             /etc/skel/.local/bin /etc/skel/.local/share/awnix /etc/skel/.config/waybar \
+             /usr/lib/systemd/user; \
+    curl -fsSL -o /tmp/aitheros-ui.tar.gz \
+        "https://github.com/Aitherium/aitheros-ui/archive/${AITHEROS_UI_REF}.tar.gz"; \
+    if [ -n "$AITHEROS_UI_SHA256" ]; then \
+        echo "${AITHEROS_UI_SHA256}  /tmp/aitheros-ui.tar.gz" | sha256sum -c -; \
+    fi; \
+    tar -xzf /tmp/aitheros-ui.tar.gz -C /tmp/aitheros-ui-src --strip-components=1; \
+    rm -f /tmp/aitheros-ui.tar.gz; \
+    DL=/tmp/aitheros-ui-src/desktop/linux; \
+    test -d "$DL/hearth-web" && test -s "$DL/hearth-web/index.html"; \
+    test -d "$DL/oobe-web" && test -s "$DL/oobe-web/index.html"; \
+    cp -a "$DL/hearth-web" /usr/share/awnix/hearth-web; \
+    cp -a "$DL/oobe-web" /usr/share/awnix/oobe-web; \
+    cp -a "$DL/hearth-web" /etc/skel/.local/share/awnix/hearth-web; \
+    cp -a "$DL/oobe-web" /etc/skel/.local/share/awnix/oobe-web; \
+    ln -sfn /usr/share/awnix/hearth-web /usr/bin/hearth-web; \
+    ln -sfn /usr/share/awnix/oobe-web /usr/bin/oobe-web; \
+    for f in "$DL"/*; do \
+        [ -f "$f" ] || continue; \
+        bn="$(basename "$f")"; \
+        case "$bn" in \
+            *.desktop) \
+                sed 's/\r$//' "$f" > "/usr/share/applications/$bn"; \
+                chmod 0644 "/usr/share/applications/$bn" ;; \
+            *.service) \
+                sed -e 's/\r$//' -e 's|%h/.local/bin/|/usr/bin/|g' "$f" > "/usr/lib/systemd/user/$bn"; \
+                chmod 0644 "/usr/lib/systemd/user/$bn" ;; \
+            *.py) \
+                sed 's/\r$//' "$f" > "/usr/bin/$bn"; \
+                chmod 0755 "/usr/bin/$bn"; \
+                cp -f "/usr/bin/$bn" "/etc/skel/.local/bin/$bn" ;; \
+            *.json|*.jsonc|*.css|*.conf|*.md|*.txt|*.yaml|*.yml) ;; \
+            *) \
+                if [ -x "$f" ] || head -1 "$f" | grep -q '^#!'; then \
+                    sed 's/\r$//' "$f" > "/usr/bin/$bn"; \
+                    chmod 0755 "/usr/bin/$bn"; \
+                    cp -f "/usr/bin/$bn" "/etc/skel/.local/bin/$bn"; \
+                fi ;; \
+        esac; \
+    done; \
+    if [ -d "$DL/applications" ]; then \
+        for f in "$DL/applications"/*.desktop; do \
+            [ -f "$f" ] || continue; \
+            bn="$(basename "$f")"; \
+            sed 's/\r$//' "$f" > "/usr/share/applications/$bn"; \
+            chmod 0644 "/usr/share/applications/$bn"; \
+        done; \
+    fi; \
+    if [ -d "$DL/waybar" ]; then \
+        cp -a "$DL/waybar/." /etc/skel/.config/waybar/; \
+    fi; \
+    rm -rf /tmp/aitheros-ui-src; \
+    test -x /usr/bin/awnix-hearth-desktop && test -x /usr/bin/awnix-oobe; \
+    test -x /usr/bin/aither-desktop && test -s /usr/bin/awnix_tier_profiles.py
+
+# ── 4. Pure HomeOS Edition Metadata, Ed25519 License Plane & Public Shell Helpers ──
 COPY awnix-edition-homeos.json /etc/awnix/edition.json
 COPY awnix-edition-homeos.json /usr/share/awnix/edition.json
 COPY awnix-homeos-defaults.json /etc/awnix/homeos-defaults.json
+COPY awnix-edition-upgrade.py /usr/libexec/awnix/awnix-edition-upgrade
+COPY license-pubkey.pem /usr/share/aither/license-pubkey.pem
+COPY aitheros-cli.py /usr/bin/aitheros
+COPY aither-license.service aither-license.timer aither-license.path /usr/lib/systemd/system/
+COPY aither-license.tmpfiles.conf /usr/lib/tmpfiles.d/aither-license.conf
+COPY awnix-model-select.py /usr/local/sbin/awnix-model-select.py
+COPY awnix-models.yaml os-tier-postures.yaml /usr/local/sbin/
+COPY aither-ai.slice /usr/lib/systemd/system/aither-ai.slice
+COPY aither-ai.slice /usr/lib/systemd/user/aither-ai.slice
+COPY desktop-hypr/console-desktop.conf /usr/lib/awnix/console.d/desktop.conf
+COPY desktop-hypr/rc1-golden/bin/awnix-shell-ui /usr/bin/awnix-shell-ui
+COPY desktop-hypr/rc1-golden/bin/awnix-contextd /usr/bin/awnix-contextd
+COPY desktop-hypr/rc1-golden/systemd-user/awnix-shell-ui.service /usr/lib/systemd/user/awnix-shell-ui.service
+COPY desktop-hypr/rc1-golden/systemd-user/awnix-contextd.service /usr/lib/systemd/user/awnix-contextd.service
+COPY licenses/LICENSE.Apache-2.0 licenses/LICENSE.MITNC-1.0 licenses/LICENSE.BUSL-1.1.awdk licenses/LICENSE.BUSL-1.1.awsh /usr/share/licenses/awnix-homeos/
 
-# Strip CRs, write HomeOS release.env & /etc/skel Hearth defaults, keep os-release
-# ID untouched (AWV006: bootc-image-builder needs ID=centos), disable non-HomeOS
-# enterprise/fleet/PXE background units, and self-test the edition upgrade plane.
-# NO TIMERS ENABLED HERE (preserves check_awnix_zero_ports.py ZP010).
+# ── 5. Wire Hyprland + Hearth + OOBE Session, Defaults, Branding & Build Proofs ──
+# NO NEW TIMERS ENABLED HERE (preserves check_awnix_zero_ports.py ZP010).
+# Keep /usr/lib/os-release ID=fedora untouched (bootc-image-builder needs ID=fedora).
 RUN set -eu; \
-    for f in /etc/awnix/edition.json /usr/share/awnix/edition.json /etc/awnix/homeos-defaults.json; do \
+    for f in /etc/awnix/edition.json /usr/share/awnix/edition.json /etc/awnix/homeos-defaults.json \
+             /usr/share/aither/license-pubkey.pem /usr/lib/tmpfiles.d/aither-license.conf \
+             /usr/local/sbin/awnix-models.yaml /usr/local/sbin/os-tier-postures.yaml \
+             /usr/lib/systemd/system/aither-license.service /usr/lib/systemd/system/aither-license.timer \
+             /usr/lib/systemd/system/aither-license.path /usr/lib/systemd/system/aither-ai.slice \
+             /usr/lib/systemd/user/aither-ai.slice /usr/lib/awnix/console.d/desktop.conf \
+             /usr/lib/systemd/user/awnix-shell-ui.service /usr/lib/systemd/user/awnix-contextd.service; do \
         sed -i 's/\r$//' "$f"; \
         chmod 0644 "$f"; \
     done; \
-    mkdir -p /etc/skel/.config/awnix /etc/skel/.aither /usr/lib/awnix /usr/share/awnix/components.d; \
+    for b in /usr/libexec/awnix/awnix-edition-upgrade /usr/bin/aitheros \
+             /usr/local/sbin/awnix-model-select.py /usr/bin/awnix-shell-ui /usr/bin/awnix-contextd; do \
+        sed -i 's/\r$//' "$b"; \
+        sed -i '1s|^#!/usr/bin/python3\.11$|#!/usr/bin/python3|' "$b"; \
+        chmod 0755 "$b"; \
+    done; \
+    ln -sfn /usr/libexec/awnix/awnix-edition-upgrade /usr/bin/awnix-edition-upgrade; \
+    mkdir -p /etc/skel/.config/awnix /etc/skel/.config/hypr /etc/skel/.aither \
+             /usr/share/awnix/homeos /usr/share/wayland-sessions /usr/lib/awnix \
+             /usr/share/awnix/components.d /etc/dconf/profile /etc/dconf/db/local.d \
+             /etc/xdg/gtk-3.0 /etc/xdg/gtk-4.0 /etc/systemd; \
     printf '{\n  "ui_shell": "hearth",\n  "os_tier": "homeos",\n  "boot_profile": "desktop",\n  "edition": "homeos"\n}\n' \
         > /etc/skel/.config/awnix/desktop.json; \
     printf '{\n  "version": 1,\n  "tier": "homeos",\n  "edition": "homeos"\n}\n' \
         > /etc/skel/.aither/os-tier.json; \
     chmod 0644 /etc/skel/.config/awnix/desktop.json /etc/skel/.aither/os-tier.json; \
+    printf '# Aither HomeOS (Tier 1 · Hearth) Hyprland Configuration\nmonitor=,preferred,auto,1\ngeneral {\n  gaps_in = 6\n  gaps_out = 10\n  border_size = 1\n  col.active_border = rgba(f59e0bcc)\n  col.inactive_border = rgba(ffffff1a)\n}\ndecoration {\n  rounding = 12\n  blur {\n    enabled = true\n    size = 6\n    passes = 2\n  }\n}\ninput {\n  kb_layout = us\n  follow_mouse = 1\n  touchpad {\n    natural_scroll = true\n  }\n}\nexec-once = /usr/libexec/mate-polkit\nexec-once = mako\nexec-once = waybar\nexec-once = /usr/bin/awnix-oobe --if-needed\nexec-once = /usr/bin/awnix-hearth-desktop\nbind = SUPER, Return, exec, foot\nbind = SUPER, Space, exec, fuzzel\nbind = SUPER, B, exec, chromium\nbind = SUPER, E, exec, thunar\nbind = SUPER, Q, killactive\nbind = SUPER SHIFT, E, exec, /usr/bin/awnix-oobe\n' \
+        > /usr/share/awnix/homeos/hyprland.conf; \
+    cp -f /usr/share/awnix/homeos/hyprland.conf /etc/skel/.config/hypr/hyprland.conf; \
+    chmod 0644 /usr/share/awnix/homeos/hyprland.conf /etc/skel/.config/hypr/hyprland.conf; \
+    printf '#!/bin/sh\nset -eu\nexport XDG_CURRENT_DESKTOP=Hyprland\nexport XDG_SESSION_DESKTOP=Hyprland\nexport XDG_SESSION_TYPE=wayland\nexport GDK_BACKEND=wayland,x11\nexport QT_QPA_PLATFORM=wayland\nexport MOZ_ENABLE_WAYLAND=1\nmkdir -p "${HOME}/.config/hypr" "${HOME}/.config/awnix" "${HOME}/.aither"\n[ -f "${HOME}/.config/hypr/hyprland.conf" ] || cp /usr/share/awnix/homeos/hyprland.conf "${HOME}/.config/hypr/hyprland.conf"\n[ -f "${HOME}/.config/awnix/desktop.json" ] || cp /etc/skel/.config/awnix/desktop.json "${HOME}/.config/awnix/desktop.json"\n[ -f "${HOME}/.aither/os-tier.json" ] || cp /etc/skel/.aither/os-tier.json "${HOME}/.aither/os-tier.json"\nexec Hyprland\n' \
+        > /usr/bin/awnix-homeos-session; \
+    chmod 0755 /usr/bin/awnix-homeos-session; \
+    printf '[Desktop Entry]\nName=Aither HomeOS (Hearth)\nComment=Calm local-first HomeOS Wayland desktop with Hearth and OOBE\nExec=/usr/bin/awnix-homeos-session\nType=Application\nDesktopNames=Hyprland\n' \
+        > /usr/share/wayland-sessions/awnix-homeos.desktop; \
+    chmod 0644 /usr/share/wayland-sessions/awnix-homeos.desktop; \
+    printf '[terminal]\nvt = 1\n\n[default_session]\ncommand = "tuigreet --time --asterisks --remember --remember-session --greeting '\''Aither HomeOS | Calm, local-first desktop'\'' --sessions /usr/share/wayland-sessions --cmd awnix-homeos-session"\nuser = "greetd"\n' \
+        > /etc/greetd/config.toml; \
+    chmod 0644 /etc/greetd/config.toml; \
+    printf '[zram0]\nzram-size = min(ram / 4, 8192)\ncompression-algorithm = zstd\nswap-priority = 100\n' \
+        > /etc/systemd/zram-generator.conf; \
+    printf 'user-db:user\nsystem-db:local\n' > /etc/dconf/profile/user; \
+    printf "[org/gnome/desktop/interface]\ncolor-scheme='prefer-dark'\ngtk-theme='Adwaita-dark'\n" > /etc/dconf/db/local.d/00-awnix-dark; \
+    dconf update; \
+    printf '[Settings]\ngtk-application-prefer-dark-theme=1\ngtk-theme-name=Adwaita-dark\n' > /etc/xdg/gtk-3.0/settings.ini; \
+    cp /etc/xdg/gtk-3.0/settings.ini /etc/xdg/gtk-4.0/settings.ini; \
     epoch="${SOURCE_DATE_EPOCH:-$(cat /usr/lib/awnix/build-epoch 2>/dev/null || date -u +%s)}"; \
     printf 'AWNIX_VARIANT=%s\nAWNIX_IMAGE_REPO=%s\nAWNIX_EDITION=homeos\nAWNIX_OS_TIER=homeos\nAWNIX_UI_SHELL=hearth\nAWNIX_BUILD_EPOCH=%s\n' \
         "$AWNIX_VARIANT" "$AWNIX_IMAGE_REPO" "$epoch" > /usr/lib/awnix/release.env; \
@@ -58,23 +218,32 @@ RUN set -eu; \
     grep -q '^VARIANT_ID=' /usr/lib/os-release \
         && sed -i 's/^VARIANT_ID=.*/VARIANT_ID="homeos"/' /usr/lib/os-release \
         || printf 'VARIANT_ID="homeos"\n' >> /usr/lib/os-release; \
-    for u in aither-pxe-server.service aither-headscale-bridge.service aither-node-agent.service \
-             aither-spark-selfheal.timer awnix-enroll.service awnix-reconcile.timer \
-             aither-beacon-refresh.timer awnix-mesh.path awnix-mesh.timer; do \
-        systemctl disable "$u" >/dev/null 2>&1 || true; \
-    done; \
-    systemctl --global disable awsh-harness.service >/dev/null 2>&1 || true; \
+    systemctl enable greetd.service NetworkManager.service bluetooth.service; \
+    systemctl --global enable pipewire.socket pipewire-pulse.socket wireplumber.service; \
+    systemctl set-default graphical.target; \
+    systemctl mask bootc-fetch-apply-updates.timer; \
     /usr/libexec/awnix/awnix-baked-inventory --variant "$AWNIX_VARIANT" \
         --out /usr/share/awnix/components.d/baked.yaml; \
+    /usr/bin/python3 -c "import gi; gi.require_version('Gtk', '4.0'); gi.require_version('Gtk4LayerShell', '1.0'); gi.require_version('WebKit', '6.0'); from gi.repository import Gtk, Gtk4LayerShell, WebKit"; \
+    mkdir -p -m 0700 /tmp/homeos-hypr-chk/xdg && chown -R 65534:65534 /tmp/homeos-hypr-chk; \
+    setpriv --reuid=65534 --regid=65534 --clear-groups \
+        env HOME=/tmp/homeos-hypr-chk XDG_RUNTIME_DIR=/tmp/homeos-hypr-chk/xdg Hyprland --version \
+        | grep -q 'Hyprland'; \
+    rm -rf /tmp/homeos-hypr-chk; \
+    command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1; \
+    /usr/bin/aitheros --self-test >/dev/null; \
+    /usr/bin/awnix-shell-ui --self-test >/dev/null; \
+    /usr/bin/awnix-oobe --self-test >/dev/null; \
     /usr/libexec/awnix/awnix-edition-upgrade --self-test >/dev/null; \
-    /usr/bin/awnix-edition-upgrade --status --json | python3.11 -c \
-        'import json, sys; d = json.load(sys.stdin); assert d["edition"] == "homeos" and d["os_tier"] == "homeos" and d["ui_shell"] == "hearth" and d["upgradable"] is True, d'; \
+    /usr/bin/awnix-edition-upgrade --status --json | /usr/bin/python3 -c \
+        'import json, sys; d = json.load(sys.stdin); assert d["edition"] == "homeos" and d["os_tier"] == "homeos" and d["ui_shell"] == "hearth" and d["upgradable"] is True and d["upgrade_images"]["homeos"] == "ghcr.io/aitherium/awnix-homeos:stable", d'; \
     awnix --list-verbs | grep -qx edition-upgrade; \
-    systemctl is-enabled awnix-update.timer awpack-sync.timer greenboot-healthcheck.service awnix-setup.service >/dev/null; \
+    test "$(systemctl get-default)" = "graphical.target"; \
+    systemctl is-enabled greetd.service greenboot-healthcheck.service awnix-update.timer >/dev/null; \
     bootc container lint
 
 LABEL com.aitheros.layer="awnix-homeos" \
       com.aitheros.edition="homeos" \
-      com.aitheros.description="Aither HomeOS (awnix-homeos) — calm family & personal OS with Hearth, local AitherSearch, and seamless in-place upgrade to AitherOS, UprizeOS, or FAIRIES" \
+      com.aitheros.description="Aither HomeOS (awnix-homeos) — Fedora 42 graphical Wayland desktop with Hyprland, WebKitGTK 6.0 Hearth & OOBE, Chromium, PrismML Bonsai local AI, and fail-closed Ed25519 tier upgrades" \
       org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1 AND LicenseRef-MITNC-1.0" \
-      com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, inherited from awnix-base. Licence texts ship in /usr/share/licenses/awnix/."
+      com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, inherited from awnix-desktop-open (Fedora 42). Licence texts ship in /usr/share/licenses/awnix-homeos/."

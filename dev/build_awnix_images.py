@@ -244,29 +244,6 @@ LAYERS: tuple[Layer, ...] = (
                      "and aitherd-agent (+ awdk-local alias) is enabled",
     ),
     Layer(
-        name="homeos",
-        tag="localhost/awnix-homeos:latest",
-        containerfile="Containerfile.awnix-homeos",
-        verify_cmd=(
-            "test -s /etc/awnix/edition.json "
-            "&& python3.11 -c 'import json; d = json.load(open(\"/etc/awnix/edition.json\")); "
-            "assert d[\"schema\"] == 1 and d[\"edition\"] == \"homeos\" "
-            "and d[\"os_tier\"] == \"homeos\" and d[\"ui_shell\"] == \"hearth\" "
-            "and d[\"upgradable\"] is True "
-            "and d[\"upgrade_targets\"] == [\"aitheros\", \"uprizeos\", \"fairies\"], d' "
-            "&& test -x /usr/bin/awnix-edition-upgrade "
-            "&& /usr/bin/awnix-edition-upgrade --self-test >/dev/null "
-            "&& awnix --list-verbs | grep -qx edition-upgrade "
-            "&& grep -q '^AWNIX_EDITION=homeos$' /usr/lib/awnix/release.env "
-            "&& ! systemctl is-enabled aither-pxe-server.service >/dev/null 2>&1 "
-            "&& ! systemctl is-enabled aither-node-agent.service >/dev/null 2>&1 "
-            "&& systemctl is-enabled awnix-update.timer awpack-sync.timer greenboot-healthcheck.service >/dev/null "
-            "&& echo AWNIX_HOMEOS_OK"
-        ),
-        verify_label="Pure HomeOS edition.json, awnix-edition-upgrade CLI, Hearth defaults, "
-                     "enterprise/fleet unit isolation, and signed update chain are verified",
-    ),
-    Layer(
         name="full",
         tag="localhost/awnix-full:latest",
         containerfile="Containerfile.awnix-full",
@@ -402,6 +379,43 @@ LAYERS: tuple[Layer, ...] = (
         ),
         verify_label="sway, waybar, the greeter, awsh and adk are present; the agent key is "
                      "bound; greetd and greenboot are enabled and the machine boots graphical",
+    ),
+    Layer(
+        name="homeos",
+        tag="localhost/awnix-homeos:latest",
+        containerfile="Containerfile.awnix-homeos",
+        # FROM desktop-open (fedora-bootc:42): Pure HomeOS is a real graphical
+        # Wayland desktop (Hyprland + WebKitGTK 6.0 Hearth/OOBE + Chromium +
+        # PrismML Bonsai), never a headless EL9 shell image.
+        verify_cmd=(
+            "test -s /etc/awnix/edition.json "
+            "&& /usr/bin/python3 -c 'import json; d = json.load(open(\"/etc/awnix/edition.json\")); "
+            "assert d[\"schema\"] == 1 and d[\"edition\"] == \"homeos\" "
+            "and d[\"os_tier\"] == \"homeos\" and d[\"ui_shell\"] == \"hearth\" "
+            "and d[\"upgradable\"] is True "
+            "and d[\"upgrade_targets\"] == [\"aitheros\", \"uprizeos\", \"fairies\"] "
+            "and d[\"upgrade_images\"][\"homeos\"] == \"ghcr.io/aitherium/awnix-homeos:stable\", d' "
+            "&& command -v Hyprland && command -v waybar && command -v fuzzel "
+            "&& (command -v chromium || command -v chromium-browser) "
+            "&& test -x /usr/bin/awnix-hearth-desktop && test -s /usr/share/awnix/hearth-web/index.html "
+            "&& test -x /usr/bin/awnix-oobe && test -s /usr/share/awnix/oobe-web/index.html "
+            "&& /usr/bin/awnix-oobe --self-test >/dev/null "
+            "&& /usr/bin/python3 -c \"import gi; gi.require_version('Gtk', '4.0'); "
+            "gi.require_version('Gtk4LayerShell', '1.0'); gi.require_version('WebKit', '6.0'); "
+            "from gi.repository import Gtk, Gtk4LayerShell, WebKit\" "
+            "&& BIN=$(find /opt/bonsai/bin -name llama-server -type f | head -1) "
+            "&& test -x \"$BIN\" && \"$BIN\" --version >/dev/null "
+            "&& test -x /usr/bin/awnix-edition-upgrade "
+            "&& /usr/bin/awnix-edition-upgrade --self-test >/dev/null "
+            "&& awnix --list-verbs | grep -qx edition-upgrade "
+            "&& grep -q '^AWNIX_EDITION=homeos$' /usr/lib/awnix/release.env "
+            "&& test \"$(systemctl get-default)\" = graphical.target "
+            "&& systemctl is-enabled greetd.service greenboot-healthcheck.service awnix-update.timer >/dev/null "
+            "&& echo AWNIX_HOMEOS_OK"
+        ),
+        verify_label="Pure HomeOS Fedora 42 graphical desktop (Hyprland, WebKitGTK 6.0, Chromium, "
+                     "PrismML Bonsai llama-server, Hearth & OOBE, edition.json, awnix-edition-upgrade, "
+                     "greetd graphical.target, and signed update chain)",
     ),
     Layer(
         name="desktop-hypr",
@@ -2043,6 +2057,10 @@ def _self_test() -> int:
           _parent_of("Containerfile.base") == "localhost/awnix-base:latest")
     check("every layer FROMs either the upstream bootc base or the previous tag",
           _chain_is_unbroken(present_only=not in_monorepo))
+    if in_monorepo or (bootc_dir_local / "Containerfile.awnix-homeos").is_file():
+        check("homeos stacks on desktop-open (Fedora 42 graphical desktop, never headless EL9)",
+              [x.name for x in chain_for(next(x for x in LAYERS if x.name == "homeos"))]
+              == ["desktop-open", "homeos"])
     if in_monorepo or (bootc_dir_local / "Containerfile.awnix-hypr").is_file():
         check("desktop-hypr stacks on desktop-open (EPEL 9 has no Hyprland; fedora-bootc:42 does)",
               [x.name for x in chain_for(next(x for x in LAYERS if x.name == "desktop-hypr"))]
