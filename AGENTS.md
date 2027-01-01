@@ -6,7 +6,7 @@ at runtime — it is for you.
 
 ## What this repo is
 
-- The OS: `Containerfile` (the base) + `bootc/Containerfile.awnix*` (the
+- The OS: `Containerfile` (the base) + `.DEPLOYMENT/standalone/bootc/Containerfile.awnix*` (the
   variants). `podman build -t awnix:latest -f Containerfile .` builds it;
   bootc-image-builder turns an image into bootable media (the ISO lane).
 - Parts of this repo are a **synced mirror**: root docs and everything under
@@ -22,7 +22,7 @@ at runtime — it is for you.
 | command | asserts |
 |---|---|
 | `podman build -t awnix:latest -f Containerfile .` | the base image builds |
-| `podman build -t awnix-ai-full -f bootc/Containerfile.awnix-ai-full .` | the flagship variant builds |
+| `podman build -t awnix-ai-full -f .DEPLOYMENT/standalone/bootc/Containerfile.awnix-ai-full .` | the flagship variant builds |
 | `pwsh -File .DEPLOYMENT/standalone/bootc/install-awnix-wsl.ps1 -SelfTest` | the WSL2 installer's pure self-test (Windows; touches neither WSL nor the disk) |
 | `sh .DEPLOYMENT/standalone/bootc/awnix-to-wsl.sh --self-test` | the export half's self-test (inside a distro with podman) |
 

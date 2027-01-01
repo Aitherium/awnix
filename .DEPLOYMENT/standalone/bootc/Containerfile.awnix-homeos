@@ -38,8 +38,11 @@ ARG AWNIX_VARIANT=awnix-homeos
 ARG AWNIX_IMAGE_REPO=ghcr.io/aitherium/awnix-homeos
 ARG PRISM_RELEASE=prism-b12128-d7b2896
 ARG PRISM_ASSET=
-ARG AITHEROS_UI_REF=refs/heads/main
-ARG AITHEROS_UI_SHA256=
+ARG PRISM_SHA256=
+ARG PRISM_SHA256_AMD64=a73a76f26b161e2fff3815cc3ae6f1daeee5991e1269982561aa620e8e07cca4
+ARG PRISM_SHA256_ARM64=ae8ecf507d7544d489191d121887832f84387d966a37d42bc30106277dec60a4
+ARG AITHEROS_UI_REF=d52e76c8d52835a24d2b526acb72206af0488bdc
+ARG AITHEROS_UI_SHA256=9677e6756eec1169af4734d4f636b172f098f1a3985647d623fc92ad94779f6a
 ARG TARGETARCH
 
 # ── 1. Real Graphical Desktop Stack (Hyprland + WebKitGTK 6.0 + Chromium + Audio/Net) ──
@@ -60,14 +63,20 @@ RUN dnf -y install --setopt=install_weak_deps=False \
 RUN set -eu; \
     if [ -z "$PRISM_ASSET" ]; then \
       case "${TARGETARCH:-$(uname -m)}" in \
-        amd64|x86_64) PRISM_ASSET="llama-${PRISM_RELEASE}-bin-ubuntu-vulkan-x64.tar.gz" ;; \
-        arm64|aarch64) PRISM_ASSET="llama-${PRISM_RELEASE}-bin-ubuntu-vulkan-arm64.tar.gz" ;; \
+        amd64|x86_64) \
+          PRISM_ASSET="llama-${PRISM_RELEASE}-bin-ubuntu-vulkan-x64.tar.gz"; \
+          : "${PRISM_SHA256:=$PRISM_SHA256_AMD64}" ;; \
+        arm64|aarch64) \
+          PRISM_ASSET="llama-${PRISM_RELEASE}-bin-ubuntu-vulkan-arm64.tar.gz"; \
+          : "${PRISM_SHA256:=$PRISM_SHA256_ARM64}" ;; \
         *) echo "awnix-homeos: no PrismML asset for arch ${TARGETARCH:-$(uname -m)}" >&2; exit 1 ;; \
       esac; \
     fi; \
+    test -n "$PRISM_SHA256" || { echo "FATAL: PRISM_SHA256 is required (fail-closed)" >&2; exit 1; }; \
     mkdir -p /opt/bonsai/bin; \
     curl -fsSL -o /tmp/llama.tar.gz \
         "https://github.com/PrismML-Eng/llama.cpp/releases/download/${PRISM_RELEASE}/${PRISM_ASSET}"; \
+    echo "${PRISM_SHA256}  /tmp/llama.tar.gz" | sha256sum -c -; \
     tar -xzf /tmp/llama.tar.gz -C /opt/bonsai/bin; \
     rm -f /tmp/llama.tar.gz; \
     llama=$(find /opt/bonsai/bin -name llama-server -type f | head -1); \
@@ -81,14 +90,13 @@ RUN set -eu; \
 
 # ── 3. Canonical Public Aitherium/aitheros-ui (Hearth, OOBE, Gestures, Multi-Tier UI) ──
 RUN set -eu; \
+    test -n "$AITHEROS_UI_SHA256" || { echo "FATAL: AITHEROS_UI_SHA256 is required (fail-closed)" >&2; exit 1; }; \
     mkdir -p /tmp/aitheros-ui-src /usr/share/awnix /usr/share/applications \
              /etc/skel/.local/bin /etc/skel/.local/share/awnix /etc/skel/.config/waybar \
              /usr/lib/systemd/user; \
     curl -fsSL -o /tmp/aitheros-ui.tar.gz \
         "https://github.com/Aitherium/aitheros-ui/archive/${AITHEROS_UI_REF}.tar.gz"; \
-    if [ -n "$AITHEROS_UI_SHA256" ]; then \
-        echo "${AITHEROS_UI_SHA256}  /tmp/aitheros-ui.tar.gz" | sha256sum -c -; \
-    fi; \
+    echo "${AITHEROS_UI_SHA256}  /tmp/aitheros-ui.tar.gz" | sha256sum -c -; \
     tar -xzf /tmp/aitheros-ui.tar.gz -C /tmp/aitheros-ui-src --strip-components=1; \
     rm -f /tmp/aitheros-ui.tar.gz; \
     DL=/tmp/aitheros-ui-src/desktop/linux; \
