@@ -11,6 +11,7 @@ on:
         type: choice
         options:
           - awnix
+          - awnix-homeos
           - awnix-ai
           - awnix-full
           - awnix-ai-full

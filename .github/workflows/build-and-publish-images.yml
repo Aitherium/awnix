@@ -20,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       variant:
-        description: "which to build (all | awnix | awnix-ai |
+        description: "which to build (all | awnix | awnix-homeos | awnix-ai |
           awnix-full | awnix-ai-full | gobbonet-appliance)"
         required: false
         default: "all"
@@ -131,6 +131,13 @@ jobs:
 
           if want awnix; then push localhost/awnix-base:latest awnix; fi
 
+          if want awnix-homeos && [ -f Containerfile.awnix-homeos ]; then
+            echo "::group::awnix-homeos"
+            sudo podman build -f Containerfile.awnix-homeos -t localhost/awnix-homeos:latest .
+            echo "::endgroup::"
+            push localhost/awnix-homeos:latest awnix-homeos
+          fi
+
 
           if want awnix-full; then
             echo "::group::awnix-full"
@@ -239,7 +246,7 @@ jobs:
           fail=0
           # awnix-desktop and awnix-hypr-gpu are absent on purpose -- this lane cannot
           # build them (see above), so it must not claim to verify them.
-          REPOS='awnix awnix-ai awnix-full awnix-ai-full'
+          REPOS='awnix awnix-homeos awnix-ai awnix-full awnix-ai-full'
           if [ -f .DEPLOYMENT/standalone/bootc/Containerfile.gobbonet-appliance ]; then
             REPOS="$REPOS gobbonet-appliance"
           fi

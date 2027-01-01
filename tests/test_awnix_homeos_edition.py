@@ -1,0 +1,143 @@
+"""Standalone verification suite for Aitherium/awnix Pure HomeOS image,
+edition.json schema v1, awnix-edition-upgrade CLI, and ISO/GHCR workflows.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BOOTC = REPO_ROOT / ".DEPLOYMENT" / "standalone" / "bootc"
+DEV = REPO_ROOT / "dev"
+WORKFLOWS = REPO_ROOT / ".github" / "workflows"
+
+
+def _load_mod(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_homeos_edition_json_and_defaults() -> None:
+    homeos = json.loads((BOOTC / "awnix-edition-homeos.json").read_text(encoding="utf-8"))
+    assert homeos["schema"] == 1
+    assert homeos["edition"] == "homeos"
+    assert homeos["os_tier"] == "homeos"
+    assert homeos["ui_shell"] == "hearth"
+    assert homeos["variant"] == "awnix-homeos"
+    assert homeos["bootc_image"] == "ghcr.io/aitherium/awnix-homeos:stable"
+    assert homeos["upgradable"] is True
+    assert homeos["upgrade_targets"] == ["aitheros", "uprizeos", "fairies"]
+    assert homeos["upgrade_images"] == {
+        "homeos": "ghcr.io/aitherium/awnix-homeos:stable",
+        "aitheros": "ghcr.io/aitherium/awnix:stable",
+        "uprizeos": "ghcr.io/aitherium/awnix:stable",
+        "fairies": "ghcr.io/aitherium/awnix-ai:stable",
+    }
+    assert homeos["upgrade_helper"] == "awnix-edition-upgrade"
+
+    defaults = json.loads((BOOTC / "awnix-homeos-defaults.json").read_text(encoding="utf-8"))
+    assert defaults["edition"] == "homeos"
+    assert defaults["ui_shell"] == "hearth"
+    assert defaults["local_search"] == "aithersearch"
+
+
+def test_edition_upgrade_cli_selftest_and_json_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli = BOOTC / "awnix-edition-upgrade.py"
+    res = subprocess.run(
+        [sys.executable, str(cli), "--self-test"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "PASS" in res.stdout
+
+    ed_file = tmp_path / "edition.json"
+    ed_file.write_text((BOOTC / "awnix-edition-homeos.json").read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setenv("AWNIX_EDITION_FILE", str(ed_file))
+    monkeypatch.setenv("AWNIX_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("AWNIX_UPDATE_CONF", str(tmp_path / "missing-update.conf"))
+
+    plan_res = subprocess.run(
+        [sys.executable, str(cli), "--target", "aitheros", "--dry-run", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert plan_res.returncode == 0, plan_res.stderr
+    payload = json.loads(plan_res.stdout)
+    assert payload["ok"] is True
+    assert payload["from_edition"] == "homeos"
+    assert payload["target_tier"] == "aitheros"
+    assert payload["target_image"] == "ghcr.io/aitherium/awnix:stable"
+    assert payload["dry_run"] is True
+    assert payload["reversible"] is True
+    assert payload["rollback_target"] == "homeos"
+
+
+def test_containerfile_and_builder_homeos_layer() -> None:
+    cf = BOOTC / "Containerfile.awnix-homeos"
+    raw = cf.read_bytes()
+    assert b"\r\n" not in raw
+    text = raw.decode("utf-8")
+    assert "FROM localhost/awnix-base:latest" in text
+    assert "COPY awnix-edition-homeos.json /etc/awnix/edition.json" in text
+    assert 'com.aitheros.edition="homeos"' in text
+    assert not re.search(r"(?<![A-Za-z0-9._-])ID=(?!centos)", text)
+
+    builder = _load_mod("awnix_public_builder_test", DEV / "build_awnix_images.py")
+    by_name = {layer.name: layer for layer in builder.LAYERS}
+    assert "homeos" in by_name
+    assert by_name["homeos"].tag == "localhost/awnix-homeos:latest"
+    assert by_name["homeos"].containerfile == "Containerfile.awnix-homeos"
+
+    st = subprocess.run(
+        [sys.executable, str(DEV / "build_awnix_images.py"), "--self-test"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert st.returncode == 0, st.stdout + st.stderr
+    assert "SELF-TEST PASS" in st.stdout
+
+
+def test_workflows_valid_yaml_and_homeos_release_gates() -> None:
+    iso_raw = (WORKFLOWS / "build-iso.yml").read_text(encoding="utf-8")
+    iso_doc = yaml.safe_load(iso_raw)
+    iso_on = iso_doc.get("on", iso_doc.get(True))
+    wd = iso_on["workflow_dispatch"]["inputs"]
+    assert "homeos" in wd["layer"]["options"]
+    assert "all-core" in wd["layer"]["options"]
+    assert wd["publish"]["default"] is True
+    assert "workflow_call" in iso_on
+    assert "tags" not in iso_on["push"]
+    assert 'homeos)    SLUG="homeos" ;;' in iso_raw
+    assert 'LATEST_FLAG="--latest=false"' in iso_raw
+    assert 'if [ "$LAYER" = "base" ] && [ "$TYPE" = "iso" ]' in iso_raw
+    assert 'HAS_SUMS=' in iso_raw
+
+    img_raw = (WORKFLOWS / "build-and-publish-images.yml").read_text(encoding="utf-8")
+    img_doc = yaml.safe_load(img_raw)
+    assert "build" in img_doc["jobs"]
+    assert "Containerfile.awnix-homeos" in img_raw
+    assert "awnix-homeos" in img_raw
+
+    prom_doc = yaml.safe_load((WORKFLOWS / "promote.yml").read_text(encoding="utf-8"))
+    prom_on = prom_doc.get("on", prom_doc.get(True))
+    assert "awnix-homeos" in prom_on["workflow_dispatch"]["inputs"]["variant"]["options"]
+
+    signers = (BOOTC / "awnix-signers.conf").read_text(encoding="utf-8")
+    assert "ghcr.io/aitherium/awnix-homeos " in signers

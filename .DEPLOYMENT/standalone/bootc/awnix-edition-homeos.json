@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "edition": "homeos",
+  "os_tier": "homeos",
+  "ui_shell": "hearth",
+  "label": "HomeOS",
+  "variant": "awnix-homeos",
+  "bootc_image": "ghcr.io/aitherium/awnix-homeos:stable",
+  "upgradable": true,
+  "upgrade_targets": [
+    "aitheros",
+    "uprizeos",
+    "fairies"
+  ],
+  "upgrade_images": {
+    "homeos": "ghcr.io/aitherium/awnix-homeos:stable",
+    "aitheros": "ghcr.io/aitherium/awnix:stable",
+    "uprizeos": "ghcr.io/aitherium/awnix:stable",
+    "fairies": "ghcr.io/aitherium/awnix-ai:stable"
+  },
+  "upgrade_helper": "awnix-edition-upgrade",
+  "default_channel": "stable"
+}

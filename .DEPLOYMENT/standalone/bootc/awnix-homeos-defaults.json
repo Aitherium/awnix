@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "edition": "homeos",
+  "os_tier": "homeos",
+  "ui_shell": "hearth",
+  "boot_profile": "desktop",
+  "local_search": "aithersearch",
+  "services_policy": "homeos-minimal",
+  "enabled_essentials": [
+    "hearth",
+    "aithersearch",
+    "awnix-update.timer",
+    "awpack-sync.timer",
+    "greenboot-healthcheck.service"
+  ],
+  "disabled_by_default_units": [
+    "aither-pxe-server.service",
+    "aither-headscale-bridge.service",
+    "aither-node-agent.service",
+    "aither-spark-selfheal.timer",
+    "awnix-enroll.service",
+    "awnix-reconcile.timer",
+    "aither-beacon-refresh.timer",
+    "awnix-mesh.path",
+    "awnix-mesh.timer",
+    "awsh-harness.service"
+  ]
+}

@@ -14,6 +14,7 @@ verb_sources:
   console: awnix-console.py
   endpoints: awnix-endpoints.py
   wayland: awnix-wayland.py
+  edition-upgrade: awnix-edition-upgrade.py
   doctor: awnix-doctor.sh
   role: awnix
   renewal: awnix-renewal.py
@@ -66,6 +67,9 @@ Every verb follows the same conventions: `--json` on status-like commands, `--se
 
 `wayland`
 : switch atomically between headless awnix and the Fedora 42 Hyprland Wayland + GPU desktop via `bootc switch`. See awnix-wayland(8).
+
+`edition-upgrade`
+: inspect `/etc/awnix/edition.json` and perform seamless in-place OS edition upgrades or reversible rollback across HomeOS, workstation, business, and AI cluster tiers via `bootc switch` with zero reinstall.
 
 `doctor`
 : one report across every verb that is present; `--bundle` writes a support bundle.
