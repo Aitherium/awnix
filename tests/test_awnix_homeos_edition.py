@@ -224,6 +224,28 @@ def test_edition_upgrade_cli_selftest_and_fail_closed_licensing_contract(
     assert f_res.returncode == 0, f_res.stderr
     assert json.loads(f_res.stdout)["entitled"] is True
 
+    # 8. Regression: canonical payloads set entitlements.packs = True (bool capability flag)
+    rank, packs = mod._extract_grant_rank_and_packs(
+        {"tier": "sovereign", "entitlements": {"packs": True, "fleet": True}, "packs": ["os-fairies", True]}
+    )
+    assert rank == 3 and packs == ["os-fairies"]
+    status_file = fake_root / "var" / "lib" / "aither" / "license" / "status.json"
+    status_file.parent.mkdir(parents=True, exist_ok=True)
+    status_file.write_text(
+        json.dumps({"state": "valid", "tier": "sovereign", "entitlements": {"packs": True}, "packs": ["os-fairies"]}),
+        encoding="utf-8",
+    )
+    bool_res = subprocess.run(
+        [sys.executable, str(cli), "--status", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bool_res.returncode == 0, bool_res.stderr
+    bool_status = json.loads(bool_res.stdout)
+    assert bool_status["license_state"] == "valid"
+    assert bool_status["entitled_tiers"] == ["homeos", "aitheros", "uprizeos", "fairies"]
+
 
 def test_containerfile_and_builder_homeos_layer() -> None:
     cf = BOOTC / "Containerfile.awnix-homeos"
