@@ -23,8 +23,9 @@
 ARG BASE_IMAGE=localhost/awnix-layer-base:latest
 FROM ${BASE_IMAGE}
 
-# Include webkit2gtk4.1 + libxdo + libappindicator-gtk3 alongside webkitgtk6.0 so
-# native Rust awdesk-shell (linux-webview) and awcode run without missing .so deps.
+# Include webkit2gtk4.1 + libxdo + libappindicator-gtk3 + GStreamer media plugins
+# alongside webkitgtk6.0 so native Rust awdesk-shell (linux-webview) and WebKitGTK
+# HTML5 <video>/<audio>/WebRTC playback run without missing .so or GStreamer SIGABRTs.
 RUN dnf -y install --setopt=install_weak_deps=False \
         hyprland sway xdg-desktop-portal-hyprland xdg-desktop-portal-gtk \
         waybar fuzzel foot mako swaybg swayidle swaylock \
@@ -32,15 +33,22 @@ RUN dnf -y install --setopt=install_weak_deps=False \
         grim slurp wl-clipboard ydotool wtype libnotify xdg-user-dirs xdg-utils \
         pipewire pipewire-pulseaudio pipewire-alsa pipewire-utils wireplumber \
         gtk4 gtk4-layer-shell webkitgtk6.0 webkit2gtk4.1 libxdo libappindicator-gtk3 \
+        gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-openh264 pipewire-gstreamer libsrtp \
         python3-gobject python3-cairo \
         NetworkManager bluez \
         jetbrains-mono-fonts-all google-noto-sans-fonts \
     && dnf clean all \
-    && rpm -q webkit2gtk4.1 javascriptcoregtk4.1 libxdo libappindicator-gtk3 >/dev/null \
+    && rpm -q webkit2gtk4.1 javascriptcoregtk4.1 libxdo libappindicator-gtk3 gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-openh264 pipewire-gstreamer libsrtp >/dev/null \
     && test -e /usr/lib64/libwebkit2gtk-4.1.so.0 \
     && test -e /usr/lib64/libjavascriptcoregtk-4.1.so.0 \
     && test -e /usr/lib64/libxdo.so.3 \
-    && test -e /usr/lib64/libappindicator3.so.1
+    && test -e /usr/lib64/libappindicator3.so.1 \
+    && test -e /usr/lib64/gstreamer-1.0/libgstautodetect.so \
+    && test -e /usr/lib64/gstreamer-1.0/libgstmatroska.so \
+    && test -e /usr/lib64/gstreamer-1.0/libgstisomp4.so \
+    && test -e /usr/lib64/gstreamer-1.0/libgstvpx.so \
+    && test -e /usr/lib64/gstreamer-1.0/libgstpipewire.so \
+    && test -e /usr/lib64/gstreamer-1.0/libgstopenh264.so
 
 # ── Strictly public-safe desktop shell UI + contextd + configs ───────────────
 COPY desktop-hypr/console-desktop.conf /usr/lib/awnix/console.d/desktop.conf
