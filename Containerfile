@@ -7,7 +7,7 @@
 # managed over Cockpit, and it updates atomically via bootc. It ships no
 # services of its own — what you run on top is yours.
 # ═══════════════════════════════════════════════════════════════════════════
-FROM quay.io/centos-bootc/centos-bootc:stream9@sha256:216b78988500e61795076315ff095e952ed00507bf445bb625ae9e0df182fadb
+FROM quay.io/centos-bootc/centos-bootc:stream9@sha256:da2445db6719c694c5cca67f8679374b16156199470d65fde178bbb794b2c361
 
 # ── EPEL ───────────────────────────────────────────────────────────────────
 # podman-compose lives in EPEL, not in the stream9 bootc base repos. A build
