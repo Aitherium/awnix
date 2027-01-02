@@ -31,7 +31,7 @@ on:
       - ".github/workflows/build-and-publish-images.yml"
   schedule:
     # Daily automated `:beta` rebuild at 06:00 UTC (2h before the 08:00 UTC Draft ISO cron)
-    # across core, HomeOS, and AI variants. Never auto-promotes `:stable` (promote.yml only).
+    # across core, HearthOS, and AI variants. Never auto-promotes `:stable` (promote.yml only).
     - cron: "0 6 * * *"
 
 # Manual dispatches get their own lane so scheduled/push builds never cancel or displace them.
@@ -94,6 +94,10 @@ jobs:
           REG=ghcr.io/aitherium
           DATE_TAG="$(date +%Y.%m.%d)"
 
+          # Accept hearthos / awnix-hearthos alias cleanly for the canonical awnix-homeos OCI repo.
+          case "$WANT" in
+            hearthos|awnix-hearthos) WANT="awnix-homeos" ;;
+          esac
           want() { [ "$WANT" = "all" ] || [ "$WANT" = "$1" ]; }
 
           # `localhost/...` is how the Containerfiles refer to each other, so the local
@@ -147,7 +151,7 @@ jobs:
             echo "::group::awnix-desktop-open (Fedora 42 graphical parent)"
             sudo podman build -f Containerfile.awnix-desktop-open -t localhost/awnix-desktop-open:latest .
             echo "::endgroup::"
-            echo "::group::awnix-homeos (Fedora 42 Pure HomeOS desktop)"
+            echo "::group::awnix-homeos (Fedora 42 Pure HearthOS desktop)"
             sudo podman build -f Containerfile.awnix-homeos -t localhost/awnix-homeos:latest .
             echo "::endgroup::"
             push localhost/awnix-homeos:latest awnix-homeos

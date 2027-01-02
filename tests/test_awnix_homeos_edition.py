@@ -1,4 +1,4 @@
-"""Standalone & monorepo verification suite for Pure HomeOS bootc image,
+"""Standalone & monorepo verification suite for Pure HearthOS bootc image,
 edition.json schema v1, awnix-edition-upgrade CLI (verify-only Ed25519
 commercial licensing), and ISO/GHCR workflows.
 
@@ -54,6 +54,7 @@ def test_homeos_edition_json_and_defaults() -> None:
     assert homeos["edition"] == "homeos"
     assert homeos["os_tier"] == "homeos"
     assert homeos["ui_shell"] == "hearth"
+    assert homeos["label"] == "HearthOS"
     assert homeos["variant"] == "awnix-homeos"
     assert homeos["bootc_image"] == "ghcr.io/aitherium/awnix-homeos:stable"
     assert homeos["upgradable"] is True
@@ -163,15 +164,18 @@ def test_edition_upgrade_cli_selftest_and_fail_closed_licensing_contract(
     assert lock["required_tier"] == "standard"
     assert lock["checkout_url"].startswith("https://aitherium.com/shop?sku=os_aitheros_monthly")
 
-    # 4. Returning to HomeOS always succeeds with zero license
-    home_res = subprocess.run(
-        [sys.executable, str(cli), "--target", "homeos", "--json"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert home_res.returncode == 0, home_res.stderr
-    assert json.loads(home_res.stdout)["entitled"] is True
+    # 4. Returning to HearthOS always succeeds with zero license (both hearthos and legacy homeos)
+    for target_name in ("hearthos", "homeos"):
+        home_res = subprocess.run(
+            [sys.executable, str(cli), "--target", target_name, "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert home_res.returncode == 0, home_res.stderr
+        parsed = json.loads(home_res.stdout)
+        assert parsed["target_tier"] == "homeos"
+        assert parsed["entitled"] is True
 
     # 5. Unsigned or expired licenses still fail closed
     (lic_dir / "fake.json").write_text(json.dumps({"tier": "sovereign"}), encoding="utf-8")
@@ -465,19 +469,100 @@ def test_nightly_image_and_draft_iso_schedule_crons_and_plan_resolution(tmp_path
     assert out_sched_forced["draft"] == "true"
     assert json.loads(out_sched_forced["layers"]) == ["base", "homeos"]
 
-    # 3. Manual dispatch for HomeOS Draft ISO (exact #633 dispatch invocation)
-    out_disp = _run_plan(
-        "workflow_dispatch",
-        {"layer": "homeos", "iso_type": "iso", "publish": "true", "draft": "true", "release_date": "2027.01.02"},
-    )
-    assert json.loads(out_disp["layers"]) == ["homeos"]
-    assert out_disp["should_publish"] == "true"
-    assert out_disp["draft"] == "true"
-    assert out_disp["prerelease"] == "false"
-    assert out_disp["release_date"] == "2027.01.02"
+    # 3. Manual dispatch for HearthOS Draft ISO (legacy homeos + hearthos alias)
+    for req_layer in ("homeos", "hearthos"):
+        out_disp = _run_plan(
+            "workflow_dispatch",
+            {"layer": req_layer, "iso_type": "iso", "publish": "true", "draft": "true", "release_date": "2027.01.02"},
+        )
+        assert json.loads(out_disp["layers"]) == ["homeos"]
+        assert out_disp["should_publish"] == "true"
+        assert out_disp["draft"] == "true"
+        assert out_disp["prerelease"] == "false"
+        assert out_disp["release_date"] == "2027.01.02"
 
     # 4. Branch push to main validates only (never publishes)
     out_push = _run_plan("push", {})
     assert json.loads(out_push["layers"]) == ["base"]
     assert out_push["should_publish"] == "false"
     assert out_push["draft"] == "true"
+
+
+def test_hearthos_rebrand_and_backward_compat_contract() -> None:
+    """User-facing brand is HearthOS everywhere while internal slugs/OCI repos stay backward-compatible."""
+    legacy_display = "Home" + "OS"
+
+    # 1. Edition metadata & YAML manifests expose HearthOS display brand, keeping internal homeos slugs
+    edition = json.loads((BOOTC / "awnix-edition-homeos.json").read_text(encoding="utf-8"))
+    assert edition["label"] == "HearthOS"
+    assert edition["edition"] == "homeos"
+    assert edition["variant"] == "awnix-homeos"
+    assert edition["bootc_image"] == "ghcr.io/aitherium/awnix-homeos:stable"
+
+    surfaces = yaml.safe_load((BOOTC / "awnix-surfaces.yaml").read_text(encoding="utf-8"))
+    assert surfaces["variants"]["awnix-homeos"]["console"]["brand"] == "HearthOS"
+
+    postures = yaml.safe_load((BOOTC / "os-tier-postures.yaml").read_text(encoding="utf-8"))
+    assert postures["tiers"]["homeos"]["display_name"] == "HearthOS"
+    assert "hearthos" in postures["tiers"]["homeos"]["aliases"]
+    assert postures["ladder"][0] == "homeos"
+
+    fairies_posture = yaml.safe_load((BOOTC / "fairies-server-posture.yaml").read_text(encoding="utf-8"))
+    assert fairies_posture["editions"]["homeos"]["name"] == "HearthOS"
+
+    # 2. Containerfiles & ISO branding scripts emit HearthOS display strings and keep OCI/slug compat
+    cf_home = (BOOTC / "Containerfile.awnix-homeos").read_text(encoding="utf-8")
+    assert 'PRETTY_NAME="Aither HearthOS (awnix)"' in cf_home
+    assert 'VARIANT="HearthOS"' in cf_home
+    assert 'VARIANT_ID="homeos"' in cf_home
+    assert "Name=Aither HearthOS (Hearth)" in cf_home
+    assert "Aither HearthOS | Calm, local-first desktop" in cf_home
+    assert "AWNIX_IMAGE_REPO=ghcr.io/aitherium/awnix-homeos" in cf_home
+    assert legacy_display not in cf_home
+
+    cf_srv = (BOOTC / "Containerfile.awnix-server").read_text(encoding="utf-8")
+    assert "HearthOS" in cf_srv and legacy_display not in cf_srv
+
+    iso_sh = (BOOTC / "build-awnix-iso.sh").read_text(encoding="utf-8")
+    assert "Aither HearthOS (awnix)" in iso_sh and legacy_display not in iso_sh
+
+    # 3. Standalone docs, workflows, and install.sh rebrand cleanly and pass install.sh --self-test
+    check_files = [
+        BOOTC / "awnix-edition-homeos.json",
+        BOOTC / "awnix-edition-upgrade.py",
+        BOOTC / "awnix-surfaces.yaml",
+        BOOTC / "fairies-server-posture.yaml",
+        BOOTC / "os-tier-postures.yaml",
+        BOOTC / "docs" / "man" / "awnix.8.md",
+        DEV / "build_awnix_images.py",
+    ]
+    for rel in ("README.md", "llms.txt", "install.sh"):
+        p = AWNIX_ROOT / rel
+        if p.is_file():
+            check_files.append(p)
+    for wf in ("build-iso.yml", "build-and-publish-images.yml"):
+        p = WORKFLOWS / wf
+        if p.is_file():
+            check_files.append(p)
+
+    for path in check_files:
+        text = path.read_text(encoding="utf-8")
+        assert legacy_display not in text, f"Stale display brand found in {path}"
+
+    install_sh = AWNIX_ROOT / "install.sh"
+    if install_sh.is_file():
+        st = subprocess.run(
+            ["sh", str(install_sh), "--self-test"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert st.returncode == 0, st.stdout + st.stderr
+        assert "self-test OK" in st.stdout
+        readme_text = (AWNIX_ROOT / "README.md").read_text(encoding="utf-8")
+        assert "Aither HearthOS" in readme_text
+        assert "Closed Beta" in readme_text
+        assert "awnix-homeos-x86_64.iso" in readme_text
+        llms_text = (AWNIX_ROOT / "llms.txt").read_text(encoding="utf-8")
+        assert "Aither HearthOS" in llms_text
+        assert "Closed Beta" in llms_text

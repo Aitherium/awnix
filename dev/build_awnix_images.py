@@ -384,7 +384,7 @@ LAYERS: tuple[Layer, ...] = (
         name="homeos",
         tag="localhost/awnix-homeos:latest",
         containerfile="Containerfile.awnix-homeos",
-        # FROM desktop-open (fedora-bootc:42): Pure HomeOS is a real graphical
+        # FROM desktop-open (fedora-bootc:42): Pure HearthOS is a real graphical
         # Wayland desktop (Hyprland + WebKitGTK 6.0 Hearth/OOBE + Chromium +
         # PrismML Bonsai), never a headless EL9 shell image.
         verify_cmd=(
@@ -413,7 +413,7 @@ LAYERS: tuple[Layer, ...] = (
             "&& systemctl is-enabled greetd.service greenboot-healthcheck.service awnix-update.timer >/dev/null "
             "&& echo AWNIX_HOMEOS_OK"
         ),
-        verify_label="Pure HomeOS Fedora 42 graphical desktop (Hyprland, WebKitGTK 6.0, Chromium, "
+        verify_label="Pure HearthOS Fedora 42 graphical desktop (Hyprland, WebKitGTK 6.0, Chromium, "
                      "PrismML Bonsai llama-server, Hearth & OOBE, edition.json, awnix-edition-upgrade, "
                      "greetd graphical.target, and signed update chain)",
     ),

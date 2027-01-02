@@ -3,7 +3,7 @@
   "edition": "homeos",
   "os_tier": "homeos",
   "ui_shell": "hearth",
-  "label": "HomeOS",
+  "label": "HearthOS",
   "variant": "awnix-homeos",
   "bootc_image": "ghcr.io/aitherium/awnix-homeos:stable",
   "upgradable": true,

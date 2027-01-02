@@ -1,10 +1,10 @@
 #!/bin/sh
-# awnix install -- put awnix (or Aither HomeOS) on THIS machine, verified, in one command.
+# awnix install -- put awnix (or Aither HearthOS) on THIS machine, verified, in one command.
 #
 #   curl -fsSL https://raw.githubusercontent.com/Aitherium/awnix/main/install.sh -o awnix-install.sh
 #   sudo sh awnix-install.sh --disk /dev/sdX --yes
 #
-#   ... --edition base|homeos          select x86_64 ISO edition (default: base; homeos = Aither HomeOS)
+#   ... --edition base|hearthos|homeos select x86_64 ISO edition (default: base; hearthos/homeos = Aither HearthOS)
 #   ... --token <enrollment-token>     echo this token in the post-boot mesh join command
 #   ... --dry-run                      show every step, touch nothing
 #   ... --sha256 <hex>                 expect THIS digest (for an image other than the pinned one)
@@ -59,16 +59,16 @@ die() { printf '%s\n' "awnix-install: REFUSED: $*" >&2; exit 1; }
 
 usage() {
   cat <<'USAGE'
-awnix install -- flash a verified awnix or Aither HomeOS image to a target disk or USB stick.
+awnix install -- flash a verified awnix or Aither HearthOS image to a target disk or USB stick.
 
   curl -fsSL https://raw.githubusercontent.com/Aitherium/awnix/main/install.sh -o awnix-install.sh
   sudo sh awnix-install.sh --disk /dev/sdX --yes
 
 Options:
-  --disk DEV                 target whole-disk block device (never guessed)
-  --variant VAR              x86_64 variant: base|homeos|ai|full|ai-full (alias for --edition)
-  --edition base|homeos      x86_64 ISO edition: base (awnix-x86_64.iso, default)
-                             or homeos (awnix-homeos-x86_64.iso, Aither HomeOS)
+  --disk DEV                       target whole-disk block device (never guessed)
+  --variant VAR                    x86_64 variant: base|hearthos|homeos|ai|full|ai-full (alias for --edition)
+  --edition base|hearthos|homeos   x86_64 ISO edition: base (awnix-x86_64.iso, default)
+                                   or hearthos/homeos (awnix-homeos-x86_64.iso, Aither HearthOS)
   --yes                      confirm erasing DEV (without --yes, stops after verify)
   --dry-run                  show every step, touch nothing
   --sha256 HEX               expect THIS 64-char sha256 (for an image other than the pin)
@@ -139,7 +139,7 @@ resolve_x86_edition() {
       ACTIVE_X86_SUMS="$X86_SUMS"
       PINNED="$X86_SHA256"
       ;;
-    homeos)
+    homeos|hearthos)
       IMAGE="awnix-homeos-x86_64.iso"
       ACTIVE_X86_SUMS="$HOMEOS_X86_SUMS"
       PINNED="$HOMEOS_X86_SHA256"
@@ -223,6 +223,10 @@ self_test() {
   [ "$IMAGE" = "awnix-homeos-x86_64.iso" ] && [ "$PINNED" = "$HOMEOS_X86_SHA256" ] \
     || die "self-test: unexpected homeos image/pin ($IMAGE / $PINNED)"
   _checks=$((_checks + 1))
+  resolve_x86_edition hearthos || die "self-test: resolve_x86_edition rejected hearthos"
+  [ "$IMAGE" = "awnix-homeos-x86_64.iso" ] && [ "$PINNED" = "$HOMEOS_X86_SHA256" ] \
+    || die "self-test: unexpected hearthos image/pin ($IMAGE / $PINNED)"
+  _checks=$((_checks + 1))
   if resolve_x86_edition bogus; then
     die "self-test: resolve_x86_edition accepted bogus edition"
   fi
@@ -237,9 +241,9 @@ while [ $# -gt 0 ]; do
     --variant)
       [ $# -ge 2 ] || die "--variant requires a value"
       case "$2" in
-        homeos) EDITION="homeos" ;;
+        homeos|hearthos) EDITION="homeos" ;;
         base|ai|full|ai-full) EDITION="base" ;;
-        *) die "unknown --variant $2 (expected base|homeos|ai|full|ai-full)" ;;
+        *) die "unknown --variant $2 (expected base|hearthos|homeos|ai|full|ai-full)" ;;
       esac
       shift 2 ;;
     --token)   [ $# -ge 2 ] || die "--token requires a value"; TOKEN="$2"; shift 2 ;;
@@ -268,7 +272,7 @@ case "$ARCH" in
     ;;
   x86_64|amd64)
     ARCH=x86_64; PARTS=""; BASE="$X86_BASE"
-    resolve_x86_edition "$EDITION" || die "unknown --edition '$EDITION' (expected base or homeos)"
+    resolve_x86_edition "$EDITION" || die "unknown --edition '$EDITION' (expected base, hearthos, or homeos)"
     ;;
   *) die "unsupported architecture '$ARCH' -- awnix ships aarch64 and x86_64" ;;
 esac

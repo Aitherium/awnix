@@ -19,8 +19,8 @@ tiers:
   homeos:
     id: homeos
     rank: 1
-    display_name: "HomeOS"
-    aliases: [home, home-os, hearth, edge, tier1]
+    display_name: "HearthOS"
+    aliases: [home, home-os, hearth, hearthos, hearth-os, edge, tier1]
     deployment_class: smart-home-edge
     hardware:
       min_vram_gb: 4

@@ -114,14 +114,14 @@ render_config() {  # render_config SRC IMAGE TAG OUTFILE
 # User-visible OS name for ISO GRUB menus and Anaconda /.buildstamp.
 iso_brand_for_image() {  # iso_brand_for_image IMAGE -> brand string
   case "${1:-}" in
-    *homeos*) printf 'Aither HomeOS (awnix)' ;;
-    *)        printf 'awnix' ;;
+    *homeos*|*hearthos*) printf 'Aither HearthOS (awnix)' ;;
+    *)                   printf 'awnix' ;;
   esac
 }
 
 # Rewrite upstream distro labels (Fedora Linux 42 / CentOS Stream 9) in GRUB / isolinux
 # boot menus to the awnix brand AND append inst.updates=hd:LABEL=<vol>:/images/updates.img
-# so Anaconda's installer banner also says awnix / Aither HomeOS (awnix).
+# so Anaconda's installer banner also says awnix / Aither HearthOS (awnix).
 # Preserves hd:LABEL=... and `search -l ...` untouched so stage2/kickstart media mount stays exact.
 rebrand_boot_cfg() {  # rebrand_boot_cfg INFILE OUTFILE BRAND
   python3 - "$1" "$2" "$3" <<'AWNIX_REBRAND_PY'
@@ -329,7 +329,8 @@ if [ "${SELFTEST:-0}" = "1" ]; then
   chk "$(canonical_image_ref localhost/awnix-base:latest)" "ghcr.io/aitherium/awnix:stable" "localhost/awnix-base maps to ghcr.io/aitherium/awnix:stable"
   chk "$(canonical_image_ref localhost/awnix-runner-ai:latest)" "ghcr.io/aitherium/awnix-ai:stable" "localhost/awnix-runner-ai maps to ghcr.io/aitherium/awnix-ai:stable"
   chk "$(canonical_image_ref ghcr.io/aitherium/awnix:beta)" "ghcr.io/aitherium/awnix:beta" "remote ghcr.io ref passes through untouched"
-  chk "$(iso_brand_for_image localhost/awnix-homeos:latest)" "Aither HomeOS (awnix)" "homeos ISO brands as Aither HomeOS (awnix)"
+  chk "$(iso_brand_for_image localhost/awnix-homeos:latest)" "Aither HearthOS (awnix)" "homeos ISO brands as Aither HearthOS (awnix)"
+  chk "$(iso_brand_for_image localhost/awnix-hearthos:latest)" "Aither HearthOS (awnix)" "hearthos alias ISO brands as Aither HearthOS (awnix)"
   chk "$(iso_brand_for_image localhost/awnix-base:latest)" "awnix" "base ISO brands as awnix"
   cat > "$_t/grub.in" <<'GRUBEOF'
 search --no-floppy --set=root -l 'Fedora-S-dvd-x86_64-42'
@@ -340,8 +341,8 @@ menuentry 'Test this media & install Fedora Linux 42' --class fedora {
 	linux /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=Fedora-S-dvd-x86_64-42 inst.ks=hd:LABEL=Fedora-S-dvd-x86_64-42:/osbuild.ks rd.live.check quiet
 }
 GRUBEOF
-  rebrand_boot_cfg "$_t/grub.in" "$_t/grub.out" "Aither HomeOS (awnix)"
-  chk "$(grep -c "Install Aither HomeOS (awnix)" "$_t/grub.out")" "1" "GRUB primary entry rebranded to Aither HomeOS (awnix)"
+  rebrand_boot_cfg "$_t/grub.in" "$_t/grub.out" "Aither HearthOS (awnix)"
+  chk "$(grep -c "Install Aither HearthOS (awnix)" "$_t/grub.out")" "1" "GRUB primary entry rebranded to Aither HearthOS (awnix)"
   chk "$(grep -c "Install Fedora Linux" "$_t/grub.out")" "0" "GRUB leaves zero Install Fedora Linux entries"
   chk "$(grep -c "hd:LABEL=Fedora-S-dvd-x86_64-42:/images/updates.img" "$_t/grub.out")" "2" "GRUB wires /images/updates.img preserving exact media label"
   chk "$([ -f "$DEFAULT_ISO_CONFIG" ] && echo present || echo absent)" "present" "the shipped iso/awnix-installer.toml exists"
