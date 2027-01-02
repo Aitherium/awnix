@@ -14,13 +14,13 @@
 #
 # Release publishing policy:
 #   * Push to `main` validates ISO media only (never overwrites /releases/latest).
-#   * `schedule` (daily 08:00 UTC, 2h after image cron) builds `all-core` (base + HomeOS)
+#   * `schedule` (daily 08:00 UTC, 2h after image cron) builds `all-core` (base + HearthOS)
 #     as `iso`, `tag_suffix=-nightly`, `prerelease=true`, and `draft=true` (Closed Beta).
 #   * `workflow_dispatch` (publish=true, draft=true default) or `workflow_call`
 #     publishes GitHub Release ISO assets + SHA256SUMS + awnix-iso.json strictly in Draft
 #     unless explicitly promoted (`draft=false` on non-scheduled runs).
 #   * Selecting `layer=all-core` builds and publishes BOTH standard `awnix`
-#     (`base`) and Pure HomeOS (`homeos`) in parallel.
+#     (`base`) and Pure HearthOS (`homeos` / alias `hearthos`) in parallel.
 
 name: Build ISO
 
@@ -28,9 +28,9 @@ on:
   workflow_dispatch:
     inputs:
       layer:
-        description: 'Image layer to build (all-core builds base + homeos)'
+        description: 'Image layer to build (all-core builds base + homeos/HearthOS; hearthos aliases homeos)'
         type: choice
-        options: [base, homeos, all-core, runner, runner-ai, full, ai-full, ai-offline, gobbonet, desktop-gui, desktop-open]
+        options: [base, homeos, hearthos, all-core, runner, runner-ai, full, ai-full, ai-offline, gobbonet, desktop-gui, desktop-open]
         default: base
       iso_type:
         description: 'Media type'
@@ -60,7 +60,7 @@ on:
   workflow_call:
     inputs:
       layer:
-        description: 'Image layer to build (all-core builds base + homeos)'
+        description: 'Image layer to build (all-core builds base + homeos/HearthOS; hearthos aliases homeos)'
         type: string
         default: 'base'
       iso_type:
@@ -89,7 +89,7 @@ on:
         default: false
   schedule:
     # Daily automated Draft ISO rebuild at 08:00 UTC (2h after 06:00 UTC image cron):
-    # builds all-core (base + HomeOS) nightly prerelease ISOs strictly in Draft.
+    # builds all-core (base + HearthOS) nightly prerelease ISOs strictly in Draft.
     - cron: '0 8 * * *'
   push:
     branches: [main]
@@ -147,6 +147,9 @@ jobs:
             REQ_TYPE="${REQ_TYPE:-iso}"
           fi
 
+          if [ "$REQ_LAYER" = "hearthos" ]; then
+            REQ_LAYER="homeos"
+          fi
           if [ "$REQ_LAYER" = "all-core" ]; then
             LAYERS='["base","homeos"]'
           else
@@ -275,7 +278,7 @@ jobs:
             echo ''
             echo "- **Layer:** \`${{ matrix.layer }}\` (\`${{ needs.plan.outputs.iso_type }}\`)"
             echo '- **Reason:** Branch `push` runs validate media only and never overwrite `/releases/latest`.'
-            echo '- **To publish GitHub Release ISOs (standard awnix + Pure HomeOS):**'
+            echo '- **To publish GitHub Release ISOs (standard awnix + Pure HearthOS):**'
             echo '  ```bash'
             echo '  gh workflow run build-iso.yml -R Aitherium/awnix -f layer=all-core -f publish=true'
             echo '  ```'
@@ -312,7 +315,7 @@ jobs:
                 sudo rm -f "$_grub_chk"
                 exit 1
               fi
-              grep -Eq 'Install (Aither HomeOS \(awnix\)|awnix)' "$_grub_chk" \
+              grep -Eq 'Install (Aither HearthOS \(awnix\)|awnix)' "$_grub_chk" \
                 || { echo "::error::ISO $ART missing awnix brand in boot/grub2/grub.cfg"; cat "$_grub_chk"; sudo rm -f "$_grub_chk"; exit 1; }
             fi
             sudo rm -f "$_grub_chk"
@@ -335,7 +338,7 @@ jobs:
           esac
           TAG="awnix-${TYPE}${SLUG:+-$SLUG}-${DATE}${TAG_SUFFIX}"
           if [ "$LAYER" = "homeos" ]; then
-            NAME="Aither HomeOS (${TYPE}) — ${DATE}${TAG_SUFFIX} (x86_64)"
+            NAME="Aither HearthOS (${TYPE}) — ${DATE}${TAG_SUFFIX} (x86_64)"
           else
             NAME="awnix ${SLUG:+${SLUG} }${TYPE} — ${DATE}${TAG_SUFFIX} (x86_64)"
           fi
@@ -409,7 +412,7 @@ jobs:
           if [ "$LAYER" = "homeos" ]; then
             REL_NOTES="$(printf '%s\n\n%s\n\n%s' \
               "> **Back up your data before installing.** The installer runs **interactively by default** and will ask you to select a destination drive and create your user account before modifying any disk (no unattended wipe)." \
-              "Aither HomeOS graphical desktop (\`${TYPE}\`): Fedora 42 Wayland desktop with Hyprland + greetd, WebKitGTK 6.0 Hearth & OOBE, Chromium, and PrismML Bonsai \`llama-server\` (local AI model weights are downloaded on first boot via OOBE/\`adk\`, not baked into the ISO). Updates follow \`ghcr.io/aitherium/awnix-homeos:stable\`." \
+              "Aither HearthOS graphical desktop (\`${TYPE}\`): Fedora 42 Wayland desktop with Hyprland + greetd, WebKitGTK 6.0 Hearth & OOBE, Chromium, and PrismML Bonsai \`llama-server\` (local AI model weights are downloaded on first boot via OOBE/\`adk\`, not baked into the ISO). Updates follow \`ghcr.io/aitherium/awnix-homeos:stable\`." \
               "Built by CI on a GitHub-hosted runner from \`${GITHUB_SHA}\`. Reassemble with \`assemble-awnix-iso.sh\` (Linux/macOS) or \`assemble-awnix-iso.ps1\` (Windows), then verify against \`SHA256SUMS\` (whole-file sha256: \`${ISO_SHA256}\`) before booting.")"
           else
             REL_NOTES="$(printf '%s\n\n%s' \

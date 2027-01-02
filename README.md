@@ -42,7 +42,7 @@ gzipped raw disk image. Pick one, download it in one piece, check it, boot it.
 
 | Variant | Arch | What you get | Download |
 |---|---|---|---|
-| **Aither HomeOS** (`awnix-homeos`, recommended for personal PCs) | `x86_64` | Pure personal AI OS (`awnix` + Aither Hearth + Aionyn Vault + in-place edition upgrade; [release `awnix-iso-homeos-2027.01.01`](https://github.com/Aitherium/awnix/releases/tag/awnix-iso-homeos-2027.01.01)) | [awnix-homeos-x86_64.iso](https://artifact.aitherium.com/awnix-homeos-x86_64.iso) |
+| **Aither HearthOS** (`awnix-homeos`, personal desktop; **AitherOS** is our current Closed Beta priority) | `x86_64` | Pure personal AI OS (`awnix` + Aither Hearth + Aionyn Vault + in-place upgrade to AitherOS; [release `awnix-iso-homeos-2027.01.01`](https://github.com/Aitherium/awnix/releases/tag/awnix-iso-homeos-2027.01.01)) | [awnix-homeos-x86_64.iso](https://artifact.aitherium.com/awnix-homeos-x86_64.iso) |
 | **awnix-ai-full** (recommended for agent servers) | `x86_64` | the whole aw* stack + a local model sized to your hardware on first boot (Bonsai 2 2B up to Bonsai 2 27B, served text-only — no vision projector; Bonsai 1 fetchable with `--model`) | [awnix-ai-full-x86_64.iso](https://artifact.aitherium.com/awnix-ai-full-x86_64.iso) |
 | awnix-full | `x86_64` | the whole aw* stack, no local model | [awnix-full-x86_64.iso](https://artifact.aitherium.com/awnix-full-x86_64.iso) |
 | awnix-ai | `x86_64` | runner + local model | [awnix-ai-x86_64.iso](https://artifact.aitherium.com/awnix-ai-x86_64.iso) |
@@ -55,7 +55,7 @@ matching [GitHub release](https://github.com/Aitherium/awnix/releases), which al
 carries the split parts, an assemble script (or `awrtifact` manifest for `aarch64`), and
 checksums. As of 2027-01-01 the latest published tags are:
 
-- **2027.01.01** (`awnix-iso-homeos-2027.01.01`, `awnix-iso-2027.01.01`, `awnix-wsl-base-2027.01.01`) for Aither HomeOS, the base `x86_64` server ISO, and Windows WSL2 base rootfs
+- **2027.01.01** (`awnix-iso-homeos-2027.01.01`, `awnix-iso-2027.01.01`, `awnix-wsl-base-2027.01.01`) for Aither HearthOS, the base `x86_64` server ISO, and Windows WSL2 base rootfs
 - **2026.12.25** (`awnix-iso-ai-2026.12.25`) for the AI `x86_64` server ISO, and **2026.12.13** (`awnix-iso-full-2026.12.13`, `awnix-iso-ai-full-2026.12.13`) for the full `x86_64` server ISOs
 - **2026.09.27** (`awnix-iso-desktop-open-2026.09.27`) for `awnix-desktop-open` (`x86_64`)
 - **2026.11.18** (`awnix-arm64-2026.11.18`) for the base `aarch64` raw disk (`awnix-aarch64.raw.gz`)
@@ -68,8 +68,8 @@ sha256sum awnix-homeos-x86_64.iso
 # release's SHA256SUMS or awnix-aarch64.raw.gz.manifest.json on awnix-arm64-2026.11.18).
 ```
 
-For verified flashing on Linux, `install.sh` downloads the matching image (pass `--edition homeos`
-for Aither HomeOS or `--edition base` [default] for base `awnix`), verifies its sha256 against the
+For verified flashing on Linux, `install.sh` downloads the matching image (pass `--edition hearthos`
+or legacy `--edition homeos` for Aither HearthOS, or `--edition base` [default] for base `awnix`), verifies its sha256 against the
 pinned release digest, resumes interrupted Range downloads automatically, and writes only the whole
 disk you explicitly name: on `x86_64`, it flashes the bootable Anaconda installer ISO to a removable
 USB stick (refusing internal non-removable SSDs unless `--allow-nonremovable-iso` is passed); on
@@ -78,7 +78,7 @@ writing):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Aitherium/awnix/main/install.sh -o awnix-install.sh
-sudo sh awnix-install.sh --edition homeos --disk /dev/sdX --dry-run
+sudo sh awnix-install.sh --edition hearthos --disk /dev/sdX --dry-run
 ```
 
 ### ARM64 (`aarch64`) GPU & desktop layers (workflow-built)

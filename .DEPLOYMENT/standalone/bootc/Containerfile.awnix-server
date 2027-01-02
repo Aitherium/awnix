@@ -2,7 +2,7 @@
 # awnix-server — FAIRIES Server OS (Enterprise Control Plane + Compute/Cluster)
 #
 # Canonical 4-Edition OS Family:
-#   - HomeOS   : Families (Hearth companion OS)
+#   - HearthOS : Families (Hearth companion OS)
 #   - AitherOS : Developers (workstation/pro coding & agent OS)
 #   - UprizeOS : Enterprise Workstation OS (WorkOS parity + sovereign aw* bricks)
 #   - FAIRIES  : Server OS (this image — control plane + GPU/compute cluster OS)

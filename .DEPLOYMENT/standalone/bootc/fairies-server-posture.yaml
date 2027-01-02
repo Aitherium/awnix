@@ -16,7 +16,7 @@ title: "FAIRIES Server OS (Enterprise Control Plane + GPU/Compute Cluster OS)"
 # Canonical 4-Edition OS Matrix over one shared substrate (awdk, awsh, AitherMesh, awzeal, awfind)
 editions:
   homeos:
-    name: HomeOS
+    name: HearthOS
     codename: Hearth
     audience: Families
     summary: >-

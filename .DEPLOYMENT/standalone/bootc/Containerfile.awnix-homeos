@@ -1,5 +1,5 @@
 # ==============================================================================
-# awnix-homeos -- Pure HomeOS (Tier 1 · Hearth) Graphical Desktop bootc image.
+# awnix-homeos -- Pure HearthOS (Tier 1 · Hearth) Graphical Desktop bootc image.
 #
 # Calm, family-ready, local-first graphical operating system built on the public
 # Fedora 42 Wayland desktop base (`localhost/awnix-desktop-open:latest`, because
@@ -146,7 +146,7 @@ RUN set -eu; \
     test -x /usr/bin/awnix-hearth-desktop && test -x /usr/bin/awnix-oobe; \
     test -x /usr/bin/aither-desktop && test -s /usr/bin/awnix_tier_profiles.py
 
-# ── 4. Pure HomeOS Edition Metadata, Ed25519 License Plane & Public Shell Helpers ──
+# ── 4. Pure HearthOS Edition Metadata, Ed25519 License Plane & Public Shell Helpers ──
 COPY awnix-edition-homeos.json /etc/awnix/edition.json
 COPY awnix-edition-homeos.json /usr/share/awnix/edition.json
 COPY awnix-homeos-defaults.json /etc/awnix/homeos-defaults.json
@@ -196,17 +196,17 @@ RUN set -eu; \
     printf '{\n  "version": 1,\n  "tier": "homeos",\n  "edition": "homeos"\n}\n' \
         > /etc/skel/.aither/os-tier.json; \
     chmod 0644 /etc/skel/.config/awnix/desktop.json /etc/skel/.aither/os-tier.json; \
-    printf '# Aither HomeOS (Tier 1 · Hearth) Hyprland Configuration\nmonitor=,preferred,auto,1\ngeneral {\n  gaps_in = 6\n  gaps_out = 10\n  border_size = 1\n  col.active_border = rgba(f59e0bcc)\n  col.inactive_border = rgba(ffffff1a)\n}\ndecoration {\n  rounding = 12\n  blur {\n    enabled = true\n    size = 6\n    passes = 2\n  }\n}\ninput {\n  kb_layout = us\n  follow_mouse = 1\n  touchpad {\n    natural_scroll = true\n  }\n}\nexec-once = /usr/libexec/mate-polkit\nexec-once = mako\nexec-once = waybar\nexec-once = /usr/bin/awnix-oobe --if-needed\nexec-once = /usr/bin/awnix-hearth-desktop\nbind = SUPER, Return, exec, foot\nbind = SUPER, Space, exec, fuzzel\nbind = SUPER, B, exec, chromium\nbind = SUPER, E, exec, thunar\nbind = SUPER, Q, killactive\nbind = SUPER SHIFT, E, exec, /usr/bin/awnix-oobe\n' \
+    printf '# Aither HearthOS (Tier 1 · Hearth) Hyprland Configuration\nmonitor=,preferred,auto,1\ngeneral {\n  gaps_in = 6\n  gaps_out = 10\n  border_size = 1\n  col.active_border = rgba(f59e0bcc)\n  col.inactive_border = rgba(ffffff1a)\n}\ndecoration {\n  rounding = 12\n  blur {\n    enabled = true\n    size = 6\n    passes = 2\n  }\n}\ninput {\n  kb_layout = us\n  follow_mouse = 1\n  touchpad {\n    natural_scroll = true\n  }\n}\nexec-once = /usr/libexec/mate-polkit\nexec-once = mako\nexec-once = waybar\nexec-once = /usr/bin/awnix-oobe --if-needed\nexec-once = /usr/bin/awnix-hearth-desktop\nbind = SUPER, Return, exec, foot\nbind = SUPER, Space, exec, fuzzel\nbind = SUPER, B, exec, chromium\nbind = SUPER, E, exec, thunar\nbind = SUPER, Q, killactive\nbind = SUPER SHIFT, E, exec, /usr/bin/awnix-oobe\n' \
         > /usr/share/awnix/homeos/hyprland.conf; \
     cp -f /usr/share/awnix/homeos/hyprland.conf /etc/skel/.config/hypr/hyprland.conf; \
     chmod 0644 /usr/share/awnix/homeos/hyprland.conf /etc/skel/.config/hypr/hyprland.conf; \
     printf '#!/bin/sh\nset -eu\nexport XDG_CURRENT_DESKTOP=Hyprland\nexport XDG_SESSION_DESKTOP=Hyprland\nexport XDG_SESSION_TYPE=wayland\nexport GDK_BACKEND=wayland,x11\nexport QT_QPA_PLATFORM=wayland\nexport MOZ_ENABLE_WAYLAND=1\nmkdir -p "${HOME}/.config/hypr" "${HOME}/.config/awnix" "${HOME}/.aither"\n[ -f "${HOME}/.config/hypr/hyprland.conf" ] || cp /usr/share/awnix/homeos/hyprland.conf "${HOME}/.config/hypr/hyprland.conf"\n[ -f "${HOME}/.config/awnix/desktop.json" ] || cp /etc/skel/.config/awnix/desktop.json "${HOME}/.config/awnix/desktop.json"\n[ -f "${HOME}/.aither/os-tier.json" ] || cp /etc/skel/.aither/os-tier.json "${HOME}/.aither/os-tier.json"\nexec Hyprland\n' \
         > /usr/bin/awnix-homeos-session; \
     chmod 0755 /usr/bin/awnix-homeos-session; \
-    printf '[Desktop Entry]\nName=Aither HomeOS (Hearth)\nComment=Calm local-first HomeOS Wayland desktop with Hearth and OOBE\nExec=/usr/bin/awnix-homeos-session\nType=Application\nDesktopNames=Hyprland\n' \
+    printf '[Desktop Entry]\nName=Aither HearthOS (Hearth)\nComment=Calm local-first HearthOS Wayland desktop with Hearth and OOBE\nExec=/usr/bin/awnix-homeos-session\nType=Application\nDesktopNames=Hyprland\n' \
         > /usr/share/wayland-sessions/awnix-homeos.desktop; \
     chmod 0644 /usr/share/wayland-sessions/awnix-homeos.desktop; \
-    printf '[terminal]\nvt = 1\n\n[default_session]\ncommand = "tuigreet --time --asterisks --remember --remember-session --greeting '\''Aither HomeOS | Calm, local-first desktop'\'' --sessions /usr/share/wayland-sessions --cmd awnix-homeos-session"\nuser = "greetd"\n' \
+    printf '[terminal]\nvt = 1\n\n[default_session]\ncommand = "tuigreet --time --asterisks --remember --remember-session --greeting '\''Aither HearthOS | Calm, local-first desktop'\'' --sessions /usr/share/wayland-sessions --cmd awnix-homeos-session"\nuser = "greetd"\n' \
         > /etc/greetd/config.toml; \
     chmod 0644 /etc/greetd/config.toml; \
     printf '[zram0]\nzram-size = min(ram / 4, 8192)\ncompression-algorithm = zstd\nswap-priority = 100\n' \
@@ -222,18 +222,18 @@ RUN set -eu; \
     chmod 0644 /usr/lib/awnix/release.env; \
     sed -i \
         -e 's/^NAME=.*/NAME="awnix"/' \
-        -e 's/^PRETTY_NAME=.*/PRETTY_NAME="Aither HomeOS (awnix)"/' \
+        -e 's/^PRETTY_NAME=.*/PRETTY_NAME="Aither HearthOS (awnix)"/' \
         -e 's|^HOME_URL=.*|HOME_URL="https://home.aitherium.com"|' \
         -e 's|^DOCUMENTATION_URL=.*|DOCUMENTATION_URL="https://docs.aitherium.com"|' \
         -e 's|^SUPPORT_URL=.*|SUPPORT_URL="https://github.com/Aitherium/awnix/issues"|' \
         -e 's|^BUG_REPORT_URL=.*|BUG_REPORT_URL="https://github.com/Aitherium/awnix/issues"|' \
-        -e 's/^REDHAT_SUPPORT_PRODUCT=.*/REDHAT_SUPPORT_PRODUCT="Aither HomeOS (awnix)"/' \
+        -e 's/^REDHAT_SUPPORT_PRODUCT=.*/REDHAT_SUPPORT_PRODUCT="Aither HearthOS (awnix)"/' \
         /usr/lib/os-release; \
     grep -q '^NAME="awnix"$' /usr/lib/os-release; \
-    grep -q '^PRETTY_NAME="Aither HomeOS (awnix)"$' /usr/lib/os-release; \
+    grep -q '^PRETTY_NAME="Aither HearthOS (awnix)"$' /usr/lib/os-release; \
     grep -q '^VARIANT=' /usr/lib/os-release \
-        && sed -i 's/^VARIANT=.*/VARIANT="HomeOS"/' /usr/lib/os-release \
-        || printf 'VARIANT="HomeOS"\n' >> /usr/lib/os-release; \
+        && sed -i 's/^VARIANT=.*/VARIANT="HearthOS"/' /usr/lib/os-release \
+        || printf 'VARIANT="HearthOS"\n' >> /usr/lib/os-release; \
     grep -q '^VARIANT_ID=' /usr/lib/os-release \
         && sed -i 's/^VARIANT_ID=.*/VARIANT_ID="homeos"/' /usr/lib/os-release \
         || printf 'VARIANT_ID="homeos"\n' >> /usr/lib/os-release; \
@@ -263,6 +263,6 @@ RUN set -eu; \
 
 LABEL com.aitheros.layer="awnix-homeos" \
       com.aitheros.edition="homeos" \
-      com.aitheros.description="Aither HomeOS (awnix-homeos) — Fedora 42 graphical Wayland desktop with Hyprland, WebKitGTK 6.0 Hearth & OOBE, Chromium, PrismML Bonsai local AI, and fail-closed Ed25519 tier upgrades" \
+      com.aitheros.description="Aither HearthOS (awnix-homeos) — Fedora 42 graphical Wayland desktop with Hyprland, WebKitGTK 6.0 Hearth & OOBE, Chromium, PrismML Bonsai local AI, and fail-closed Ed25519 tier upgrades" \
       org.opencontainers.image.licenses="Apache-2.0 AND BUSL-1.1 AND LicenseRef-MITNC-1.0" \
       com.aitheros.licence-note="Apache-2.0 and MIT aw* packages plus two BUSL-1.1 packages, awdk and @aitherium/awsh, inherited from awnix-desktop-open (Fedora 42). Licence texts ship in /usr/share/licenses/awnix-homeos/."

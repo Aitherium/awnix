@@ -7,19 +7,19 @@ Installed at /usr/libexec/awnix/awnix-edition-upgrade (symlinked to
 
 Reads canonical /etc/awnix/edition.json (schema v1) and transitions cleanly across
 the 4-tier Aither OS ladder with zero reinstall and full user-data preservation:
-  homeos   (HomeOS   · Hearth)     -> ghcr.io/aitherium/awnix-homeos:stable  ($0 Free Forever)
+  homeos   (HearthOS · Hearth)     -> ghcr.io/aitherium/awnix-homeos:stable  ($0 Free Forever)
   aitheros (AitherOS · Workstation)-> ghcr.io/aitherium/awnix:stable         (standard · $29/mo or $249 outright)
   uprizeos (UprizeOS · Hydra Ops)  -> ghcr.io/aitherium/awnix:stable         (professional · $99/mo or $999 outright)
   fairies  (FAIRIES  · AI Cluster) -> ghcr.io/aitherium/awnix-ai:stable      (sovereign · $499/mo or $2,999 outright)
 
 Commercial OS upgrades (aitheros, uprizeos, fairies) fail closed unless a real
-Ed25519-verified license entitles the requested tier. Returning to HomeOS is
+Ed25519-verified license entitles the requested tier. Returning to HearthOS is
 always unlocked and never deletes user data. This program VERIFIES only: it holds
 no private keys and has no signing code.
 
 Usage:
   awnix-edition-upgrade --status [--json]
-  awnix-edition-upgrade --target <homeos|aitheros|uprizeos|fairies> [--dry-run] [--json]
+  awnix-edition-upgrade --target <hearthos|homeos|aitheros|uprizeos|fairies> [--dry-run] [--json]
   awnix-edition-upgrade --target <tier> [--channel stable|beta] [--shell-only] [--reboot] [--json]
   awnix-edition-upgrade --list-verbs
   awnix-edition-upgrade --self-test
@@ -74,11 +74,14 @@ CANONICAL_TIERS: Tuple[str, ...] = ("homeos", "aitheros", "uprizeos", "fairies")
 
 TIER_ALIASES: Dict[str, str] = {
     "homeos": "homeos",
+    "hearthos": "homeos",
+    "hearth-os": "homeos",
     "hearth": "homeos",
     "home": "homeos",
     "family": "homeos",
     "seed": "homeos",
     "aither-hearth": "homeos",
+    "aither-hearthos": "homeos",
     "1": "homeos",
     "aitheros": "aitheros",
     "aither": "aitheros",
@@ -109,7 +112,7 @@ TIER_META: Dict[str, Dict[str, Any]] = {
         "edition": "homeos",
         "os_tier": "homeos",
         "ui_shell": "hearth",
-        "label": "HomeOS",
+        "label": "HearthOS",
         "variant": "awnix-homeos",
         "default_image": "ghcr.io/aitherium/awnix-homeos:stable",
         "summary": "Calm family & personal desktop with Hearth and local AitherSearch.",
@@ -157,6 +160,7 @@ ENTITLEMENT_RANK: Dict[str, int] = {
     "explorer": 0,
     "lite": 0,
     "homeos": 0,
+    "hearthos": 0,
     "hearth": 0,
     "standard": 1,
     "developer": 1,
@@ -940,7 +944,7 @@ def resolve_license_status(now: Optional[float] = None) -> Dict[str, Any]:
 
 
 def is_tier_entitled(target: str, license_info: Dict[str, Any]) -> bool:
-    """HomeOS is always unlocked; paid tiers require a verified entitlement rank."""
+    """HearthOS is always unlocked; paid tiers require a verified entitlement rank."""
     if target == "homeos":
         return True
     req = TIER_REQUIRED_ENTITLEMENT.get(target, "sovereign")
@@ -1618,7 +1622,7 @@ def self_test() -> int:
                     "edition": "homeos",
                     "os_tier": "homeos",
                     "ui_shell": "hearth",
-                    "label": "HomeOS",
+                    "label": "HearthOS",
                     "variant": "awnix-homeos",
                     "bootc_image": "ghcr.io/aitherium/awnix-homeos:stable",
                     "upgradable": True,
@@ -1700,17 +1704,18 @@ def self_test() -> int:
             os.environ["AITHER_LICENSES_DIR"] = str(lic_dir)
             os.environ.pop("AWNIX_LICENSE_STATUS_FILE", None)
 
-            # 1. Unlicensed machine: status shows HomeOS free + pricing, dry-run works, paid execute fails closed
+            # 1. Unlicensed machine: status shows HearthOS free + pricing, dry-run works, paid execute fails closed
             st = build_status_payload()
             chk(
                 st["ok"]
                 and st["edition"] == "homeos"
+                and st["label"] == "HearthOS"
                 and st["ui_shell"] == "hearth"
                 and st["license_state"] == "unlicensed"
                 and st["entitled_tiers"] == ["homeos"]
                 and st["pricing"]["aitheros"]["monthly_usd"] == 29
                 and st["pricing"]["aitheros"]["outright_usd"] == 249,
-                "unlicensed status shows Pure HomeOS, canonical pricing, and only homeos entitled",
+                "unlicensed status shows Pure HearthOS, canonical pricing, and only homeos entitled",
             )
 
             rc, plan = run_upgrade(target_raw="aitheros", dry_run=True)
@@ -1722,7 +1727,7 @@ def self_test() -> int:
                 and plan["needs_bootc_rebase"] is False
                 and plan["bootc_staged"] is False
                 and plan["target_image"] == "ghcr.io/aitherium/awnix-homeos:stable",
-                "dry-run plans HomeOS -> AitherOS cleanly on Fedora 42 desktop image without rebasing onto headless EL9",
+                "dry-run plans HearthOS -> AitherOS cleanly on Fedora 42 desktop image without rebasing onto headless EL9",
             )
 
             rc_locked, locked = run_upgrade(target_raw="aitheros", shell_only=True)
@@ -1736,11 +1741,16 @@ def self_test() -> int:
                 "unlicensed paid upgrade (--shell-only) fails closed with exit 2 and entitlement_required",
             )
 
-            # HomeOS is ALWAYS free without any license
-            rc_home, rb_free = run_upgrade(target_raw="hearth", dry_run=False)
+            # HearthOS is ALWAYS free without any license (accepts hearthos, hearth, and legacy homeos)
+            rc_home, rb_free = run_upgrade(target_raw="hearthos", dry_run=False)
             chk(
                 rc_home == 0 and rb_free["target_tier"] == "homeos" and rb_free["entitled"] is True,
-                "HomeOS target is always allowed with zero license",
+                "HearthOS target (hearthos alias) is always allowed with zero license",
+            )
+            rc_hearth, rb_hearth = run_upgrade(target_raw="hearth", dry_run=False)
+            chk(
+                rc_hearth == 0 and rb_hearth["target_tier"] == "homeos" and rb_hearth["entitled"] is True,
+                "HearthOS target (hearth alias) is always allowed with zero license",
             )
 
             # 2. Tampered / unsigned licenses fail closed; expired licenses obey 30-day calendar grace then lapse
@@ -1789,7 +1799,7 @@ def self_test() -> int:
                 and exp["license_state"] == "lapsed"
                 and rc_lapsed_home == 0
                 and lapsed_home["entitled"] is True,
-                "signed license past 30-day grace lapses fail-closed on paid tiers while HomeOS stays free",
+                "signed license past 30-day grace lapses fail-closed on paid tiers while HearthOS stays free",
             )
             expired_path.unlink()
 
@@ -1831,7 +1841,7 @@ def self_test() -> int:
             )
             dev_path.unlink()
 
-            # 4. Valid AITHER1 sovereign appliance license unlocks FAIRIES (in-place on HomeOS + explicit --image rebase)
+            # 4. Valid AITHER1 sovereign appliance license unlocks FAIRIES (in-place on HearthOS + explicit --image rebase)
             app_lic = fake_root / "etc" / "aither" / "appliance.lic"
             app_lic.parent.mkdir(parents=True, exist_ok=True)
             app_lic.write_text(_ST_TV_AITHER1_FAIRIES + "\n", encoding="utf-8")
@@ -1848,7 +1858,7 @@ def self_test() -> int:
                 and up_f["reboot_required"] is True
                 and up_f["staged_ref"].startswith("ghcr.io/aitherium/awnix-ai@sha256:")
                 and up_f["license_source"] == "appliance-lic",
-                "verified AITHER1 sovereign license unlocks FAIRIES in-place on HomeOS and stages explicit bootc digest",
+                "verified AITHER1 sovereign license unlocks FAIRIES in-place on HearthOS and stages explicit bootc digest",
             )
 
             # 5. Input & trust validation
@@ -1878,10 +1888,10 @@ def self_test() -> int:
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         prog="awnix-edition-upgrade",
-        description="In-place OS edition upgrade & rollback helper (HomeOS -> AitherOS -> UprizeOS -> FAIRIES).",
+        description="In-place OS edition upgrade & rollback helper (HearthOS -> AitherOS -> UprizeOS -> FAIRIES).",
     )
     ap.add_argument("--status", action="store_true", help="Print current edition, license entitlement, and pricing")
-    ap.add_argument("--target", metavar="TIER", help="Target OS tier: homeos | aitheros | uprizeos | fairies")
+    ap.add_argument("--target", metavar="TIER", help="Target OS tier: hearthos (homeos) | aitheros | uprizeos | fairies")
     ap.add_argument("--dry-run", "--plan", dest="dry_run", action="store_true", help="Plan only; do not stage bootc switch")
     ap.add_argument("--channel", metavar="CH", help="Override target GHCR channel tag (e.g. stable, beta)")
     ap.add_argument("--image", metavar="REF", help="Override target image ref (must live under ghcr.io/aitherium/)")
