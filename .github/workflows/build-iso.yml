@@ -14,10 +14,13 @@
 #
 # Release publishing policy:
 #   * Push to `main` validates ISO media only (never overwrites /releases/latest).
-#   * `workflow_dispatch` (publish=true, default) or `workflow_call` (publish=true)
-#     publishes GitHub Release ISO assets + SHA256SUMS + awnix-iso.json.
+#   * `schedule` (daily 08:00 UTC, 2h after image cron) builds `all-core` (base + HomeOS)
+#     as `iso`, `tag_suffix=-nightly`, `prerelease=true`, and `draft=true` (Closed Beta).
+#   * `workflow_dispatch` (publish=true, draft=true default) or `workflow_call`
+#     publishes GitHub Release ISO assets + SHA256SUMS + awnix-iso.json strictly in Draft
+#     unless explicitly promoted (`draft=false` on non-scheduled runs).
 #   * Selecting `layer=all-core` builds and publishes BOTH standard `awnix`
-#     (`base`, --latest) and Pure HomeOS (`homeos`, --latest=false) in parallel.
+#     (`base`) and Pure HomeOS (`homeos`) in parallel.
 
 name: Build ISO
 
@@ -36,6 +39,10 @@ on:
         default: iso
       publish:
         description: 'Publish the media as a GitHub release'
+        type: boolean
+        default: true
+      draft:
+        description: 'Keep GitHub release in Draft (Closed Beta Invite-Only; always true on schedule)'
         type: boolean
         default: true
       release_date:
@@ -64,6 +71,10 @@ on:
         description: 'Publish the media as a GitHub release'
         type: boolean
         default: true
+      draft:
+        description: 'Keep GitHub release in Draft (Closed Beta Invite-Only; default true)'
+        type: boolean
+        default: true
       release_date:
         description: 'Optional YYYY.MM.DD release date override (defaults to UTC today)'
         type: string
@@ -76,6 +87,10 @@ on:
         description: 'Mark release as pre-release'
         type: boolean
         default: false
+  schedule:
+    # Daily automated Draft ISO rebuild at 08:00 UTC (2h after 06:00 UTC image cron):
+    # builds all-core (base + HomeOS) nightly prerelease ISOs strictly in Draft.
+    - cron: '0 8 * * *'
   push:
     branches: [main]
     paths:
@@ -86,10 +101,10 @@ on:
 permissions:
   contents: write
 
-# A push build never blocks or cancels a deliberate dispatch;
+# A push or scheduled build never blocks or cancels a deliberate dispatch;
 # a newer branch push supersedes an older one on the same branch.
 concurrency:
-  group: build-iso-${{ github.event_name }}-${{ inputs.layer || 'base' }}
+  group: build-iso-${{ github.event_name }}-${{ inputs.layer || (github.event_name == 'schedule' && 'all-core' || 'base') }}
   cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
@@ -103,6 +118,7 @@ jobs:
       iso_type: ${{ steps.resolve.outputs.iso_type }}
       tag_suffix: ${{ steps.resolve.outputs.tag_suffix }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
+      draft: ${{ steps.resolve.outputs.draft }}
     steps:
       - name: Resolve target layer(s) and publish gate
         id: resolve
@@ -110,12 +126,26 @@ jobs:
           set -euo pipefail
           EVENT="${{ github.event_name }}"
           REF="${{ github.ref }}"
-          REQ_LAYER="${{ inputs.layer || 'base' }}"
-          REQ_TYPE="${{ inputs.iso_type || 'iso' }}"
+          REQ_LAYER="${{ inputs.layer }}"
+          REQ_TYPE="${{ inputs.iso_type }}"
           REQ_PUBLISH="${{ inputs.publish }}"
-          REQ_DATE="${{ inputs.release_date || '' }}"
-          REQ_SUFFIX="${{ inputs.tag_suffix || '' }}"
+          REQ_DATE="${{ inputs.release_date }}"
+          REQ_SUFFIX="${{ inputs.tag_suffix }}"
           REQ_PRE="${{ inputs.prerelease }}"
+          REQ_DRAFT="${{ inputs.draft }}"
+
+          if [ "$EVENT" = "schedule" ]; then
+            REQ_LAYER="all-core"
+            REQ_TYPE="iso"
+            REQ_PUBLISH="true"
+            REQ_DATE=""
+            REQ_SUFFIX="-nightly"
+            REQ_PRE="true"
+            REQ_DRAFT="true"
+          else
+            REQ_LAYER="${REQ_LAYER:-base}"
+            REQ_TYPE="${REQ_TYPE:-iso}"
+          fi
 
           if [ "$REQ_LAYER" = "all-core" ]; then
             LAYERS='["base","homeos"]'
@@ -124,7 +154,7 @@ jobs:
           fi
 
           SHOULD_PUBLISH="false"
-          if [ "$EVENT" = "workflow_dispatch" ] || [ "$EVENT" = "workflow_call" ]; then
+          if [ "$EVENT" = "schedule" ] || [ "$EVENT" = "workflow_dispatch" ] || [ "$EVENT" = "workflow_call" ]; then
             if [ "$REQ_PUBLISH" = "true" ] || [ -z "$REQ_PUBLISH" ]; then
               SHOULD_PUBLISH="true"
             fi
@@ -147,13 +177,21 @@ jobs:
             PRE_VAL="true"
           fi
 
+          # Closed Beta Invite-Only safeguard: keep ISO releases in Draft by default,
+          # and ALWAYS Draft on scheduled cron runs.
+          DRAFT_VAL="true"
+          if [ "$EVENT" != "schedule" ] && [ "$REQ_DRAFT" = "false" ]; then
+            DRAFT_VAL="false"
+          fi
+
           echo "layers=${LAYERS}" >> "$GITHUB_OUTPUT"
           echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
           echo "release_date=${REL_DATE}" >> "$GITHUB_OUTPUT"
           echo "iso_type=${REQ_TYPE}" >> "$GITHUB_OUTPUT"
           echo "tag_suffix=${REQ_SUFFIX}" >> "$GITHUB_OUTPUT"
           echo "prerelease=${PRE_VAL}" >> "$GITHUB_OUTPUT"
-          echo "Plan: event=${EVENT} ref=${REF} layers=${LAYERS} publish=${SHOULD_PUBLISH} date=${REL_DATE} type=${REQ_TYPE}"
+          echo "draft=${DRAFT_VAL}" >> "$GITHUB_OUTPUT"
+          echo "Plan: event=${EVENT} ref=${REF} layers=${LAYERS} publish=${SHOULD_PUBLISH} draft=${DRAFT_VAL} pre=${PRE_VAL} suffix=${REQ_SUFFIX} date=${REL_DATE} type=${REQ_TYPE}"
 
   build:
     needs: plan
@@ -282,6 +320,7 @@ jobs:
           DATE="${{ needs.plan.outputs.release_date }}"
           TAG_SUFFIX="${{ needs.plan.outputs.tag_suffix }}"
           PRERELEASE="${{ needs.plan.outputs.prerelease }}"
+          DRAFT="${{ needs.plan.outputs.draft }}"
           case "$LAYER" in
             homeos)    SLUG="homeos" ;;
             runner-ai) SLUG="ai" ;;
@@ -344,10 +383,14 @@ jobs:
           PY
           ls -lh "$STAGE"
 
-          # Only base + iso + unsuffixed non-prerelease may own /releases/latest (AUC006).
+          # Only non-draft base + iso + unsuffixed non-prerelease may own /releases/latest (AUC006).
           LATEST_FLAG="--latest=false"
-          if [ "$LAYER" = "base" ] && [ "$TYPE" = "iso" ] && [ -z "$TAG_SUFFIX" ] && [ "$PRERELEASE" != "true" ]; then
+          if [ "$LAYER" = "base" ] && [ "$TYPE" = "iso" ] && [ -z "$TAG_SUFFIX" ] && [ "$PRERELEASE" != "true" ] && [ "$DRAFT" != "true" ]; then
             LATEST_FLAG="--latest"
+          fi
+          DRAFT_ARGS=()
+          if [ "$DRAFT" != "false" ]; then
+            DRAFT_ARGS=(--draft)
           fi
           PRE_ARGS=()
           if [ "$PRERELEASE" = "true" ]; then
@@ -356,8 +399,12 @@ jobs:
 
           # Same tag = replace, never duplicate: two releases named for one
           # date is an ambiguity a downloader cannot resolve.
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release delete "$TAG" --yes --cleanup-tag || true
+          if EXISTING_DRAFT="$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            if [ "$EXISTING_DRAFT" = "true" ]; then
+              gh release delete "$TAG" --yes || true
+            else
+              gh release delete "$TAG" --yes --cleanup-tag || true
+            fi
           fi
           if [ "$LAYER" = "homeos" ]; then
             REL_NOTES="$(printf '%s\n\n%s\n\n%s' \
@@ -371,6 +418,7 @@ jobs:
           fi
           gh release create "$TAG" \
             "$LATEST_FLAG" \
+            "${DRAFT_ARGS[@]}" \
             "${PRE_ARGS[@]}" \
             --title "$NAME" \
             --notes "$REL_NOTES" \
@@ -379,10 +427,10 @@ jobs:
           {
             echo "### Published Release \`${TAG}\`"
             echo ""
-            echo "- **Layer:** \`${LAYER}\` (\`${TYPE}\`, \`${LATEST_FLAG}\`)"
+            echo "- **Layer:** \`${LAYER}\` (\`${TYPE}\`, \`${LATEST_FLAG}\`, draft=\`${DRAFT}\`, prerelease=\`${PRERELEASE}\`)"
             echo "- **ISO Asset Stem:** \`${BASE}\`"
             echo "- **Whole-file SHA-256:** \`${ISO_SHA256}\` (${ISO_SIZE} bytes, ${PARTS} part(s))"
-            echo "- **Sync reminder:** if \`${LAYER}\` is \`base\` and \`${TYPE}\` is \`iso\`, update \`X86_BASE\` / \`X86_SUMS\` / \`X86_SHA256\` in \`install.sh\` and refresh \`artifact.aitherium.com\`."
+            echo "- **Sync reminder:** if \`${LAYER}\` is \`base\` and \`${TYPE}\` is \`iso\` and non-draft, update \`X86_BASE\` / \`X86_SUMS\` / \`X86_SHA256\` in \`install.sh\` and refresh \`artifact.aitherium.com\`."
           } >> "$GITHUB_STEP_SUMMARY"
           rm -rf "$STAGE"
 
@@ -398,6 +446,7 @@ jobs:
           TYPE="${{ needs.plan.outputs.iso_type }}"
           DATE="${{ needs.plan.outputs.release_date }}"
           TAG_SUFFIX="${{ needs.plan.outputs.tag_suffix }}"
+          DRAFT="${{ needs.plan.outputs.draft }}"
           case "$LAYER" in
             homeos)    SLUG="homeos" ;;
             runner-ai) SLUG="ai" ;;
@@ -415,6 +464,11 @@ jobs:
                  --jq '[.assets[] | select(.name | test("[.]part$"))] | length')"
           HAS_SUMS="$(gh release view "$TAG" --json assets \
                  --jq '[.assets[] | select(.name == "SHA256SUMS")] | length')"
-          echo "$TAG carries $N media part(s) and $HAS_SUMS SHA256SUMS asset(s)"
+          IS_DRAFT="$(gh release view "$TAG" --json isDraft --jq '.isDraft')"
+          echo "$TAG carries $N media part(s), $HAS_SUMS SHA256SUMS asset(s), isDraft=$IS_DRAFT"
           [ "${N:-0}" -ge 1 ] || { echo "::error::$TAG has no .part assets"; exit 1; }
           [ "${HAS_SUMS:-0}" -ge 1 ] || { echo "::error::$TAG has no SHA256SUMS asset"; exit 1; }
+          if [ "$DRAFT" != "false" ] && [ "$IS_DRAFT" != "true" ]; then
+            echo "::error::$TAG was expected to remain a Draft release (Closed Beta), but isDraft=$IS_DRAFT"
+            exit 1
+          fi

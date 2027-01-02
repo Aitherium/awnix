@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -375,3 +376,108 @@ def test_wave8b_no_localhost_update_ref_and_release_note_backup_warning() -> Non
     mod = _load_mod("awnix_public_edition_upgrade_wave8b_test", BOOTC / "awnix-edition-upgrade.py")
     assert mod.normalize_remote_image_ref("localhost/awnix-homeos:latest", "ghcr.io/aitherium/awnix-homeos:stable") == "ghcr.io/aitherium/awnix-homeos:stable"
     assert mod.normalize_remote_image_ref("localhost/awnix-base:latest") == "ghcr.io/aitherium/awnix:stable"
+
+
+def test_nightly_image_and_draft_iso_schedule_crons_and_plan_resolution(tmp_path: Path) -> None:
+    """Both build-and-publish-images.yml and build-iso.yml define daily crons with safe Draft/:beta invariants."""
+    img_path = WORKFLOWS / "build-and-publish-images.yml"
+    iso_path = WORKFLOWS / "build-iso.yml"
+    if not (img_path.is_file() and iso_path.is_file()):
+        return
+
+    img_raw = img_path.read_text(encoding="utf-8")
+    iso_raw = iso_path.read_text(encoding="utf-8")
+    assert "\r\n" not in img_raw and "\r\n" not in iso_raw
+
+    img_doc = yaml.safe_load(img_raw)
+    img_on = img_doc.get("on", img_doc.get(True))
+    img_sched = img_on.get("schedule") or []
+    assert any(isinstance(s, dict) and s.get("cron") == "0 6 * * *" for s in img_sched), img_sched
+    # Concurrency never cancels manual dispatches and separates dispatch from auto/schedule
+    assert img_doc["concurrency"]["cancel-in-progress"] is False
+    assert "workflow_dispatch" in str(img_doc["concurrency"]["group"])
+    # Image workflow pushes :beta + date + sha only, NEVER auto-promotes :stable/:latest
+    assert 'for t in beta "$DATE_TAG" "sha-${GITHUB_SHA:0:12}"; do' in img_raw
+    assert 'github.event.inputs.variant) || \'all\'' in img_raw
+
+    iso_doc = yaml.safe_load(iso_raw)
+    iso_on = iso_doc.get("on", iso_doc.get(True))
+    iso_sched = iso_on.get("schedule") or []
+    assert any(isinstance(s, dict) and s.get("cron") == "0 8 * * *" for s in iso_sched), iso_sched
+    assert iso_on["workflow_dispatch"]["inputs"]["draft"]["type"] == "boolean"
+    assert iso_on["workflow_dispatch"]["inputs"]["draft"]["default"] is True
+    assert iso_on["workflow_call"]["inputs"]["draft"]["type"] == "boolean"
+    assert iso_on["workflow_call"]["inputs"]["draft"]["default"] is True
+    assert "schedule" in str(iso_doc["concurrency"]["group"])
+    assert iso_doc["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'push' }}"
+    assert "DRAFT_ARGS=(--draft)" in iso_raw
+    assert '"${DRAFT_ARGS[@]}"' in iso_raw
+    assert "IS_DRAFT=" in iso_raw
+
+    # Execute the actual plan.resolve shell logic across schedule, workflow_dispatch, and push events
+    plan_script = iso_doc["jobs"]["plan"]["steps"][0]["run"]
+
+    def _run_plan(event_name: str, inputs: dict[str, str]) -> dict[str, str]:
+        rendered = plan_script
+        repls = {
+            "${{ github.event_name }}": event_name,
+            "${{ github.ref }}": "refs/heads/main",
+            "${{ inputs.layer }}": inputs.get("layer", ""),
+            "${{ inputs.iso_type }}": inputs.get("iso_type", ""),
+            "${{ inputs.publish }}": inputs.get("publish", ""),
+            "${{ inputs.release_date }}": inputs.get("release_date", ""),
+            "${{ inputs.tag_suffix }}": inputs.get("tag_suffix", ""),
+            "${{ inputs.prerelease }}": inputs.get("prerelease", ""),
+            "${{ inputs.draft }}": inputs.get("draft", ""),
+        }
+        for k, v in repls.items():
+            rendered = rendered.replace(k, v)
+        assert "${{" not in rendered, f"Unreplaced GHA expression in plan script: {rendered}"
+        out_file = tmp_path / f"gh_out_{event_name}_{len(inputs)}.txt"
+        out_file.write_text("", encoding="utf-8")
+        proc = subprocess.run(
+            ["bash", "-c", rendered],
+            env={**os.environ, "GITHUB_OUTPUT": str(out_file)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"plan script failed for {event_name}:\n{proc.stdout}\n{proc.stderr}"
+        res: dict[str, str] = {}
+        for ln in out_file.read_text(encoding="utf-8").splitlines():
+            if "=" in ln:
+                k, v = ln.split("=", 1)
+                res[k] = v
+        return res
+
+    # 1. Scheduled cron run (all inputs empty!): all-core, iso, publish=true, -nightly, prerelease=true, draft=true
+    out_sched = _run_plan("schedule", {})
+    assert json.loads(out_sched["layers"]) == ["base", "homeos"]
+    assert out_sched["iso_type"] == "iso"
+    assert out_sched["should_publish"] == "true"
+    assert out_sched["tag_suffix"] == "-nightly"
+    assert out_sched["prerelease"] == "true"
+    assert out_sched["draft"] == "true"
+    assert re.fullmatch(r"\d{4}\.\d{2}\.\d{2}", out_sched["release_date"])
+
+    # 2. Scheduled cron run MUST remain draft=true even if inputs were somehow populated
+    out_sched_forced = _run_plan("schedule", {"draft": "false", "layer": "base"})
+    assert out_sched_forced["draft"] == "true"
+    assert json.loads(out_sched_forced["layers"]) == ["base", "homeos"]
+
+    # 3. Manual dispatch for HomeOS Draft ISO (exact #633 dispatch invocation)
+    out_disp = _run_plan(
+        "workflow_dispatch",
+        {"layer": "homeos", "iso_type": "iso", "publish": "true", "draft": "true", "release_date": "2027.01.02"},
+    )
+    assert json.loads(out_disp["layers"]) == ["homeos"]
+    assert out_disp["should_publish"] == "true"
+    assert out_disp["draft"] == "true"
+    assert out_disp["prerelease"] == "false"
+    assert out_disp["release_date"] == "2027.01.02"
+
+    # 4. Branch push to main validates only (never publishes)
+    out_push = _run_plan("push", {})
+    assert json.loads(out_push["layers"]) == ["base"]
+    assert out_push["should_publish"] == "false"
+    assert out_push["draft"] == "true"
