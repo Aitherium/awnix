@@ -27,14 +27,24 @@
 # ==============================================================================
 FROM quay.io/fedora/fedora-bootc:42@sha256:077182b6ba853b3348d0bede602ac30b9e6568c6422bcf0654de5af96f19b9c3
 
+# Native Rust awdesk-shell (linux-webview) and awcode link libwebkit2gtk-4.1.so.0,
+# libjavascriptcoregtk-4.1.so.0, and libxdo.so.3, and dlopen libappindicator3.so.1;
+# bake these minimal Fedora 42 runtime RPMs in the open desktop base so every desktop
+# child (awnix-hypr, awnix-hypr-gpu, awnix-homeos, awnix-phone) inherits them cleanly.
 RUN dnf -y install --setopt=install_weak_deps=False \
         sway swaybg swayidle swaylock waybar foot wofi mako \
         grim slurp wl-clipboard tesseract ydotool wtype \
+        webkit2gtk4.1 libxdo libappindicator-gtk3 \
         greetd tuigreet \
         greenboot \
         python3-pip git curl jq tar xz \
         fonts-filesystem google-noto-sans-mono-fonts \
-    && dnf clean all
+    && dnf clean all \
+    && rpm -q webkit2gtk4.1 javascriptcoregtk4.1 libxdo libappindicator-gtk3 >/dev/null \
+    && test -e /usr/lib64/libwebkit2gtk-4.1.so.0 \
+    && test -e /usr/lib64/libjavascriptcoregtk-4.1.so.0 \
+    && test -e /usr/lib64/libxdo.so.3 \
+    && test -e /usr/lib64/libappindicator3.so.1
 
 # Upstream static Node.js v22.14.0 (replaces Fedora 42 nodejs-22.22.0 RPM whose
 # shared libnode.so.127 + libicu-76.1 SIGSEGVs on Intl.Segmenter in awsh).
