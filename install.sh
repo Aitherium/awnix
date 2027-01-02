@@ -66,6 +66,7 @@ awnix install -- flash a verified awnix or Aither HomeOS image to a target disk 
 
 Options:
   --disk DEV                 target whole-disk block device (never guessed)
+  --variant VAR              x86_64 variant: base|homeos|ai|full|ai-full (alias for --edition)
   --edition base|homeos      x86_64 ISO edition: base (awnix-x86_64.iso, default)
                              or homeos (awnix-homeos-x86_64.iso, Aither HomeOS)
   --yes                      confirm erasing DEV (without --yes, stops after verify)
@@ -233,6 +234,14 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --disk)    [ $# -ge 2 ] || die "--disk requires a value"; DISK="$2"; shift 2 ;;
     --edition) [ $# -ge 2 ] || die "--edition requires a value"; EDITION="$2"; shift 2 ;;
+    --variant)
+      [ $# -ge 2 ] || die "--variant requires a value"
+      case "$2" in
+        homeos) EDITION="homeos" ;;
+        base|ai|full|ai-full) EDITION="base" ;;
+        *) die "unknown --variant $2 (expected base|homeos|ai|full|ai-full)" ;;
+      esac
+      shift 2 ;;
     --token)   [ $# -ge 2 ] || die "--token requires a value"; TOKEN="$2"; shift 2 ;;
     --sha256)  [ $# -ge 2 ] || die "--sha256 requires a value"; WANT_SHA="$2"; shift 2 ;;
     --yes)     YES=1; shift ;;
@@ -284,6 +293,11 @@ published_sha() {
 }
 
 # ── 2. the disk, named by you and never guessed ───────────────────────────────────
+if [ "$DRY" = 1 ] && [ -z "$DISK" ]; then
+  say "dry-run: image=$IMAGE base=$BASE sha256=$EXPECT sums=$ACTIVE_X86_SUMS"
+  say "dry-run: pass --disk /dev/sdX --yes to flash (nothing touched)."
+  exit 0
+fi
 [ -n "$DISK" ] || die "no --disk given. Nothing was written. See --help."
 [ -b "$DISK" ] || die "'$DISK' is not a block device"
 ROOTDEV="$(findmnt -no SOURCE / 2>/dev/null || true)"

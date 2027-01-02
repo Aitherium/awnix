@@ -45,7 +45,7 @@
 [CmdletBinding()]
 param(
     [string]$Name = 'awnix',
-    [string]$Image = 'ghcr.io/aitherium/awnix-ai-full:2026.12.13',
+    [string]$Image = 'ghcr.io/aitherium/awnix-ai-full:stable',
     [string]$StageDir = $(if ($env:AWNIX_WSL_STAGE) { $env:AWNIX_WSL_STAGE } else { Join-Path $env:LOCALAPPDATA 'awnix\wsl' }),
     [string]$ExportDistro = '',
     [switch]$Force,
