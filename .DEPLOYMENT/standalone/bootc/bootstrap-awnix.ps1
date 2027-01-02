@@ -21,7 +21,7 @@
 param(
     [ValidateSet('container','wsl','iso')]
     [string]$Target = 'container',
-    [string]$Image  = $(if ($env:AWNIX_IMAGE) { $env:AWNIX_IMAGE } else { 'ghcr.io/aitherium/gobbonet-appliance:latest' }),
+    [string]$Image  = $(if ($env:AWNIX_IMAGE) { $env:AWNIX_IMAGE } else { 'ghcr.io/aitherium/awnix:stable' }),
     [string]$Name   = 'awnix',
     [int]$Port      = 8080,
     # -Target wsl only: where the rootfs tarball and the distro's vhdx are staged.
@@ -31,7 +31,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Fallback = 'localhost/gobbonet-appliance:latest'
+$Fallback = 'localhost/awnix:latest'
 
 function Say { param([string]$m) Write-Host "  $m" }
 

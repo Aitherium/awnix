@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "updated": "2027-01-01",
+  "variants": {
+    "base": {
+      "tag": "awnix-iso-2027.01.01",
+      "os_lineage": "el9-server",
+      "arch": "x86_64",
+      "filename": "awnix-x86_64.iso",
+      "sha256": "407c0cda59b190c7e1cd174bf7ea9cf40f681c520ee110df5e9e0ac3dd9d9322",
+      "sums_url": "https://github.com/Aitherium/awnix/releases/download/awnix-iso-2027.01.01/SHA256SUMS",
+      "bootc_image": "ghcr.io/aitherium/awnix:stable"
+    },
+    "homeos": {
+      "tag": "awnix-iso-homeos-2027.01.01",
+      "os_lineage": "fedora42-desktop",
+      "arch": "x86_64",
+      "filename": "awnix-homeos-x86_64.iso",
+      "sha256": "f2bd9f30799ae16026c3d0c79fac7406ad4e4a21ed1d391da3ac48a890f71a28",
+      "sums_url": "https://github.com/Aitherium/awnix/releases/download/awnix-iso-homeos-2027.01.01/SHA256SUMS",
+      "bootc_image": "ghcr.io/aitherium/awnix-homeos:stable"
+    },
+    "ai": {
+      "tag": "awnix-iso-2027.01.01",
+      "os_lineage": "el9-server",
+      "arch": "x86_64",
+      "filename": "awnix-x86_64.iso",
+      "sha256": "407c0cda59b190c7e1cd174bf7ea9cf40f681c520ee110df5e9e0ac3dd9d9322",
+      "sums_url": "https://github.com/Aitherium/awnix/releases/download/awnix-iso-2027.01.01/SHA256SUMS",
+      "bootc_image": "ghcr.io/aitherium/awnix-ai:stable"
+    },
+    "full": {
+      "tag": "awnix-iso-2027.01.01",
+      "os_lineage": "el9-server",
+      "arch": "x86_64",
+      "filename": "awnix-x86_64.iso",
+      "sha256": "407c0cda59b190c7e1cd174bf7ea9cf40f681c520ee110df5e9e0ac3dd9d9322",
+      "sums_url": "https://github.com/Aitherium/awnix/releases/download/awnix-iso-2027.01.01/SHA256SUMS",
+      "bootc_image": "ghcr.io/aitherium/awnix-full:stable"
+    },
+    "ai-full": {
+      "tag": "awnix-iso-2027.01.01",
+      "os_lineage": "el9-server",
+      "arch": "x86_64",
+      "filename": "awnix-x86_64.iso",
+      "sha256": "407c0cda59b190c7e1cd174bf7ea9cf40f681c520ee110df5e9e0ac3dd9d9322",
+      "sums_url": "https://github.com/Aitherium/awnix/releases/download/awnix-iso-2027.01.01/SHA256SUMS",
+      "bootc_image": "ghcr.io/aitherium/awnix-ai-full:stable"
+    },
+    "arm64": {
+      "tag": "awnix-arm64-2026.11.18",
+      "os_lineage": "el9-server",
+      "arch": "aarch64",
+      "filename": "awnix-aarch64.raw.gz",
+      "sha256": "4acdf336945018a32e82c8bbd179a4737970e2898bd484dda09fe096e5ed4e15",
+      "sums_url": "https://github.com/Aitherium/awnix/releases/download/awnix-arm64-2026.11.18/SHA256SUMS",
+      "bootc_image": "ghcr.io/aitherium/awnix:stable"
+    }
+  }
+}

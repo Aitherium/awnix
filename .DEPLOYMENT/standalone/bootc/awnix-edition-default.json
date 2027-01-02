@@ -5,16 +5,16 @@
   "ui_shell": "aitheros",
   "label": "AitherOS",
   "variant": "awnix",
+  "os_lineage": "el9-server",
   "bootc_image": "ghcr.io/aitherium/awnix:stable",
   "upgradable": true,
   "upgrade_targets": [
-    "homeos",
     "aitheros",
     "uprizeos",
     "fairies"
   ],
   "upgrade_images": {
-    "homeos": "ghcr.io/aitherium/awnix-homeos:stable",
+    "homeos": "ghcr.io/aitherium/awnix:stable",
     "aitheros": "ghcr.io/aitherium/awnix:stable",
     "uprizeos": "ghcr.io/aitherium/awnix:stable",
     "fairies": "ghcr.io/aitherium/awnix-ai:stable"
