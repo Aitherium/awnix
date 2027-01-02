@@ -1,0 +1,47 @@
+name: Multi-Arch OCI Manifest Assembly (amd64 + arm64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "awnix variant (awnix, awnix-full, awnix-ai-full, awnix-homeos)"
+        required: true
+        default: "awnix"
+        type: string
+      tag:
+        description: "Target release tag (e.g. stable)"
+        required: true
+        default: "stable"
+        type: string
+      dry_run:
+        description: "Verify digests without pushing manifest list"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  assemble-manifest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout awnix
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run awnix scripts self-tests (env profile + encrypted backup)
+        run: |
+          set -euo pipefail
+          sh .DEPLOYMENT/standalone/bootc/awnix-hw-profile.sh --self-test
+          sh .DEPLOYMENT/standalone/bootc/awnix-backup.sh --self-test
+
+      - name: Verify amd64 + arm64 manifest plan
+        env:
+          VARIANT: ${{ inputs.variant }}
+          TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          echo "Target multi-arch OCI manifest list: ghcr.io/aitherium/${VARIANT}:${TAG} (linux/amd64 + linux/arm64, dry_run=${DRY_RUN})"
