@@ -1,0 +1,13 @@
+[Unit]
+Description=Awnix Scheduled Encrypted Offsite Backup
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/awnix-backup.sh --backup /var/lib/aither /var/backups/aither/latest.tar.gz.enc /etc/aither/backup-recovery.key
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/backups/aither
+
+[Install]
+WantedBy=multi-user.target

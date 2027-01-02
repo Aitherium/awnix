@@ -1,0 +1,12 @@
+[Unit]
+Description=Awnix Automated Encrypted Backup Restore Drill
+After=awnix-backup.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/awnix-backup.sh --restore-drill /var/backups/aither/latest.tar.gz.enc /etc/aither/backup-recovery.key
+PrivateTmp=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
