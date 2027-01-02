@@ -29,9 +29,14 @@ on:
     paths:
       - ".DEPLOYMENT/standalone/bootc/**"
       - ".github/workflows/build-and-publish-images.yml"
+  schedule:
+    # Daily automated `:beta` rebuild at 06:00 UTC (2h before the 08:00 UTC Draft ISO cron)
+    # across core, HomeOS, and AI variants. Never auto-promotes `:stable` (promote.yml only).
+    - cron: "0 6 * * *"
 
+# Manual dispatches get their own lane so scheduled/push builds never cancel or displace them.
 concurrency:
-  group: awnix-images
+  group: awnix-images-${{ github.event_name == 'workflow_dispatch' && 'dispatch' || 'auto' }}
   cancel-in-progress: false
 
 jobs:
@@ -73,7 +78,7 @@ jobs:
 
       - name: build the chain and push the three public variants
         env:
-          WANT: ${{ github.event.inputs.variant || 'all' }}
+          WANT: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.variant) || 'all' }}
           AWNIX_COSIGN_KEY: ${{ secrets.AWNIX_COSIGN_KEY }}
           COSIGN_PASSWORD: ${{ secrets.AWNIX_COSIGN_PASSWORD }}
         run: |
@@ -249,7 +254,7 @@ jobs:
       # ask GHCR for an anonymous pull token and fetch the manifest with no credentials.
       - name: verify each pushed image is anonymously pullable
         env:
-          WANT: ${{ github.event.inputs.variant || 'all' }}
+          WANT: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.variant) || 'all' }}
         run: |
           set -euo pipefail
           # Include application/vnd.oci.image.manifest.v1+json: podman pushes single-arch
