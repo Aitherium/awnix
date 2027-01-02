@@ -501,3 +501,49 @@ def test_baked_inventory_generates_valid_yaml():
     ids = {row["id"] for row in doc["components"]}
     for expected in ("awdk", "awgit", "awgraph", "awm", "awpredict", "awsettings"):
         assert expected in ids, f"{expected} missing from generated baked inventory"
+
+
+def test_desktop_containerfiles_bake_awdesk_shell_webview_runtime_deps():
+    """Fedora 42 desktop base/layer images must bake native Rust awdesk-shell
+    (linux-webview) and awcode shared library deps so ldd/dlopen resolve cleanly."""
+    required_rpms = ("webkit2gtk4.1", "libxdo", "libappindicator-gtk3")
+    required_sonames = (
+        "/usr/lib64/libwebkit2gtk-4.1.so.0",
+        "/usr/lib64/libjavascriptcoregtk-4.1.so.0",
+        "/usr/lib64/libxdo.so.3",
+        "/usr/lib64/libappindicator3.so.1",
+    )
+    for name in ("Containerfile.awnix-desktop-open", "Containerfile.awnix-layer-desktop"):
+        cf = BOOTC_DIR / name
+        raw = cf.read_bytes()
+        assert b"\r" not in raw, f"{name} must be LF-only"
+        text = raw.decode("utf-8")
+        stmts = [stmt.strip() for _, stmt in _join_continuations(text.splitlines())]
+        dnf_install_stmts = [
+            st for st in stmts if re.search(r"\bdnf\b.*\binstall\b", st)
+        ]
+        assert dnf_install_stmts, f"{name} missing dnf install statement"
+        install_blob = "\n".join(dnf_install_stmts)
+        for pkg in required_rpms:
+            assert re.search(rf"(?<!\S){re.escape(pkg)}(?!\S)", install_blob), (
+                f"{name} must install {pkg!r} for native Rust awdesk-shell (linux-webview)"
+            )
+        for rpm_check in ("webkit2gtk4.1", "javascriptcoregtk4.1", "libxdo", "libappindicator-gtk3"):
+            assert re.search(rf"\brpm\s+-q\b[^\n]*\b{re.escape(rpm_check)}\b", text), (
+                f"{name} missing build-time rpm -q verification for {rpm_check!r}"
+            )
+        for soname in required_sonames:
+            assert f"test -e {soname}" in text, (
+                f"{name} missing build-time shared-library guard for {soname!r}"
+            )
+
+    # Downstream Fedora 42 desktop variants inherit runtime deps from awnix-desktop-open.
+    for child in ("Containerfile.awnix-homeos", "Containerfile.awnix-hypr", "Containerfile.awnix-phone"):
+        cf = BOOTC_DIR / child
+        if cf.is_file():
+            child_text = cf.read_text(encoding="utf-8")
+            assert re.search(
+                r"^\s*FROM\s+localhost/awnix-desktop-open:latest\b",
+                child_text,
+                re.MULTILINE,
+            ), f"{child} must inherit FROM localhost/awnix-desktop-open:latest"

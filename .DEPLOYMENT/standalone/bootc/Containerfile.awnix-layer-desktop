@@ -23,16 +23,24 @@
 ARG BASE_IMAGE=localhost/awnix-layer-base:latest
 FROM ${BASE_IMAGE}
 
+# Include webkit2gtk4.1 + libxdo + libappindicator-gtk3 alongside webkitgtk6.0 so
+# native Rust awdesk-shell (linux-webview) and awcode run without missing .so deps.
 RUN dnf -y install --setopt=install_weak_deps=False \
         hyprland sway xdg-desktop-portal-hyprland xdg-desktop-portal-gtk \
         waybar fuzzel foot mako swaybg swayidle swaylock \
         greetd tuigreet \
         grim slurp wl-clipboard ydotool wtype libnotify xdg-user-dirs xdg-utils \
         pipewire pipewire-pulseaudio pipewire-alsa pipewire-utils wireplumber \
-        gtk4 gtk4-layer-shell webkitgtk6.0 python3-gobject python3-cairo \
+        gtk4 gtk4-layer-shell webkitgtk6.0 webkit2gtk4.1 libxdo libappindicator-gtk3 \
+        python3-gobject python3-cairo \
         NetworkManager bluez \
         jetbrains-mono-fonts-all google-noto-sans-fonts \
-    && dnf clean all
+    && dnf clean all \
+    && rpm -q webkit2gtk4.1 javascriptcoregtk4.1 libxdo libappindicator-gtk3 >/dev/null \
+    && test -e /usr/lib64/libwebkit2gtk-4.1.so.0 \
+    && test -e /usr/lib64/libjavascriptcoregtk-4.1.so.0 \
+    && test -e /usr/lib64/libxdo.so.3 \
+    && test -e /usr/lib64/libappindicator3.so.1
 
 # ── Strictly public-safe desktop shell UI + contextd + configs ───────────────
 COPY desktop-hypr/console-desktop.conf /usr/lib/awnix/console.d/desktop.conf
