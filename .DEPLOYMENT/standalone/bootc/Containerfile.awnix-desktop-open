@@ -29,22 +29,32 @@ FROM quay.io/fedora/fedora-bootc:42@sha256:077182b6ba853b3348d0bede602ac30b9e656
 
 # Native Rust awdesk-shell (linux-webview) and awcode link libwebkit2gtk-4.1.so.0,
 # libjavascriptcoregtk-4.1.so.0, and libxdo.so.3, and dlopen libappindicator3.so.1;
-# bake these minimal Fedora 42 runtime RPMs in the open desktop base so every desktop
-# child (awnix-hypr, awnix-hypr-gpu, awnix-homeos, awnix-phone) inherits them cleanly.
+# WebKitGTK media playback (Discord, YouTube, HTML5 <video>/<audio>, WebRTC) also
+# requires GStreamer plugins that --setopt=install_weak_deps=False skips by default
+# (without autoaudiosink/gstreamer1-plugins-good, WebKitWebProcess SIGABRTs on video).
+# Bake these Fedora 42 runtime RPMs in the open desktop base so every desktop child
+# (awnix-hypr, awnix-hypr-gpu, awnix-homeos, awnix-phone) inherits them cleanly.
 RUN dnf -y install --setopt=install_weak_deps=False \
         sway swaybg swayidle swaylock waybar foot wofi mako \
         grim slurp wl-clipboard tesseract ydotool wtype \
         webkit2gtk4.1 libxdo libappindicator-gtk3 \
+        gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-openh264 pipewire-gstreamer libsrtp \
         greetd tuigreet \
         greenboot \
         python3-pip git curl jq tar xz \
         fonts-filesystem google-noto-sans-mono-fonts \
     && dnf clean all \
-    && rpm -q webkit2gtk4.1 javascriptcoregtk4.1 libxdo libappindicator-gtk3 >/dev/null \
+    && rpm -q webkit2gtk4.1 javascriptcoregtk4.1 libxdo libappindicator-gtk3 gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-openh264 pipewire-gstreamer libsrtp >/dev/null \
     && test -e /usr/lib64/libwebkit2gtk-4.1.so.0 \
     && test -e /usr/lib64/libjavascriptcoregtk-4.1.so.0 \
     && test -e /usr/lib64/libxdo.so.3 \
-    && test -e /usr/lib64/libappindicator3.so.1
+    && test -e /usr/lib64/libappindicator3.so.1 \
+    && test -e /usr/lib64/gstreamer-1.0/libgstautodetect.so \
+    && test -e /usr/lib64/gstreamer-1.0/libgstmatroska.so \
+    && test -e /usr/lib64/gstreamer-1.0/libgstisomp4.so \
+    && test -e /usr/lib64/gstreamer-1.0/libgstvpx.so \
+    && test -e /usr/lib64/gstreamer-1.0/libgstpipewire.so \
+    && test -e /usr/lib64/gstreamer-1.0/libgstopenh264.so
 
 # Upstream static Node.js v22.14.0 (replaces Fedora 42 nodejs-22.22.0 RPM whose
 # shared libnode.so.127 + libicu-76.1 SIGSEGVs on Intl.Segmenter in awsh).

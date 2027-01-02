@@ -505,13 +505,40 @@ def test_baked_inventory_generates_valid_yaml():
 
 def test_desktop_containerfiles_bake_awdesk_shell_webview_runtime_deps():
     """Fedora 42 desktop base/layer images must bake native Rust awdesk-shell
-    (linux-webview) and awcode shared library deps so ldd/dlopen resolve cleanly."""
-    required_rpms = ("webkit2gtk4.1", "libxdo", "libappindicator-gtk3")
+    (linux-webview), awcode shared library deps, and GStreamer media plugins so
+    ldd/dlopen and WebKitGTK HTML5 video/audio/WebRTC playback never SIGABRT."""
+    required_rpms = (
+        "webkit2gtk4.1",
+        "libxdo",
+        "libappindicator-gtk3",
+        "gstreamer1-plugins-good",
+        "gstreamer1-plugins-bad-free",
+        "gstreamer1-plugin-openh264",
+        "pipewire-gstreamer",
+        "libsrtp",
+    )
+    required_rpm_checks = (
+        "webkit2gtk4.1",
+        "javascriptcoregtk4.1",
+        "libxdo",
+        "libappindicator-gtk3",
+        "gstreamer1-plugins-good",
+        "gstreamer1-plugins-bad-free",
+        "gstreamer1-plugin-openh264",
+        "pipewire-gstreamer",
+        "libsrtp",
+    )
     required_sonames = (
         "/usr/lib64/libwebkit2gtk-4.1.so.0",
         "/usr/lib64/libjavascriptcoregtk-4.1.so.0",
         "/usr/lib64/libxdo.so.3",
         "/usr/lib64/libappindicator3.so.1",
+        "/usr/lib64/gstreamer-1.0/libgstautodetect.so",
+        "/usr/lib64/gstreamer-1.0/libgstmatroska.so",
+        "/usr/lib64/gstreamer-1.0/libgstisomp4.so",
+        "/usr/lib64/gstreamer-1.0/libgstvpx.so",
+        "/usr/lib64/gstreamer-1.0/libgstpipewire.so",
+        "/usr/lib64/gstreamer-1.0/libgstopenh264.so",
     )
     for name in ("Containerfile.awnix-desktop-open", "Containerfile.awnix-layer-desktop"):
         cf = BOOTC_DIR / name
@@ -528,7 +555,7 @@ def test_desktop_containerfiles_bake_awdesk_shell_webview_runtime_deps():
             assert re.search(rf"(?<!\S){re.escape(pkg)}(?!\S)", install_blob), (
                 f"{name} must install {pkg!r} for native Rust awdesk-shell (linux-webview)"
             )
-        for rpm_check in ("webkit2gtk4.1", "javascriptcoregtk4.1", "libxdo", "libappindicator-gtk3"):
+        for rpm_check in required_rpm_checks:
             assert re.search(rf"\brpm\s+-q\b[^\n]*\b{re.escape(rpm_check)}\b", text), (
                 f"{name} missing build-time rpm -q verification for {rpm_check!r}"
             )
